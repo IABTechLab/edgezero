@@ -416,8 +416,8 @@ pub struct ResponseBodyPolicy {
 ///
 /// A surrogate key is mutually exclusive with bypass: Fastly's SDK setter clears
 /// pass mode. Tagging does not override origin freshness or make private responses
-/// cacheable. Adapters without surrogate-key metadata retain platform-default
-/// behavior without emulating tagged caching or purge.
+/// cacheable. Cloudflare rejects tagged requests. Axum and Spin accept valid tags
+/// without changing transport behavior.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum OutboundCachePolicy {
     Bypass,
@@ -425,10 +425,9 @@ pub enum OutboundCachePolicy {
     PlatformDefault,
     /// Fastly cache metadata, not an outbound `Surrogate-Key` request header.
     ///
-    /// The value may contain space-separated keys. The Fastly adapter discards
-    /// individual keys outside printable ASCII 0x21..=0x7e before calling the SDK,
-    /// preserving valid neighboring keys. No additional key policy is imposed.
-    /// Image Optimizer cannot retain this metadata and rejects this variant.
+    /// The value must contain at least one key. Keys contain only printable ASCII
+    /// bytes 0x21..=0x7e, separated by ASCII spaces. Preflight rejects an invalid list
+    /// before body polling or provider I/O. Image Optimizer rejects this variant.
     PlatformDefaultWithSurrogateKey(HeaderValue),
 }
 
@@ -1919,7 +1918,7 @@ pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU6
     .boxed_local()
 }
 
-/// Validates the adapter-independent outbound method, body, and response-policy contract.
+/// Validates the adapter-independent outbound method, body, cache, and response-policy contract.
 /// Adapter-specific supported-option checks must run first. Begin requires buffered
 /// uploads; Batch requires buffered uploads and responses. Validation never polls a body.
 ///
@@ -1945,6 +1944,20 @@ pub fn validate_for_dispatch(
         ));
     }
     image_optimizer::validate_options(request)?;
+    if let OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) =
+        request.cache_policy_setting()
+    {
+        let keys = value.as_bytes();
+        if !keys
+            .iter()
+            .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
+            || !keys.iter().any(u8::is_ascii_graphic)
+        {
+            return Err(EdgeError::bad_request(
+                "surrogate keys must be a non-empty space-separated list of printable ASCII keys",
+            ));
+        }
+    }
     if !matches!(
         request.method,
         Method::GET

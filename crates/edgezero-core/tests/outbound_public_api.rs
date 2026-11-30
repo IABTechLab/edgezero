@@ -46,25 +46,20 @@ fn tagged_default_cache_policy_round_trips_and_replaces_bypass() {
     clippy::tests_outside_test_module,
     reason = "external supplied-client API integration test"
 )]
-fn tag_metadata_adds_no_ascii_policy_beyond_header_value() {
-    use edgezero_core::OutboundSendMode;
-    use edgezero_core::outbound::validate_for_dispatch;
+fn opaque_tag_metadata_round_trips_but_fails_preflight() {
+    use edgezero_core::{EdgeError, OutboundSendMode, validate_for_dispatch};
 
-    HeaderValue::from_bytes(b"bad\nkey").expect_err("caller must reject an invalid header");
     let value = HeaderValue::from_bytes(b"example-all opaque-\xff").expect("valid opaque header");
     let policy = OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value);
     let request = OutboundRequest::get("https://origin.example.com/resource")
         .expect("request")
         .cache_policy(policy.clone());
-    for mode in [
-        OutboundSendMode::Send,
-        OutboundSendMode::Begin,
-        OutboundSendMode::Batch,
-        OutboundSendMode::Follow,
-    ] {
-        validate_for_dispatch(&request, mode).expect("SDK owns individual key interpretation");
-    }
-    assert_eq!(request.cache_policy_setting(), &policy);
+    let rebuilt = OutboundRequest::from_parts(request.into_parts()).expect("request parts");
+    assert_eq!(rebuilt.cache_policy_setting(), &policy);
+    assert!(matches!(
+        validate_for_dispatch(&rebuilt, OutboundSendMode::Send),
+        Err(EdgeError::BadRequest { .. })
+    ));
 }
 
 #[test]
