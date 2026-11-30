@@ -7,6 +7,7 @@ mod fixture;
 use std::cell::Cell;
 use std::env;
 use std::future;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::panic::set_hook;
 use std::rc::Rc;
@@ -51,6 +52,9 @@ use edgezero_core::{BadGatewayReason, Body, EdgeError, MonotonicClock, Monotonic
 use futures::stream;
 use log::{LevelFilter, Log, Metadata, Record};
 use serde_json::{Value, json};
+use simple_logger::SimpleLogger;
+use tokio::net::TcpListener;
+use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::signal;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal as unix_signal};
@@ -189,6 +193,7 @@ struct StopState(Mutex<Option<oneshot::Sender<()>>>);
 impl Hooks for FixtureApp {
     fn configure(app: &mut App) -> Result<(), EdgeError> {
         println!("HOOK_ENTERED");
+        log::info!("fixture configured");
         if mode() == "hook-error" {
             return Err(EdgeError::internal(anyhow::anyhow!("HOOK_SENTINEL")));
         }
@@ -204,7 +209,10 @@ impl Hooks for FixtureApp {
     }
 
     fn owns_logging() -> bool {
-        true
+        !matches!(
+            mode().as_str(),
+            "bare-dev" | "managed-logging" | "embedding-logging"
+        )
     }
 
     fn routes() -> Result<RouterService, EdgeError> {
@@ -266,6 +274,10 @@ impl Hooks for FixtureApp {
                 selected.as_str(),
                 "bare"
                     | "bare-dev"
+                    | "dev-server"
+                    | "dev-serve"
+                    | "managed-logging"
+                    | "embedding-logging"
                     | "hook-error"
                     | "initializer-error"
                     | "starting"
@@ -868,6 +880,118 @@ async fn stop(State(state): State<Arc<StopState>>) -> Result<&'static str, EdgeE
     Ok("stopping")
 }
 
+fn legacy_server(mode: &str, addr: SocketAddr) -> anyhow::Result<()> {
+    let config = AxumDevServerConfig {
+        addr,
+        ..AxumDevServerConfig::default()
+    };
+    let server = AxumDevServer::with_config(
+        App::build::<FixtureApp>(edgezero_adapter_axum::AXUM_PLATFORM)?,
+        config,
+    );
+    if mode == "dev-server" {
+        return server.run();
+    }
+    RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let listener = TcpListener::bind(addr).await.map_err(|error| {
+                if error.kind() == ErrorKind::AddrInUse {
+                    anyhow::anyhow!("startup bind: listener: address in use")
+                } else {
+                    error.into()
+                }
+            })?;
+            server.serve(listener, future::pending()).await
+        })
+}
+
+fn repeated_embedding_logging(addr: SocketAddr) -> anyhow::Result<()> {
+    SimpleLogger::new().with_level(LevelFilter::Warn).init()?;
+    for _ in 0..2_u8 {
+        let (stop, stopped) = oneshot::channel();
+        let options = AxumRunOptions::new(addr)?.with_logging_level(LevelFilter::Trace);
+        run_app_with_options_and_initializer::<FixtureApp, _, _>(
+            options,
+            async move {
+                let _closed = stopped.await;
+            },
+            |_app, _stores| {
+                Box::pin(async move {
+                    if log::max_level() != LevelFilter::Warn {
+                        return Err(EdgeError::internal(anyhow::anyhow!(
+                            "embedding changed the log filter"
+                        )));
+                    }
+                    stop.send(()).map_err(|()| {
+                        EdgeError::internal(anyhow::anyhow!("stop receiver closed"))
+                    })?;
+                    println!("INITIALIZED");
+                    Ok(())
+                })
+            },
+        )?;
+        anyhow::ensure!(
+            log::max_level() == LevelFilter::Warn,
+            "embedded run changed the host log filter"
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "fixture asserts its initializer ran once before the caller stop"
+)]
+fn embedded_server(selected: &str) -> anyhow::Result<()> {
+    let address: SocketAddr = env::var("FIXTURE_BIND")?.parse()?;
+    let mut options = AxumRunOptions::new(address)?;
+    if let Ok(raw) = env::var("FIXTURE_JSON_LIMIT") {
+        options = options.with_json_body_limit_bytes(raw.parse()?)?;
+    }
+    if selected == "embedding" {
+        options = options
+            .with_config_dir(env::var("FIXTURE_CONFIG_ROOT")?)?
+            .with_data_dir(env::var("FIXTURE_DATA_ROOT")?)?;
+    }
+    let (sender, receiver) = oneshot::channel();
+    let initialized = Rc::new(Cell::new(0_u32));
+    let stop_capture = Rc::clone(&initialized);
+    run_app_with_options_and_initializer::<FixtureApp, _, _>(
+        options,
+        async move {
+            let _closed = receiver.await;
+            assert_eq!(
+                stop_capture.get(),
+                1,
+                "initializer ran once before caller stop"
+            );
+        },
+        move |app, stores| {
+            Box::pin(async move {
+                if let Some(binding) = stores.config().and_then(|registry| registry.default_ref()) {
+                    let config = AppConfig::<fixture::FixtureConfig>::from_binding(
+                        binding,
+                        None,
+                        stores.secrets(),
+                        app.config_extraction_limits(),
+                        app.monotonic_clock(),
+                    )
+                    .await?;
+                    app.insert_state(Arc::new(fixture::HostState {
+                        greeting: config.greeting,
+                    }));
+                }
+                app.insert_state(Arc::new(StopState(Mutex::new(Some(sender)))));
+                initialized.set(initialized.get().saturating_add(1));
+                println!("INITIALIZED");
+                Ok(())
+            })
+        },
+    )
+}
+
 #[expect(
     clippy::panic_in_result_fn,
     reason = "test-only executable asserts initializer ownership and call counts"
@@ -877,10 +1001,22 @@ fn main() -> anyhow::Result<()> {
     if selected.starts_with("diagnostics") {
         return run_native_fixture(&selected);
     }
+    if FixtureApp::owns_logging() && env::var_os("FIXTURE_LOG_STARTUP").is_some() {
+        SimpleLogger::new().with_level(LevelFilter::Info).init()?;
+    }
     if matches!(selected.as_str(), "development" | "bare-dev") {
         return run_app::<FixtureApp>();
     }
-    if matches!(selected.as_str(), "framework" | "bare" | "hook-error") {
+    if matches!(selected.as_str(), "dev-server" | "dev-serve") {
+        return legacy_server(&selected, env::var("FIXTURE_BIND")?.parse()?);
+    }
+    if selected == "embedding-logging" {
+        return repeated_embedding_logging(env::var("FIXTURE_BIND")?.parse()?);
+    }
+    if matches!(
+        selected.as_str(),
+        "framework" | "bare" | "hook-error" | "managed-logging"
+    ) {
         return run_production_app::<FixtureApp>();
     }
     if selected == "starting" {
@@ -897,56 +1033,10 @@ fn main() -> anyhow::Result<()> {
             Box::pin(async { Err(EdgeError::internal(anyhow::anyhow!("CALLBACK_SENTINEL"))) })
         });
     }
-    let calls = Rc::new(Cell::new(0_u32));
-    let initialized = Rc::clone(&calls);
     if selected.starts_with("embedding") {
-        let address: SocketAddr = env::var("FIXTURE_BIND")?.parse()?;
-        let mut options = AxumRunOptions::new(address)?;
-        if let Ok(raw) = env::var("FIXTURE_JSON_LIMIT") {
-            options = options.with_json_body_limit_bytes(raw.parse()?)?;
-        }
-        if selected == "embedding" {
-            options = options
-                .with_config_dir(env::var("FIXTURE_CONFIG_ROOT")?)?
-                .with_data_dir(env::var("FIXTURE_DATA_ROOT")?)?;
-        }
-        let (sender, receiver) = oneshot::channel();
-        let stop_capture = Rc::clone(&calls);
-        return run_app_with_options_and_initializer::<FixtureApp, _, _>(
-            options,
-            async move {
-                let _closed = receiver.await;
-                assert_eq!(
-                    stop_capture.get(),
-                    1,
-                    "initializer ran once before caller stop"
-                );
-            },
-            move |app, stores| {
-                Box::pin(async move {
-                    if let Some(binding) =
-                        stores.config().and_then(|registry| registry.default_ref())
-                    {
-                        let config = AppConfig::<fixture::FixtureConfig>::from_binding(
-                            binding,
-                            None,
-                            stores.secrets(),
-                            app.config_extraction_limits(),
-                            app.monotonic_clock(),
-                        )
-                        .await?;
-                        app.insert_state(Arc::new(fixture::HostState {
-                            greeting: config.greeting,
-                        }));
-                    }
-                    app.insert_state(Arc::new(StopState(Mutex::new(Some(sender)))));
-                    initialized.set(initialized.get().saturating_add(1));
-                    println!("INITIALIZED");
-                    Ok(())
-                })
-            },
-        );
+        return embedded_server(&selected);
     }
+    let initialized = Rc::new(Cell::new(0_u32));
     run_production_app_with_initializer::<FixtureApp, _>(move |app, stores| {
         Box::pin(async move {
             let binding = stores

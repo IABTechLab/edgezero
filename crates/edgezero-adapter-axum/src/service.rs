@@ -11,22 +11,17 @@ use axum::extract::connect_info::ConnectInfo;
 use axum::http::{Request, Response};
 use edgezero_core::OutboundScopeOwner;
 use edgezero_core::app::{App, FrameworkErrorDetail};
-use edgezero_core::config_store::ConfigStoreHandle;
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::{Method, RequestParts};
 use edgezero_core::ingress::{
     IngressBeginOutcome, IngressDispatchOutcome, IngressFraming, IngressHeadAccounting,
     IngressHeadParts, PreparedIngress, validate_normalized_ingress_parts_with_summary,
 };
-use edgezero_core::key_value_store::KvHandle;
 use edgezero_core::outbound::HttpClient;
 use edgezero_core::probe::{LifecyclePhase, LifecycleReader};
 #[cfg(test)]
 use edgezero_core::router::RouterService;
-use edgezero_core::secret_store::SecretHandle;
-use edgezero_core::store_registry::{
-    BoundSecretStore, ConfigRegistry, ConfigStoreBinding, KvRegistry, SecretRegistry,
-};
+use edgezero_core::store_registry::{ConfigRegistry, KvRegistry, SecretRegistry};
 use edgezero_core::time::{MonotonicClock, MonotonicInstant};
 use hyper::body::Incoming;
 use hyper::service::Service as HyperService;
@@ -63,17 +58,20 @@ pub(crate) struct AxumServiceState {
     activity: Option<ConnectionActivity>,
     app: Arc<App>,
     config_registry: Option<ConfigRegistry>,
-    config_store_handle: Option<ConfigStoreHandle>,
     executor: AxumOutboundExecutorHandle,
     json_body_limit: JsonBodyLimit,
-    kv_handle: Option<KvHandle>,
     kv_registry: Option<KvRegistry>,
+    lifecycle: Option<LifecycleObservation>,
     native: NativeSession,
     outbound_client: Option<HttpClient>,
-    phase: Option<watch::Receiver<LifecyclePhase>>,
-    secret_handle: Option<SecretHandle>,
     secret_registry: Option<SecretRegistry>,
     trusted_proxy_policy: TrustedProxyPolicy,
+}
+
+#[derive(Clone)]
+struct LifecycleObservation {
+    gate: watch::Receiver<LifecyclePhase>,
+    reader: LifecycleReader,
 }
 
 #[expect(
@@ -86,7 +84,7 @@ impl AxumServiceState {
     #[inline]
     #[cfg(test)]
     pub fn from_app(app: App, executor: AxumOutboundExecutorHandle) -> Self {
-        Self::from_app_with_client_factory(app, executor.clone(), |clock| {
+        Self::from_app_with_client_factory(app, executor.clone(), JsonBodyLimit::DEFAULT, |clock| {
             AxumOutboundClient::try_with_time(executor, native_time(clock))
                 .ok()
                 .map(HttpClient::with_client)
@@ -97,11 +95,13 @@ impl AxumServiceState {
     fn from_app_with_client_factory(
         app: App,
         executor: AxumOutboundExecutorHandle,
+        json_body_limit: JsonBodyLimit,
         initialize: impl FnOnce(MonotonicClock) -> Option<HttpClient>,
     ) -> Self {
         Self::from_app_with_native_client_factory(
             app,
             executor,
+            json_body_limit,
             NativeSession::new(NativeDiagnosticsHandle::new(), true).expect("native test identity"),
             TrustedProxyPolicy::no_trust(),
             initialize,
@@ -111,6 +111,7 @@ impl AxumServiceState {
     fn from_app_with_native_client_factory(
         app: App,
         executor: AxumOutboundExecutorHandle,
+        json_body_limit: JsonBodyLimit,
         native: NativeSession,
         trusted_proxy_policy: TrustedProxyPolicy,
         initialize: impl FnOnce(MonotonicClock) -> Option<HttpClient>,
@@ -124,14 +125,11 @@ impl AxumServiceState {
             app: Arc::new(app),
             executor,
             config_registry: None,
-            config_store_handle: None,
-            json_body_limit: JsonBodyLimit::DEFAULT,
-            kv_handle: None,
+            json_body_limit,
             kv_registry: None,
+            lifecycle: None,
             native,
             outbound_client,
-            phase: None,
-            secret_handle: None,
             secret_registry: None,
             trusted_proxy_policy,
         }
@@ -145,9 +143,10 @@ impl AxumServiceState {
         native: NativeSession,
         trusted_proxy_policy: TrustedProxyPolicy,
     ) -> Self {
-        let mut state = Self::from_app_with_native_client_factory(
+        Self::from_app_with_native_client_factory(
             app,
             executor.clone(),
+            json_body_limit,
             native,
             trusted_proxy_policy,
             |clock| {
@@ -159,9 +158,7 @@ impl AxumServiceState {
                     ),
                 ))
             },
-        );
-        state.json_body_limit = json_body_limit;
-        state
+        )
     }
 
     #[must_use]
@@ -179,66 +176,11 @@ impl AxumServiceState {
         self
     }
 
-    /// Attach a shared config store to this service.
-    ///
-    /// Single-handle setter; the dispatcher synthesises a one-id
-    /// `ConfigRegistry` keyed under `"default"`. Handlers read it
-    /// via `ctx.config_store_default()` or the `Config` extractor
-    /// (the pre-rewrite `ctx.config_handle()` accessor is gone --
-    /// see the runtime-store-API hard-cutoff in
-    /// docs/guide/manifest-store-migration.md). New code that
-    /// declares multiple ids should use [`Self::with_config_registry`]
-    /// directly.
-    #[must_use]
-    #[inline]
-    #[cfg(test)]
-    pub fn with_config_store_handle(mut self, handle: ConfigStoreHandle) -> Self {
-        self.config_store_handle = Some(handle);
-        self
-    }
-
-    /// Attach a shared KV store to this service.
-    ///
-    /// Single-handle setter; the dispatcher synthesises a one-id
-    /// `KvRegistry` keyed under `"default"`. Handlers read it via
-    /// `ctx.kv_store_default()` or the `Kv` extractor (the
-    /// pre-rewrite `ctx.kv_handle()` accessor is gone -- see the
-    /// runtime-store-API hard-cutoff in
-    /// docs/guide/manifest-store-migration.md). New code that
-    /// declares multiple ids should use [`Self::with_kv_registry`]
-    /// directly.
-    #[must_use]
-    #[inline]
-    #[cfg(test)]
-    pub fn with_kv_handle(mut self, handle: KvHandle) -> Self {
-        self.kv_handle = Some(handle);
-        self
-    }
-
     /// Attach an id-keyed KV registry to this service.
     #[must_use]
     #[inline]
     pub fn with_kv_registry(mut self, registry: KvRegistry) -> Self {
         self.kv_registry = Some(registry);
-        self
-    }
-
-    /// Attach a shared secret store to this service.
-    ///
-    /// Single-handle setter; the dispatcher synthesises a one-id
-    /// `SecretRegistry` keyed under `"default"` (the handle is
-    /// bound to the platform store name `"default"`). Handlers
-    /// read it via `ctx.secret_store_default()` or the `Secrets`
-    /// extractor (the pre-rewrite `ctx.secret_handle()` accessor
-    /// is gone -- see the runtime-store-API hard-cutoff in
-    /// docs/guide/manifest-store-migration.md). New code that
-    /// declares multiple ids should use
-    /// [`Self::with_secret_registry`] directly.
-    #[must_use]
-    #[inline]
-    #[cfg(test)]
-    pub fn with_secret_handle(mut self, handle: SecretHandle) -> Self {
-        self.secret_handle = Some(handle);
         self
     }
 
@@ -251,7 +193,11 @@ impl AxumServiceState {
     }
 
     pub(crate) fn with_phase(mut self, phase: watch::Receiver<LifecyclePhase>) -> Self {
-        self.phase = Some(phase);
+        let gate = phase.clone();
+        self.lifecycle = Some(LifecycleObservation {
+            gate,
+            reader: LifecycleReader::new(move || Some(*phase.borrow())),
+        });
         self
     }
 
@@ -271,46 +217,11 @@ impl AxumServiceState {
         }
     }
 
-    fn resolved_store_registries(
-        &self,
-    ) -> (
-        Option<ConfigRegistry>,
-        Option<KvRegistry>,
-        Option<SecretRegistry>,
-    ) {
-        // Legacy single-handle constructors synthesize only the conventional
-        // `default` registry entry; request extensions contain registries only.
-        let config_registry = self.config_registry.clone().or_else(|| {
-            self.config_store_handle.clone().map(|handle| {
-                ConfigRegistry::single_id(
-                    "default".to_owned(),
-                    ConfigStoreBinding {
-                        handle,
-                        default_key: "default".to_owned(),
-                    },
-                )
-            })
-        });
-        let kv_registry = self.kv_registry.clone().or_else(|| {
-            self.kv_handle
-                .clone()
-                .map(|handle| KvRegistry::single_id("default".to_owned(), handle))
-        });
-        let secret_registry = self.secret_registry.clone().or_else(|| {
-            self.secret_handle.clone().map(|handle| {
-                SecretRegistry::single_id(
-                    "default".to_owned(),
-                    BoundSecretStore::new(handle, "default".to_owned()),
-                )
-            })
-        });
-        (config_registry, kv_registry, secret_registry)
-    }
-
     fn admission_open(&self) -> bool {
-        self.phase
-            .as_ref()
-            .is_none_or(|phase| *phase.borrow() == LifecyclePhase::Ready)
+        self.lifecycle.as_ref().is_none_or(|lifecycle| {
+            lifecycle.gate.has_changed().is_ok()
+                && *lifecycle.gate.borrow() == LifecyclePhase::Ready
+        })
     }
 
     async fn dispatch_prepared(
@@ -341,20 +252,19 @@ impl AxumServiceState {
             self.json_body_limit,
         );
 
-        if let Some(phase) = self.phase.clone() {
+        if let Some(lifecycle) = &self.lifecycle {
             core_request
                 .extensions_mut()
-                .insert(LifecycleReader::new(move || Some(*phase.borrow())));
+                .insert(lifecycle.reader.clone());
         }
-        let (config_registry, kv_registry, secret_registry) = self.resolved_store_registries();
-        if let Some(registry) = config_registry {
-            core_request.extensions_mut().insert(registry);
+        if let Some(registry) = &self.config_registry {
+            core_request.extensions_mut().insert(registry.clone());
         }
-        if let Some(registry) = kv_registry {
-            core_request.extensions_mut().insert(registry);
+        if let Some(registry) = &self.kv_registry {
+            core_request.extensions_mut().insert(registry.clone());
         }
-        if let Some(registry) = secret_registry {
-            core_request.extensions_mut().insert(registry);
+        if let Some(registry) = &self.secret_registry {
+            core_request.extensions_mut().insert(registry.clone());
         }
         let egress = app
             .dispatch_admitted_with_framework_error_detail(
@@ -605,7 +515,7 @@ mod tests {
     use edgezero_core::ingress::{
         AdmissionDecision, BufferedIngressResponse, IngressGrant, IngressHeadLimits,
     };
-    use edgezero_core::key_value_store::KvStore;
+    use edgezero_core::key_value_store::{KvHandle, KvStore};
     use edgezero_core::middleware::{Middleware, Next};
     #[cfg(feature = "test-utils")]
     use edgezero_core::outbound::test_support::NativeBodyWitness;
@@ -619,6 +529,7 @@ mod tests {
         ResponseEgressOutcome, ResponseEgressPolicy, ResponseEgressReport,
     };
     use edgezero_core::router::{RouteMetadata, RouteResolution};
+    use edgezero_core::store_registry::{BoundSecretStore, ConfigStoreBinding};
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
     use futures_util::FutureExt as _;
     use futures_util::future::pending;
@@ -1205,6 +1116,24 @@ mod tests {
         Ok(value.len().to_string())
     }
 
+    fn managed_json_app(reports: &Arc<Mutex<Vec<ResponseEgressReport>>>) -> App {
+        let router = RouterService::builder()
+            .post("/json", json_limit_probe)
+            .build();
+        let mut app = App::new(router);
+        app.set_response_egress_observer(RecordingEgressObserver(Arc::clone(reports)));
+        app
+    }
+
+    fn managed_json_request(body: AxumBody) -> Request<AxumBody> {
+        Request::builder()
+            .method("POST")
+            .uri("/json")
+            .header("content-type", "application/json")
+            .body(body)
+            .expect("request")
+    }
+
     #[tokio::test]
     async fn managed_json_overflow_drops_source_once_stops_polling_and_keeps_error_egress() {
         let executor_owner = AxumOutboundExecutor::new();
@@ -1223,24 +1152,15 @@ mod tests {
             };
             Poll::Ready(Some(Ok::<_, io::Error>(chunk)))
         });
-        let router = RouterService::builder()
-            .post("/json", json_limit_probe)
-            .build();
         let reports = Arc::new(Mutex::new(Vec::new()));
-        let mut app = App::new(router);
-        app.set_response_egress_observer(RecordingEgressObserver(Arc::clone(&reports)));
+        let mut app = managed_json_app(&reports);
         app.set_error_response_renderer(|error| {
             assert_eq!(error.kind(), "payload_too_large");
             CoreResponse::new(Body::from("custom renderer"))
         });
         let mut service = AxumServiceState::from_app(app, executor_handle.clone());
         service.json_body_limit = JsonBodyLimit::new(4).expect("cap");
-        let request = Request::builder()
-            .method("POST")
-            .uri("/json")
-            .header("content-type", "application/json")
-            .body(AxumBody::from_stream(source))
-            .expect("request");
+        let request = managed_json_request(AxumBody::from_stream(source));
         let response = service
             .dispatch_request(request, &EgressConnection::default(), None)
             .await
@@ -1261,6 +1181,81 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn managed_json_source_error_releases_partial_body_and_keeps_error_egress() {
+        let executor_owner = AxumOutboundExecutor::new();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&polls);
+        let guard = DropSignal(Arc::clone(&drops));
+        let source = poll_fn(move |_| {
+            let _retained = &guard;
+            let result = match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(Bytes::from_static(b"\"ab")),
+                1 => Err(io::Error::other("test source failure")),
+                _ => panic!("source polled after its error"),
+            };
+            Poll::Ready(Some(result))
+        });
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let service =
+            AxumServiceState::from_app(managed_json_app(&reports), executor_owner.handle());
+        let response = service
+            .oneshot(managed_json_request(AxumBody::from_stream(source)))
+            .await
+            .expect("dispatch");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let payload = to_bytes(response.into_body(), 1024).await.expect("egress");
+        let error: serde_json::Value = serde_json::from_slice(&payload).expect("JSON error");
+        assert_eq!(
+            error
+                .pointer("/error/kind")
+                .and_then(serde_json::Value::as_str),
+            Some("internal")
+        );
+        let observed_reports = reports.lock().expect("reports");
+        assert_eq!(observed_reports.len(), 1);
+        assert_eq!(
+            observed_reports[0].outcome,
+            ResponseEgressOutcome::HostHandoff
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn managed_json_cancelled_partial_read_releases_source_without_egress() {
+        let executor_owner = AxumOutboundExecutor::new();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&polls);
+        let guard = DropSignal(Arc::clone(&drops));
+        let source = poll_fn(move |_| {
+            let _retained = &guard;
+            match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => Poll::Ready(Some(Ok::<_, io::Error>(Bytes::from_static(b"\"ab")))),
+                1 => Poll::Pending,
+                _ => panic!("source polled past the pending read"),
+            }
+        });
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let service =
+            AxumServiceState::from_app(managed_json_app(&reports), executor_owner.handle());
+        let mut dispatch =
+            Box::pin(service.oneshot(managed_json_request(AxumBody::from_stream(source))));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        drop(dispatch);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(reports.lock().expect("reports").is_empty());
+    }
+
     struct FixedConfigStore(String);
 
     #[test]
@@ -1272,9 +1267,12 @@ mod tests {
         )
         .with_proxy_marker(false);
         let app = App::new(RouterService::builder().with_state(supplied).build());
-        let service = AxumServiceState::from_app_with_client_factory(app, executor_handle, |_| {
-            panic!("supplied client must avoid transport initialization")
-        });
+        let service = AxumServiceState::from_app_with_client_factory(
+            app,
+            executor_handle,
+            JsonBodyLimit::DEFAULT,
+            |_| panic!("supplied client must avoid transport initialization"),
+        );
         assert!(
             !service
                 .outbound_client
@@ -2427,14 +2425,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_config_store_handle_injects_into_request() {
+    async fn config_registry_injects_into_request() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
-        // Hard-cutoff: legacy `ctx.config_handle()` is
-        // gone. The service synthesises a one-id `ConfigRegistry`
-        // from the wired handle at the dispatch boundary, so
-        // `ctx.config_store_default()` resolves the same store.
         let handle = ConfigStoreHandle::new(Arc::new(FixedConfigStore("injected".to_owned())));
+        let registry = ConfigRegistry::single_id(
+            "settings".to_owned(),
+            ConfigStoreBinding {
+                handle,
+                default_key: "key".to_owned(),
+            },
+        );
 
         let router = RouterService::builder()
             .get("/check", |ctx: RequestContext| async move {
@@ -2454,7 +2455,7 @@ mod tests {
             })
             .build();
         let mut service =
-            AxumServiceState::new(router, executor_handle.clone()).with_config_store_handle(handle);
+            AxumServiceState::new(router, executor_handle.clone()).with_config_registry(registry);
 
         let request = Request::builder()
             .uri("/check")
@@ -2468,7 +2469,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_kv_handle_injects_into_request() {
+    async fn kv_registry_injects_into_request() {
         use crate::key_value_store::PersistentKvStore;
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
@@ -2481,8 +2482,6 @@ mod tests {
 
         let router = RouterService::builder()
             .get("/check", |ctx: RequestContext| async move {
-                // Hard-cutoff: see
-                // `with_config_store_handle_injects_into_request`.
                 let kv = ctx.kv_store_default().expect("kv handle should be present");
                 let val: String = kv.get_or("test_key", String::new()).await.unwrap();
                 let response = response_builder()
@@ -2492,8 +2491,9 @@ mod tests {
                 Ok::<_, EdgeError>(response)
             })
             .build();
+        let registry = KvRegistry::single_id("sessions".to_owned(), handle);
         let mut service =
-            AxumServiceState::new(router, executor_handle.clone()).with_kv_handle(handle);
+            AxumServiceState::new(router, executor_handle.clone()).with_kv_registry(registry);
 
         let request = Request::builder()
             .uri("/check")
@@ -2504,141 +2504,6 @@ mod tests {
 
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&*body, b"injected");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn kv_registry_wins_over_bare_handle_when_both_wired() {
-        // Documents the precedence rule baked into the dispatcher:
-        // `self.kv_registry.clone().or_else(|| self.kv_handle.map(...single_id))`.
-        // If a caller wires BOTH `.with_kv_registry(...)` and
-        // `.with_kv_handle(...)`, the registry wins outright -- the
-        // bare handle is NOT used as a fallback for ids the registry
-        // doesn't define, and is NOT synthesised into a "default"
-        // entry alongside the registry's ids.
-        use crate::key_value_store::PersistentKvStore;
-        use edgezero_core::store_registry::{KvRegistry, StoreRegistry};
-        use std::collections::BTreeMap;
-
-        let executor_owner = AxumOutboundExecutor::new();
-        let executor_handle = executor_owner.handle();
-        let temp_dir = tempfile::tempdir().unwrap();
-        let registry_store: Arc<dyn KvStore> =
-            Arc::new(PersistentKvStore::new(temp_dir.path().join("registry.redb")).unwrap());
-        let registry_handle = KvHandle::new(Arc::clone(&registry_store));
-        registry_handle
-            .put("marker", &"from_registry")
-            .await
-            .unwrap();
-
-        let handle_store: Arc<dyn KvStore> =
-            Arc::new(PersistentKvStore::new(temp_dir.path().join("handle.redb")).unwrap());
-        let bare_handle = KvHandle::new(Arc::clone(&handle_store));
-        bare_handle.put("marker", &"from_bare").await.unwrap();
-
-        // Registry binds only `sessions` (NOT `default`). If the
-        // dispatcher merged in the bare handle, `default` would
-        // resolve to the bare-handle store; the test asserts it does
-        // NOT.
-        let by_id: BTreeMap<String, KvHandle> = [("sessions".to_owned(), registry_handle)]
-            .into_iter()
-            .collect();
-        let registry: KvRegistry = StoreRegistry::new(by_id, "sessions".to_owned());
-
-        let router = RouterService::builder()
-            .get("/probe", |ctx: RequestContext| async move {
-                // Registry's id resolves to the registry's store.
-                let named = ctx.kv_store("sessions").expect("registry binding");
-                let from_named: String = named.get_or("marker", String::new()).await.unwrap();
-                // Default ALSO resolves to the registry (registry's
-                // own declared default), NOT the bare handle.
-                let default = ctx.kv_store_default().expect("registry default");
-                let from_default: String = default.get_or("marker", String::new()).await.unwrap();
-                // The bare handle's synthesised `default` id is NOT
-                // exposed -- registry wins outright.
-                let bare_default_visible = ctx.kv_store("default").is_some();
-                let response = response_builder()
-                    .status(StatusCode::OK)
-                    .body(Body::from(format!(
-                        "named={from_named} default={from_default} bare_default={bare_default_visible}"
-                    )))
-                    .expect("response");
-                Ok::<_, EdgeError>(response)
-            })
-            .build();
-        // Wire BOTH: registry first, then a bare handle. The bare
-        // handle would synthesise a "default" id under the legacy
-        // path; the dispatcher's `or_else` precedence must skip it.
-        let mut service = AxumServiceState::new(router, executor_handle.clone())
-            .with_kv_registry(registry)
-            .with_kv_handle(bare_handle);
-
-        let request = Request::builder()
-            .uri("/probe")
-            .body(AxumBody::empty())
-            .unwrap();
-        let response = service.ready().await.unwrap().call(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(
-            &*body, b"named=from_registry default=from_registry bare_default=false",
-            "registry must win: bare handle is neither merged in nor a fallback"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_kv_handle_synthesises_one_id_registry_under_default() {
-        // Verifies the one-id-registry contract for the setup API:
-        // `with_kv_handle(h)` wraps `h` in a `KvRegistry` with the
-        // logical id `"default"`. So in a handler:
-        //   - `ctx.kv_store_default()` must resolve.
-        //   - `ctx.kv_store("default")` must resolve to the same handle.
-        //   - `ctx.kv_store("any-other-id")` must return None (the
-        //     registry has only one id; named lookups for anything
-        //     else are misses, not silent fallbacks).
-        // This is the precedence guarantee that lets handlers use
-        // the named-lookup path uniformly across adapters with one
-        // or many declared stores.
-        use crate::key_value_store::PersistentKvStore;
-
-        let executor_owner = AxumOutboundExecutor::new();
-        let executor_handle = executor_owner.handle();
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let db_path = temp_dir.path().join("test.redb");
-        let store: Arc<dyn KvStore> = Arc::new(PersistentKvStore::new(db_path).unwrap());
-        let handle = KvHandle::new(Arc::clone(&store));
-        handle.put("k", &"v").await.unwrap();
-
-        let router = RouterService::builder()
-            .get("/probe", |ctx: RequestContext| async move {
-                let by_default = ctx.kv_store_default().is_some();
-                let by_default_name = ctx.kv_store("default").is_some();
-                let unknown = ctx.kv_store("custom-id").is_none();
-                let response = response_builder()
-                    .status(StatusCode::OK)
-                    .body(Body::from(format!(
-                        "default={by_default} named_default={by_default_name} unknown_is_none={unknown}"
-                    )))
-                    .expect("response");
-                Ok::<_, EdgeError>(response)
-            })
-            .build();
-        let mut service =
-            AxumServiceState::new(router, executor_handle.clone()).with_kv_handle(handle);
-
-        let request = Request::builder()
-            .uri("/probe")
-            .body(AxumBody::empty())
-            .unwrap();
-        let response = service.ready().await.unwrap().call(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(
-            &*body, b"default=true named_default=true unknown_is_none=true",
-            "synthesised one-id registry: default + named-`default` resolve; unknown id misses"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2673,27 +2538,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_secret_handle_injects_into_request() {
+    async fn secret_registry_injects_into_request() {
         use bytes::Bytes;
         use edgezero_core::secret_store::{InMemorySecretStore, SecretHandle};
         use std::sync::Arc;
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
 
-        // Hard-cutoff: the service synthesises a one-id
-        // `SecretRegistry` from `with_secret_handle`, binding the
-        // handle under the platform store name `"default"`. The
-        // fixture keys mirror that bound name (`"default/<key>"`)
-        // so the registry-aware lookup resolves.
         let handle = SecretHandle::new(Arc::new(InMemorySecretStore::new([(
-            "default/__EDGEZERO_SERVICE_TEST_SECRET__",
+            "platform-vault/__EDGEZERO_SERVICE_TEST_SECRET__",
             Bytes::from("injected_value"),
         )])));
         let router = RouterService::builder()
             .get("/check", |ctx: RequestContext| async move {
-                // `BoundSecretStore::get_bytes(key)` is single-arg —
-                // the platform store name is bound by the
-                // dispatcher's synthesis.
                 let secrets = ctx
                     .secret_store_default()
                     .expect("secret store should be present");
@@ -2710,8 +2567,11 @@ mod tests {
                 Ok::<_, EdgeError>(response)
             })
             .build();
-        let mut service =
-            AxumServiceState::new(router, executor_handle.clone()).with_secret_handle(handle);
+        let mut service = AxumServiceState::new(router, executor_handle.clone())
+            .with_secret_registry(SecretRegistry::single_id(
+                "vault".to_owned(),
+                BoundSecretStore::new(handle, "platform-vault".to_owned()),
+            ));
 
         let request = Request::builder()
             .uri("/check")
@@ -3607,18 +3467,18 @@ mod tests {
                         AdmissionDecision::Abort
                     }
                 });
-                let mut service = observed_service(
-                    app,
-                    TrustedProxyPolicy::no_trust(),
-                    &probe,
-                    executor_handle.clone(),
-                );
                 let (_phase_sender, phase) = watch::channel(if mode == "drain" {
                     LifecyclePhase::Draining
                 } else {
                     LifecyclePhase::Ready
                 });
-                service.phase = Some(phase);
+                let mut service = observed_service(
+                    app,
+                    TrustedProxyPolicy::no_trust(),
+                    &probe,
+                    executor_handle.clone(),
+                )
+                .with_phase(phase);
                 let owned_connection = tracked_connection(&mut service);
                 let request = Request::builder()
                     .method("POST")

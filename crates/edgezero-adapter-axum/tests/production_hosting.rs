@@ -13,10 +13,10 @@ mod native_proxy;
 mod tests {
     use super::native_proxy::{Assertions, LocalProxy, verified_tls_request};
     use std::collections::HashSet;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::{self, BufRead as _, BufReader, Read, Write as _};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -30,6 +30,8 @@ mod tests {
     use tokio::net::TcpSocket;
 
     const WAIT: Duration = Duration::from_secs(5);
+    const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+    const BIND_IN_USE: &str = "startup bind: listener: address in use";
     const PROXY_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
     const INGRESS_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
     /// Launch attempts before a host that keeps losing its released port fails the test.
@@ -94,10 +96,8 @@ mod tests {
     }
 
     /// Reserves a loopback port and keeps it bound, but not listening, until the holder drops.
-    /// No parallel test can bind the port meanwhile and nothing accepts a connection to it, so
-    /// a "nothing answers" check cannot reach a server that reused a released reservation.
-    /// While held, the check cannot fail by itself: callers also assert that the server never
-    /// reached its listener bind.
+    /// Use this to prove failure before bind: an early bind would produce the same
+    /// address-in-use error as the occupied-bind control, not the expected startup category.
     fn reserved_address() -> (SocketAddr, TcpSocket) {
         let _reserving = reserve_or_spawn();
         let socket = TcpSocket::new_v4().expect("port reservation socket");
@@ -234,25 +234,16 @@ mod tests {
             for reader in self.readers.drain(..) {
                 let _joined = reader.join();
             }
-            let previous = (self.addr().to_string(), self.addr().port().to_string());
+            let old_port = self.addr.port().to_string();
+            let uses_ambient_port = self.command.get_envs().any(|(key, value)| {
+                key == "EDGEZERO__ADAPTER__PORT"
+                    && value.and_then(OsStr::to_str) == Some(old_port.as_str())
+            });
             let addr = address();
-            let replacements: Vec<_> = self
-                .command
-                .get_envs()
-                .filter_map(|(key, value)| {
-                    let current = value?.to_str()?;
-                    let replacement = if current == previous.0 {
-                        addr.to_string()
-                    } else if current == previous.1 {
-                        addr.port().to_string()
-                    } else {
-                        return None;
-                    };
-                    Some((key.to_owned(), replacement))
-                })
-                .collect();
-            for (key, value) in replacements {
-                self.command.env(key, value);
+            self.command.env("FIXTURE_BIND", addr.to_string());
+            if uses_ambient_port {
+                self.command
+                    .env("EDGEZERO__ADAPTER__PORT", addr.port().to_string());
             }
             self.addr = addr;
             self.token = spawn_token();
@@ -295,27 +286,30 @@ mod tests {
                         reader.join().expect("output reader");
                     }
                     let log = self.log();
-                    assert!(log.contains("startup bind"), "early process failure: {log}");
-                    self.respawn("bind lost", &mut attempts);
+                    assert!(log.contains(BIND_IN_USE), "early process failure: {log}");
+                    self.respawn(BIND_IN_USE, &mut attempts);
                     deadline = Instant::now().checked_add(WAIT).expect("startup timer");
                     continue;
                 }
-                if let Ok(response) = self.request("/fixture-ready")
+                if let Ok(response) =
+                    self.request_with_timeout("/fixture-ready", STARTUP_PROBE_TIMEOUT)
                     && response.starts_with("HTTP/1.1 200")
+                    && self.serves_own_token(&response)
                 {
-                    if self.serves_own_token(&response) {
-                        return;
-                    }
-                    self.respawn("port taken by another listener", &mut attempts);
-                    deadline = Instant::now().checked_add(WAIT).expect("startup timer");
-                    continue;
+                    return;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
         }
 
         fn request(&self, path: &str) -> io::Result<String> {
+            self.request_with_timeout(path, WAIT)
+        }
+
+        fn request_with_timeout(&self, path: &str, timeout: Duration) -> io::Result<String> {
             let mut socket = self.socket()?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.set_write_timeout(Some(timeout))?;
             write!(
                 socket,
                 "GET {path} HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
@@ -389,7 +383,8 @@ mod tests {
         }
     }
 
-    fn failed(command: Command, addr: SocketAddr, category: &str) -> String {
+    fn failed(mut command: Command, addr: SocketAddr, category: &str) -> String {
+        command.env("FIXTURE_LOG_STARTUP", "1");
         let mut server = Server::spawn(command, addr);
         assert!(!server.wait().success());
         let log = server.log();
@@ -403,8 +398,10 @@ mod tests {
             !log.contains("startup bind"),
             "failed startup reached bind: {log}"
         );
-        TcpStream::connect_timeout(&addr, Duration::from_millis(50))
-            .expect_err("failed startup never accepts connections");
+        assert!(
+            !log.contains("native server ready"),
+            "failed startup became ready: {log}"
+        );
         log
     }
 
@@ -437,7 +434,7 @@ mod tests {
         );
         let sending = thread::spawn(move || -> io::Result<()> {
             writer.write_all(request_head.as_bytes())?;
-            for chunk in body.chunks(0x4000) {
+            for chunk in body.chunks(16 * 1024) {
                 if chunked {
                     write!(writer, "{:x}\r\n", chunk.len())?;
                 }
@@ -1978,6 +1975,8 @@ mod tests {
 
     #[test]
     fn json_body_limit_wire_content_length_and_chunked() {
+        const DEFAULT_LIMIT: usize = 2 * 1024 * 1024;
+
         let roots = Roots::new();
         let addr = address();
         let mut server = Server::spawn(command("bare", &roots, addr), addr);
@@ -1989,7 +1988,7 @@ mod tests {
                     &server,
                     "/json",
                     Some("application/json"),
-                    exact_json(0x0020_0000),
+                    exact_json(DEFAULT_LIMIT),
                     chunked,
                 ),
                 200,
@@ -2000,7 +1999,7 @@ mod tests {
                     &server,
                     "/json",
                     Some("application/json"),
-                    exact_json(0x0020_0001),
+                    exact_json(DEFAULT_LIMIT + 1),
                     chunked,
                 ),
                 413,
@@ -2053,23 +2052,23 @@ mod tests {
             );
             for media in [
                 "application/json",
-                "Application/Problem+JSON; charset=utf-8",
+                "Application/Problem+JSON \t;\tcharset=utf-8; profile=\"\"",
             ] {
+                assert_upload_status(
+                    &upload(&server, "/generic", Some(media), exact_json(64), false),
+                    200,
+                );
                 assert_upload_status(
                     &upload(&server, "/generic", Some(media), exact_json(65), true),
                     413,
                 );
             }
-            assert_upload_status(
-                &upload(
-                    &server,
-                    "/generic",
-                    Some("text/plain"),
-                    exact_json(65),
-                    false,
-                ),
-                200,
-            );
+            for media in ["text/plain", "application/json+xml"] {
+                assert_upload_status(
+                    &upload(&server, "/generic", Some(media), exact_json(65), false),
+                    200,
+                );
+            }
             for media in ["application/json", "application/octet-stream"] {
                 assert_upload_status(
                     &upload(&server, "/taken", Some(media), exact_json(4096), true),
@@ -2120,6 +2119,79 @@ mod tests {
             server.signal(signal);
             assert!(server.wait().success(), "{}", server.log());
         }
+    }
+
+    #[test]
+    fn legacy_dev_ctrl_c_cancels_without_a_drain_budget() {
+        for mode in ["bare-dev", "dev-server", "dev-serve"] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut cmd = command(mode, &roots, addr);
+            cmd.env(
+                "EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS",
+                "not-a-dev-setting",
+            );
+            let mut server = Server::spawn(cmd, addr);
+            server.ready();
+            let mut client = server.socket().expect("dev socket");
+            client
+                .write_all(b"GET /pending HTTP/1.1\r\nHost: fixture\r\n\r\n")
+                .expect("request");
+            server.wait_line("DISPATCH");
+            server.signal("INT");
+            assert!(server.wait().success(), "{mode}: {}", server.log());
+            assert_eq!(server.log().matches("WORK_DROPPED").count(), 1);
+            assert!(!server.log().contains("grace exhausted"));
+            if mode == "bare-dev" {
+                assert!(
+                    server
+                        .log()
+                        .contains(&format!("native server ready on http://{}", server.addr()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_dev_leaves_sigterm_to_the_host() {
+        for mode in ["bare-dev", "dev-server", "dev-serve"] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut server = Server::spawn(command(mode, &roots, addr), addr);
+            server.ready();
+            server.signal("TERM");
+            assert_eq!(
+                server.wait().signal(),
+                Some(libc::SIGTERM),
+                "{mode}: {}",
+                server.log()
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_logs_during_configuration_before_readiness() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut server = Server::spawn(command("managed-logging", &roots, addr), addr);
+        server.ready();
+        server.signal("TERM");
+        assert!(server.wait().success());
+        let log = server.log();
+        let configure = log
+            .find("fixture configured")
+            .expect("managed configuration log");
+        let ready = log.find("native server ready").expect("readiness log");
+        assert!(configure < ready, "{log}");
+    }
+
+    #[test]
+    fn repeated_embedding_keeps_the_host_logger_and_filter() {
+        let roots = Roots::new();
+        let (addr, _addr_held) = reserved_address();
+        let mut server = Server::spawn(command("embedding-logging", &roots, addr), addr);
+        assert!(server.wait().success(), "{}", server.log());
+        assert_eq!(server.log().matches("INITIALIZED").count(), 2);
     }
 
     #[test]
@@ -2206,13 +2278,18 @@ mod tests {
     fn stop_during_startup_never_binds_or_becomes_ready() {
         let roots = Roots::new();
         let (addr, _addr_held) = reserved_address();
-        let mut server = Server::spawn(command("starting", &roots, addr), addr);
+        let mut cmd = command("starting", &roots, addr);
+        cmd.env("FIXTURE_LOG_STARTUP", "1");
+        let mut server = Server::spawn(cmd, addr);
         server.wait_line("INITIALIZING");
-        TcpStream::connect_timeout(&addr, Duration::from_millis(50))
-            .expect_err("initialization precedes binding");
         server.signal("TERM");
         assert!(server.wait().success());
-        assert!(server.log().contains("STARTUP_DROPPED"));
+        let log = server.log();
+        assert!(log.contains("STARTUP_DROPPED"));
+        assert!(
+            !log.contains("native server ready") && !log.contains("startup bind"),
+            "{log}"
+        );
     }
 
     #[test]
@@ -2245,7 +2322,10 @@ mod tests {
             failed(cmd, addr, category);
         }
         for (mode, category) in [
-            ("hook-error", "application configuration"),
+            (
+                "hook-error",
+                "startup configure: application: assembly failed",
+            ),
             ("initializer-error", "initializer"),
         ] {
             let (addr, _addr_held) = reserved_address();
@@ -2264,14 +2344,38 @@ mod tests {
     }
 
     #[test]
+    fn store_free_production_validates_explicit_config_limits() {
+        let roots = Roots::new();
+        let (addr, _addr_held) = reserved_address();
+        let mut cmd = command("bare", &roots, addr);
+        cmd.env(
+            "EDGEZERO__ADAPTER__CONFIG_STORE__MAX_ENTRIES",
+            "VALUE_SENTINEL",
+        );
+        failed(cmd, addr, "invalid Axum config-store setting `max_entries`");
+    }
+
+    #[test]
     fn occupied_bind_is_a_real_redacted_process_failure() {
         let roots = Roots::new();
-        let occupied = TcpListener::bind("127.0.0.1:0").expect("occupied port");
-        let addr = occupied.local_addr().expect("address");
+        let (addr, _addr_held) = reserved_address();
         let mut server = Server::spawn(command("bare", &roots, addr), addr);
         assert!(!server.wait().success());
-        assert!(server.log().contains("bind"));
-        assert!(!server.log().contains("SENTINEL"));
+        let log = server.log();
+        assert!(log.contains(BIND_IN_USE), "{log}");
+        assert!(!log.contains("SENTINEL"));
+        assert!(!log.contains(&addr.to_string()));
+    }
+
+    #[test]
+    fn fixture_respawns_only_after_losing_its_bind() {
+        let roots = Roots::new();
+        let (addr, _addr_held) = reserved_address();
+        let mut server = Server::spawn(command("bare", &roots, addr), addr);
+        server.ready();
+        assert_ne!(server.addr(), addr);
+        server.signal("TERM");
+        assert!(server.wait().success(), "{}", server.log());
     }
 
     #[test]
@@ -2398,7 +2502,7 @@ mod tests {
         failed(
             command("initialized", &roots, second_addr),
             second_addr,
-            "locked",
+            "startup KV: first: locked by another owner",
         );
         assert_eq!(
             fs::read_dir(roots.data.path()).expect("databases").count(),
@@ -2444,6 +2548,30 @@ mod tests {
     }
 
     #[test]
+    fn development_kv_aliases_reuse_the_same_database() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut server = Server::spawn(command("development", &roots, addr), addr);
+        server.ready();
+        assert!(
+            server
+                .request("/write")
+                .expect("write to first binding")
+                .ends_with("written")
+        );
+        assert!(
+            server
+                .request("/alias")
+                .expect("read through second binding")
+                .ends_with("durable-value")
+        );
+        let distinct = server.request("/distinct").expect("read third binding");
+        assert!(distinct.starts_with("HTTP/1.1 200") && !distinct.contains("durable-value"));
+        server.signal("INT");
+        assert!(server.wait().success(), "{}", server.log());
+    }
+
+    #[test]
     fn explicit_embedding_ignores_ambient_settings_and_uses_local_rc_stop() {
         let roots = Roots::new();
         let addr = address();
@@ -2463,24 +2591,36 @@ mod tests {
                 .expect("state")
                 .ends_with("configured-greeting")
         );
+        let mut client = server.socket().expect("finite socket");
+        client
+            .write_all(b"GET /finite HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n")
+            .expect("finite request");
+        server.wait_line("DISPATCH");
         assert!(
             server
                 .request("/stop")
                 .expect("caller stop")
                 .ends_with("stopping")
         );
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .expect("embedded drain response");
+        assert!(response.ends_with("finite-complete"), "{response}");
         assert!(server.wait().success(), "{}", server.log());
         assert_eq!(server.log().matches("INITIALIZED").count(), 1);
     }
 
     #[test]
     fn embedding_does_not_install_process_signal_handlers() {
-        let roots = Roots::new();
-        let addr = address();
-        let mut server = Server::spawn(command("embedding-bare", &roots, addr), addr);
-        server.ready();
-        server.signal("TERM");
-        assert_eq!(server.wait().signal(), Some(15_i32));
+        for (name, signal) in [("INT", libc::SIGINT), ("TERM", libc::SIGTERM)] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut server = Server::spawn(command("embedding-bare", &roots, addr), addr);
+            server.ready();
+            server.signal(name);
+            assert_eq!(server.wait().signal(), Some(signal), "{}", server.log());
+        }
     }
 
     #[test]

@@ -14,16 +14,19 @@ use log::LevelFilter;
 use crate::diagnostics::NativeDiagnosticsHandle;
 use crate::trusted_proxy::TrustedProxyPolicy;
 
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Validated native JSON buffering ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct JsonBodyLimit(NonZeroUsize);
 
 impl JsonBodyLimit {
+    const CONFIG_PATH: [&str; 2] = ["adapter", "json_body_limit_bytes"];
     pub(crate) const DEFAULT: Self =
-        Self(NonZeroUsize::new(0x0020_0000).expect("positive default"));
+        Self(NonZeroUsize::new(2 * 1024 * 1024).expect("positive default"));
+    const SETTING: &str = "JSON_BODY_LIMIT_BYTES";
 
     pub(crate) fn from_config(env: &EnvConfig) -> anyhow::Result<Self> {
-        let Some(raw) = env.get(&["adapter", "json_body_limit_bytes"]) else {
+        let Some(raw) = env.get(&Self::CONFIG_PATH) else {
             return Ok(Self::DEFAULT);
         };
         if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -39,7 +42,7 @@ impl JsonBodyLimit {
     fn invalid() -> anyhow::Error {
         failure(
             "settings",
-            "JSON_BODY_LIMIT_BYTES",
+            Self::SETTING,
             "invalid positive representable integer bytes",
         )
     }
@@ -194,7 +197,7 @@ impl AxumRunOptions {
             data_dir: None,
             diagnostics: NativeDiagnosticsHandle::new(),
             env: EnvConfig::default(),
-            grace: Duration::from_secs(10),
+            grace: DEFAULT_SHUTDOWN_GRACE,
             json_body_limit: JsonBodyLimit::DEFAULT,
             level: LevelFilter::Info,
             non_unicode_overrides: Vec::new(),
@@ -311,6 +314,8 @@ impl AxumRunOptions {
         Ok(self)
     }
 
+    /// Sets the level for framework-managed standalone logging. Embedding does
+    /// not install a logger or change the host's log filter.
     #[inline]
     #[must_use]
     pub fn with_logging_level(mut self, level: LevelFilter) -> Self {
@@ -401,12 +406,8 @@ fn fixed_setting(path: &[String]) -> Option<&'static str> {
         ["adapter", "config_dir"] => Some("CONFIG_DIR"),
         ["adapter", "data_dir"] => Some("DATA_DIR"),
         ["adapter", "shutdown_grace_seconds"] => Some("SHUTDOWN_GRACE_SECONDS"),
-        ["adapter", "trusted_proxy_cidrs"] => Some("TRUSTED_PROXY_CIDRS"),
-        ["adapter", "forwarding_header_family"] => Some("FORWARDING_HEADER_FAMILY"),
-        ["logging", "request_records"] => Some("LOGGING__REQUEST_RECORDS"),
-        ["adapter", "json_body_limit_bytes"] => Some("JSON_BODY_LIMIT_BYTES"),
         ["logging", "level"] => Some("LOGGING__LEVEL"),
-        _ => native_limit_setting(path),
+        _ => native_limit_setting(path).or_else(|| native_request_setting(path)),
     }
 }
 
@@ -424,13 +425,26 @@ pub(crate) fn native_limit_setting(path: &[String]) -> Option<&'static str> {
             "max_file_bytes" | "max_entries" | "max_key_bytes" | "max_value_bytes"
             | "max_resident_bytes" | "max_startup_bytes",
         ] => Some("CONFIG_STORE"),
+        _ if segments.as_slice() == JsonBodyLimit::CONFIG_PATH => Some(JsonBodyLimit::SETTING),
         _ => None,
     }
 }
 
-pub(crate) fn shutdown_grace(env: &EnvConfig) -> anyhow::Result<Duration> {
+pub(crate) fn native_request_setting(path: &[String]) -> Option<&'static str> {
+    let [section, key] = path else {
+        return None;
+    };
+    match (section.as_str(), key.as_str()) {
+        ("adapter", "trusted_proxy_cidrs") => Some("TRUSTED_PROXY_CIDRS"),
+        ("adapter", "forwarding_header_family") => Some("FORWARDING_HEADER_FAMILY"),
+        ("logging", "request_records") => Some("LOGGING__REQUEST_RECORDS"),
+        _ => None,
+    }
+}
+
+fn shutdown_grace(env: &EnvConfig) -> anyhow::Result<Duration> {
     let Some(raw) = env.get(&["adapter", "shutdown_grace_seconds"]) else {
-        return Ok(Duration::from_secs(10));
+        return Ok(DEFAULT_SHUTDOWN_GRACE);
     };
     let seconds = raw
         .parse::<u64>()
@@ -544,7 +558,7 @@ mod tests {
     fn json_body_limit_is_positive_decimal_and_representable() {
         let key = "EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES";
         let defaults = AxumRunOptions::from_vars(Vec::<(String, String)>::new()).expect("defaults");
-        assert_eq!(defaults.json_body_limit.get().get(), 0x0020_0000);
+        assert_eq!(defaults.json_body_limit.get().get(), 2 * 1024 * 1024);
         for bytes in [
             1,
             64,

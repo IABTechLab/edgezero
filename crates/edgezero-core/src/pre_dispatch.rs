@@ -13,10 +13,12 @@ pub struct PreDispatchRequest {
 }
 
 impl PreDispatchRequest {
-    /// Buffers the current body under `max` and the original raw input policy.
+    /// Buffers the current body under `max` and the original raw input policy. If the
+    /// adapter classified the original ingress as JSON, its buffering ceiling can lower `max`.
     ///
     /// # Errors
     /// Returns the existing sticky read error, 413 for overflow, or 408 for input expiry.
+    /// A tighter caller cap on an intact cache does not poison it.
     #[inline]
     pub async fn body_bytes(&self, max: usize) -> Result<Bytes, EdgeError> {
         self.context.body_bytes(max).await
@@ -107,7 +109,8 @@ impl PreDispatchRequest {
         self.context.parts_mut()
     }
 
-    /// Buffers bounded input and installs bounded, synchronously transformed bytes.
+    /// Buffers input with the same limits as [`Self::body_bytes`]. Installs synchronously
+    /// transformed bytes bounded by `max_output`.
     ///
     /// # Errors
     /// Read, transform, and output overflow errors leave the shared body cell poisoned.
@@ -154,7 +157,7 @@ mod tests {
     use super::*;
     use crate::app::App;
     use crate::body::Body;
-    use crate::error::{BadGatewayReason, BudgetSource};
+    use crate::error::{BadGatewayReason, BudgetSource, RequestBodyOverflowOrigin};
     use crate::error_detail::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
     use crate::http::{Method, StatusCode, request_builder};
     use crate::ingress::{
@@ -172,6 +175,7 @@ mod tests {
     use std::cell::Cell;
     use std::future::Future as _;
     use std::io::Error as IoError;
+    use std::num::NonZeroUsize;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
@@ -340,6 +344,127 @@ mod tests {
             panic!("admitted ingress");
         };
         ingress
+    }
+
+    fn restored_cache() -> Request {
+        let body = Body::from("body")
+            .with_buffered_json_policy(NonZeroUsize::new(8).expect("managed cap"), true);
+        let context = RequestContext::new(request(body), PathParams::default());
+        block_on(context.body_bytes(4)).expect("original cache");
+        context.into_request().expect("restore cache")
+    }
+
+    #[test]
+    fn restored_cache_fixed_outcome_is_typed_and_sticky() {
+        for expired in [false, true] {
+            let start = MonotonicInstant::now();
+            let now = Arc::new(Mutex::new(start));
+            let observed = Arc::clone(&now);
+            let ingress = admitted(
+                3,
+                MonotonicClock::new(move || *observed.lock().expect("clock")),
+            );
+            let wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
+            assert_eq!(wrapped.body_kind(), BodyKind::Cached { len: 4 });
+            if expired {
+                *now.lock().expect("clock") =
+                    start.checked_add(Duration::from_secs(1)).expect("deadline");
+            }
+            assert!(wrapped.fixed_outcome().is_none(), "no read yet");
+
+            let first = block_on(wrapped.body_bytes(8)).expect_err("fixed input limit");
+            assert_eq!(wrapped.body_kind(), BodyKind::Poisoned);
+            *now.lock().expect("clock") = start;
+            let retry = block_on(wrapped.body_bytes(8)).expect_err("sticky fixed error");
+            assert_eq!(retry.message(), first.message());
+            let outcome = block_on(wrapped.discard()).expect("sticky discard outcome");
+            if expired {
+                // The deadline wins even though these bytes also exceed the fallback cap.
+                assert!(matches!(first, EdgeError::RequestTimeout { .. }));
+                assert!(matches!(retry, EdgeError::RequestTimeout { .. }));
+                assert!(matches!(outcome, FallbackDrainOutcome::TimedOut));
+            } else {
+                for error in [first, retry] {
+                    assert!(matches!(
+                        error,
+                        EdgeError::PayloadTooLarge {
+                            origin: RequestBodyOverflowOrigin::Inbound,
+                        }
+                    ));
+                }
+                assert!(matches!(outcome, FallbackDrainOutcome::Exceeded));
+            }
+        }
+    }
+
+    #[test]
+    fn restored_cache_discard_checks_fallback_limits() {
+        for expired in [false, true] {
+            let start = MonotonicInstant::now();
+            let now = Arc::new(Mutex::new(start));
+            let observed = Arc::clone(&now);
+            let ingress = admitted(
+                3,
+                MonotonicClock::new(move || *observed.lock().expect("clock")),
+            );
+            let wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
+            if expired {
+                *now.lock().expect("clock") =
+                    start.checked_add(Duration::from_secs(1)).expect("deadline");
+            }
+            let outcome = block_on(wrapped.discard()).expect("fixed discard outcome");
+            if expired {
+                assert!(matches!(outcome, FallbackDrainOutcome::TimedOut));
+            } else {
+                assert!(matches!(outcome, FallbackDrainOutcome::Exceeded));
+            }
+        }
+    }
+
+    #[test]
+    fn restored_cache_read_then_discard_does_not_reaccount() {
+        let start = MonotonicInstant::now();
+        let now = Arc::new(Mutex::new(start));
+        let observed = Arc::clone(&now);
+        let ingress = admitted(
+            4,
+            MonotonicClock::new(move || *observed.lock().expect("clock")),
+        );
+        let wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
+        let bytes = block_on(wrapped.body_bytes(4)).expect("exact fallback cap");
+        *now.lock().expect("clock") = start.checked_add(Duration::from_secs(1)).expect("deadline");
+        assert_eq!(
+            block_on(wrapped.body_bytes(3))
+                .expect_err("local cap")
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(wrapped.body_kind(), BodyKind::Cached { len: 4 });
+        let cached = block_on(wrapped.body_bytes(4)).expect("cache retry");
+        assert_eq!(cached.as_ptr(), bytes.as_ptr());
+        assert!(matches!(
+            block_on(wrapped.discard()).expect("already consumed"),
+            FallbackDrainOutcome::Complete
+        ));
+    }
+
+    #[test]
+    fn restored_cache_transform_does_not_charge_output() {
+        let ingress = admitted(4, MonotonicClock::default());
+        let mut wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
+        let output = Bytes::from_static(b"mapped");
+        block_on(wrapped.transform_body(4, 6, |input| {
+            assert_eq!(input, "body");
+            Ok(output.clone())
+        }))
+        .expect("transform at the raw input cap");
+        let bytes = block_on(wrapped.body_bytes(6)).expect("transformed cache");
+        assert_eq!(bytes.as_ptr(), output.as_ptr());
+        assert_eq!(wrapped.headers()["content-length"], "6");
+        assert!(matches!(
+            block_on(wrapped.discard()).expect("discard transformed body"),
+            FallbackDrainOutcome::Complete
+        ));
     }
 
     #[test]
