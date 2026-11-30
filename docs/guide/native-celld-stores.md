@@ -41,9 +41,11 @@ service checks before effects. Ordinary replacements clear metadata and issue
 a fresh generation. No-TTL replacements remove prior expiry.
 
 The namespace allocator survives value deletion and sweeping. Conditional
-writes and physical existence use the retained row, while lookup/list filter
-expired values until physical cleanup. Native celld retries are answered from
-the mutation ledger, including the original precondition rejection; the Rust
+writes and `records.exists_strong` use the retained row until physical cleanup.
+Lookup, listing and ordinary `kv.exists` hide expired rows. On a record
+binding, ordinary `kv.exists` uses the instance-checked value lookup, so it
+fetches the value when present. Native celld retries are answered from the
+mutation ledger, including the original precondition rejection; the Rust
 client never retries automatically. Same-instance snapshot rollback is still
 not detected.
 

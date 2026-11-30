@@ -74,10 +74,15 @@ pub mod contract {
         records.delete(key).await.unwrap();
         assert_eq!(kv.get_bytes(key).await.unwrap(), None);
         assert!(!records.exists_strong(key).await.unwrap());
-        records
-            .insert(key, write(b"recreated", RecordWriteMode::Add))
-            .await
-            .unwrap();
+        assert_stale(records, key, before_delete).await;
+        assert!(!records.exists_strong(key).await.unwrap());
+        assert_eq!(
+            records
+                .insert(key, write(b"recreated", RecordWriteMode::Add))
+                .await
+                .unwrap(),
+            RecordWriteOutcome::Written
+        );
         assert_stale(records, key, before_delete).await;
         let mut empty_metadata = write(b"\x00\xffrecord\x00", RecordWriteMode::Overwrite);
         empty_metadata.metadata = Some("");
