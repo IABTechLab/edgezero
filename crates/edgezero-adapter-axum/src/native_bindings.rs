@@ -1009,14 +1009,19 @@ mod tests {
                 ..celld
             }),
         };
-        let document = NativeStoreBindings::parse_with_policies(aws_only, limits, celld_explicit)?;
-        let resolved = document.validate_with_policies(limits, celld_explicit)?;
-        assert_eq!(resolved.aws, aws);
-        assert_eq!(resolved.celld.max_remote_values, 9);
-        let document = NativeStoreBindings::parse_with_policies(celld_only, limits, aws_explicit)?;
-        let resolved = document.validate_with_policies(limits, aws_explicit)?;
-        assert_eq!(resolved.aws.max_remote_values, 7);
-        assert_eq!(resolved.celld.max_remote_values, celld.max_remote_values);
+        let aws_document =
+            NativeStoreBindings::parse_with_policies(aws_only, limits, celld_explicit)?;
+        let aws_file_policy = aws_document.validate_with_policies(limits, celld_explicit)?;
+        assert_eq!(aws_file_policy.aws, aws);
+        assert_eq!(aws_file_policy.celld.max_remote_values, 9);
+        let celld_document =
+            NativeStoreBindings::parse_with_policies(celld_only, limits, aws_explicit)?;
+        let celld_file_policy = celld_document.validate_with_policies(limits, aws_explicit)?;
+        assert_eq!(celld_file_policy.aws.max_remote_values, 7);
+        assert_eq!(
+            celld_file_policy.celld.max_remote_values,
+            celld.max_remote_values
+        );
         for (input, policy) in [(aws_only, aws_explicit), (celld_only, celld_explicit)] {
             assert_eq!(
                 NativeStoreBindings::parse_with_policies(input, limits, policy).err(),
