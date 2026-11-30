@@ -1605,7 +1605,7 @@ async fn resolve_leaf(
                         StoreExtractionReason::UnknownStore,
                         format!(
                             "secret field `{leaf_path}` names a store_ref that is not declared in \
-                         [stores.secrets] (id redacted)"
+                             [stores.secrets] (id redacted)"
                         ),
                         Some(leaf_path.clone()),
                     )

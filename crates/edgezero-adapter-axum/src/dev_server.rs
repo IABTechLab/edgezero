@@ -2,10 +2,6 @@
     clippy::pub_use,
     reason = "validated options retain the existing dev_server API location"
 )]
-#![expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "compatibility entrypoints, normalization, native ownership and startup policy remain grouped by responsibility"
-)]
 
 use std::any::Any;
 use std::fs;
@@ -22,7 +18,7 @@ use std::time::Duration;
 
 use crate::outbound_executor::{AxumOutboundExecutor, AxumOutboundExecutorHandle};
 pub use crate::run_options::AxumRunOptions;
-use crate::run_options::{failure, shutdown_grace};
+use crate::run_options::failure;
 use anyhow::Context as _;
 use edgezero_core::probe::LifecyclePhase;
 use futures_util::FutureExt as _;
@@ -62,7 +58,7 @@ use crate::config_store::AxumConfigStore;
 use crate::config_store_limits::ConfigStoreLimits;
 use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
 use crate::ingress_config::AxumIngressConfig;
-use crate::key_value_store::PersistentKvStore;
+use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
 use crate::outbound::AxumOutboundClient;
 use crate::response::EgressConnection;
 use crate::secret_store::EnvSecretStore;
@@ -111,6 +107,7 @@ enum KvInitRequirement {
 #[derive(Clone)]
 pub struct AxumDevServerConfig {
     pub addr: SocketAddr,
+    /// Handle SIGINT by cancelling owned connections. Does not register SIGTERM.
     pub enable_ctrl_c: bool,
     /// Validated listener, parser and idle-plus-header limits.
     pub ingress: AxumIngressConfig,
@@ -177,8 +174,9 @@ impl AxumDevServer {
         } = self;
         run_local(
             ListenerSource::Bind(config.addr),
-            config.enable_ctrl_c,
-            Duration::from_secs(10),
+            RunMode::Development {
+                ctrl_c: config.enable_ctrl_c,
+            },
             config.ingress,
             future::pending::<()>(),
             async move { prepare_transport(app, stores.into()) },
@@ -282,6 +280,122 @@ impl AxumDevServer {
     }
 }
 
+impl From<Stores> for PreparedStores {
+    #[inline]
+    fn from(stores: Stores) -> Self {
+        Self {
+            config: stores.config_registry.or_else(|| {
+                stores.config_store.map(|handle| {
+                    ConfigRegistry::single_id(
+                        "default".to_owned(),
+                        ConfigStoreBinding {
+                            handle,
+                            default_key: "default".to_owned(),
+                        },
+                    )
+                })
+            }),
+            kv: stores.kv_registry.or_else(|| {
+                stores
+                    .kv
+                    .map(|handle| KvRegistry::single_id("default".to_owned(), handle))
+            }),
+            secrets: stores.secret_registry.or_else(|| {
+                stores.secrets.map(|handle| {
+                    SecretRegistry::single_id(
+                        "default".to_owned(),
+                        BoundSecretStore::new(handle, "default".to_owned()),
+                    )
+                })
+            }),
+        }
+    }
+}
+
+type PreparedApp = (App, PreparedStores, Arc<reqwest::Client>);
+type ConnectionResult = Result<Result<ConnectionExit, hyper::Error>, Box<dyn Any + Send>>;
+type Connections = FuturesUnordered<Pin<Box<dyn Future<Output = ConnectionResult>>>>;
+
+enum ListenerSource {
+    Bind(SocketAddr),
+    Prebound(StdTcpListener),
+}
+
+#[derive(Clone, Copy)]
+enum RunMode {
+    Development { ctrl_c: bool },
+    ProductionEmbedded(Duration),
+    ProductionStandalone(Duration),
+}
+
+struct Signals {
+    #[cfg(unix)]
+    interrupt: signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: Option<signal::unix::Signal>,
+}
+
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "registration precedes observation in this lifecycle owner"
+)]
+impl Signals {
+    fn register(mode: RunMode) -> anyhow::Result<Option<Self>> {
+        if matches!(
+            mode,
+            RunMode::Development { ctrl_c: false } | RunMode::ProductionEmbedded(_)
+        ) {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            let interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
+                .map_err(|_error| failure("signals", "SIGINT", "registration failed"))?;
+            let terminate = if matches!(mode, RunMode::ProductionStandalone(_)) {
+                Some(
+                    signal::unix::signal(signal::unix::SignalKind::terminate())
+                        .map_err(|_error| failure("signals", "SIGTERM", "registration failed"))?,
+                )
+            } else {
+                None
+            };
+            Ok(Some(Self {
+                interrupt,
+                terminate,
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Some(Self {}))
+        }
+    }
+
+    #[expect(
+        clippy::integer_division_remainder_used,
+        reason = "tokio select branch arithmetic"
+    )]
+    async fn next(&mut self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            let received = if let Some(terminate) = &mut self.terminate {
+                tokio::select! {
+                    received = self.interrupt.recv() => received,
+                    received = terminate.recv() => received,
+                }
+            } else {
+                self.interrupt.recv().await
+            };
+            received.ok_or_else(|| failure("signals", "termination", "observation closed"))
+        }
+        #[cfg(not(unix))]
+        {
+            signal::ctrl_c()
+                .await
+                .map_err(|_error| failure("signals", "SIGINT", "registration failed"))
+        }
+    }
+}
+
 fn kv_init_requirement(stores: StoresMetadata) -> KvInitRequirement {
     if stores.kv.is_some() {
         KvInitRequirement::Required
@@ -350,45 +464,14 @@ fn stable_store_name_hash(store_name: &str) -> u64 {
     hash
 }
 
-fn kv_handle_from_path(kv_path: &Path) -> anyhow::Result<KvHandle> {
+fn kv_handle_from_path(kv_path: &Path) -> Result<KvHandle, KvOpenFailure> {
     if let Some(parent) = kv_path.parent() {
-        fs::create_dir_all(parent).context("failed to create KV store directory")?;
+        fs::create_dir_all(parent)
+            .map_err(|error| KvOpenFailure::create_directory(error.kind()))?;
     }
-    let kv_store = Arc::new(PersistentKvStore::new(kv_path).context("failed to create KV store")?);
+    let kv_store = Arc::new(PersistentKvStore::open(kv_path)?);
     log::info!("KV store: {}", kv_path.display());
     Ok(KvHandle::new(kv_store))
-}
-
-impl From<Stores> for PreparedStores {
-    #[inline]
-    fn from(stores: Stores) -> Self {
-        Self {
-            config: stores.config_registry.or_else(|| {
-                stores.config_store.map(|handle| {
-                    ConfigRegistry::single_id(
-                        "default".to_owned(),
-                        ConfigStoreBinding {
-                            handle,
-                            default_key: "default".to_owned(),
-                        },
-                    )
-                })
-            }),
-            kv: stores.kv_registry.or_else(|| {
-                stores
-                    .kv
-                    .map(|handle| KvRegistry::single_id("default".to_owned(), handle))
-            }),
-            secrets: stores.secret_registry.or_else(|| {
-                stores.secrets.map(|handle| {
-                    SecretRegistry::single_id(
-                        "default".to_owned(),
-                        BoundSecretStore::new(handle, "default".to_owned()),
-                    )
-                })
-            }),
-        }
-    }
 }
 
 async fn serve_with_stores(
@@ -449,8 +532,9 @@ fn serve_local(
 ) -> anyhow::Result<()> {
     run_local(
         ListenerSource::Prebound(std_listener),
-        enable_ctrl_c,
-        Duration::ZERO,
+        RunMode::Development {
+            ctrl_c: enable_ctrl_c,
+        },
         ingress,
         async move {
             let _closed = shutdown_receiver.await;
@@ -459,19 +543,21 @@ fn serve_local(
     )
 }
 
-type PreparedApp = (App, PreparedStores, Arc<reqwest::Client>);
-type ConnectionResult = Result<Result<ConnectionExit, hyper::Error>, Box<dyn Any + Send>>;
-type Connections = FuturesUnordered<Pin<Box<dyn Future<Output = ConnectionResult>>>>;
-
-enum ListenerSource {
-    Bind(SocketAddr),
-    Prebound(StdTcpListener),
-}
-
 fn adopt_listener(source: ListenerSource) -> anyhow::Result<TokioTcpListener> {
     let listener = match source {
-        ListenerSource::Bind(addr) => StdTcpListener::bind(addr)
-            .map_err(|_error| failure("bind", "listener", "address unavailable"))?,
+        ListenerSource::Bind(addr) => StdTcpListener::bind(addr).map_err(|error| {
+            let kind = error.kind();
+            let category = if kind == ErrorKind::AddrInUse {
+                "address in use"
+            } else if kind == ErrorKind::AddrNotAvailable {
+                "address not available"
+            } else if kind == ErrorKind::PermissionDenied {
+                "permission denied"
+            } else {
+                "bind failed"
+            };
+            failure("bind", "listener", category)
+        })?,
         ListenerSource::Prebound(listener) => listener,
     };
     listener
@@ -487,61 +573,6 @@ fn prepare_transport(app: App, stores: PreparedStores) -> anyhow::Result<Prepare
     Ok((app, stores, transport))
 }
 
-struct Signals {
-    #[cfg(unix)]
-    interrupt: signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: signal::unix::Signal,
-}
-
-#[expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "registration precedes observation in this lifecycle owner"
-)]
-impl Signals {
-    fn register(enabled: bool) -> anyhow::Result<Option<Self>> {
-        if !enabled {
-            return Ok(None);
-        }
-        #[cfg(unix)]
-        {
-            let interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
-                .map_err(|_error| failure("signals", "SIGINT", "registration failed"))?;
-            let terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
-                .map_err(|_error| failure("signals", "SIGTERM", "registration failed"))?;
-            Ok(Some(Self {
-                interrupt,
-                terminate,
-            }))
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Some(Self {}))
-        }
-    }
-
-    #[expect(
-        clippy::integer_division_remainder_used,
-        reason = "tokio select branch arithmetic"
-    )]
-    async fn next(&mut self) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        {
-            let received = tokio::select! {
-                received = self.interrupt.recv() => received,
-                received = self.terminate.recv() => received,
-            };
-            received.ok_or_else(|| failure("signals", "termination", "observation closed"))
-        }
-        #[cfg(not(unix))]
-        {
-            signal::ctrl_c()
-                .await
-                .map_err(|_error| failure("signals", "SIGINT", "registration failed"))
-        }
-    }
-}
-
 async fn next_signal(signals: &mut Option<Signals>) -> anyhow::Result<()> {
     match signals {
         Some(source) => source.next().await,
@@ -551,8 +582,7 @@ async fn next_signal(signals: &mut Option<Signals>) -> anyhow::Result<()> {
 
 fn run_local<Prepare, Stop>(
     listener: ListenerSource,
-    enable_signals: bool,
-    grace: Duration,
+    mode: RunMode,
     ingress: AxumIngressConfig,
     stop: Stop,
     prepare: Prepare,
@@ -568,11 +598,14 @@ where
     let mut executor = AxumOutboundExecutor::new();
     let executor_handle = executor.handle();
     runtime.block_on(executor.run_until(async move {
-        let mut signals = Signals::register(enable_signals)?;
+        let mut signals = match mode {
+            RunMode::Development { .. } | RunMode::ProductionEmbedded(_) => None,
+            RunMode::ProductionStandalone(_) => Signals::register(mode)?,
+        };
         let (phase, reader) = watch::channel(LifecyclePhase::Starting);
         let result = run_owned(
             listener,
-            grace,
+            mode,
             ingress,
             stop,
             prepare,
@@ -597,7 +630,7 @@ where
 )]
 async fn run_owned<Prepare, Stop>(
     listener_source: ListenerSource,
-    grace: Duration,
+    mode: RunMode,
     ingress: AxumIngressConfig,
     stop: Stop,
     prepare: Prepare,
@@ -610,8 +643,8 @@ where
     Prepare: Future<Output = anyhow::Result<PreparedApp>>,
     Stop: Future<Output = ()>,
 {
-    // The existing async embedding API promises cancellation, not production draining.
-    let cancel_connections = matches!(listener_source, ListenerSource::Prebound(_));
+    let report_url = matches!(mode, RunMode::Development { .. })
+        && matches!(listener_source, ListenerSource::Bind(_));
     tokio::pin!(stop);
     tokio::pin!(prepare);
     let prepared = tokio::select! {
@@ -627,27 +660,7 @@ where
         }
         prepared = &mut prepare => prepared?,
     };
-    let (app, stores, transport) = prepared;
-    if app.ingress_head_limits().max_request_target_bytes()
-        > u64::try_from(ingress.max_raw_head_bytes()).unwrap_or(u64::MAX)
-        || app.ingress_head_limits().max_request_header_bytes()
-            > u64::try_from(ingress.max_raw_head_bytes()).unwrap_or(u64::MAX)
-        || app.ingress_head_limits().max_request_header_count()
-            > u64::try_from(ingress.max_header_count()).unwrap_or(u64::MAX)
-    {
-        log::warn!(target: BOOT_LOG_TARGET, "application head limits exceed Axum raw ingress limits; the parser rejects first");
-    }
-    let mut service =
-        AxumServiceState::with_transport(app, transport, executor).with_phase(reader.clone());
-    if let Some(registry) = stores.config {
-        service = service.with_config_registry(registry);
-    }
-    if let Some(registry) = stores.kv {
-        service = service.with_kv_registry(registry);
-    }
-    if let Some(registry) = stores.secrets {
-        service = service.with_secret_registry(registry);
-    }
+    let service = prepare_service(prepared, ingress, reader.clone(), executor);
     // Give stop observation another poll before bind/adoption and readiness.
     let listener = tokio::select! {
         biased;
@@ -655,8 +668,10 @@ where
         () = &mut stop => { phase.send_replace(LifecyclePhase::Draining); return Ok(()); }
         result = async { yield_now().await; adopt_listener(listener_source) } => result?,
     };
-    phase.send_replace(LifecyclePhase::Ready);
-    log::info!("[edgezero] native server ready");
+    if matches!(mode, RunMode::Development { .. }) {
+        *signals = Signals::register(mode)?;
+    }
+    announce_ready(&listener, phase, report_url)?;
     let mut tasks = Connections::new();
     let mut outcome = Ok(());
     {
@@ -695,15 +710,64 @@ where
     }
     phase.send_replace(LifecyclePhase::Draining);
     drop(listener);
-    let result = if cancel_connections {
-        tasks.clear();
-        outcome
-    } else {
-        drain_tasks(&mut tasks, grace, signals, outcome).await
+    let result = match mode {
+        RunMode::Development { .. } => {
+            tasks.clear();
+            outcome
+        }
+        RunMode::ProductionEmbedded(grace) | RunMode::ProductionStandalone(grace) => {
+            drain_tasks(&mut tasks, grace, signals, outcome).await
+        }
     };
     // Service/registry clones are dropped only after every owned connection settles.
     drop(service);
     result
+}
+
+fn prepare_service(
+    (app, stores, transport): PreparedApp,
+    ingress: AxumIngressConfig,
+    reader: watch::Receiver<LifecyclePhase>,
+    executor: AxumOutboundExecutorHandle,
+) -> AxumServiceState {
+    if app.ingress_head_limits().max_request_target_bytes()
+        > u64::try_from(ingress.max_raw_head_bytes()).unwrap_or(u64::MAX)
+        || app.ingress_head_limits().max_request_header_bytes()
+            > u64::try_from(ingress.max_raw_head_bytes()).unwrap_or(u64::MAX)
+        || app.ingress_head_limits().max_request_header_count()
+            > u64::try_from(ingress.max_header_count()).unwrap_or(u64::MAX)
+    {
+        log::warn!(target: BOOT_LOG_TARGET, "application head limits exceed Axum raw ingress limits; the parser rejects first");
+    }
+    let mut service = AxumServiceState::with_transport(app, transport, executor).with_phase(reader);
+    if let Some(registry) = stores.config {
+        service = service.with_config_registry(registry);
+    }
+    if let Some(registry) = stores.kv {
+        service = service.with_kv_registry(registry);
+    }
+    if let Some(registry) = stores.secrets {
+        service = service.with_secret_registry(registry);
+    }
+    service
+}
+
+fn announce_ready(
+    listener: &TokioTcpListener,
+    phase: &watch::Sender<LifecyclePhase>,
+    report_url: bool,
+) -> anyhow::Result<()> {
+    let address = report_url
+        .then(|| listener.local_addr())
+        .transpose()
+        .map_err(|_error| failure("bind", "listener", "local address unavailable"))?;
+    phase.send_replace(LifecyclePhase::Ready);
+    if let Some(bound) = address {
+        log::info!("[edgezero] native server ready on http://{bound}");
+    } else {
+        log::info!("[edgezero] native server ready");
+    }
+    Ok(())
 }
 
 #[expect(
@@ -867,12 +931,10 @@ where
     log::info!("[edgezero] axum HTTP/1 ingress limits: {ingress:?}");
     log::info!("[edgezero] axum config snapshot limits: {config_limits:?}");
     preflight()?;
-    let grace = shutdown_grace(&env)?;
     let resolution = resolve_addr(&env);
     run_local(
         ListenerSource::Bind(resolution.addr),
-        true,
-        grace,
+        RunMode::Development { ctrl_c: true },
         ingress,
         future::pending::<()>(),
         async move {
@@ -922,12 +984,7 @@ pub fn run_production_app<A>() -> anyhow::Result<()>
 where
     A: Hooks,
 {
-    run_production_selected::<A, _, _>(
-        AxumRunOptions::from_env()?,
-        true,
-        future::pending::<()>(),
-        no_initialize,
-    )
+    run_production_app_with_initializer::<A, _>(no_initialize)
 }
 
 /// Runs strict startup plus exactly one application-owned local initializer.
@@ -947,16 +1004,13 @@ where
         &'startup PreparedStores,
     ) -> LocalStartupFuture<'startup>,
 {
-    run_production_selected::<A, _, _>(
-        AxumRunOptions::from_env()?,
-        true,
-        future::pending::<()>(),
-        initialize,
-    )
+    let options = AxumRunOptions::from_env()?;
+    let mode = RunMode::ProductionStandalone(options.shutdown_grace());
+    run_production_selected::<A, _, _>(options, mode, future::pending::<()>(), initialize)
 }
 
-/// Runs production with explicit options and caller-owned stop, installing no
-/// process-wide signal handlers and merging no ambient hosting/store settings.
+/// Runs production with explicit options and caller-owned stop. The host owns
+/// the process logger and signal handlers; no ambient hosting/store settings are merged.
 ///
 /// # Errors
 /// Returns classified startup/runner errors or grace exhaustion.
@@ -970,7 +1024,8 @@ where
 }
 
 /// Runs production embedding with app-selected startup checks before acceptance.
-/// Retained cloned KV handles remain the caller's responsibility after return.
+/// The host owns the process logger and signal handlers. Retained cloned KV handles
+/// remain the caller's responsibility after return.
 ///
 /// # Errors
 /// Returns classified startup/runner errors or grace exhaustion.
@@ -988,12 +1043,13 @@ where
         &'startup PreparedStores,
     ) -> LocalStartupFuture<'startup>,
 {
-    run_production_selected::<A, _, _>(options, false, stop, initialize)
+    let mode = RunMode::ProductionEmbedded(options.shutdown_grace());
+    run_production_selected::<A, _, _>(options, mode, stop, initialize)
 }
 
 fn run_production_selected<A, Initialize, Stop>(
     options: AxumRunOptions,
-    signals: bool,
+    mode: RunMode,
     stop: Stop,
     initialize: Initialize,
 ) -> anyhow::Result<()>
@@ -1005,19 +1061,22 @@ where
         &'startup PreparedStores,
     ) -> LocalStartupFuture<'startup>,
 {
+    let ingress = AxumIngressConfig::from_env(options.env_config())?;
+    let config_limits = ConfigStoreLimits::from_env(options.env_config())?;
     run_local(
         ListenerSource::Bind(options.addr()),
-        signals,
-        options.shutdown_grace(),
-        AxumIngressConfig::from_env(options.env_config())?,
+        mode,
+        ingress,
         stop,
         async move {
             let metadata = A::stores();
             options.validate_stores(metadata)?;
+            if matches!(mode, RunMode::ProductionStandalone(_)) {
+                init_logging::<A>(options.logging_level())?;
+            }
             let mut app = App::build::<A>(crate::AXUM_PLATFORM)
-                .map_err(|_error| anyhow::anyhow!("application configuration failed"))?;
-            init_logging::<A>(options.logging_level())?;
-            let stores = build_production_stores(metadata, &options)?;
+                .map_err(|_error| failure("configure", "application", "assembly failed"))?;
+            let stores = build_production_stores(metadata, &options, config_limits)?;
             let transport = AxumOutboundClient::try_transport()
                 .map_err(|_error| failure("transport", "HTTP client", "initialization failed"))?;
             initialize(&mut app, &stores).await.map_err(|error| {
@@ -1063,6 +1122,7 @@ fn check_data_write_access(root: &Path) -> anyhow::Result<()> {
 fn build_production_stores(
     metadata: StoresMetadata,
     options: &AxumRunOptions,
+    config_limits: ConfigStoreLimits,
 ) -> anyhow::Result<PreparedStores> {
     let mut stores = PreparedStores::default();
     if let Some(meta) = metadata.config {
@@ -1070,35 +1130,14 @@ fn build_production_stores(
             .config_dir()
             .ok_or_else(|| failure("settings", "CONFIG_DIR", "required"))?;
         let mut by_id = BTreeMap::new();
-        let limits = ConfigStoreLimits::from_env(options.env_config())?;
         let mut resident = 0_usize;
         for id in meta.ids {
             let store = AxumConfigStore::load_required_at_startup(
                 &root.join(format!("local-config-{id}.json")),
-                limits,
+                config_limits,
                 resident,
             )
-            .map_err(|error| {
-                let category = match error {
-                    ConfigStoreError::ValueTooLarge => "snapshot size limit",
-                    ConfigStoreError::Unavailable { message }
-                        if message == "config file missing" =>
-                    {
-                        "required snapshot missing"
-                    }
-                    ConfigStoreError::Unavailable { message }
-                        if message == "config snapshot requires a regular file" =>
-                    {
-                        "snapshot requires a regular file"
-                    }
-                    ConfigStoreError::DeadlineExceeded
-                    | ConfigStoreError::Internal { .. }
-                    | ConfigStoreError::InvalidKey { .. }
-                    | ConfigStoreError::Unavailable { .. }
-                    | _ => "required snapshot unavailable or malformed",
-                };
-                failure("config", id, category)
-            })?;
+            .map_err(|error| failure("config", id, error.category()))?;
             resident = resident
                 .checked_add(store.resident_allocation_bytes())
                 .ok_or_else(|| failure("config", id, "snapshot allocation limit"))?;
@@ -1128,8 +1167,8 @@ fn build_production_stores(
             let handle = if let Some(handle) = handles.get(&name) {
                 handle.clone()
             } else {
-                let store = PersistentKvStore::new(root.join(kv_store_file_name(&name)))
-                    .map_err(|_error| failure("KV", id, "database unavailable or locked"))?;
+                let store = PersistentKvStore::open(&root.join(kv_store_file_name(&name)))
+                    .map_err(|error| failure("KV", id, error.category()))?;
                 let handle = KvHandle::new(Arc::new(store));
                 handles.insert(name, handle.clone());
                 handle
@@ -1170,14 +1209,12 @@ fn build_kv_registry(
         let kv_path = kv_store_path(&store_name);
         let handle = match kv_handle_from_path(&kv_path) {
             Ok(handle) => handle,
-            Err(_error) => match init {
+            Err(error) => match init {
                 KvInitRequirement::Optional => {
-                    log::warn!(target: BOOT_LOG_TARGET, "KV store id `{id}` unavailable; omitting optional binding");
+                    log::warn!(target: BOOT_LOG_TARGET, "KV store id `{id}`: {}; omitting optional binding", error.category());
                     continue;
                 }
-                KvInitRequirement::Required => {
-                    return Err(failure("KV", id, "declared database unavailable or locked"));
-                }
+                KvInitRequirement::Required => return Err(failure("KV", id, error.category())),
             },
         };
         handles.insert(store_name, handle.clone());
@@ -1802,6 +1839,35 @@ mod tests {
         let server = AxumDevServer::with_config(App::new(router), config);
         assert_eq!(server.config.addr.port(), 9000);
         assert!(!server.config.enable_ctrl_c);
+    }
+
+    #[test]
+    fn bare_kv_handle_normalizes_to_default_unless_a_registry_is_supplied() {
+        let dir = tempfile::tempdir().expect("KV directory");
+        let handle = KvHandle::new(Arc::new(
+            PersistentKvStore::new(dir.path().join("store.redb")).expect("KV"),
+        ));
+        let bare = PreparedStores::from(Stores {
+            kv: Some(handle.clone()),
+            ..Stores::default()
+        });
+        let bare_registry = bare.kv().expect("bare handle is normalized");
+        assert_eq!(bare_registry.default_id(), "default");
+        assert!(bare_registry.named("default").is_some());
+        assert!(bare_registry.named("sessions").is_none());
+
+        let configured = PreparedStores::from(Stores {
+            kv_registry: Some(KvRegistry::single_id("sessions".to_owned(), handle.clone())),
+            kv: Some(handle),
+            ..Stores::default()
+        });
+        let explicit_registry = configured.kv().expect("explicit registry");
+        assert_eq!(explicit_registry.default_id(), "sessions");
+        assert!(explicit_registry.named("sessions").is_some());
+        assert!(
+            explicit_registry.named("default").is_none(),
+            "the bare handle is not a fallback"
+        );
     }
 
     #[test]

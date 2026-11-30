@@ -38,6 +38,39 @@ pub struct AxumConfigStore {
     unbounded_get_calls: AtomicUsize,
 }
 
+pub(crate) enum SnapshotOpenFailure {
+    Missing,
+    NotRegular,
+    Store(ConfigStoreError),
+}
+
+impl SnapshotOpenFailure {
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::Missing => "required snapshot missing",
+            Self::NotRegular => "snapshot requires a regular file",
+            Self::Store(ConfigStoreError::ValueTooLarge) => "snapshot size limit",
+            Self::Store(_) => "required snapshot unavailable or malformed",
+        }
+    }
+
+    fn into_store_error(self) -> ConfigStoreError {
+        match self {
+            Self::Missing => ConfigStoreError::unavailable("config file missing"),
+            Self::NotRegular => {
+                ConfigStoreError::unavailable("config snapshot requires a regular file")
+            }
+            Self::Store(error) => error,
+        }
+    }
+}
+
+impl From<ConfigStoreError> for SnapshotOpenFailure {
+    fn from(error: ConfigStoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
 impl AxumConfigStore {
     /// Open the local-file config store for a given logical id.
     ///
@@ -116,13 +149,14 @@ impl AxumConfigStore {
         existing: usize,
     ) -> Result<Self, ConfigStoreError> {
         Self::load_snapshot(path, limits, existing, false)
+            .map_err(SnapshotOpenFailure::into_store_error)
     }
 
     pub(crate) fn load_required_at_startup(
         path: &Path,
         limits: ConfigStoreLimits,
         existing: usize,
-    ) -> Result<Self, ConfigStoreError> {
+    ) -> Result<Self, SnapshotOpenFailure> {
         Self::load_snapshot(path, limits, existing, true)
     }
 
@@ -131,7 +165,7 @@ impl AxumConfigStore {
         limits: ConfigStoreLimits,
         existing: usize,
         required: bool,
-    ) -> Result<Self, ConfigStoreError> {
+    ) -> Result<Self, SnapshotOpenFailure> {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -142,15 +176,13 @@ impl AxumConfigStore {
                     ConfigStoreError::unavailable("config snapshot metadata unavailable")
                 })?;
                 if !metadata.is_file() {
-                    return Err(ConfigStoreError::unavailable(
-                        "config snapshot requires a regular file",
-                    ));
+                    return Err(SnapshotOpenFailure::NotRegular);
                 }
                 if metadata.len()
                     > u64::try_from(limits.max_file_bytes())
                         .map_err(|_size| ConfigStoreError::ValueTooLarge)?
                 {
-                    return Err(ConfigStoreError::ValueTooLarge);
+                    return Err(ConfigStoreError::ValueTooLarge.into());
                 }
                 Snapshot::load(&mut file, limits, existing)?
             }
@@ -158,10 +190,10 @@ impl AxumConfigStore {
                 Snapshot::empty(limits, existing)?
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(ConfigStoreError::unavailable("config file missing"));
+                return Err(SnapshotOpenFailure::Missing);
             }
             Err(_io) => {
-                return Err(ConfigStoreError::unavailable("config snapshot open failed"));
+                return Err(ConfigStoreError::unavailable("config snapshot open failed").into());
             }
         };
         Ok(Self {
