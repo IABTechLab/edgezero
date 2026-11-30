@@ -11,6 +11,8 @@ use edgezero_core::app::StoresMetadata;
 use edgezero_core::env_config::EnvConfig;
 use log::LevelFilter;
 
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
 /// Validated native JSON buffering ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct JsonBodyLimit(NonZeroUsize);
@@ -184,7 +186,7 @@ impl AxumRunOptions {
             config_dir: None,
             data_dir: None,
             env: EnvConfig::default(),
-            grace: Duration::from_secs(10),
+            grace: DEFAULT_SHUTDOWN_GRACE,
             json_body_limit: JsonBodyLimit::DEFAULT,
             level: LevelFilter::Info,
             non_unicode_overrides: Vec::new(),
@@ -283,6 +285,8 @@ impl AxumRunOptions {
         Ok(self)
     }
 
+    /// Sets the level for framework-managed standalone logging. Embedding does
+    /// not install a logger or change the host's log filter.
     #[inline]
     #[must_use]
     pub fn with_logging_level(mut self, level: LevelFilter) -> Self {
@@ -355,9 +359,9 @@ pub(crate) fn native_limit_setting(path: &[String]) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn shutdown_grace(env: &EnvConfig) -> anyhow::Result<Duration> {
+fn shutdown_grace(env: &EnvConfig) -> anyhow::Result<Duration> {
     let Some(raw) = env.get(&["adapter", "shutdown_grace_seconds"]) else {
-        return Ok(Duration::from_secs(10));
+        return Ok(DEFAULT_SHUTDOWN_GRACE);
     };
     let seconds = raw
         .parse::<u64>()

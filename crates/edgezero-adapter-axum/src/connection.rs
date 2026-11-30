@@ -80,10 +80,11 @@ where
 
         loop {
             if phase.as_ref().is_some_and(|reader| {
-                matches!(
-                    *reader.borrow(),
-                    LifecyclePhase::Draining | LifecyclePhase::Stopped
-                )
+                reader.has_changed().is_err()
+                    || matches!(
+                        *reader.borrow(),
+                        LifecyclePhase::Draining | LifecyclePhase::Stopped
+                    )
             }) {
                 connection.as_mut().graceful_shutdown();
                 phase = None;
@@ -194,14 +195,16 @@ mod bounded_tests {
     use std::time::Duration;
 
     use axum::body::Body;
+    use edgezero_core::probe::LifecyclePhase;
     use futures::future::join;
     use hyper::Response;
     use hyper::service::service_fn;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
     use tokio::time::timeout;
 
-    use super::serve_http1;
+    use super::{serve_http1, serve_http1_with_shutdown};
     use crate::ingress_config::AxumIngressConfig;
     use crate::response::EgressConnection;
 
@@ -284,6 +287,33 @@ mod bounded_tests {
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn closed_lifecycle_channel_drains_an_idle_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let (sender, phase) = watch::channel(LifecyclePhase::Ready);
+        drop(sender);
+        let service =
+            service_fn(|_request| async { Ok::<_, Infallible>(Response::new(Body::empty())) });
+        let result = timeout(
+            Duration::from_secs(2),
+            serve_http1_with_shutdown(
+                socket,
+                service,
+                EgressConnection::default(),
+                Some(phase),
+                AxumIngressConfig::default(),
+            ),
+        )
+        .await
+        .expect("closed phase channel should close the idle connection before the head deadline")
+        .expect("graceful idle close");
+        assert!(matches!(result, super::ConnectionExit::Completed));
     }
 
     #[tokio::test]

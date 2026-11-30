@@ -590,8 +590,9 @@ impl App {
 
     /// Installs routes and router state assembled during exclusive application startup.
     ///
+    /// This replaces router-owned state, middleware and received-head preparation.
     /// Application metadata, clocks and admission/egress policies remain unchanged.
-    /// Previous router dispatch tokens no longer belong to this App. This is not live reload;
+    /// Dispatch tokens from a different router are rejected. This is not live reload;
     /// finish initialization before sharing the App with a listener.
     #[inline]
     pub fn set_router(&mut self, router: RouterService) {
@@ -3592,6 +3593,45 @@ mod tests {
         }
         let response = block_on(peer.router().oneshot(request())).expect("peer response");
         assert_eq!(response.body().as_bytes().expect("body"), b"builder");
+    }
+
+    #[test]
+    fn startup_router_replacement_rejects_admission_for_a_different_router() {
+        #[crate::action]
+        async fn route() -> &'static str {
+            "replacement"
+        }
+        let router = || RouterService::builder().get("/startup", route).build();
+        let mut app = App::new(router());
+        let admit = |application: &App| {
+            let head = IngressHeadParts::new(
+                Method::GET,
+                "/startup".parse().expect("URI"),
+                Version::HTTP_11,
+                HeaderMap::new(),
+            );
+            let IngressBeginOutcome::Admitted(admitted) = application
+                .begin_ingress(head, MonotonicInstant::now())
+                .expect("admission")
+            else {
+                panic!("expected admission")
+            };
+            admitted
+        };
+        let request = || {
+            request_builder()
+                .uri("/startup")
+                .body(Body::empty())
+                .expect("request")
+        };
+        let old = admit(&app);
+        app.set_router(router());
+        let rejected = complete_envelope(block_on(app.dispatch_admitted(old, request())));
+        assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let current = complete_envelope(block_on(app.dispatch_admitted(admit(&app), request())));
+        assert_eq!(current.status(), StatusCode::OK);
+        assert_eq!(current.body().as_bytes().expect("body"), b"replacement");
     }
 
     #[test]

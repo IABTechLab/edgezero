@@ -4,7 +4,7 @@ Issue: [#393](https://github.com/IABTechLab/edgezero/issues/393).
 Spec: [Axum configurable buffered JSON request-body limits](../specs/2026-10-06-axum-buffered-json-body-limit-design.md).
 Review: [#407](https://github.com/IABTechLab/edgezero/pull/407).
 
-## Current stack audit
+## Review baseline
 
 | Role | Revision inspected |
 | --- | --- |
@@ -65,6 +65,12 @@ Linux, Rust 1.98.1. Tested working-tree changes over `9750b0e3` above. The SHA-2
 | `npm run format`, `npm run lint`, `npm run build` from `docs/`, and `node scripts/check_outbound_docs_contract.mjs` from root | Passed |
 
 The wire fixtures prove receipt of a complete response in the tested cases, not a guarantee of receipt for all peers or a new shutdown contract. Provider build checks do not qualify provider deployments or all provider runtime behavior.
+
+## Merge-forward integration
+
+The merge takes #407's reviewed head `64447b46` and #406's `48097ab1` as parents. It keeps #406's production and development runner lifecycles and store preparation, and passes #407's selected JSON ceiling with the prepared app into the shared service. The production hosting fixtures keep both sets of cases, including explicit embedding that ignores an invalid ambient JSON setting.
+
+On Linux with Rust 1.98.1, the merged tree passed the all-feature Axum suite and the CI-shaped production-hosting run (23 subprocess tests), including 30/30 repeated router-only wire tests. Workspace tests passed (2,835 passed, 2 ignored), as did strict Clippy, formatting, feature compilation, portable production-handler checks on all three WASM targets, the Spin WASM check, and docs checks. This checks the current #406 integration, not the eventual accepted-stack gate below.
 
 ## Acceptance after prerequisites
 
