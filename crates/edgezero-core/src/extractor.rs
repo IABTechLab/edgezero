@@ -77,9 +77,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Json(value) = Json::<T>::from_request(ctx).await?;
-        value
-            .validate()
-            .map_err(|err| EdgeError::validation(err.to_string()))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedJson(value))
     }
 }
@@ -95,9 +93,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let value: T = ctx.json_within(MAX).await?;
-        value
-            .validate()
-            .map_err(|err| EdgeError::validation(err.to_string()))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(Self(value))
     }
 }
@@ -326,9 +322,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Query(value) = Query::<T>::from_request(ctx).await?;
-        value
-            .validate()
-            .map_err(|err| EdgeError::validation(err.to_string()))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedQuery(value))
     }
 }
@@ -402,9 +396,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Path(value) = Path::<T>::from_request(ctx).await?;
-        value
-            .validate()
-            .map_err(|err| EdgeError::validation(err.to_string()))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedPath(value))
     }
 }
@@ -478,9 +470,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Form(value) = Form::<T>::from_request(ctx).await?;
-        value
-            .validate()
-            .map_err(|err| EdgeError::validation(err.to_string()))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedForm(value))
     }
 }
@@ -519,9 +509,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let value: T = ctx.form_within(MAX).await?;
-        value
-            .validate()
-            .map_err(|err| EdgeError::validation(err.to_string()))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(Self(value))
     }
 }

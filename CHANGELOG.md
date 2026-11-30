@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Axum diagnostics and proxy trust
+
+Managed Axum hosting now removes raw `Forwarded` and `X-Forwarded-*` fields before
+admission, even with the default no-trust policy. Use checked metadata in place of those
+headers. Invalid or unresolved assertions from a trusted proxy leave the client unavailable;
+the socket peer is still available separately. Managed framework extractor errors use fixed
+public text. See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration,
+readiness settings, and request records.
+
 ### Axum buffered JSON limits and body API
 
 Axum now defaults framework-managed JSON buffering to 2 MiB, exactly 2,097,152 bytes.

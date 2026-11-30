@@ -385,9 +385,18 @@ impl AxumServiceState {
         remote_addr: Option<SocketAddr>,
     ) -> Result<Response<AxumEgressBody>, AxumIngressAbort> {
         let request_start = self.app.monotonic_now();
-        let mut guard = self.native.request(request.method(), request_start, self.app.monotonic_clock(), self.activity.clone())
-            .map_err(|_error| {
-                let _logged = catch_unwind(|| log::error!(target: "edgezero::native", "event=lifecycle reason=request_identity_exhausted"));
+        let mut guard = self
+            .native
+            .request(
+                request.method(),
+                request_start,
+                self.app.monotonic_clock(),
+                self.activity.clone(),
+            )
+            .map_err(|fault| {
+                let _logged = catch_unwind(|| {
+                    log::error!(target: "edgezero::native", "event=lifecycle reason={fault}");
+                });
                 AxumIngressAbort
             })?;
         // Identity and lifetime start before the gate, without admitting/body polling.
@@ -538,12 +547,13 @@ async fn prepare_detached_ingress_error(
     connection: &EgressConnection,
     mut guard: RequestGuard,
 ) -> Result<Response<AxumEgressBody>, AxumIngressAbort> {
-    guard.set_ingress_error_kind(error.kind());
+    let kind = error.kind();
     if let IngressDispatchOutcome::Response(envelope) =
         app.detached_ingress_error_egress(error, request_method, request_start)
     {
         Ok(prepare_native_egress(*envelope, connection, guard).await)
     } else {
+        guard.set_ingress_error_kind(kind);
         guard.finish_ingress(IngressDisposition::Aborted);
         Err(AxumIngressAbort)
     }
@@ -555,7 +565,7 @@ async fn prepare_native_egress(
     mut guard: RequestGuard,
 ) -> Response<AxumEgressBody> {
     if let Some(failure) = envelope.failure_classification() {
-        guard.set_failure(Some(failure));
+        guard.set_failure(failure);
     }
     let (completion, selected) = guard.completion();
     prepare_egress_response(
@@ -3213,7 +3223,7 @@ mod tests {
                     "for=bad-address;host=public.example;proto=https",
                     "direct.example",
                     Scheme::Http,
-                    Some(trusted.ip()),
+                    None,
                     ForwardingResult::Malformed,
                     CheckedHostSource::Direct,
                 ),
@@ -3224,7 +3234,7 @@ mod tests {
                     "for=unknown;host=public.example;proto=https",
                     "public.example",
                     Scheme::Https,
-                    Some(trusted.ip()),
+                    None,
                     ForwardingResult::UnresolvedChain,
                     CheckedHostSource::TrustedForwarded,
                 ),
@@ -3371,7 +3381,7 @@ mod tests {
                 assert_eq!(facts["scheme"], expected_scheme.as_str());
                 assert_eq!(facts["host_source"], source_name(expected_source));
                 assert_eq!(facts["scheme_source"], source_name(expected_source));
-                let client_source = if peer.is_none() {
+                let client_source = if expected_client.is_none() {
                     CheckedHostSource::Unavailable
                 } else if expected_result == ForwardingResult::Accepted {
                     expected_source
@@ -3671,6 +3681,70 @@ mod tests {
                     NativeDiagnosticsSnapshot::default()
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn cancelled_zero_length_validation_records_no_selected_status() {
+            let executor = AxumOutboundExecutor::new();
+            let probe = NativeProbe::default();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let observed_polls = Arc::clone(&polls);
+            let drops = Arc::new(AtomicUsize::new(0));
+            let source_drops = Arc::clone(&drops);
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let mut app = App::new(
+                RouterService::builder()
+                    .get("/zero-length", move |_context: RequestContext| {
+                        let source_polls = Arc::clone(&observed_polls);
+                        let guard = DropSignal(Arc::clone(&source_drops));
+                        async move {
+                            let body = Body::from_external_stream(poll_fn(move |_| {
+                                let _retained = &guard;
+                                source_polls.fetch_add(1, Ordering::SeqCst);
+                                Poll::<Option<Result<Bytes, io::Error>>>::Pending
+                            }));
+                            Ok::<_, EdgeError>(
+                                response_builder()
+                                    .header("content-length", "0")
+                                    .body(body)
+                                    .expect("zero-length response"),
+                            )
+                        }
+                    })
+                    .build(),
+            );
+            app.set_response_egress_observer(RecordingEgressObserver(Arc::clone(&reports)));
+            let service = observed_service(
+                app,
+                TrustedProxyPolicy::no_trust(),
+                &probe,
+                executor.handle(),
+            );
+            let request = Request::builder()
+                .uri("/zero-length")
+                .body(AxumBody::empty())
+                .expect("request");
+            let connection = EgressConnection::default();
+            let mut response = Box::pin(service.dispatch_request(request, &connection, None));
+            assert!(futures_util::poll!(response.as_mut()).is_pending());
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            assert_eq!(probe.handle.snapshot().active_requests, 1);
+            drop(response);
+
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            let record = assert_one_released(&probe);
+            assert_eq!(
+                record.outcome,
+                NativeRequestOutcome::Egress(ResponseEgressOutcome::RequestCancelled)
+            );
+            assert_eq!(record.status, None);
+            assert_eq!(record.bytes_written, Some(0));
+            let completed = reports.lock().expect("egress reports");
+            assert_eq!(completed.len(), 1);
+            assert_eq!(
+                completed[0].outcome,
+                ResponseEgressOutcome::RequestCancelled
+            );
         }
 
         #[tokio::test]
@@ -4261,6 +4335,19 @@ mod tests {
                 let record = assert_one_released(&probe);
                 assert_eq!(record.status, Some(StatusCode::OK));
                 assert_eq!(record.outcome, NativeRequestOutcome::Egress(failure));
+                assert_eq!(
+                    record.source_failure,
+                    if failure == ResponseEgressOutcome::SourceError {
+                        app_reports.lock().expect("app reports")[0]
+                            .source_failure
+                            .map(|source| source.category())
+                    } else {
+                        None
+                    }
+                );
+                if failure == ResponseEgressOutcome::SourceError {
+                    assert!(record.source_failure.is_some());
+                }
                 assert_eq!(record.bytes_written, Some(15));
                 assert_eq!(record.fallback_disposition, None);
                 assert_eq!(record.route, "/stream/{failure}");

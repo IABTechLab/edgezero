@@ -16,14 +16,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use edgezero_adapter_axum::AXUM_PLATFORM;
 use edgezero_adapter_axum::context::AxumRequestContext;
 use edgezero_adapter_axum::dev_server::{
-    AxumRunOptions, run_app, run_app_with_options_and_initializer, run_production_app,
-    run_production_app_with_initializer,
+    AxumDevServer, AxumDevServerConfig, AxumRunOptions, run_app,
+    run_app_with_options_and_initializer, run_production_app, run_production_app_with_initializer,
 };
 use edgezero_adapter_axum::diagnostics::{
     IngressDisposition, NativeDiagnosticsHandle, NativeDiagnosticsSnapshot, NativeIngressMetadata,
     NativeRequestFailure, NativeRequestObserver, NativeRequestOutcome, NativeRequestRecord,
+};
+use edgezero_adapter_axum::trusted_proxy::{
+    ForwardingHeaderFamily, ProxyTrustConfigError, TrustedProxyPolicy,
 };
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
@@ -116,6 +120,7 @@ impl NativeRequestObserver for NativeFixtureObserver {
                 "duration_us": record.duration.map(|duration| duration.as_micros()),
                 "outcome": native_outcome(record.outcome),
                 "failure": native_failure(record.failure),
+                "source_failure": record.source_failure,
                 "forwarding_result": record.forwarding_result.as_str(),
                 "bytes_written": record.bytes_written,
                 "body_kind": record.body_kind.map(|kind| match kind {
@@ -255,19 +260,18 @@ impl Hooks for FixtureApp {
     }
 
     fn stores() -> StoresMetadata {
-        if matches!(
-            mode().as_str(),
-            "bare"
-                | "bare-dev"
-                | "hook-error"
-                | "initializer-error"
-                | "starting"
-                | "embedding-bare"
-                | "diagnostics"
-                | "diagnostics-panic"
-                | "diagnostics-optout"
-                | "diagnostics-custom"
-        ) {
+        let selected = mode();
+        if selected.starts_with("diagnostics")
+            || matches!(
+                selected.as_str(),
+                "bare"
+                    | "bare-dev"
+                    | "hook-error"
+                    | "initializer-error"
+                    | "starting"
+                    | "embedding-bare"
+            )
+        {
             return StoresMetadata::default();
         }
         StoresMetadata {
@@ -385,9 +389,13 @@ fn egress_outcome(outcome: ResponseEgressOutcome) -> &'static str {
 fn native_outcome(outcome: NativeRequestOutcome) -> &'static str {
     match outcome {
         NativeRequestOutcome::Egress(egress) => egress_outcome(egress),
-        NativeRequestOutcome::Ingress(IngressDisposition::Aborted) => "aborted",
-        NativeRequestOutcome::Ingress(IngressDisposition::Draining) => "draining",
-        NativeRequestOutcome::Ingress(IngressDisposition::Abandoned) => "abandoned",
+        NativeRequestOutcome::Ingress(disposition) => match disposition {
+            IngressDisposition::Aborted => "aborted",
+            IngressDisposition::Draining => "draining",
+            IngressDisposition::Abandoned => "abandoned",
+            _ => "unknown",
+        },
+        _ => "unknown",
     }
 }
 
@@ -398,6 +406,7 @@ fn native_failure(failure: Option<NativeRequestFailure>) -> Option<&'static str>
         NativeRequestFailure::FallbackBodyExceeded => "fallback_body_exceeded",
         NativeRequestFailure::FallbackReadTimedOut => "fallback_read_timed_out",
         NativeRequestFailure::AdmissionRefused => "admission_refused",
+        _ => "unknown",
     })
 }
 
@@ -454,14 +463,49 @@ fn run_native_fixture(selected: &str) -> anyhow::Result<()> {
     let observed = base
         .clone()
         .with_request_observer(NativeFixtureObserver(base));
-    let options = AxumRunOptions::from_env()?.with_diagnostics(observed.clone());
+    let result = if selected == "diagnostics-explicit-server" {
+        run_explicit_native_server(&observed)
+    } else {
+        run_native_options(selected, &observed)
+    };
+    println!("FINAL_SNAPSHOT {}", snapshot_json(observed.snapshot()));
+    result
+}
+
+fn explicit_proxy_policy() -> Result<TrustedProxyPolicy, ProxyTrustConfigError> {
+    TrustedProxyPolicy::new(ForwardingHeaderFamily::Forwarded, ["127.0.0.1/32"])
+}
+
+fn run_explicit_native_server(observed: &NativeDiagnosticsHandle) -> anyhow::Result<()> {
+    let addr = env::var("FIXTURE_BIND")?.parse()?;
+    let config = AxumDevServerConfig {
+        addr,
+        ..AxumDevServerConfig::default()
+    };
+    let app = App::build::<FixtureApp>(AXUM_PLATFORM)?;
+    AxumDevServer::with_config(app, config)
+        .with_trusted_proxy_policy(explicit_proxy_policy()?)
+        .with_request_records(false)
+        .with_diagnostics(observed.clone())
+        .run()
+}
+
+fn run_native_options(selected: &str, observed: &NativeDiagnosticsHandle) -> anyhow::Result<()> {
+    let options = if selected == "diagnostics-explicit-options" {
+        let addr = env::var("FIXTURE_BIND")?.parse()?;
+        AxumRunOptions::new(addr)?
+            .with_trusted_proxy_policy(explicit_proxy_policy()?)
+            .with_request_records(false)
+    } else {
+        AxumRunOptions::from_env()?
+    };
     let state = observed.clone();
     let private_inputs = NativeFailureInputs {
         configuration: env::var("PRIVATE_CONFIG_SENTINEL").unwrap_or_default(),
         secret: env::var("fixture_token").unwrap_or_default(),
     };
-    let result = run_app_with_options_and_initializer::<FixtureApp, _, _>(
-        options,
+    run_app_with_options_and_initializer::<FixtureApp, _, _>(
+        options.with_diagnostics(observed.clone()),
         native_stop(),
         move |app, _stores| {
             Box::pin(async move {
@@ -471,9 +515,7 @@ fn run_native_fixture(selected: &str) -> anyhow::Result<()> {
                 Ok(())
             })
         },
-    );
-    println!("FINAL_SNAPSHOT {}", snapshot_json(observed.snapshot()));
-    result
+    )
 }
 
 #[action]

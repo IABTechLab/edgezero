@@ -509,9 +509,21 @@ mod tests {
                 .get(&["adapter", "trusted_proxy_cidrs"])
                 .is_none()
         );
-        for (key, value) in [
-            ("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.2"),
+        assert!(
+            AxumRunOptions::from_vars([("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.2")])
+                .is_err(),
+            "a valid bare network still requires a forwarding family"
+        );
+        let invalid_network = AxumRunOptions::from_vars([
             ("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "sentinel-policy"),
+            ("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", "forwarded"),
+        ])
+        .err()
+        .expect("invalid network with a valid family");
+        assert_eq!(invalid_network.chain().count(), 1);
+        assert!(!invalid_network.to_string().contains("sentinel"));
+        for (key, value) in [
+            ("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", ""),
             (
                 "EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY",
                 "sentinel-family",

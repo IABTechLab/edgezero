@@ -19,7 +19,6 @@ use edgezero_core::response_egress::{
 };
 use edgezero_core::response_egress_framing::{
     PreparedResponseEgress, ResponseEgressBodyLengthError, ResponseEgressFramingMode,
-    response_egress_source_error_category,
 };
 use edgezero_core::time::{Deadline, MonotonicClock};
 use futures_util::StreamExt as _;
@@ -515,7 +514,7 @@ impl HttpBody for AxumEgressBody {
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
             Poll::Ready(Some(Err(_error))) => {
-                // The native terminal owner records this once, including request-log opt-out.
+                // The attempt already retained the typed source failure for its completion.
                 this.source = ResponseSource::Done;
                 this.fail(ResponseEgressOutcome::SourceError);
                 Poll::Ready(Some(Err(AxumBodyError(ResponseEgressOutcome::SourceError))))
@@ -537,15 +536,30 @@ impl HttpBody for AxumEgressBody {
     }
 }
 
+// Only this preparation step can suspend before selecting a response. If it is
+// dropped, settle the begun attempt without claiming a status or starting a fallback.
+struct PendingValidation<'attempt> {
+    attempt: &'attempt mut ResponseEgressAttempt,
+    clock: &'attempt MonotonicClock,
+    finished: bool,
+}
+
+#[expect(clippy::missing_trait_methods, reason = "`Drop::pin_drop` is unstable")]
+impl Drop for PendingValidation<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.attempt
+                .terminate(ResponseEgressOutcome::RequestCancelled, self.clock.now());
+        }
+    }
+}
+
 /// Converts one owned core envelope into the private body used by `EdgeZero`'s Hyper server.
 pub(crate) async fn prepare_egress_response(
-    mut egress: ResponseEgressEnvelope,
+    egress: ResponseEgressEnvelope,
     connection: &EgressConnection,
     selected: Option<&SelectedStatus>,
 ) -> Response<AxumEgressBody> {
-    if let Some(slot) = selected {
-        slot.select(egress.response_mut().status());
-    }
     let request_method = egress.request_method().clone();
     match egress.begin(ResponseEgressFramingMode::ExplicitBufferedLength) {
         Ok((prepared, policy, mut attempt, clock)) => {
@@ -559,15 +573,24 @@ pub(crate) async fn prepare_egress_response(
                     selected,
                 );
             }
-            let validated = match validate_empty_stream(
-                prepared,
-                &request_method,
-                policy.write_deadline,
-                &clock,
-                &mut attempt,
-            )
-            .await
-            {
+            let validation = {
+                let mut pending = PendingValidation {
+                    attempt: &mut attempt,
+                    clock: &clock,
+                    finished: false,
+                };
+                let result = validate_empty_stream(
+                    prepared,
+                    &request_method,
+                    policy.write_deadline,
+                    &clock,
+                    pending.attempt,
+                )
+                .await;
+                pending.finished = true;
+                result
+            };
+            let validated = match validation {
                 Ok(validated) => validated,
                 Err(cause) => {
                     return prepare_fallback(
@@ -657,13 +680,7 @@ async fn validate_empty_stream(
                     None => return Ok(()),
                     Some(Ok(bytes)) if bytes.is_empty() => yield_now().await,
                     Some(Ok(_bytes)) => return Err(ResponseEgressOutcome::ConversionError),
-                    Some(Err(error)) => {
-                        log::warn!(
-                            "response-egress Axum zero-length source failed before commit: {}",
-                            response_egress_source_error_category(&error)
-                        );
-                        return Err(ResponseEgressOutcome::ConversionError);
-                    }
+                    Some(Err(_error)) => return Err(ResponseEgressOutcome::ConversionError),
                 }
             }
         };

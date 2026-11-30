@@ -30,6 +30,8 @@ mod tests {
     use tokio::net::TcpSocket;
 
     const WAIT: Duration = Duration::from_secs(5);
+    const PROXY_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+    const INGRESS_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
     /// Launch attempts before a host that keeps losing its released port fails the test.
     const SPAWN_ATTEMPTS: usize = 3;
 
@@ -74,7 +76,7 @@ mod tests {
     /// reservations, client streams and spawns hold this lock so they never overlap.
     static RESERVE_OR_SPAWN: Mutex<()> = Mutex::new(());
 
-    fn reserve_or_spawn() -> MutexGuard<'static, ()> {
+    pub(super) fn reserve_or_spawn() -> MutexGuard<'static, ()> {
         RESERVE_OR_SPAWN
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -552,11 +554,20 @@ mod tests {
         )
     }
 
-    fn assert_metadata(value: &Value, client: &str, host: &str, scheme: &str, result: &str) {
+    fn assert_metadata(
+        value: &Value,
+        client: Option<&str>,
+        host: &str,
+        scheme: &str,
+        result: &str,
+    ) {
         let facts = &value["handler"];
         assert_eq!(value["admission"], *facts, "admission view");
         assert_eq!(value["middleware"], *facts, "middleware view");
-        assert_eq!(facts["client"], client);
+        assert_eq!(facts["client"], json!(client));
+        if client.is_none() {
+            assert_eq!(facts["client_source"], "unavailable");
+        }
         assert_eq!(facts["host"], host);
         assert_eq!(facts["scheme"], scheme);
         assert_eq!(facts["forwarding_result"], result);
@@ -568,6 +579,15 @@ mod tests {
         let id = facts["request_id"].as_str().expect("application ID");
         assert_eq!(id.len(), 64);
         assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    fn assert_peer_ip(value: &Value, expected: Ipv4Addr) {
+        let peer: SocketAddr = value["handler"]["peer"]
+            .as_str()
+            .expect("owned peer")
+            .parse()
+            .expect("socket peer");
+        assert_eq!(peer.ip(), IpAddr::V4(expected));
     }
 
     fn assert_no_diagnostic_headers(response: &str) {
@@ -598,6 +618,31 @@ mod tests {
             .env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", networks)
             .env("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", family);
         launch
+    }
+
+    fn require_proxy_sources(test: &str, sources: &[Ipv4Addr]) -> bool {
+        let mut available = true;
+        for &source in sources {
+            let _reserving = reserve_or_spawn();
+            let socket = TcpSocket::new_v4().expect("proxy source probe socket");
+            match socket.bind(SocketAddr::from((source, 0))) {
+                Ok(()) => {}
+                Err(error)
+                    if cfg!(target_os = "macos")
+                        && error.kind() == io::ErrorKind::AddrNotAvailable =>
+                {
+                    // Write directly to stderr so libtest does not capture a passing skip.
+                    writeln!(
+                        io::stderr().lock(),
+                        "skipping {test}: cannot bind {source}; run `sudo ifconfig lo0 alias {source} up` and rerun"
+                    )
+                    .expect("proxy skip notice");
+                    available = false;
+                }
+                Err(error) => panic!("{test} requires binding {source}: {error}"),
+            }
+        }
+        available
     }
 
     fn assert_final_zero(server: &Server) {
@@ -666,6 +711,10 @@ mod tests {
         )));
         assert!(message.contains("duration_us="));
         assert!(message.contains("bytes_written=") || record["bytes_written"].is_null());
+        let source_failure = message
+            .split_ascii_whitespace()
+            .find_map(|field| field.strip_prefix("source_failure="));
+        assert_eq!(source_failure, record["source_failure"].as_str());
     }
 
     #[test]
@@ -681,7 +730,7 @@ mod tests {
         let value = response_json(&response);
         assert_metadata(
             &value,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             "direct.example:8080",
             "http",
             "untrusted_peer",
@@ -689,12 +738,7 @@ mod tests {
         for field in ["client_source", "host_source", "scheme_source"] {
             assert_eq!(value["handler"][field], "direct");
         }
-        let peer: SocketAddr = value["handler"]["peer"]
-            .as_str()
-            .expect("owned peer")
-            .parse()
-            .expect("socket peer");
-        assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
         let expected_bytes = request
             .split("\r\n")
             .skip(1)
@@ -723,6 +767,9 @@ mod tests {
 
     #[test]
     fn native_source_bound_single_proxy_and_mapped_cidr_match_only_owned_peers() {
+        if !require_proxy_sources("native single-proxy test", &[PROXY_SOURCE]) {
+            return;
+        }
         for networks in [
             "127.0.0.2/32",
             "::ffff:127.0.0.2/128",
@@ -738,7 +785,7 @@ mod tests {
             server.ready();
             let proxy = LocalProxy::start(
                 server.addr(),
-                Ipv4Addr::new(127, 0, 0, 2),
+                PROXY_SOURCE,
                 Assertions::AppendForwarded {
                     host: "public.example",
                     scheme: "https",
@@ -755,7 +802,7 @@ mod tests {
             let trusted = networks != "127.0.0.3/32";
             assert_metadata(
                 &value,
-                if trusted { "127.0.0.1" } else { "127.0.0.2" },
+                Some(if trusted { "127.0.0.1" } else { "127.0.0.2" }),
                 if trusted {
                     "public.example"
                 } else {
@@ -768,12 +815,7 @@ mod tests {
                     "untrusted_peer"
                 },
             );
-            let peer: SocketAddr = value["handler"]["peer"]
-                .as_str()
-                .expect("proxy peer")
-                .parse()
-                .expect("peer address");
-            assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+            assert_peer_ip(&value, PROXY_SOURCE);
             assert_no_diagnostic_headers(&response);
             server.signal("TERM");
             assert!(server.wait().success());
@@ -783,6 +825,9 @@ mod tests {
 
     #[test]
     fn native_two_proxy_chain_stops_at_untrusted_hop_and_gateway_replaces_prefix() {
+        if !require_proxy_sources("native two-proxy test", &[PROXY_SOURCE, INGRESS_SOURCE]) {
+            return;
+        }
         for (networks, boundary) in [
             ("127.0.0.2/32,127.0.0.3/32", "127.0.0.1"),
             ("127.0.0.3/32", "127.0.0.2"),
@@ -796,7 +841,7 @@ mod tests {
             server.ready();
             let ingress = LocalProxy::start(
                 server.addr(),
-                Ipv4Addr::new(127, 0, 0, 3),
+                INGRESS_SOURCE,
                 Assertions::AppendForwarded {
                     host: "final.example",
                     scheme: "https",
@@ -805,7 +850,7 @@ mod tests {
             );
             let first = LocalProxy::start(
                 ingress.addr(),
-                Ipv4Addr::new(127, 0, 0, 2),
+                PROXY_SOURCE,
                 Assertions::AppendForwarded {
                     host: "earlier.example",
                     scheme: "http",
@@ -818,14 +863,9 @@ mod tests {
                     "Forwarded: for=198.51.100.99;host=attacker.example;proto=http\r\n",
                 ),
             ));
-            assert_metadata(&value, boundary, "final.example", "https", "accepted");
+            assert_metadata(&value, Some(boundary), "final.example", "https", "accepted");
             assert_eq!(value["handler"]["host_source"], "trusted_forwarded");
-            assert!(
-                value["handler"]["peer"]
-                    .as_str()
-                    .expect("last proxy peer")
-                    .starts_with("127.0.0.3:")
-            );
+            assert_peer_ip(&value, INGRESS_SOURCE);
             server.signal("TERM");
             assert!(server.wait().success());
             assert_final_zero(&server);
@@ -839,7 +879,7 @@ mod tests {
         server.ready();
         let gateway = LocalProxy::start(
             server.addr(),
-            Ipv4Addr::new(127, 0, 0, 3),
+            INGRESS_SOURCE,
             Assertions::ReplaceForwarded {
                 client: "203.0.113.7".parse().expect("verified gateway client"),
                 host: "gateway.example",
@@ -855,7 +895,7 @@ mod tests {
         ));
         assert_metadata(
             &value,
-            "203.0.113.7",
+            Some("203.0.113.7"),
             "gateway.example",
             "https",
             "accepted",
@@ -867,21 +907,34 @@ mod tests {
 
     fn assert_missing_unresolved_and_duplicate_family(addr: SocketAddr, family: &str) {
         // This source-bound relay preserves deliberate bad inputs rather than sanitizing them.
-        let gateway = LocalProxy::start(
-            addr,
-            Ipv4Addr::new(127, 0, 0, 2),
-            Assertions::Preserve,
-            false,
+        let gateway = LocalProxy::start(addr, PROXY_SOURCE, Assertions::Preserve, false);
+        let absent = response_json(&raw_request(gateway.addr(), &metadata_request("")));
+        assert_metadata(
+            &absent,
+            Some("127.0.0.2"),
+            "direct.example:8080",
+            "http",
+            "absent",
         );
-        let absent = if family == "forwarded" {
+        assert_peer_ip(&absent, PROXY_SOURCE);
+        assert_eq!(absent["handler"]["client_source"], "direct");
+
+        let without_address = if family == "forwarded" {
             "Forwarded: host=partial.example;proto=https\r\nX-Forwarded-For: 198.51.100.9\r\n"
         } else {
             "X-Forwarded-Host: partial.example\r\nX-Forwarded-Proto: https\r\nForwarded: for=198.51.100.9\r\n"
         };
-        let missing_client = response_json(&raw_request(gateway.addr(), &metadata_request(absent)));
+        let missing_client = response_json(&raw_request(
+            gateway.addr(),
+            &metadata_request(without_address),
+        ));
         assert_metadata(
             &missing_client,
-            "127.0.0.2",
+            if family == "forwarded" {
+                None
+            } else {
+                Some("127.0.0.2")
+            },
             "partial.example",
             "https",
             if family == "forwarded" {
@@ -890,6 +943,7 @@ mod tests {
                 "partial"
             },
         );
+        assert_peer_ip(&missing_client, PROXY_SOURCE);
         for headers in [
             if family == "forwarded" {
                 "Forwarded: for=unknown;host=gap.example;proto=https\r\n"
@@ -903,13 +957,15 @@ mod tests {
             },
         ] {
             let value = response_json(&raw_request(gateway.addr(), &metadata_request(headers)));
-            assert_metadata(
-                &value,
-                "127.0.0.2",
-                "gap.example",
-                "https",
-                "unresolved_chain",
-            );
+            assert_metadata(&value, None, "gap.example", "https", "unresolved_chain");
+            assert_peer_ip(&value, PROXY_SOURCE);
+            let source = if family == "forwarded" {
+                "trusted_forwarded"
+            } else {
+                "trusted_x_forwarded"
+            };
+            assert_eq!(value["handler"]["host_source"], source);
+            assert_eq!(value["handler"]["scheme_source"], source);
         }
         let duplicate = if family == "forwarded" {
             "Forwarded: for=198.51.100.8;for=203.0.113.9;host=good.example;proto=https\r\n"
@@ -920,15 +976,19 @@ mod tests {
             response_json(&raw_request(gateway.addr(), &metadata_request(duplicate)));
         assert_metadata(
             &malformed_duplicate,
-            "127.0.0.2",
+            None,
             "direct.example:8080",
             "http",
             "malformed",
         );
+        assert_peer_ip(&malformed_duplicate, PROXY_SOURCE);
     }
 
     #[test]
     fn native_selected_families_conflicts_malformed_sets_gaps_and_exhaustion() {
+        if !require_proxy_sources("native forwarding-family test", &[PROXY_SOURCE]) {
+            return;
+        }
         for family in ["forwarded", "x-forwarded"] {
             let roots = Roots::new();
             let addr = address();
@@ -948,17 +1008,12 @@ mod tests {
                     scheme: "https",
                 }
             };
-            let proxy = LocalProxy::start(
-                server.addr(),
-                Ipv4Addr::new(127, 0, 0, 2),
-                assertions,
-                false,
-            );
+            let proxy = LocalProxy::start(server.addr(), PROXY_SOURCE, assertions, false);
             for (prefix, expected_result, client, host, scheme) in [
                 (
                     "Forwarded: for=198.51.100.1;host=wrong.example;proto=http\r\nX-Forwarded-For: 203.0.113.1\r\nX-Forwarded-Host: wrong.example\r\nX-Forwarded-Proto: http\r\n",
                     "accepted",
-                    "127.0.0.1",
+                    Some("127.0.0.1"),
                     "selected.example",
                     "https",
                 ),
@@ -969,7 +1024,7 @@ mod tests {
                         "X-Forwarded-For: bad-address\r\n"
                     },
                     "malformed",
-                    "127.0.0.2",
+                    None,
                     "direct.example:8080",
                     "http",
                 ),
@@ -980,13 +1035,14 @@ mod tests {
                         "X-Forwarded-For: unknown\r\n"
                     },
                     "accepted",
-                    "127.0.0.1",
+                    Some("127.0.0.1"),
                     "selected.example",
                     "https",
                 ),
             ] {
                 let value = response_json(&raw_request(proxy.addr(), &metadata_request(prefix)));
                 assert_metadata(&value, client, host, scheme, expected_result);
+                assert_peer_ip(&value, PROXY_SOURCE);
             }
             assert_missing_unresolved_and_duplicate_family(server.addr(), family);
             server.signal("TERM");
@@ -996,7 +1052,7 @@ mod tests {
                 .into_iter()
                 .filter(|record| record["route"] == "/native-metadata")
                 .collect::<Vec<_>>();
-            assert_eq!(records.len(), 7);
+            assert_eq!(records.len(), 8);
             for record in records {
                 assert_record_log(&server, &record);
                 if record["forwarding_result"] == "malformed" {
@@ -1008,6 +1064,9 @@ mod tests {
 
     #[test]
     fn native_verified_tls_ingress_overwrites_public_assertions_and_rejects_wrong_name() {
+        if !require_proxy_sources("native verified TLS test", &[PROXY_SOURCE]) {
+            return;
+        }
         let roots = Roots::new();
         let addr = address();
         let mut server = Server::spawn(
@@ -1017,7 +1076,7 @@ mod tests {
         server.ready();
         let proxy = LocalProxy::start(
             server.addr(),
-            Ipv4Addr::new(127, 0, 0, 2),
+            PROXY_SOURCE,
             Assertions::AppendForwarded {
                 host: "native-proxy.test",
                 scheme: "https",
@@ -1032,7 +1091,7 @@ mod tests {
         let value = response_json(&response);
         assert_metadata(
             &value,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             "native-proxy.test",
             "https",
             "accepted",
@@ -1430,17 +1489,19 @@ mod tests {
 
     #[test]
     fn native_actual_wire_prefix_precedes_source_and_deadline_failure_without_second_response() {
-        for (path, prefix, outcome, dropped) in [
+        for (path, prefix, outcome, source_failure, dropped) in [
             (
                 "/native-source",
                 b"source-prefix".as_slice(),
                 "source_error",
+                Some("internal"),
                 "SOURCE_DROPPED",
             ),
             (
                 "/native-deadline",
                 b"deadline-prefix".as_slice(),
                 "deadline_exceeded",
+                None,
                 "DEADLINE_DROPPED",
             ),
         ] {
@@ -1484,6 +1545,7 @@ mod tests {
                 "selected status is not successful delivery"
             );
             assert_eq!(record["outcome"], outcome);
+            assert_eq!(record["source_failure"], json!(source_failure));
             assert_eq!(record["level"], "WARN");
             assert_eq!(record["bytes_written"], prefix.len());
             assert_eq!(record["body_kind"], "application");
@@ -1763,7 +1825,7 @@ mod tests {
     #[test]
     fn native_invalid_proxy_and_record_settings_fail_before_ready_without_input_disclosure() {
         let roots = Roots::new();
-        for (networks, family, records, category) in [
+        let cases = [
             (
                 Some("NETWORK_SENTINEL.invalid"),
                 Some("forwarded"),
@@ -1803,9 +1865,13 @@ mod tests {
             ),
             (None, None, Some("RECORDS_SENTINEL"), "REQUEST_RECORDS"),
             (None, None, Some("FALSE"), "REQUEST_RECORDS"),
-        ] {
+        ];
+        for (mode, (networks, family, records, category)) in ["diagnostics", "bare-dev"]
+            .into_iter()
+            .flat_map(|mode| cases.map(|case| (mode, case)))
+        {
             let (addr, _addr_held) = reserved_address();
-            let mut launch = command("diagnostics", &roots, addr);
+            let mut launch = command(mode, &roots, addr);
             if let Some(value) = networks {
                 launch.env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", value);
             }
@@ -1827,6 +1893,7 @@ mod tests {
             if let Some(value) = records {
                 assert!(!log.contains(value), "record-setting input leaked: {log}");
             }
+            assert!(!log.contains("FAMILY_SENTINEL"));
         }
     }
 
@@ -1834,7 +1901,7 @@ mod tests {
     fn native_non_unicode_proxy_and_record_settings_fail_instead_of_defaulting() {
         use std::os::unix::ffi::OsStringExt as _;
         let roots = Roots::new();
-        for (key, category) in [
+        let cases = [
             (
                 "EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS",
                 "TRUSTED_PROXY_CIDRS",
@@ -1844,9 +1911,13 @@ mod tests {
                 "FORWARDING_HEADER_FAMILY",
             ),
             ("EDGEZERO__LOGGING__REQUEST_RECORDS", "REQUEST_RECORDS"),
-        ] {
+        ];
+        for (mode, (key, category)) in ["diagnostics", "bare-dev"]
+            .into_iter()
+            .flat_map(|mode| cases.map(|case| (mode, case)))
+        {
             let (addr, _addr_held) = reserved_address();
-            let mut launch = command("diagnostics", &roots, addr);
+            let mut launch = command(mode, &roots, addr);
             let mut raw = b"NON_UNICODE_SENTINEL".to_vec();
             raw.push(0xff);
             launch.env(key, OsString::from_vec(raw));
@@ -1857,9 +1928,51 @@ mod tests {
             );
             assert!(!log.contains("HOOK_ENTERED") && !log.contains("phase=ready"));
             assert!(
-                !log.contains('\u{fffd}'),
+                !log.contains('\u{fffd}') && !log.contains("NON_UNICODE_SENTINEL"),
                 "no lossy rendering of non-Unicode input"
             );
+        }
+    }
+
+    #[test]
+    fn native_explicit_builders_use_the_supplied_policy_and_keep_observing_with_logs_disabled() {
+        for (mode, shutdown) in [
+            ("diagnostics-explicit-options", "TERM"),
+            ("diagnostics-explicit-server", "INT"),
+        ] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut launch = native_command(mode, &roots, addr, "INVALID_CIDR", "INVALID_FAMILY");
+            launch.env("EDGEZERO__LOGGING__REQUEST_RECORDS", "INVALID_RECORDS");
+            let mut server = Server::spawn(launch, addr);
+            server.ready();
+            let response = raw_request(
+                server.addr(),
+                &metadata_request(
+                    "Forwarded: for=198.51.100.7;host=explicit.example;proto=https\r\n",
+                ),
+            );
+            let value = response_json(&response);
+            assert_metadata(
+                &value,
+                Some("198.51.100.7"),
+                "explicit.example",
+                "https",
+                "accepted",
+            );
+            assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+
+            server.signal(shutdown);
+            assert!(server.wait().success(), "{}", server.log());
+            assert_final_zero(&server);
+            let record = route_record(&server, "/native-metadata");
+            assert_eq!(record["id"], value["handler"]["request_id"]);
+            assert_eq!(record["forwarding_result"], "accepted");
+            assert!(framework_logs(&server).iter().all(|entry| {
+                let message = entry["message"].as_str().expect("framework message");
+                !message.starts_with("request_terminal ")
+                    && !message.starts_with("request_ingress ")
+            }));
         }
     }
 

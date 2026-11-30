@@ -698,6 +698,29 @@ mod ingress_tests {
     }
 
     #[tokio::test]
+    async fn low_level_converter_keeps_native_fixed_json_parse_text() {
+        use edgezero_core::context::RequestContext;
+        use edgezero_core::http::StatusCode;
+        use edgezero_core::params::PathParams;
+
+        let executor = AxumOutboundExecutor::new();
+        let request = request_builder()
+            .header("content-type", "application/json")
+            .body(AxumBody::from(r#""PRIVATE-JSON-SENTINEL""#))
+            .expect("request");
+        let converted = into_core_request(request, executor.handle())
+            .await
+            .expect("converted request");
+        let context = RequestContext::new(converted, PathParams::default());
+        let error = context
+            .json_within::<u64>(1024)
+            .await
+            .expect_err("invalid JSON type");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.message(), "invalid JSON payload");
+    }
+
+    #[tokio::test]
     async fn ingress_bound_does_not_change_uri_body_or_extensions() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
