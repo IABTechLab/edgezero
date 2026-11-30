@@ -161,10 +161,14 @@ match update.result? {
 // `update.conflicts` counts lost preconditions, even when the update failed.
 ```
 
-- A lost precondition proves the record exists under another generation. A
-  re-read that returns the rejected generation or misses is stale, as an
-  eventually consistent lookup can be, and ends with `StaleRead` instead of
-  planning on it. A record deleted after the rejection reads the same way.
+- A lost precondition proves the record exists under another generation, or,
+  on a provider whose lookup hides expired rows that still block Add/CAS
+  (celld until its sweep), that an expired row remains. A re-read that returns
+  the rejected generation or misses is stale, as an eventually consistent
+  lookup can be, or sees past such an expired row, and ends with `StaleRead`
+  instead of planning on it. On celld that repeats until the sweep removes the
+  row, so `StaleRead` does not always mean a retry soon will succeed. A record
+  deleted after the rejection reads the same way.
 - Generations are not ordered, so an older distinct generation cannot be
   detected. A replacement planned on it loses its precondition.
 - Read and write errors end the update without a retry. A
