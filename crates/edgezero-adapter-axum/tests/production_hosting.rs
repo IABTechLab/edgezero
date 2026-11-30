@@ -429,7 +429,7 @@ mod tests {
         );
         let sending = thread::spawn(move || -> io::Result<()> {
             writer.write_all(request_head.as_bytes())?;
-            for chunk in body.chunks(0x4000) {
+            for chunk in body.chunks(16 * 1024) {
                 if chunked {
                     write!(writer, "{:x}\r\n", chunk.len())?;
                 }
@@ -486,6 +486,8 @@ mod tests {
 
     #[test]
     fn json_body_limit_wire_content_length_and_chunked() {
+        const DEFAULT_LIMIT: usize = 2 * 1024 * 1024;
+
         let roots = Roots::new();
         let addr = address();
         let mut server = Server::spawn(command("bare", &roots, addr), addr);
@@ -497,7 +499,7 @@ mod tests {
                     &server,
                     "/json",
                     Some("application/json"),
-                    exact_json(0x0020_0000),
+                    exact_json(DEFAULT_LIMIT),
                     chunked,
                 ),
                 200,
@@ -508,7 +510,7 @@ mod tests {
                     &server,
                     "/json",
                     Some("application/json"),
-                    exact_json(0x0020_0001),
+                    exact_json(DEFAULT_LIMIT + 1),
                     chunked,
                 ),
                 413,
@@ -561,23 +563,23 @@ mod tests {
             );
             for media in [
                 "application/json",
-                "Application/Problem+JSON; charset=utf-8",
+                "Application/Problem+JSON \t;\tcharset=utf-8; profile=\"\"",
             ] {
+                assert_upload_status(
+                    &upload(&server, "/generic", Some(media), exact_json(64), false),
+                    200,
+                );
                 assert_upload_status(
                     &upload(&server, "/generic", Some(media), exact_json(65), true),
                     413,
                 );
             }
-            assert_upload_status(
-                &upload(
-                    &server,
-                    "/generic",
-                    Some("text/plain"),
-                    exact_json(65),
-                    false,
-                ),
-                200,
-            );
+            for media in ["text/plain", "application/json+xml"] {
+                assert_upload_status(
+                    &upload(&server, "/generic", Some(media), exact_json(65), false),
+                    200,
+                );
+            }
             for media in ["application/json", "application/octet-stream"] {
                 assert_upload_status(
                     &upload(&server, "/taken", Some(media), exact_json(4096), true),

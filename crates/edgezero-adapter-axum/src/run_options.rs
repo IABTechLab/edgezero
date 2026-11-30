@@ -16,11 +16,13 @@ use log::LevelFilter;
 pub(crate) struct JsonBodyLimit(NonZeroUsize);
 
 impl JsonBodyLimit {
+    const CONFIG_PATH: [&str; 2] = ["adapter", "json_body_limit_bytes"];
     pub(crate) const DEFAULT: Self =
-        Self(NonZeroUsize::new(0x0020_0000).expect("positive default"));
+        Self(NonZeroUsize::new(2 * 1024 * 1024).expect("positive default"));
+    const SETTING: &str = "JSON_BODY_LIMIT_BYTES";
 
     pub(crate) fn from_config(env: &EnvConfig) -> anyhow::Result<Self> {
-        let Some(raw) = env.get(&["adapter", "json_body_limit_bytes"]) else {
+        let Some(raw) = env.get(&Self::CONFIG_PATH) else {
             return Ok(Self::DEFAULT);
         };
         if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -36,7 +38,7 @@ impl JsonBodyLimit {
     fn invalid() -> anyhow::Error {
         failure(
             "settings",
-            "JSON_BODY_LIMIT_BYTES",
+            Self::SETTING,
             "invalid positive representable integer bytes",
         )
     }
@@ -329,7 +331,6 @@ fn fixed_setting(path: &[String]) -> Option<&'static str> {
         ["adapter", "config_dir"] => Some("CONFIG_DIR"),
         ["adapter", "data_dir"] => Some("DATA_DIR"),
         ["adapter", "shutdown_grace_seconds"] => Some("SHUTDOWN_GRACE_SECONDS"),
-        ["adapter", "json_body_limit_bytes"] => Some("JSON_BODY_LIMIT_BYTES"),
         ["logging", "level"] => Some("LOGGING__LEVEL"),
         _ => native_limit_setting(path),
     }
@@ -349,6 +350,7 @@ pub(crate) fn native_limit_setting(path: &[String]) -> Option<&'static str> {
             "max_file_bytes" | "max_entries" | "max_key_bytes" | "max_value_bytes"
             | "max_resident_bytes" | "max_startup_bytes",
         ] => Some("CONFIG_STORE"),
+        _ if segments.as_slice() == JsonBodyLimit::CONFIG_PATH => Some(JsonBodyLimit::SETTING),
         _ => None,
     }
 }
@@ -404,7 +406,7 @@ mod tests {
     fn json_body_limit_is_positive_decimal_and_representable() {
         let key = "EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES";
         let defaults = AxumRunOptions::from_vars(Vec::<(String, String)>::new()).expect("defaults");
-        assert_eq!(defaults.json_body_limit.get().get(), 0x0020_0000);
+        assert_eq!(defaults.json_body_limit.get().get(), 2 * 1024 * 1024);
         for bytes in [
             1,
             64,

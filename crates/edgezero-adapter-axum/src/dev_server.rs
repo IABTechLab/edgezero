@@ -927,11 +927,7 @@ where
         let Some(key) = os_key.to_str() else {
             continue;
         };
-        let setting = config_path(key, cfg!(windows)).and_then(|path| {
-            native_limit_setting(&path).or_else(|| {
-                (path == ["adapter", "json_body_limit_bytes"]).then_some("JSON_BODY_LIMIT_BYTES")
-            })
-        });
+        let setting = config_path(key, cfg!(windows)).and_then(|path| native_limit_setting(&path));
         match (os_value.to_str(), setting) {
             (Some(value), _) => pairs.push((key.to_owned(), value.to_owned())),
             (None, Some(category)) => {
@@ -1850,7 +1846,7 @@ mod tests {
         assert_eq!(resolve_addr(&env).addr.ip(), addr::DEFAULT_HOST);
         let router = RouterService::builder().build();
         let default = AxumDevServer::new(App::new(router.clone()));
-        assert_eq!(default.json_body_limit.get().get(), 0x0020_0000);
+        assert_eq!(default.json_body_limit.get().get(), 2 * 1024 * 1024);
         let explicit = AxumDevServer::with_config(App::new(router), AxumDevServerConfig::default())
             .with_json_body_limit_bytes(64)
             .expect("builder");
@@ -1883,7 +1879,7 @@ mod tests {
             ),
         ])
         .expect("unrelated omissions");
-        assert_eq!(selected.get().get(), 0x0020_0000);
+        assert_eq!(selected.get().get(), 2 * 1024 * 1024);
         assert!(env.adapter_host().is_none());
         assert_eq!(env.store_name("kv", "default"), "default");
         let error = capture_dev_environment([(
@@ -1973,7 +1969,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn router_only_default_json_boundary_for_both_constructors() {
+    async fn router_only_json_boundaries_for_both_constructors() {
         use edgezero_core::action;
         use edgezero_core::extractor::Json;
         use edgezero_core::http::StatusCode;
@@ -1981,14 +1977,18 @@ mod tests {
         async fn count_json(Json(value): Json<String>) -> String {
             value.len().to_string()
         }
-        let limit = 0x0020_0000_usize;
-        for configured in [false, true] {
+        for (with_config, configured_limit) in [
+            (false, None),
+            (true, None),
+            (false, Some(64)),
+            (true, Some(64)),
+        ] {
             let listener = TokioTcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("listener");
             let addr = listener.local_addr().expect("address");
             let router = RouterService::builder().post("/json", count_json).build();
-            let server = if configured {
+            let server = if with_config {
                 AxumDevServer::with_config(
                     App::new(router),
                     AxumDevServerConfig {
@@ -2000,8 +2000,16 @@ mod tests {
             } else {
                 AxumDevServer::new(App::new(router))
             };
+            let configured_server = if let Some(limit) = configured_limit {
+                server.with_json_body_limit_bytes(limit).expect("JSON cap")
+            } else {
+                server
+            };
             let serving =
-                tokio::spawn(async move { server.serve(listener, future::pending()).await });
+                tokio::spawn(
+                    async move { configured_server.serve(listener, future::pending()).await },
+                );
+            let limit = configured_limit.unwrap_or(2 * 1024 * 1024);
             for (bytes, status) in [
                 (limit, StatusCode::OK),
                 (limit.saturating_add(1), StatusCode::PAYLOAD_TOO_LARGE),
