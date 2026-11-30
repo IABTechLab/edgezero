@@ -7,7 +7,7 @@ mod fixture;
 use std::cell::Cell;
 use std::env;
 use std::future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::set_hook;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,6 +26,7 @@ use edgezero_adapter_axum::diagnostics::{
     NativeRequestFailure, NativeRequestObserver, NativeRequestOutcome, NativeRequestRecord,
 };
 use edgezero_adapter_axum::geo::{NativeGeoCapability, NativeGeoSelection, ProtectedCloudFrontAlb};
+use edgezero_adapter_axum::trusted_proxy::{ForwardingHeaderFamily, TrustedProxyPolicy};
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::extractor::{AppConfig, ForwardedHost, FromRequest as _, Json, State};
@@ -170,7 +171,11 @@ impl Middleware for NativeFactsMiddleware {
 struct FixtureApp;
 
 #[derive(Clone)]
-struct GeoObserved(GeoOutcome);
+struct GeoObserved {
+    effective_client: Option<IpAddr>,
+    outcome: GeoOutcome,
+    received_assertions: bool,
+}
 
 struct GeoMutationMiddleware(bool);
 
@@ -194,14 +199,25 @@ impl Middleware for GeoMutationMiddleware {
             ctx.extensions()
                 .get::<GeoObserved>()
                 .expect("first Geo middleware")
-                .0
                 .clone()
         } else {
-            ctx.geo().clone()
+            GeoObserved {
+                effective_client: ctx
+                    .extensions()
+                    .get::<NativeIngressMetadata>()
+                    .and_then(NativeIngressMetadata::effective_client),
+                outcome: ctx.geo().clone(),
+                received_assertions: [
+                    "cloudfront-viewer-country",
+                    "cloudfront-viewer-country-region",
+                ]
+                .iter()
+                .any(|name| ctx.headers().contains_key(*name)),
+            }
         };
         assert_eq!(
             ctx.geo(),
-            &original,
+            &original.outcome,
             "middleware must share the owned outcome"
         );
         if self.0 {
@@ -219,8 +235,12 @@ impl Middleware for GeoMutationMiddleware {
             provider: GeoProviderId::new("forged-extension").expect("fixture provider ID"),
             status: GeoStatus::Error(GeoError::ProviderFailure),
         });
-        ctx.extensions_mut().insert(GeoObserved(original.clone()));
-        assert_eq!(ctx.geo(), &original, "public mutation cannot replace Geo");
+        ctx.extensions_mut().insert(original.clone());
+        assert_eq!(
+            ctx.geo(),
+            &original.outcome,
+            "public mutation cannot replace Geo"
+        );
         next.run(ctx).await
     }
 }
@@ -971,17 +991,16 @@ async fn geo_observation(mut ctx: RequestContext) -> Result<Response, EdgeError>
                 "fixture Geo middleware observation missing"
             ))
         })?
-        .0
         .clone();
     assert_eq!(
         ctx.geo(),
-        &original,
+        &original.outcome,
         "handler must share middleware outcome"
     );
     ctx.extensions_mut().remove::<GeoOutcome>();
     assert_eq!(
         ctx.geo(),
-        &original,
+        &original.outcome,
         "removing public outcome cannot affect Geo"
     );
     let credential_absent = !ctx.headers().contains_key("x-origin-verify-fixture");
@@ -992,7 +1011,9 @@ async fn geo_observation(mut ctx: RequestContext) -> Result<Response, EdgeError>
     json_response(&json!({
         "geo": geo_json(ctx.geo()),
         "credential_absent": credential_absent,
-        "immutable": ctx.geo() == &original,
+        "effective_client": original.effective_client,
+        "immutable": ctx.geo() == &original.outcome,
+        "received_assertions": original.received_assertions,
         "mutated_country": mutated_country,
         "resolutions": GEO_RESOLUTIONS.load(Ordering::SeqCst),
     }))
@@ -1010,26 +1031,30 @@ fn run_geo_fixture(selected: &str) -> anyhow::Result<()> {
     } else {
         "127.0.0.1/32"
     };
-    let policy = ProtectedCloudFrontAlb::new(
-        if selected == "geo-invalid-policy" {
-            Vec::new()
-        } else {
-            vec![peer_network]
-        },
-        "x-origin-verify-fixture",
-    )?;
+    let policy = ProtectedCloudFrontAlb::new([peer_network], "x-origin-verify-fixture")?;
     let selection = if selected == "geo-off" {
         NativeGeoSelection::Off
     } else if selected.starts_with("geo-supplied") || selected == "geo-provider-failure" {
+        let id = if selected == "geo-supplied-reserved-identity" {
+            GeoProviderId::cloudfront()
+        } else {
+            GeoProviderId::new("fixture-local")?
+        };
         NativeGeoSelection::Supplied {
             policy,
-            id: GeoProviderId::new("fixture-local")?,
+            id,
             provider: Arc::new(FixtureGeoProvider(selected == "geo-provider-failure")),
         }
     } else {
         NativeGeoSelection::CloudFront { policy }
     };
-    let options = AxumRunOptions::new(address)?.with_geo(selection);
+    let mut options = AxumRunOptions::new(address)?.with_geo(selection);
+    if selected == "geo-supplied-untrusted" {
+        options = options.with_trusted_proxy_policy(TrustedProxyPolicy::new(
+            ForwardingHeaderFamily::XForwarded,
+            ["127.0.0.1/32"],
+        )?);
+    }
     // Capture from the same finalized options, without bypassing the runner's validation.
     let capability = options.geo_capability();
     let is_off = selected == "geo-off";

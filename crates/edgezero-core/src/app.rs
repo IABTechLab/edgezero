@@ -333,11 +333,7 @@ impl App {
         let (resolved, admitted, completion) = prepared.into_parts();
         let (result, route_error, mut failure) = self
             .router
-            .dispatch_resolved_outcome(
-                resolved,
-                request,
-                admitted.with_request_context(geo, detail == FrameworkErrorDetail::CategoryOnly),
-            )
+            .dispatch_resolved_outcome(resolved, request, admitted.with_geo(geo))
             .await
             .into_parts();
         let synthesized = result.is_err() && route.is_none();
@@ -495,9 +491,10 @@ impl App {
         self.platform
     }
 
-    /// Captures application-authenticated facts before a managed host sanitizes the head.
+    /// Captures application-authenticated facts before a managed host strips forwarding fields.
     ///
-    /// The host must structurally validate the received head first. The router's
+    /// The host must structurally validate the original head first and may remove adapter-owned
+    /// credentials and assertions before calling this method. The router's
     /// [`crate::router::RouterBuilder::received_head_preparer`] can retain facts but cannot mutate
     /// headers, poll a body, choose a route or return a response at this stage.
     #[inline]
@@ -1922,7 +1919,7 @@ mod tests {
             admitted.read_deadline().instant()
                 <= start.checked_add(DEADLINE_FAR_FUTURE).expect("maximum")
         );
-        let (_, _, grant, _, _) = admitted.into_parts();
+        let (_, _, grant, _, _, _) = admitted.into_parts();
         grant.downcast::<()>().expect_err("empty grant");
     }
 
@@ -2648,34 +2645,20 @@ mod tests {
         }
         let router = RouterService::builder()
             .middleware(MutatePublic)
-            .post("/geo", |mut ctx: RequestContext| async move {
+            .get("/geo", |mut ctx: RequestContext| async move {
                 assert_eq!(ctx.geo(), &selected());
                 ctx.extensions_mut().remove::<GeoOutcome>();
                 ctx.parts_mut().extensions.insert(GeoOutcome::NoSelection);
                 assert_eq!(ctx.geo(), &selected());
-                let error = ctx
-                    .json_within::<u64>(64)
-                    .await
-                    .expect_err("wrong JSON type");
-                assert_eq!(error.message(), "invalid JSON payload");
                 ctx.extensions_mut().insert(selected());
                 let reconstructed =
                     RequestContext::new(ctx.into_request().unwrap(), PathParams::default());
                 assert_eq!(reconstructed.geo(), &GeoOutcome::NoSelection);
-                Err::<&str, _>(error)
+                Ok::<_, EdgeError>("owned")
             })
             .build();
-        let mut app = App::new(router);
-        app.set_error_response_renderer(|error| {
-            assert_eq!(error.message(), "invalid JSON payload");
-            Response::new(Body::from("private parse failure"))
-        });
-        let mut request = request_builder()
-            .method(Method::POST)
-            .uri("/geo")
-            .header("content-type", "application/json")
-            .body(Body::from("\"PAYLOAD_SENTINEL\""))
-            .unwrap();
+        let app = App::new(router);
+        let mut request = request_builder().uri("/geo").body(Body::empty()).unwrap();
         request.extensions_mut().insert(GeoOutcome::NoSelection);
         let head = IngressHeadParts::from_request(
             &request,
@@ -2693,10 +2676,43 @@ mod tests {
             FrameworkErrorDetail::CategoryOnly,
             selected(),
         )));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body().as_bytes().unwrap(), b"owned");
+    }
+
+    #[test]
+    fn default_dispatch_preserves_serde_json_error_detail() {
+        let app = App::new(
+            RouterService::builder()
+                .post("/json", |ctx: RequestContext| async move {
+                    ctx.json_within::<u64>(64).await?;
+                    Ok::<_, EdgeError>("ok")
+                })
+                .build(),
+        );
+        let invalid = "\"not a number\"";
+        let request = request_builder()
+            .method(Method::POST)
+            .uri("/json")
+            .header("content-type", "application/json")
+            .body(Body::from(invalid))
+            .unwrap();
+        let response = complete_dispatch(
+            block_on(app.dispatch_ingress(
+                request,
+                app.monotonic_now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            ))
+            .expect("dispatch invalid JSON"),
+        );
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(response.body().as_bytes().unwrap()).unwrap();
+        let detail = serde_json::from_str::<u64>(invalid).unwrap_err();
         assert_eq!(
-            response.body().as_bytes().unwrap(),
-            b"private parse failure"
+            body["error"]["message"],
+            format!("invalid JSON payload: {detail}")
         );
     }
 

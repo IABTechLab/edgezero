@@ -2406,6 +2406,11 @@ mod tests {
         let value = response_json(&response);
         assert_eq!(value["immutable"], true);
         assert_eq!(value["credential_absent"], true);
+        assert_eq!(
+            value["received_assertions"],
+            value["geo"]["status"] == "no_selection",
+            "only Geo Off keeps the supplied raw assertions"
+        );
         assert_eq!(value["mutated_country"], "GB");
         value
     }
@@ -2493,12 +2498,22 @@ mod tests {
             let addr = address();
             let mut server = Server::spawn(geo_command(mode, &cwd, addr), addr);
             server.ready();
-            let headers = if mode == "geo-off" {
-                "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\n"
-            } else {
-                "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\nx-origin-verify-fixture: ORIGIN_CREDENTIAL_SENTINEL\r\n"
-            };
-            let value = geo_response(&server, headers);
+            let assertions =
+                "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\n";
+            let mut headers = assertions.to_owned();
+            if mode != "geo-off" {
+                headers.push_str("x-origin-verify-fixture: ORIGIN_CREDENTIAL_SENTINEL\r\n");
+            }
+            if mode == "geo-supplied-untrusted" {
+                headers.push_str("X-Forwarded-For: 192.0.2.1\r\n");
+            }
+            let value = geo_response(&server, &headers);
+            if mode == "geo-supplied-untrusted" {
+                assert_eq!(
+                    value["effective_client"], "192.0.2.1",
+                    "trusted forwarding must resolve to an address in the Geo allowlist"
+                );
+            }
             assert_eq!(value["geo"]["status"], expected);
             assert_eq!(value["geo"]["provider"].as_str(), provider);
             if mode == "geo-provider-failure" {
@@ -2511,20 +2526,28 @@ mod tests {
     }
 
     #[test]
-    fn geo_hosting_invalid_policy_never_initializes_or_listens() {
+    fn geo_hosting_reserved_identity_never_initializes_or_listens() {
         let cwd = tempfile::tempdir().expect("unrelated cwd");
         let (addr, _addr_held) = reserved_address();
-        let mut server = Server::spawn(geo_command("geo-invalid-policy", &cwd, addr), addr);
+        let mut server = Server::spawn(
+            geo_command("geo-supplied-reserved-identity", &cwd, addr),
+            addr,
+        );
         assert!(!server.wait().success());
-        assert!(!server.log().contains("INITIALIZED"));
-        assert!(!server.log().contains("HOOK_ENTERED"));
-        assert!(!server.log().contains("x-origin-verify-fixture"));
+        let log = server.log();
         assert!(
-            !server.log().contains("startup bind"),
-            "invalid policy reached bind"
+            log.contains("native_geo: reserved supplied provider identity"),
+            "runner must fail with the reserved-identity error: {log}"
+        );
+        assert!(!log.contains("INITIALIZED"));
+        assert!(!log.contains("HOOK_ENTERED"));
+        assert!(!log.contains("x-origin-verify-fixture"));
+        assert!(
+            !log.contains("startup bind"),
+            "invalid selection reached bind"
         );
         TcpStream::connect_timeout(&addr, Duration::from_millis(50))
-            .expect_err("invalid policy never binds");
+            .expect_err("invalid selection never binds");
         assert_eq!(fs::read_dir(cwd.path()).expect("unrelated cwd").count(), 0);
     }
 

@@ -14,7 +14,6 @@ pub use fidelity::{
 
 use std::any::Any;
 use std::fmt;
-use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -231,7 +230,6 @@ pub enum IngressDispatchOutcome {
 
 /// Proof that the application selected one request disposition with a finite read deadline.
 pub struct AdmittedIngress {
-    category_only_json_errors: bool,
     config_extraction_limits: ConfigExtractionLimits,
     dispatch_disposition: IngressDispatchDisposition,
     grant: IngressGrant,
@@ -283,6 +281,7 @@ impl AdmittedIngress {
         IngressGrant,
         ConfigExtractionLimits,
         MonotonicClock,
+        GeoOutcome,
     ) {
         (
             self.request_start,
@@ -290,6 +289,7 @@ impl AdmittedIngress {
             self.grant,
             self.config_extraction_limits,
             self.monotonic_clock,
+            self.request_geo,
         )
     }
 
@@ -312,21 +312,10 @@ impl AdmittedIngress {
         self.read_deadline
     }
 
-    pub(crate) fn request_context(&self) -> (GeoOutcome, bool) {
-        (self.request_geo.clone(), self.category_only_json_errors)
-    }
-
     #[must_use]
     #[inline]
     pub fn request_start(&self) -> MonotonicInstant {
         self.request_start
-    }
-
-    pub(crate) fn take_request_context(&mut self) -> (GeoOutcome, bool) {
-        (
-            mem::replace(&mut self.request_geo, GeoOutcome::NoSelection),
-            self.category_only_json_errors,
-        )
     }
 
     pub(crate) fn with_config_extraction_limits(mut self, limits: ConfigExtractionLimits) -> Self {
@@ -334,18 +323,13 @@ impl AdmittedIngress {
         self
     }
 
-    pub(crate) fn with_head_limits(mut self, limits: IngressHeadLimits) -> Self {
-        self.head_limits = limits;
+    pub(crate) fn with_geo(mut self, geo: GeoOutcome) -> Self {
+        self.request_geo = geo;
         self
     }
 
-    pub(crate) fn with_request_context(
-        mut self,
-        geo: GeoOutcome,
-        category_only_json_errors: bool,
-    ) -> Self {
-        self.request_geo = geo;
-        self.category_only_json_errors = category_only_json_errors;
+    pub(crate) fn with_head_limits(mut self, limits: IngressHeadLimits) -> Self {
+        self.head_limits = limits;
         self
     }
 }
@@ -894,7 +878,6 @@ pub(crate) fn apply_admission_policy(
         completion,
         ingress: AdmittedIngress {
             request_geo: GeoOutcome::NoSelection,
-            category_only_json_errors: false,
             config_extraction_limits: ConfigExtractionLimits::default(),
             dispatch_disposition,
             grant,

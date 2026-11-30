@@ -300,7 +300,6 @@ impl StoredError {
 pub struct RequestContext {
     body: RefCell<BodyState>,
     body_policy: Option<BufferedJsonPolicy>,
-    category_only_json_errors: bool,
     config_extraction_limits: ConfigExtractionLimits,
     geo: GeoOutcome,
     ingress_grant: RefCell<Option<IngressGrant>>,
@@ -572,9 +571,9 @@ impl RequestContext {
     ) -> Self {
         self.path_params = params;
         self.route_metadata = route_metadata;
-        if let Some(mut admitted) = ingress {
-            (self.geo, self.category_only_json_errors) = admitted.take_request_context();
-            let (request_start, read_deadline, grant, limits, clock) = admitted.into_parts();
+        if let Some(admitted) = ingress {
+            let (request_start, read_deadline, grant, limits, clock, geo) = admitted.into_parts();
+            self.geo = geo;
             self.config_extraction_limits = limits;
             *self.ingress_grant.get_mut() = Some(grant);
             self.monotonic_clock = clock;
@@ -674,7 +673,7 @@ impl RequestContext {
     {
         let bytes = self.buffered_bytes(max, true).await?;
         serde_json::from_slice(bytes.as_ref()).map_err(|err| {
-            if self.category_only_json_errors || self.body_policy.is_some() {
+            if self.body_policy.is_some() {
                 EdgeError::bad_request("invalid JSON payload")
             } else {
                 EdgeError::bad_request(format!("invalid JSON payload: {err}"))
@@ -767,7 +766,6 @@ impl RequestContext {
             body: RefCell::new(BodyState::from_transfer(transfer)),
             body_policy,
             geo: GeoOutcome::NoSelection,
-            category_only_json_errors: false,
             config_extraction_limits: ConfigExtractionLimits::default(),
             ingress_grant: RefCell::new(None),
             input_guard: None,
@@ -780,10 +778,6 @@ impl RequestContext {
         }
     }
     pub(crate) fn new_pre_dispatch(request: Request, ingress: Option<&AdmittedIngress>) -> Self {
-        let (geo, category_only_json_errors) = ingress.map_or(
-            (GeoOutcome::NoSelection, false),
-            AdmittedIngress::request_context,
-        );
         let clock = ingress.map_or_else(MonotonicClock::default, AdmittedIngress::monotonic_clock);
         let deadline = ingress.map(AdmittedIngress::read_deadline);
         let guard = Rc::new(InputGuard {
@@ -811,8 +805,7 @@ impl RequestContext {
             ingress_grant: RefCell::new(None),
             input_guard: Some(guard),
             monotonic_clock: clock,
-            geo,
-            category_only_json_errors,
+            geo: GeoOutcome::NoSelection,
             parts,
             path_params: PathParams::default(),
             read_deadline: deadline,

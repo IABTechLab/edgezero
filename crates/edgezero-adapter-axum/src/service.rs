@@ -45,7 +45,7 @@ use crate::diagnostics::{
     ConnectionActivity, ConnectionGuard, IngressDisposition, NativeIngressMetadata, NativeSession,
     RequestGuard,
 };
-use crate::geo::NativeGeo;
+use crate::geo::{NativeGeo, ProtectedAssertions};
 #[cfg(test)]
 use crate::ingress_config::AxumIngressConfig;
 use crate::outbound::{AxumOutboundClient, native_time};
@@ -324,15 +324,16 @@ impl AxumServiceState {
     fn sanitize_received_head(
         &self,
         parts: &mut RequestParts,
-    ) -> Result<NormalizedIngressHeadSummary, EdgeError> {
-        let received =
+        peer: Option<SocketAddr>,
+    ) -> Result<(NormalizedIngressHeadSummary, Option<ProtectedAssertions>), EdgeError> {
+        let validation =
             validate_normalized_ingress_parts_with_summary(parts, self.app.ingress_head_limits());
-        if received.is_ok() {
-            self.app
-                .prepare_received_head(&parts.headers, &mut parts.extensions);
-        }
         self.geo.strip_credential(&mut parts.headers);
-        received
+        let received = validation?;
+        let assertions = self.geo.take_assertions(peer, &mut parts.headers);
+        self.app
+            .prepare_received_head(&parts.headers, &mut parts.extensions);
+        Ok((received, assertions))
     }
 
     async fn dispatch_prepared(
@@ -430,9 +431,9 @@ impl AxumServiceState {
         let (mut parts, native_body) = request.into_parts();
         parts.extensions.insert(self.executor.clone());
         let request_method = parts.method.clone();
-        // Account for the original received head, but remove credentials before any error
-        // renderer or admission callback. Sanitization must also cover rejected ingress.
-        let received = match self.sanitize_received_head(&mut parts) {
+        // Count the original head, then hide selected Geo fields before application observation.
+        let (received, geo_assertions) = match self.sanitize_received_head(&mut parts, remote_addr)
+        {
             Ok(summary) => summary,
             Err(error) => {
                 return prepare_detached_ingress_error(
@@ -493,7 +494,7 @@ impl AxumServiceState {
                 .await;
             }
         };
-        let geo = self.geo.resolve(remote_addr, &parts.headers);
+        let geo = self.geo.resolve(geo_assertions);
         Ok(self
             .dispatch_prepared(prepared, parts, native_body, connection, guard, geo)
             .await)
@@ -675,8 +676,27 @@ mod tests {
     use tokio::time::{Instant as TokioInstant, sleep, sleep_until, timeout};
     use tower::ServiceExt as _;
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one preparer fixture verifies header visibility and original head limits"
+    )]
     #[tokio::test]
-    async fn received_head_preparation_precedes_stripping_but_not_head_validation() {
+    async fn received_head_preparation_sees_forwarder_auth_but_not_selected_geo_fields() {
+        use crate::geo::{NativeGeoSelection, ProtectedCloudFrontAlb};
+        use edgezero_core::geo::{GeoInput, GeoProvider, GeoProviderId, GeoResolution};
+
+        struct LocalProvider;
+        impl GeoProvider for LocalProvider {
+            fn resolve(&self, input: &GeoInput) -> GeoResolution {
+                assert_eq!(input.country.as_bytes().unwrap(), Some(b"US".as_slice()));
+                assert_eq!(
+                    input.subdivision.as_bytes().unwrap(),
+                    Some(b"CA".as_slice())
+                );
+                GeoResolution::MissingMetadata
+            }
+        }
+
         #[derive(Clone)]
         struct PreparedAuthority(String);
 
@@ -687,6 +707,13 @@ mod tests {
         let router = RouterService::builder()
             .received_head_preparer(move |headers, extensions| {
                 observed.fetch_add(1, Ordering::SeqCst);
+                for name in [
+                    "x-origin-verify-fixture",
+                    "cloudfront-viewer-country",
+                    "cloudfront-viewer-country-region",
+                ] {
+                    assert!(!headers.contains_key(name), "preparer saw {name}");
+                }
                 if headers.get("x-fixture-auth")
                     == Some(&HeaderValue::from_static("fictional-secret"))
                     && let Some(authority) = headers
@@ -701,6 +728,12 @@ mod tests {
                     !ctx.headers().contains_key("x-forwarded-host"),
                     "raw forwarding fields should not reach handlers"
                 );
+                let head = ctx
+                    .extensions()
+                    .get::<NativeIngressMetadata>()
+                    .unwrap()
+                    .received_normalized_head();
+                assert_eq!(head.header_count(), 7, "summary counts stripped fields");
                 let authority = ctx
                     .extensions()
                     .get::<PreparedAuthority>()
@@ -715,10 +748,17 @@ mod tests {
         let mut app = App::new(router);
         app.set_ingress_head_limits(
             IngressHeadLimits::default()
-                .with_max_request_header_bytes(256)
+                .with_max_request_header_bytes(320)
                 .expect("should set fixture head limit"),
         );
-        let service = AxumServiceState::from_app(app, executor_handle.clone());
+        let mut service = AxumServiceState::from_app(app, executor_handle.clone());
+        service.geo = NativeGeo::validate(&NativeGeoSelection::Supplied {
+            policy: ProtectedCloudFrontAlb::new(["127.0.0.1"], "x-origin-verify-fixture").unwrap(),
+            id: GeoProviderId::new("fixture-local").unwrap(),
+            provider: Arc::new(LocalProvider),
+        })
+        .unwrap();
+        let peer = Some("127.0.0.1:1234".parse().unwrap());
         for (credential, expected) in [
             ("fictional-secret", "publisher.example.com:8443"),
             ("invalid-secret", "untrusted"),
@@ -728,10 +768,14 @@ mod tests {
                 .header("host", "transport.example.com")
                 .header("x-fixture-auth", credential)
                 .header("x-forwarded-host", "publisher.example.com:8443")
+                .header("x-origin-verify-fixture", "first-credential")
+                .header("x-origin-verify-fixture", "second-credential")
+                .header("cloudfront-viewer-country", "US")
+                .header("cloudfront-viewer-country-region", "CA")
                 .body(AxumBody::empty())
                 .expect("should build fixture request");
             let response = service
-                .dispatch_request(request, &EgressConnection::default(), None)
+                .dispatch_request(request, &EgressConnection::default(), peer)
                 .await
                 .expect("should dispatch fixture request");
             assert_eq!(
@@ -742,19 +786,22 @@ mod tests {
             );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let invalid = Request::builder()
-            .uri("/")
-            .header("x-forwarded-host", "x".repeat(512))
-            .body(AxumBody::empty())
-            .expect("should build oversized fixture request");
-        let response = service
-            .dispatch_request(invalid, &EgressConnection::default(), None)
-            .await
-            .expect("should render head rejection");
-        assert_eq!(
-            response.status(),
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
-        );
+        for name in ["x-origin-verify-fixture", "cloudfront-viewer-country"] {
+            let invalid = Request::builder()
+                .uri("/")
+                .header(name, "x".repeat(512))
+                .body(AxumBody::empty())
+                .expect("should build oversized fixture request");
+            let response = service
+                .dispatch_request(invalid, &EgressConnection::default(), peer)
+                .await
+                .expect("should render head rejection");
+            assert_eq!(
+                response.status(),
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "{name} still counts toward the original head limit"
+            );
+        }
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
@@ -1251,6 +1298,11 @@ mod tests {
                 next: Next<'_>,
             ) -> Result<CoreResponse, EdgeError> {
                 assert!(!ctx.headers().contains_key("x-origin-verify-fixture"));
+                assert!(!ctx.headers().contains_key("cloudfront-viewer-country"));
+                assert!(
+                    !ctx.headers()
+                        .contains_key("cloudfront-viewer-country-region")
+                );
                 let owned = ctx.geo().clone();
                 ctx.extensions_mut().insert(GeoOutcome::NoSelection);
                 ctx.headers_mut()
@@ -1320,6 +1372,12 @@ mod tests {
         app.set_ingress_admission_policy(move |head| {
             observed_admission.fetch_add(1, Ordering::SeqCst);
             assert!(!head.headers().contains_key("x-origin-verify-fixture"));
+            assert!(!head.headers().contains_key("cloudfront-viewer-country"));
+            assert!(
+                !head
+                    .headers()
+                    .contains_key("cloudfront-viewer-country-region")
+            );
             match head.target().path() {
                 "/refuse" => AdmissionDecision::Refuse {
                     completion: ResponseEgressCompletion::empty(),
@@ -1451,7 +1509,11 @@ mod tests {
             "x-origin-verify-fixture",
             HeaderValue::from_static("duplicate-secret"),
         );
-        service.sanitize_received_head(&mut parts).unwrap_err();
+        assert!(
+            service
+                .sanitize_received_head(&mut parts, Some(trusted))
+                .is_err()
+        );
         assert!(!parts.headers.contains_key("x-origin-verify-fixture"));
         let request = Request::builder()
             .uri("/oversized")
