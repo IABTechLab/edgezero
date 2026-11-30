@@ -1018,7 +1018,8 @@ fn is_store_bindings_locator_key(key: &str) -> bool {
     config_path(key, cfg!(windows)).is_some_and(|path| path == ["store_bindings_file"])
 }
 
-/// Runs an application with the Axum development server.
+/// Runs an application with the Axum development server. Use [`run_generated_app`]
+/// or [`run_production_app`] for an environment-selected native bindings file.
 ///
 /// # Errors
 /// Returns an error if logger setup, application configuration, runtime setup, store initialization, listener
@@ -1085,6 +1086,13 @@ where
         let Some(key) = os_key.to_str() else {
             continue;
         };
+        if is_store_bindings_locator_key(key) {
+            return Err(failure(
+                "settings",
+                "STORE_BINDINGS_FILE",
+                "not supported by the development runner; use run_generated_app or run_production_app",
+            ));
+        }
         let setting = config_path(key, cfg!(windows)).and_then(|path| {
             native_limit_setting(&path).or_else(|| {
                 match path
@@ -1697,6 +1705,20 @@ mod tests {
         ] {
             assert_eq!(is_store_bindings_locator_key(key), cfg!(windows));
         }
+    }
+
+    #[test]
+    fn development_capture_refuses_binding_locator_without_consulting_its_value() {
+        let Err(error) = capture_dev_environment([(
+            "EDGEZERO__STORE_BINDINGS_FILE".into(),
+            "BINDINGS_PATH_SENTINEL".into(),
+        )]) else {
+            panic!("a development runner must not ignore an explicit store selection");
+        };
+        assert_eq!(error.chain().count(), 1);
+        assert!(error.to_string().contains("use run_generated_app"));
+        assert!(!format!("{error:?}").contains("BINDINGS_PATH_SENTINEL"));
+        capture_dev_environment([]).expect("local development still works without a locator");
     }
 
     #[test]
@@ -4230,8 +4252,13 @@ mod native_store_tests {
     }
 
     fn options() -> AxumRunOptions {
+        reserved_options().0
+    }
+
+    fn reserved_options() -> (AxumRunOptions, StdTcpListener) {
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        AxumRunOptions::new(listener.local_addr().unwrap()).unwrap()
+        let options = AxumRunOptions::new(listener.local_addr().unwrap()).unwrap();
+        (options, listener)
     }
 
     fn metadata() -> StoresMetadata {
@@ -4700,8 +4727,7 @@ mod native_store_tests {
 
     #[test]
     fn later_failure_drops_staged_handles_and_unpolled_futures_without_readiness() {
-        let options = options();
-        let address = options.addr();
+        let (options, _reservation) = reserved_options();
         let drops = Arc::new(AtomicUsize::new(0));
         let order = Rc::new(Cell::new(0_usize));
         let first = binding(&drops, &Arc::new(AtomicUsize::new(0)));
@@ -4735,10 +4761,13 @@ mod native_store_tests {
             future::pending(),
             |_, _| panic!("initializer must not run after failed preparation"),
         );
-        assert!(result.is_err());
+        let error = result.expect_err("staged provider failure must win over a listener bind");
+        assert_eq!(
+            error.to_string(),
+            "startup config: second: provider unavailable"
+        );
         assert_eq!(order.get(), 2);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
-        StdTcpListener::bind(address).unwrap();
     }
 
     struct WithSecrets;
@@ -4767,8 +4796,7 @@ mod native_store_tests {
 
     #[test]
     fn stop_during_pending_preparation_drops_staged_state_without_binding() {
-        let options = options();
-        let address = options.addr();
+        let (options, _reservation) = reserved_options();
         let drops = Arc::new(AtomicUsize::new(0));
         let mut overrides = NativeStoreOverrides::default();
         overrides
@@ -4794,6 +4822,5 @@ mod native_store_tests {
         )
         .unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        StdTcpListener::bind(address).unwrap();
     }
 }

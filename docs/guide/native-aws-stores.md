@@ -1,51 +1,64 @@
 # Native AWS stores
 
-This guide is a draft for the first native implementation. It covers two opt-in providers:
-AppConfig Agent for complete configuration documents and Secrets Manager for complete secret
-values. They can be selected independently per logical store ID. They do not apply to Fastly,
-Cloudflare, or Spin builds, and they do not add write, publish, provision, or rotation commands.
-
-A separate [DynamoDB KV provider](./dynamodb-kv) adds live mutable KV operations through the
-independent `aws-dynamodb` feature. It does not change either snapshot provider or the
-existing `aws-stores` alias.
-
-These two providers read at process startup and keep immutable in-memory snapshots. Restart the
-application to adopt a new config document, secret value, or moved version stage. A running
-process keeps secrets already loaded even after remote deletion or access revocation.
+Native Axum apps can opt into AWS providers per logical store ID. AppConfig Agent supplies
+complete configuration documents, and Secrets Manager supplies complete secret values. Both
+read at startup and keep immutable in-memory snapshots. Restart to adopt a new document,
+secret, or version stage. The [DynamoDB KV provider](./dynamodb-kv) checks the selected table
+at startup and then performs live KV operations. None of these providers apply to Fastly,
+Cloudflare, or Spin builds.
 
 ## Build the providers you use
 
-Generated native targets can opt into either service:
+Generated native targets can opt into `aws-appconfig-agent`, `aws-secrets-manager`, or
+`aws-dynamodb` independently. `aws-stores` enables AppConfig Agent and Secrets Manager only.
+If you are upgrading an older scaffold, add the aliases to your Axum adapter package's
+`Cargo.toml`, keeping any features it already declares:
+
+```toml
+[features]
+aws-appconfig-agent = ["edgezero-adapter-axum/aws-appconfig-agent"]
+aws-secrets-manager = ["edgezero-adapter-axum/aws-secrets-manager"]
+aws-stores = ["aws-appconfig-agent", "aws-secrets-manager"]
+aws-dynamodb = ["edgezero-adapter-axum/aws-dynamodb"]
+```
+
+Keep the aliases out of the package's default features unless you want the corresponding
+providers in every native build. To select all three for this app's build and serve commands,
+add this to `edgezero.toml`:
 
 ```toml
 [adapters.axum.build]
-features = ["aws-appconfig-agent", "aws-secrets-manager"]
+features = ["aws-stores", "aws-dynamodb"]
 ```
 
-`aws-stores` is a convenience alias for both. Config-only apps need not include the Secrets
-Manager SDK. Secret-only apps need not include the AppConfig Agent HTTP client. All features
-are off by default. A bindings file cannot enable a service that the application binary did
-not compile.
+All three providers are off by default. A binding cannot enable a provider that the binary
+did not compile, even if the CLI was built with Axum support. Generated and built-in Axum
+`build` and `serve` commands use `[adapters.axum.build].features`. If you override either
+command with a custom shell command, put `--features` in the Cargo invocation yourself.
+The CLI warns when the selected custom command will not use the manifest feature list.
 
-CLI bindings validation is structural and offline:
+## Validate and start
 
 ```sh
-edgezero config validate \
-  --adapter axum \
-  --store-bindings /etc/my-app/native-stores.toml \
-  --target-features aws-appconfig-agent,aws-secrets-manager
+edgezero config validate --adapter axum --store-bindings /etc/my-app/native-stores.toml
+EDGEZERO__STORE_BINDINGS_FILE=/etc/my-app/native-stores.toml edgezero serve --adapter axum
 ```
 
-The bindings path must be absolute. Target controls include
-`--target-all-features`, `--target-no-default-features`, and `--target <triple>`. If Cargo's
-resolved target feature graph is unavailable or ambiguous offline, the command reports
-structural validation only and says provider availability is unknown. This check does not
-load credentials, contact AWS or the Agent, prove resource access, or validate remote
-contents. Runtime startup validates the actual selected inputs again. Set
-`EDGEZERO__STORE_BINDINGS_FILE=/etc/my-app/native-stores.toml` before starting the generated
-native target. Its entrypoint selects strict startup when this locator is present. Without
-it, the generated target keeps its existing local development behavior. An empty or invalid
-selected locator fails startup rather than selecting local stores.
+The bindings path must be absolute. The `config validate` command above checks the file
+against the manifest only. It rejects `--app-config`, `--strict`, and `--no-env` in this mode.
+It reads no deployment environment, runs no Cargo command, and reports provider availability
+as unknown. It does not contact AWS or the Agent, load credentials, or prove access to data.
+
+`run_generated_app` selects strict startup when the locator is present and keeps ordinary
+local development when it is absent. A missing file, disabled provider, or preparation
+failure stops startup. An empty or invalid locator never selects local mode. Older native
+entrypoints using `run_app` or `run_app_with_preflight` reject the locator. See the
+[Axum entrypoint migration](./adapters/axum#entrypoint).
+
+Strict startup requires existing absolute config and data roots only for stores still using
+local files. Set `EDGEZERO__ADAPTER__CONFIG_DIR` for local config and
+`EDGEZERO__ADAPTER__DATA_DIR` for local KV. A missing or malformed local config snapshot fails
+startup, and the data root must be writable. See [local config stores](./adapters/axum#config-store).
 
 ## Declare portable stores
 
@@ -95,8 +108,12 @@ during preparation. A missing mapped document or secret fails startup. There is 
 triggers another AWS request. Runtime errors use closed, fixed categories; they do not retain
 SDK/HTTP error chains or raw resource values in EdgeZero-owned diagnostics.
 
-Use exactly one selector for each secret: no selector means `AWSCURRENT`; set `version_stage`
-or `version_id` to pin another version. Do not set both. Supply a complete secret ARN and an
+Strict startup and explicit bindings validation reject more than one implicit local
+secret ID. They would otherwise share the same `EDGEZERO__SECRETS__` namespace. This does not
+change development without a bindings locator or ordinary manifest validation.
+
+Use at most one selector for each secret. Omitting both means `AWSCURRENT`. Set `version_stage`
+for a named stage or `version_id` for a pinned version. Supply a complete secret ARN and an
 explicit region. The file contains identifiers and environment variable names, never
 credentials, tokens, or secret values. Protect it as deployment configuration nonetheless.
 
@@ -104,7 +121,8 @@ credentials, tokens, or secret values. Protect it as deployment configuration no
 
 EdgeZero talks to a local Agent HTTP endpoint. It does not start or supervise the Agent, poll
 AWS AppConfig, or run AppConfig Data session-token logic. The Agent owns its AWS role, region,
-AWS polling, and cache. The application makes one GET per distinct mapped profile at startup.
+AWS polling, and cache. At startup the application reuses successful reads of the same mapped
+profile with the same authentication settings.
 
 Run the Agent in the same network namespace as the application and configure it to bind to
 `127.0.0.1`. The provider accepts only literal loopback IP endpoints, so endpoint hostnames do
@@ -114,14 +132,11 @@ sends `Authorization: Bearer <token>`. A missing or empty configured token fails
 Configure the Agent's `ACCESS_TOKEN` to the same value. Never put the token in a URL or the
 bindings file.
 
-Pin the operator-reviewed Agent image by digest in deployment configuration, for example
-`public.ecr.aws/aws-appconfig/aws-appconfig-agent@sha256:<operator-reviewed-digest>`. The
-placeholder is not a usable image reference. Before publishing this guide, the operator must
-select the exact Agent release, verify its image digest through the approved artifact process,
-and record both in deployment documentation. Do not replace the placeholder with an
-unverified or invented digest. Disable Agent disk backup/preload for this setup; this does not
-make its in-memory cache fresh or prove that AWS was reachable when the application starts. A
-successful read proves only that the Agent supplied acceptable bytes.
+Choose an Agent release and pin its verified image digest in your deployment. The image in
+EdgeZero's emulator suite is a test pin, not a production recommendation. Disable Agent disk
+backup and preload for this setup. This does not make the Agent's in-memory cache fresh or
+prove that AWS was reachable at application startup. A successful read proves only that the
+Agent supplied acceptable bytes.
 
 Do not expose the Agent endpoint to untrusted processes. If processes share its network
 namespace, require token authentication. A token does not isolate the endpoint from a
@@ -162,11 +177,12 @@ UTF-8; byte-oriented consumers can retain binary values.
 ```mermaid
 flowchart TD
     Bindings[Capture explicit bindings and named token values] --> Validate[Validate every source and actual compiled providers]
-    Validate --> Prepare[Prepare config and secret snapshots sequentially in one session]
+    Validate --> Prepare[Load snapshots and check DynamoDB tables in one preparation session]
     Prepare --> Registries[Publish the complete registries]
     Registries --> Initialize[Run the application-owned startup initializer]
     Initialize --> Listen[Bind listener and report readiness]
-    Listen --> Requests[Serve from immutable snapshots without provider requests]
+    Listen --> Snapshots[Serve config and secrets from memory]
+    Listen --> KV[Run live DynamoDB KV operations]
 ```
 
 The generated entrypoint prepares provider snapshots but does not invent application-specific
@@ -180,18 +196,37 @@ public callback, a complete envelope and nested secret resolution against loopba
 
 ## Limits and lifecycle
 
-The shared AWS preparation session defaults to an 8 MiB cap over unique retained config and
-secret payload bytes. The limit is per standard runner preparation session, not process-wide
-and not a bound on RSS. Separate sessions, caller-supplied handles, local providers, SDK
-response allocations, credential providers, TLS buffers, typed application state, and allocator
-overhead are outside this cap. Config documents and secret entries also have per-value and
-mapping-count limits. Treat the 8 MiB value as a configurable provisional default, not an AWS
-service limit or a measured workload requirement.
+The environment-selected file and structural CLI check use fixed limits of 256 KiB of TOML
+and 128 explicit IDs total across config, secrets, and KV. The file cannot change these caps.
+In code, set `AxumRunOptions::with_native_bindings_limits` before selecting a file with
+`with_store_bindings_file`, or supply typed `NativeStoreBindings` with `with_store_bindings`.
 
-Preparation is sequential in the initial implementation. It has finite operation and aggregate
-budgets, but dropping a future does not prove that credential discovery, a subprocess, or every
-socket operation stopped. A startup failure drops the runner's staged snapshot and stops before
-readiness. Use the process supervisor for restart policy and backoff.
+Set `[limits.aws]` in the bindings file to override the shared preparation defaults:
+
+| Field                       | Default   | Scope                                             |
+| --------------------------- | --------- | ------------------------------------------------- |
+| `max_remote_values`         | 1,024     | Mappings, including aliases and DynamoDB bindings |
+| `max_config_document_bytes` | 1,048,576 | Bytes per AppConfig document                      |
+| `max_secret_value_bytes`    | 65,536    | Bytes per Secrets Manager value                   |
+| `max_snapshot_bytes`        | 8,388,608 | Unique retained config and secret payload bytes   |
+| `preparation_timeout_ms`    | 30,000    | Whole AWS preparation session                     |
+| `operation_timeout_ms`      | 5,000     | One preparation operation                         |
+| `connect_timeout_ms`        | 1,000     | Connection budget                                 |
+| `attempt_timeout_ms`        | 2,000     | Attempt budget                                    |
+
+Use positive integers. Counts and byte limits must fit the target platform, and both per-value
+byte caps must be at most `max_snapshot_bytes`. Timeouts must be ordered
+`connect <= attempt <= operation <= preparation`. Startup rejects a deadline outside the native
+clock's range. In code, `AxumRunOptions::with_aws_preparation_limits` selects an explicit policy; set it before
+loading the file. It cannot be combined with the file's `[limits.aws]`. Omitted fields in the
+file use the defaults; the policies never merge. Live [DynamoDB KV operations](./dynamodb-kv)
+have their own limits.
+
+The snapshot cap is per preparation session, not a process memory bound. It excludes local or
+supplied stores, SDK response allocations, credential providers, TLS buffers, typed state,
+and allocator overhead. Preparation is sequential. Dropping a timed-out future does not prove
+that credential discovery, subprocesses, or socket work have stopped. A startup failure drops
+the staged stores and stops before readiness. Use the process supervisor for restarts and backoff.
 
 Config values are snapshots by mapped document. The snapshots do not promise a coordinated
 revision across profiles or across config and secrets. If multiple documents must change
@@ -203,19 +238,22 @@ access does not erase those bytes. Restart to adopt the selected version or remo
 `Bytes`/`Arc` ownership does not promise memory zeroization. Do not log values, ARNs, tokens,
 credential sources, or response bodies.
 
-**Dependency logging limitation.** EdgeZero-owned startup errors and diagnostics use redacted
-categories, but the first version does not suppress DEBUG/TRACE events emitted by the AWS SDK
-and its dependencies. Those events can expose secret ARNs, credential-source metadata, and,
-when `LOG_SENSITIVE_BODIES=true`, response details. Scoped suppression was not adopted because
-it can permanently disable an application's tracing-to-log fallback. Keep AWS dependency
-`DEBUG`/`TRACE` off in production unless operators have reviewed their logger, sinks, and
-sensitive-body settings. This limitation must be called out in reviews of the first version.
+### Dependency logging
+
+EdgeZero redacts its own startup errors and diagnostics and adds no per-request store logs.
+It does not suppress SDK or dependency `DEBUG` and `TRACE` events. Those events can expose
+secret ARNs, credential-source metadata and, when `LOG_SENSITIVE_BODIES=true`, response details.
+DynamoDB model debug output can expose keys and payload bytes even with sensitive-body logging
+off. Keep dependency `DEBUG` and `TRACE` off in production unless you have reviewed the process
+filters, sinks, and sensitive-body settings.
 
 ## Account-free integration tests
 
-CI runs the existing SDK loopback fixtures and a required independent-service
-suite. Run the latter locally with Docker, Node.js and the repository Rust
-toolchain, after fetching the locked Cargo dependencies:
+The required CI checks run deterministic tests, generated SDK loopback fixtures, and runner
+unit tests without pulling images. The separate **Native AWS emulator contracts (advisory)**
+job runs against independent local services. It reports failures separately and is not part of
+`cargo test`. Run it locally with Docker, Node.js and the repository Rust toolchain after
+fetching the locked Cargo dependencies:
 
 ```sh
 node scripts/run_native_aws_integration.mjs
@@ -254,11 +292,25 @@ pins are recorded in the runner; they are not production deployment approval.
 
 ## Credentials and permissions
 
-For the application, use the AWS SDK's supported credential chain. In production, prefer the
-workload role attached to the service. For local development, use a named authenticated AWS
-profile or another supported developer credential source. The bindings file and container
-image must not contain static access keys. Secret-only applications initialize the Secrets
-Manager client; AppConfig-only applications leave AWS credentials to the Agent.
+Secrets Manager and DynamoDB use the AWS SDK's supported credential chain. Prefer an attached
+workload role in production and a named authenticated profile for development. Keep static
+access keys out of bindings files and images. Credential-chain failures may appear as
+`unavailable` rather than a distinct credentials error. An AppConfig-only app leaves AWS
+credentials to the Agent.
+
+The Secrets Manager and DynamoDB binding schemas have no endpoint field. The SDK still honors
+its standard profile and environment endpoint settings, such as `AWS_ENDPOINT_URL`,
+`AWS_ENDPOINT_URL_SECRETS_MANAGER`, and `AWS_ENDPOINT_URL_DYNAMODB`. Set
+`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` to have the SDK ignore configured endpoint overrides.
+This is independent of the AppConfig Agent's required loopback endpoint. Explicit
+`AxumRunOptions` isolates EdgeZero hosting and bindings selection, not the AWS SDK's credential
+or endpoint chain.
+
+EdgeZero pins these clients as a compatible cohort: `aws-config` 1.12.0, Secrets Manager and
+DynamoDB SDKs 1.120.0, `aws-smithy-runtime-api` 1.19.0, and `aws-types` 1.6.0. The SDK clients use
+behavior version `v2026_01_12`. Keep those pins compatible when resolving a consumer graph.
+The runtime API pin retains that behavior version; `aws-types` 1.7 crosses the Smithy schema
+boundary used by `aws-config` 1.12.
 
 Grant the Agent role only the AppConfig Data read actions it needs:
 
@@ -278,9 +330,15 @@ experiments; the runtime and CLI do not clean them up.
 
 ## Push remains local
 
-`edgezero config push --adapter axum` writes local config snapshot files. It does not publish
-AppConfig data. The `--store-bindings /absolute/path` push guard rejects a selection
-that binds the chosen logical ID to AWS, before diffing, prompting, or writing. Without that
-explicit file, a local push is still only a local write; it makes no claim about a separate
-AWS deployment. There are no AWS publish, provision, secret-mutation, or cleanup commands in
-this feature.
+Use your app's typed CLI to write local config snapshot files. The bundled `edgezero` binary
+cannot push typed app config. For an app named `my-app`, include the bindings file to check that
+the selected config ID is local:
+
+```sh
+my-app-cli config push --adapter axum --store-bindings /etc/my-app/native-stores.toml
+```
+
+The guard rejects an AWS binding for the chosen config ID before reading back, diffing,
+prompting, or writing. Push does not consult the runtime locator. With or without the guard,
+push does not publish to AppConfig. EdgeZero has no AWS publication, provisioning, secret
+mutation, or cleanup command for these stores.

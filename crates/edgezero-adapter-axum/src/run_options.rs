@@ -181,8 +181,10 @@ impl AxumRunOptions {
         let mut options = Self::from_vars(pairs)?;
         options.non_unicode_overrides = non_unicode;
         // Only this env-loading boundary may resolve named token variables.
-        // Explicit constructors and selection methods never call var_os.
-        options.capture_agent_tokens(|name| var_os(name))?;
+        // A compiled-out provider must fail source validation, not token lookup.
+        if cfg!(feature = "aws-appconfig-agent") {
+            options.capture_agent_tokens(|name| var_os(name))?;
+        }
         Ok(options)
     }
 
@@ -982,12 +984,29 @@ mod tests {
 
     #[test]
     fn env_bootstrap_child() {
+        use crate::native_stores::{NativeSourcePlan, NativeStoreOverrides};
+        use edgezero_core::app::{StoreMetadata, StoresMetadata};
         use std::env;
 
         let Some(expected) = env::var_os("EDGEZERO_NATIVE_BOOTSTRAP_TEST") else {
             return;
         };
-        if expected == "valid" {
+        if expected == "unsupported" {
+            let options = AxumRunOptions::from_env().expect("compiled-out provider needs no token");
+            let metadata = StoresMetadata {
+                config: Some(StoreMetadata {
+                    ids: &["app"],
+                    default: "app",
+                }),
+                ..Default::default()
+            };
+            let error =
+                NativeSourcePlan::validate(metadata, &options, NativeStoreOverrides::default())
+                    .err()
+                    .expect("provider is compiled out");
+            assert!(error.to_string().contains("provider not compiled"));
+            assert!(error.to_string().contains("aws-appconfig-agent"));
+        } else if expected == "valid" {
             let options = AxumRunOptions::from_env().expect("env token capture");
             assert_eq!(
                 options
@@ -1049,7 +1068,13 @@ mod tests {
                 .arg("run_options::tests::env_bootstrap_child")
                 .env(
                     "EDGEZERO_NATIVE_BOOTSTRAP_TEST",
-                    if valid { "valid" } else { "invalid" },
+                    if !cfg!(feature = "aws-appconfig-agent") {
+                        "unsupported"
+                    } else if valid {
+                        "valid"
+                    } else {
+                        "invalid"
+                    },
                 )
                 .env("EDGEZERO__STORE_BINDINGS_FILE", &path);
             if let Some(value) = token {

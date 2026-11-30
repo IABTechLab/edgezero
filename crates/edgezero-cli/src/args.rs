@@ -610,10 +610,6 @@ impl Default for ConfigPushArgs {
 /// Arguments for the `config validate` command.
 #[derive(clap::Args, Debug)]
 #[non_exhaustive]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each bool is an independent Clap control; target toggles mirror Cargo feature flags"
-)]
 pub struct ConfigValidateArgs {
     /// Select bindings-only native validation; must be `axum`.
     #[arg(long)]
@@ -637,18 +633,6 @@ pub struct ConfigValidateArgs {
     /// for the declared adapter set and well-formed handler paths.
     #[arg(long)]
     pub strict: bool,
-    /// Native Cargo target triple used for provider capability resolution.
-    #[arg(long, requires = "store_bindings")]
-    pub target: Option<String>,
-    /// Resolve with all target features enabled.
-    #[arg(long)]
-    pub target_all_features: bool,
-    /// Add native Cargo features for target capability resolution.
-    #[arg(long, value_delimiter = ',')]
-    pub target_features: Vec<String>,
-    /// Suppress target default features.
-    #[arg(long)]
-    pub target_no_default_features: bool,
 }
 
 impl Default for ConfigValidateArgs {
@@ -662,10 +646,6 @@ impl Default for ConfigValidateArgs {
             no_env: false,
             store_bindings: None,
             strict: false,
-            target: None,
-            target_all_features: false,
-            target_features: Vec::new(),
-            target_no_default_features: false,
         }
     }
 }
@@ -797,10 +777,6 @@ mod tests {
         assert!(args.app_config.is_none());
         assert!(args.adapter.is_none());
         assert!(args.store_bindings.is_none());
-        assert!(args.target.is_none());
-        assert!(args.target_features.is_empty());
-        assert!(!args.target_all_features);
-        assert!(!args.target_no_default_features);
         assert!(!args.no_env);
         assert!(!args.strict);
     }
@@ -914,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn config_validate_parses_native_bindings_target_controls() {
+    fn config_validate_parses_native_bindings_selection() {
         let args = Args::try_parse_from([
             "edgezero",
             "config",
@@ -923,11 +899,6 @@ mod tests {
             "axum",
             "--store-bindings",
             "/tmp/native.toml",
-            "--target",
-            "x86_64-unknown-linux-gnu",
-            "--target-features",
-            "aws-appconfig-agent,aws-secrets-manager",
-            "--target-no-default-features",
         ])
         .expect("parse native bindings validation");
         let Command::Config(ConfigCmd::Validate(validate)) = args.cmd else {
@@ -938,12 +909,31 @@ mod tests {
             validate.store_bindings,
             Some(PathBuf::from("/tmp/native.toml"))
         );
-        assert_eq!(validate.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
-        assert_eq!(
-            validate.target_features,
-            ["aws-appconfig-agent", "aws-secrets-manager"]
-        );
-        assert!(validate.target_no_default_features);
+    }
+
+    #[test]
+    fn config_validate_rejects_unsupported_native_target_controls() {
+        use clap::error::ErrorKind;
+
+        for flag in [
+            "--target",
+            "--target-all-features",
+            "--target-features",
+            "--target-no-default-features",
+        ] {
+            let error = Args::try_parse_from([
+                "edgezero",
+                "config",
+                "validate",
+                "--adapter",
+                "axum",
+                "--store-bindings",
+                "/tmp/native.toml",
+                flag,
+            ])
+            .expect_err("bindings-only mode cannot check the target");
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
     }
 
     #[test]
