@@ -1,8 +1,10 @@
-//! Explicit generated native consumer proofs for the `EdgeZero` store service.
-//! Ordinary tests require no service. The ignored real-service proof requires an
-//! explicit official `CELLD_BIN`, the service directory in
-//! `EDGEZERO_CELLD_STORE_SERVICE`, Node.js and OpenSSL; missing tools are
-//! failures, not skips.
+//! Generated native consumer proofs. The deterministic test builds generated
+//! apps offline and runs them against a loopback fixture, without celld.
+//!
+//! Run the official celld TLS proof on Linux with
+//! `node scripts/run_native_celld_integration.mjs`, an explicit official
+//! `CELLD_BIN`, Node.js and OpenSSL. The app trusts the fixture certificate
+//! through `SSL_CERT_FILE`.
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -14,10 +16,12 @@ mod tests {
 
     use std::collections::BTreeMap;
     use std::env;
+    #[cfg(target_os = "linux")]
     use std::fmt::Write as _;
     use std::fs;
     use std::io::{ErrorKind, Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::panic::resume_unwind;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,14 +30,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::json;
+    #[cfg(target_os = "linux")]
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
     use url::Url;
 
+    #[cfg(target_os = "linux")]
     const APP_TOKEN: &str = "fixture-app-token-not-a-production-credential-1234567890";
     const INSTANCE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const WAIT: Duration = Duration::from_secs(30);
 
+    #[cfg(target_os = "linux")]
     fn token_sha256(token: &str) -> String {
         let mut encoded = String::new();
         for byte in Sha256::digest(token) {
@@ -74,8 +81,7 @@ mod tests {
                 Arc::clone(&stop),
             );
             let worker = thread::spawn(move || {
-                let end = deadline(Duration::from_mins(10));
-                while !worker_stop.load(Ordering::Relaxed) && Instant::now() < end {
+                while !worker_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, peer)) => {
                             assert!(peer.ip().is_loopback());
@@ -118,8 +124,11 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
-            if let Some(worker) = self.worker.take() {
-                worker.join().expect("reap scoped fixture");
+            if let Some(worker) = self.worker.take()
+                && let Err(payload) = worker.join()
+                && !thread::panicking()
+            {
+                resume_unwind(payload);
             }
         }
     }
@@ -370,10 +379,17 @@ pub async fn celld_probe(
     edgezero_core::extractor::State(state): edgezero_core::extractor::State<std::sync::Arc<crate::config::StartupState>>,
     kv: edgezero_core::extractor::Kv,
 ) -> Result<Text<String>, EdgeError> {
+    const EXACT_KEYS: [&str; 7] = ["a b", "a+b", "%", "&", "plain", "\u{feff}plain", "\u{feff}plain-next"];
     let store = kv.default().ok_or_else(|| EdgeError::service_unavailable("KV missing"))?;
+    let mode = std::env::var("CELLD_PROOF_MODE").unwrap_or_default();
     if !state.mutated.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        match std::env::var("CELLD_PROOF_MODE").unwrap_or_default().as_str() {
-            "put" => {
+        match mode.as_str() {
+            "put" | "put-exact-keys" => {
+                if mode == "put-exact-keys" {
+                    for (value, key) in (1_u8..).zip(EXACT_KEYS) {
+                        store.put_bytes(key, vec![value].into()).await?;
+                    }
+                }
                 store.put_bytes("probe/binary", vec![0,255,1,128].into()).await?;
                 store.put_bytes("probe/empty", Vec::new().into()).await?;
                 store.put_bytes_with_ttl("probe/ttl", vec![7].into(),std::time::Duration::from_secs(60)).await?;
@@ -388,10 +404,27 @@ pub async fn celld_probe(
     let ttl = store.get_bytes("probe/ttl").await?.is_some();
     let page = store.list_keys_page("probe/",None,1).await?;
     let next = store.list_keys_page("probe/",page.cursor.as_deref(),1).await?;
-    Ok(Text::new(format!("binary={binary:?};empty={empty};exists={exists};ttl={ttl};first={};next={}",page.keys.join(","),next.keys.join(","))))
+    let mut result = format!("binary={binary:?};empty={empty};exists={exists};ttl={ttl};first={};next={}",page.keys.join(","),next.keys.join(","));
+    if matches!(mode.as_str(), "put-exact-keys" | "read-exact-keys") {
+        use std::fmt::Write as _;
+        let mut values = Vec::new();
+        for key in EXACT_KEYS {
+            values.push(store.get_bytes(key).await?.map(|value| value.to_vec()));
+        }
+        let first = store.list_keys_page("\u{feff}", None, 1).await?;
+        let second = store.list_keys_page("\u{feff}", first.cursor.as_deref(), 1).await?;
+        write!(result, ";exact_values={values:?};bom_first={};bom_next={};bom_done={}",
+               first.keys.join(","), second.keys.join(","), second.cursor.is_none()).expect("format into String");
+    }
+    Ok(Text::new(result))
 }
 "#);
         fs::write(handlers, source).expect("portable proof handler");
+        write_probe_main(&project);
+        project
+    }
+
+    fn write_probe_main(project: &Path) {
         fs::write(
             project.join("crates/celld-proof-adapter-axum/src/main.rs"),
             "
@@ -410,7 +443,6 @@ fn main() -> anyhow::Result<()> {
 ",
         )
         .expect("production initializer");
-        project
     }
 
     fn bindings(project: &Path, endpoint: &str, authenticated: bool) -> PathBuf {
@@ -458,7 +490,7 @@ store = "state"
     }
 
     #[test]
-    #[ignore = "builds actual generated native consumers; coordinator owns Cargo integration"]
+    #[ignore = "builds generated apps offline and runs loopback requests; select with cargo test -- --ignored"]
     fn generated_celld_default_off_kv_restart() {
         let temp = TempDir::new().expect("project");
         let project = generate(temp.path());
@@ -498,6 +530,10 @@ store = "state"
             "restart keeps remote values: {restarted_response}"
         );
         drop(second);
+        let mut deleting = App::start(&binary, &project, &binding, "delete", None);
+        assert!(deleting.request().contains("binary=None"));
+        drop(deleting);
+        // The coexistence build replaces the celld-only executable.
         let all_binary = build(&project, Some("celld-kv,aws-stores,aws-dynamodb"));
         let mut coexistence = App::start(&all_binary, &project, &binding, "read", None);
         let coexistence_response = coexistence.request();
@@ -506,43 +542,46 @@ store = "state"
             "compiled AWS providers do not require AWS inputs for celld-only bindings: {coexistence_response}"
         );
         drop(coexistence);
-        let mut deleting = App::start(&binary, &project, &binding, "delete", None);
-        assert!(deleting.request().contains("binary=None"));
-        drop(deleting);
         assert!(
             !project.join(".edgezero").exists(),
             "remote-bound IDs create no local roots"
         );
     }
 
-    /// The official celld binary running the `EdgeZero` store service, behind a
-    /// local TLS terminator because celld does not terminate TLS itself.
-    struct StoreService {
-        celld: Child,
-        terminator: Child,
-        endpoint: String,
-        cert: PathBuf,
-    }
+    #[cfg(target_os = "linux")]
+    struct StoreProcess(Child);
+
+    #[cfg(target_os = "linux")]
     #[expect(
         clippy::missing_trait_methods,
         reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
     )]
-    impl Drop for StoreService {
+    impl Drop for StoreProcess {
         fn drop(&mut self) {
-            for child in [&mut self.terminator, &mut self.celld] {
-                // celld dev runs one process group; stop it like a supervisor would.
+            if matches!(self.0.try_wait(), Ok(None)) {
                 let _signalled = Command::new("kill")
-                    .args(["-TERM", &format!("-{}", child.id())])
+                    .args(["-TERM", &self.0.id().to_string()])
                     .status();
                 let end = deadline(Duration::from_secs(15));
-                while child.try_wait().ok().flatten().is_none() && Instant::now() < end {
+                while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < end {
                     thread::sleep(Duration::from_millis(20));
                 }
-                let _killed = child.kill();
-                let _reaped = child.wait();
             }
+            let _killed = self.0.kill();
+            let _reaped = self.0.wait();
         }
     }
+
+    /// The official celld binary behind a local TLS terminator.
+    #[cfg(target_os = "linux")]
+    struct StoreService {
+        _terminator: StoreProcess,
+        _celld: StoreProcess,
+        endpoint: String,
+        cert: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
     impl StoreService {
         fn prepare(root: &Path) -> PathBuf {
             let source = env::var_os("EDGEZERO_CELLD_STORE_SERVICE")
@@ -627,13 +666,12 @@ store = "state"
                 if let Some(status) = child.try_wait().expect("child state") {
                     panic!("{marker} process exited {status}: {text}");
                 }
-                assert!(Instant::now() < end, "{marker} deadline");
+                assert!(Instant::now() < end, "{marker} deadline: {text}");
                 thread::sleep(Duration::from_millis(20));
             }
         }
 
         fn start(root: &Path, service: &Path) -> Self {
-            use std::os::unix::process::CommandExt as _;
             let binary = env::var_os("CELLD_BIN")
                 .map(PathBuf::from)
                 .expect("CELLD_BIN is required; this proof never silently skips");
@@ -646,60 +684,73 @@ store = "state"
             drop(reserved);
             let log = root.join(format!("celld-{port}.log"));
             let output = fs::File::create(&log).expect("celld log");
-            let mut celld = Command::new(binary)
-                .current_dir(service)
-                .env_clear()
-                .env("PATH", env::var_os("PATH").unwrap_or_default())
-                .env("HOME", root.join("celld-home"))
-                .env("NO_COLOR", "1")
-                .args([
-                    "dev",
-                    ".",
-                    "--no-watch",
-                    "--logs",
-                    "--port",
-                    &port.to_string(),
-                ])
-                .process_group(0)
-                .stdout(Stdio::from(output.try_clone().expect("log clone")))
-                .stderr(Stdio::from(output))
-                .spawn()
-                .expect("official celld process");
-            let address = Self::wait_for_line(&log, &mut celld, "celld listening on ");
+            // Inherit the runner's process group so its deadline reaches both helpers.
+            let mut celld = StoreProcess(
+                Command::new(binary)
+                    .current_dir(service)
+                    .env_clear()
+                    .env("PATH", env::var_os("PATH").unwrap_or_default())
+                    .env("HOME", root.join("celld-home"))
+                    .env("NO_COLOR", "1")
+                    .args([
+                        "dev",
+                        ".",
+                        "--no-watch",
+                        "--logs",
+                        "--port",
+                        &port.to_string(),
+                    ])
+                    .stdout(Stdio::from(output.try_clone().expect("log clone")))
+                    .stderr(Stdio::from(output))
+                    .spawn()
+                    .expect("official celld process"),
+            );
+            let address = Self::wait_for_line(&log, &mut celld.0, "celld listening on ");
             assert_eq!(address, format!("127.0.0.1:{port}"));
             let script = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../scripts/celld_store_tls_terminator.mjs");
             let terminator_log = root.join(format!("terminator-{port}.log"));
             let terminator_output = fs::File::create(&terminator_log).expect("terminator log");
             let cert = root.join("terminator-cert.pem");
-            let mut terminator = Command::new("node")
-                .arg(script)
-                .arg("--cert")
-                .arg(&cert)
-                .arg("--key")
-                .arg(root.join("terminator-key.pem"))
-                .args(["--target", &address])
-                .env_clear()
-                .env("PATH", env::var_os("PATH").unwrap_or_default())
-                .process_group(0)
-                .stdout(Stdio::from(
-                    terminator_output.try_clone().expect("log clone"),
-                ))
-                .stderr(Stdio::from(terminator_output))
-                .spawn()
-                .expect("explicit Node.js prerequisite");
-            let tls = Self::wait_for_line(&terminator_log, &mut terminator, "listening on ");
+            let mut terminator = StoreProcess(
+                Command::new("node")
+                    .arg(script)
+                    .arg("--cert")
+                    .arg(&cert)
+                    .arg("--key")
+                    .arg(root.join("terminator-key.pem"))
+                    .args(["--target", &address])
+                    .env_clear()
+                    .env("PATH", env::var_os("PATH").unwrap_or_default())
+                    .stdout(Stdio::from(
+                        terminator_output.try_clone().expect("log clone"),
+                    ))
+                    .stderr(Stdio::from(terminator_output))
+                    .spawn()
+                    .expect("explicit Node.js prerequisite"),
+            );
+            let tls = Self::wait_for_line(&terminator_log, &mut terminator.0, "listening on ");
             Self {
-                celld,
-                terminator,
+                _terminator: terminator,
+                _celld: celld,
                 endpoint: format!("https://{tls}"),
                 cert,
             }
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn assert_exact_keys(response: &str) {
+        assert!(
+            response.contains(";exact_values=[Some([1]), Some([2]), Some([3]), Some([4]), Some([5]), Some([6]), Some([7])]")
+                && response.contains(";bom_first=\u{feff}plain;bom_next=\u{feff}plain-next;bom_done=true"),
+            "form-encoded keys and cursor round-trip exactly: {response:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires explicit official CELLD_BIN, EDGEZERO_CELLD_STORE_SERVICE, Node.js and OpenSSL; runs actual generated consumer over verified TLS"]
+    #[ignore = "run the official Linux TLS proof with node scripts/run_native_celld_integration.mjs"]
     fn generated_native_consumer_uses_stock_celld_store_service() {
         let temp = TempDir::new().expect("real-service fixture");
         let service_dir = StoreService::prepare(temp.path());
@@ -711,7 +762,7 @@ store = "state"
             &binary,
             &project,
             &binding,
-            "put",
+            "put-exact-keys",
             Some((APP_TOKEN, &service.cert)),
         );
         let response = first.request();
@@ -725,6 +776,7 @@ store = "state"
                 && response.contains("next=probe/empty"),
             "real service path: {response}"
         );
+        assert_exact_keys(&response);
         thread::sleep(Duration::from_secs(61));
         let expired = first.request();
         assert!(
@@ -739,7 +791,7 @@ store = "state"
             &binary,
             &project,
             &restarted_binding,
-            "read",
+            "read-exact-keys",
             Some((APP_TOKEN, &restarted_service.cert)),
         );
         let restarted_response = second.request();
@@ -748,6 +800,7 @@ store = "state"
                 && restarted_response.contains("ttl=false"),
             "real service restart keeps acknowledged writes: {restarted_response}"
         );
+        assert_exact_keys(&restarted_response);
         drop(second);
         let wrong = "wrong-fixture-token-longer-than-32-bytes";
         let mut rejected = App::start(

@@ -2247,8 +2247,6 @@ mod tests {
     use std::borrow::Cow;
 
     use std::fs;
-    use std::io::ErrorKind;
-    use std::net::TcpListener;
     use tempfile::TempDir;
 
     struct FixedConfigKeyAdapter;
@@ -3004,6 +3002,9 @@ token_env = "CELLD_TEST_TOKEN_MUST_NOT_BE_RESOLVED"
     #[cfg(feature = "edgezero-adapter-axum")]
     #[test]
     fn celld_bindings_only_validation_does_not_resolve_tokens_features_or_endpoints() {
+        use std::io::ErrorKind;
+        use std::net::TcpListener;
+
         let manifest_text = format!("{PUSH_MANIFEST}{CELLD_MANIFEST_STORES}");
         let (dir, manifest, app_config) = setup_project(&manifest_text, VALID_APP_CONFIG);
         fs::remove_file(app_config).expect("structural validation needs no local app config");
@@ -3050,6 +3051,7 @@ token_env = "CELLD_TEST_TOKEN_MUST_NOT_BE_RESOLVED"
                 .replace("[kv.state]", "[config.app_config]")
                 .replace("celld-kv", "celld-config"),
             CELLD_BINDINGS_FIXTURE.replace("checkout-state", "bad/store"),
+            format!("{CELLD_BINDINGS_FIXTURE}\n[limits]"),
         ] {
             fs::write(&bindings, input).expect("invalid document");
             let validation = run_config_validate(&validate).expect_err("invalid bindings");

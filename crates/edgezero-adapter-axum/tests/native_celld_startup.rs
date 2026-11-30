@@ -13,6 +13,7 @@ mod tests {
     use std::fs;
     use std::io::{ErrorKind, Read, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::panic::resume_unwind;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,8 +46,7 @@ mod tests {
                 let worker_requests = Arc::clone(&requests);
                 let worker_stop = Arc::clone(&stop);
                 thread::spawn(move || {
-                    let deadline = Instant::now().checked_add(WAIT).expect("fixture deadline");
-                    while !worker_stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    while !worker_stop.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok((mut stream, peer)) => {
                                 assert!(peer.ip().is_loopback());
@@ -112,8 +112,11 @@ mod tests {
     impl Drop for ScopedFixture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
-            if let Some(worker) = self.worker.take() {
-                worker.join().expect("fixture thread");
+            if let Some(worker) = self.worker.take()
+                && let Err(payload) = worker.join()
+                && !thread::panicking()
+            {
+                resume_unwind(payload);
             }
         }
     }

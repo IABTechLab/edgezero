@@ -197,11 +197,11 @@ impl AxumRunOptions {
         options.non_unicode_overrides = non_unicode;
         // Only this env-loading boundary may resolve named token variables.
         // Explicit constructors and selection methods never call var_os.
-        options.capture_agent_tokens(|name| var_os(name))?;
+        options.capture_bootstrap_tokens(|name| var_os(name))?;
         Ok(options)
     }
 
-    fn capture_agent_tokens<Lookup>(&mut self, mut lookup: Lookup) -> anyhow::Result<()>
+    fn capture_bootstrap_tokens<Lookup>(&mut self, mut lookup: Lookup) -> anyhow::Result<()>
     where
         Lookup: FnMut(&str) -> Option<OsString>,
     {
@@ -223,7 +223,11 @@ impl AxumRunOptions {
             }
         }
         for (name, (aws, celld)) in names {
-            let subject = if celld { "celld token" } else { "Agent token" };
+            let subject = match (aws, celld) {
+                (true, true) => "bootstrap token",
+                (_, true) => "celld token",
+                _ => "Agent token",
+            };
             let value = lookup(&name)
                 .and_then(|value| value.into_string().ok())
                 .ok_or_else(|| {
@@ -828,7 +832,7 @@ mod tests {
             let mut options = explicit().with_store_bindings(document).expect("inline");
             let mut calls = 0_usize;
             options
-                .capture_agent_tokens(|_name| {
+                .capture_bootstrap_tokens(|_name| {
                     calls += 1;
                     Some(OsString::from(CELL_TOKEN))
                 })
@@ -859,12 +863,25 @@ mod tests {
         let document =
             NativeStoreBindings::parse(&shared, NativeBindingsLimits::default()).expect("bindings");
         let mut options = explicit().with_store_bindings(document).expect("inline");
-        // Valid AWS token, invalid celld token: shared names must not skip the stricter type.
-        let error = options
-            .capture_agent_tokens(|_name| Some(OsString::from("short")))
-            .expect_err("celld minimum");
-        assert_eq!(error.chain().count(), 1);
-        assert!(error.to_string().contains("celld token"));
+        for (value, diagnostic) in [
+            (
+                None,
+                "bootstrap token: configured value absent or non-Unicode",
+            ),
+            (
+                Some("invalid token sentinel"),
+                "Agent token: invalid configured value",
+            ),
+            (Some("short"), "celld token: invalid configured value"),
+        ] {
+            let error = options
+                .capture_bootstrap_tokens(|_name| value.map(OsString::from))
+                .expect_err("invalid shared bootstrap input");
+            assert_eq!(error.chain().count(), 1);
+            assert_eq!(error.to_string(), format!("startup settings: {diagnostic}"));
+            assert!(!format!("{error:?}").contains("sentinel"));
+            assert!(!format!("{error:?}").contains("AGENT_TOKEN"));
+        }
     }
 
     #[test]
@@ -883,7 +900,7 @@ mod tests {
         ] {
             let error = options
                 .clone()
-                .capture_agent_tokens(|_name| raw.clone())
+                .capture_bootstrap_tokens(|_name| raw.clone())
                 .expect_err("invalid token");
             assert_eq!(error.chain().count(), 1);
             assert!(!format!("{error:?}").contains("sentinel"));
@@ -915,7 +932,7 @@ mod tests {
             )
             .expect("inline");
         trusted_options
-            .capture_agent_tokens(|_name| panic!("trusted network must not resolve tokens"))
+            .capture_bootstrap_tokens(|_name| panic!("trusted network must not resolve tokens"))
             .expect("no lookup");
     }
 
@@ -928,7 +945,7 @@ mod tests {
         let mut options = explicit().with_store_bindings(document).expect("inline");
         assert!(
             options
-                .capture_agent_tokens(|_name| Some(OsString::from_vec(vec![0xff])))
+                .capture_bootstrap_tokens(|_name| Some(OsString::from_vec(vec![0xff])))
                 .is_err()
         );
     }
@@ -1195,7 +1212,7 @@ mod tests {
         let mut captured = options.clone();
         let mut calls = 0_usize;
         captured
-            .capture_agent_tokens(|name| {
+            .capture_bootstrap_tokens(|name| {
                 assert_eq!(name, "AGENT_TOKEN");
                 calls += 1;
                 Some(OsString::from("TOKEN_SENTINEL"))
@@ -1205,7 +1222,7 @@ mod tests {
         for value in [None, Some(OsString::new())] {
             let error = options
                 .clone()
-                .capture_agent_tokens(|_name| value.clone())
+                .capture_bootstrap_tokens(|_name| value.clone())
                 .expect_err("configured token invalid");
             assert!(!format!("{error:?}").contains("SENTINEL"));
         }
@@ -1219,7 +1236,7 @@ mod tests {
             .expect("bindings");
         let mut options = explicit().with_store_bindings(document).expect("inline");
         let error = options
-            .capture_agent_tokens(|_name| Some(OsString::from_vec(vec![0xff])))
+            .capture_bootstrap_tokens(|_name| Some(OsString::from_vec(vec![0xff])))
             .expect_err("non-Unicode token");
         assert_eq!(error.chain().count(), 1);
         assert!(error.to_string().contains("non-Unicode"));

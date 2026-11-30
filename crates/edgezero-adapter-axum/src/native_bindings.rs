@@ -330,6 +330,14 @@ impl NativeStoreBindings {
         explicit: NativePreparationPolicySources,
     ) -> Result<NativePreparationPolicies, NativeBindingsError> {
         limits.validate()?;
+        let (file_aws, file_celld) = match &self.limits {
+            Some(LimitsTable {
+                aws: None,
+                celld: None,
+            }) => return Err(NativeBindingsError::Malformed),
+            Some(table) => (table.aws, table.celld),
+            None => (None, None),
+        };
         if self.version != 1 {
             return Err(NativeBindingsError::Invalid);
         }
@@ -343,8 +351,6 @@ impl NativeStoreBindings {
         {
             return Err(NativeBindingsError::SizeLimit);
         }
-        let file_aws = self.limits.as_ref().and_then(|table| table.aws);
-        let file_celld = self.limits.as_ref().and_then(|table| table.celld);
         if (file_aws.is_some() && explicit.aws.is_some())
             || (file_celld.is_some() && explicit.celld.is_some())
         {
@@ -956,6 +962,66 @@ mod tests {
                 typed.validate_with_policies(limits, NativePreparationPolicySources::default())?;
             assert_eq!(resolved.aws.max_remote_values, 1);
             assert_eq!(resolved.celld.max_remote_values, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn limits_table_requires_a_named_provider() -> Result<(), NativeBindingsError> {
+        let limits = NativeBindingsLimits::default();
+        let aws = AwsPreparationLimits::default();
+        let celld = CelldPreparationLimits::default();
+        let bare = "version=1\n[limits]";
+        for policies in [
+            NativePreparationPolicySources::default(),
+            NativePreparationPolicySources {
+                aws: Some(aws),
+                celld: None,
+            },
+            NativePreparationPolicySources {
+                aws: None,
+                celld: Some(celld),
+            },
+            NativePreparationPolicySources {
+                aws: Some(aws),
+                celld: Some(celld),
+            },
+        ] {
+            assert_eq!(
+                NativeStoreBindings::parse_with_policies(bare, limits, policies).err(),
+                Some(NativeBindingsError::Malformed)
+            );
+        }
+
+        let aws_only = "version=1\n[limits.aws]";
+        let celld_only = "version=1\n[limits.celld]";
+        let aws_explicit = NativePreparationPolicySources {
+            aws: Some(AwsPreparationLimits {
+                max_remote_values: 7,
+                ..aws
+            }),
+            celld: None,
+        };
+        let celld_explicit = NativePreparationPolicySources {
+            aws: None,
+            celld: Some(CelldPreparationLimits {
+                max_remote_values: 9,
+                ..celld
+            }),
+        };
+        let document = NativeStoreBindings::parse_with_policies(aws_only, limits, celld_explicit)?;
+        let resolved = document.validate_with_policies(limits, celld_explicit)?;
+        assert_eq!(resolved.aws, aws);
+        assert_eq!(resolved.celld.max_remote_values, 9);
+        let document = NativeStoreBindings::parse_with_policies(celld_only, limits, aws_explicit)?;
+        let resolved = document.validate_with_policies(limits, aws_explicit)?;
+        assert_eq!(resolved.aws.max_remote_values, 7);
+        assert_eq!(resolved.celld.max_remote_values, celld.max_remote_values);
+        for (input, policy) in [(aws_only, aws_explicit), (celld_only, celld_explicit)] {
+            assert_eq!(
+                NativeStoreBindings::parse_with_policies(input, limits, policy).err(),
+                Some(NativeBindingsError::Duplicate)
+            );
         }
         Ok(())
     }

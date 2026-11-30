@@ -122,10 +122,10 @@ impl CelldKvStore {
     ) -> Result<(), PreparationError> {
         let deadline = self.client.deadline()?;
         let mut url = self.mutation_url("put", key)?;
-        if u64::try_from(value.len()).map_err(|_error| PreparationError::SizeLimit)?
+        if u64::try_from(value.len()).map_err(|_error| PreparationError::InvalidResource)?
             > self.limits.max_value_bytes
         {
-            return Err(PreparationError::SizeLimit);
+            return Err(PreparationError::InvalidResource);
         }
         if let Some(duration) = ttl {
             url.query_pairs_mut()
@@ -426,6 +426,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn public_put_distinguishes_local_value_validation_from_remote_size_limit() {
+        let fixture = Fixture::new(vec![Reply::response(
+            413,
+            "application/json",
+            br#"{"error":"limit_exceeded"}"#,
+        )])
+        .await;
+        let limits = CelldPreparationLimits {
+            max_value_bytes: 2,
+            ..CelldPreparationLimits::default()
+        };
+        let settings = CelldKvSettings {
+            endpoint: fixture.endpoint().to_owned(),
+            access: CelldAccess::TrustedNetwork {
+                allow_remote_http: false,
+            },
+            store: "state".to_owned(),
+        };
+        let mut preparation = CelldPreparation::new(MonotonicClock::default(), limits).unwrap();
+        let kv = preparation.prepare_kv(&settings, None).await.unwrap();
+        let oversized = Bytes::from_static(b"123");
+        let plain = kv.put_bytes("k", oversized.clone()).await;
+        let with_ttl = kv
+            .put_bytes_with_ttl("k", oversized, Duration::from_mins(1))
+            .await;
+        assert_eq!(fixture.count().await, 0);
+        assert!(
+            matches!((&plain, &with_ttl), (Err(KvError::Validation(plain_message)), Err(KvError::Validation(ttl_message)))
+                if plain_message == "invalid resource" && ttl_message == "invalid resource"),
+            "expected validation errors for both local writes, got {plain:?} and {with_ttl:?}"
+        );
+
+        let at_cap = Bytes::from_static(b"12");
+        assert!(matches!(
+            kv.put_bytes("k", at_cap.clone()).await,
+            Err(KvError::LimitExceeded { message }) if message == "celld size limit"
+        ));
+        assert_eq!(fixture.count().await, 1);
+        kv.put_bytes_with_ttl("k", at_cap, Duration::from_mins(1))
+            .await
+            .unwrap();
+        assert_eq!(fixture.count().await, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn aliases_isolate_and_explicit_sharing_preserves_exact_unicode_keys() {
         let fixture = Fixture::new(vec![]).await;
         let first = store(&fixture, "first");
@@ -663,9 +708,6 @@ mod tests {
             ScopedClient::new(endpoint.clone(), None, MonotonicClock::default(), limits).unwrap(),
         );
         let kv = CelldKvStore::new(client, endpoint, "state".to_owned(), limits);
-        kv.put_bytes("k", Bytes::from_static(b"123"))
-            .await
-            .expect_err("value above the provider cap must be rejected before transport");
         kv.get_bytes("")
             .await
             .expect_err("empty value key must be rejected before transport");
@@ -677,12 +719,14 @@ mod tests {
             .expect_err("page size above the service maximum must be rejected before transport");
         assert_eq!(fixture.count().await, 0);
         fixture.seed("state", "k", b"123").await;
-        kv.get_bytes("k")
-            .await
-            .expect_err("response value above the provider cap must be rejected");
-        kv.list_keys_page("", None, 1)
-            .await
-            .expect_err("response page above the provider cap must be rejected");
+        assert!(matches!(
+            kv.get_bytes("k").await,
+            Err(KvError::LimitExceeded { .. })
+        ));
+        assert!(matches!(
+            kv.list_keys_page("", None, 1).await,
+            Err(KvError::LimitExceeded { .. })
+        ));
         assert_eq!(fixture.count().await, 2);
     }
 
