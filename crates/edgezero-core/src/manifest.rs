@@ -1527,7 +1527,9 @@ fn validate_manifest_adapter_geo(geo: &ManifestAdapterGeo) -> Result<(), Validat
     if (assertion && (kv || geo.provider == Some(ManifestGeoProvider::Kv)))
         || (kv && geo.provider == Some(ManifestGeoProvider::CloudFront))
     {
-        return Err(ValidationError::new("geo_mixed_provider_fields"));
+        let mut error = ValidationError::new("geo_mixed_provider_fields");
+        error.message = Some("KV and CloudFront geo fields cannot be combined".into());
+        return Err(error);
     }
     Ok(())
 }
@@ -3676,6 +3678,10 @@ ids = ["default"]
             (
                 "[adapters.axum.geo]\nprovider = \"off\"\nalb_peer_cidrs = []\n",
                 "must not set source policy fields",
+            ),
+            (
+                "[adapters.axum.geo]\nprovider = \"kv\"\nalb_peer_cidrs = []\n",
+                "KV and CloudFront geo fields cannot be combined",
             ),
             (
                 "[adapters.axum.geo]\nprovider = \"maxmind\"\n",

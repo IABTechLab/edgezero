@@ -26,7 +26,7 @@ pub struct Artifact {
 // Verification is restricted to the inventory, so an omitted descendant cannot be
 // hidden by a leftover file from an earlier build. Each read rechecks artifact bytes.
 struct InventoryStore {
-    inner: ArtifactStore,
+    inner: Arc<ArtifactStore>,
     entries: HashMap<String, (usize, String)>,
 }
 
@@ -69,6 +69,14 @@ impl Artifact {
         let receipt: Receipt = serde_json::from_slice(&fs::read(out.join("receipt.json"))?)?;
         let inventory: Vec<InventoryEntry> =
             serde_json::from_slice(&fs::read(out.join("inventory.json"))?)?;
+        Self::validate(Arc::new(ArtifactStore::new(out)), receipt, inventory).await
+    }
+
+    pub async fn validate(
+        store: Arc<ArtifactStore>,
+        receipt: Receipt,
+        inventory: Vec<InventoryEntry>,
+    ) -> Result<Self> {
         let prefix = receipt
             .manifest_key
             .strip_suffix("manifest")
@@ -117,7 +125,7 @@ impl Artifact {
         }
         ensure!(manifests == 1, "inventory must contain one manifest");
         let kv = KvHandle::new(Arc::new(InventoryStore {
-            inner: ArtifactStore::new(out),
+            inner: store,
             entries,
         }));
         let resolver = Resolver::open(kv.clone(), &receipt, index::limits(0)).await?;

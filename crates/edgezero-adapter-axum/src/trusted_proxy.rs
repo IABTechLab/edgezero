@@ -108,6 +108,11 @@ impl TrustedProxyPolicy {
         )
     }
 
+    #[cfg(feature = "geo-kv")]
+    pub(crate) fn has_trusted_peers(&self) -> bool {
+        !self.networks.is_empty()
+    }
+
     /// Validates literal IPs/CIDRs without exposing the network-library type.
     ///
     /// # Errors

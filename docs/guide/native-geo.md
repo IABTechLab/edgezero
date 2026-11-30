@@ -54,8 +54,9 @@ with policy fields fails to load.
    [celld](native-celld-stores.md) or [DynamoDB](dynamodb-kv.md) store configuration.
 3. Select `kv` and supply the pin and lookup budgets. Use `forwarded-required` behind a
    trusted reverse proxy. Configure the trusted peer networks and forwarding family as
-   described in the [Axum ingress guide](adapters/axum.md). Use `direct-peer` only when the
-   listener receives reader connections directly.
+   described in the [Axum ingress guide](adapters/axum.md). Without at least one trusted peer
+   network, `forwarded-required` fails startup. Use `direct-peer` only when the listener
+   receives reader connections directly.
 
 ```toml
 [adapters.axum.geo]
@@ -73,11 +74,17 @@ by `EDGEZERO__ADAPTER__GEO__STORE_ID`, `READER_IP`, `LOOKUP_TIMEOUT_MS` and `MAX
 under the same prefix.
 
 The runner validates the manifest and both nonempty roots before readiness. It does not scan
-the full dataset at startup. A lookup follows at most three index objects and uses a cache
-limited to 4 MiB of validated payload and 256 entries. A missing checked reader requires no
-reads. A missing or corrupt required object, timeout, or saturated lookup limit yields a
-provider error. A verified gap yields `NoMatch`. A source code outside the supported country
-set, such as `XK`, yields `UnsupportedGeography`. Neither is a storage error.
+the full dataset at startup. After admission and before dispatch, Axum awaits KV Geo on every
+request with a usable checked reader IP, even on health and static routes that never read
+`ctx.geo()`. Size `lookup_timeout_ms` and `max_in_flight` for that traffic, not just the routes
+that use the outcome. Each lookup holds one slot; it fails without waiting if all slots are
+busy. A cold lookup can read up to three objects. The cache holds up to 4 MiB of validated
+payload and 256 entries.
+
+A missing checked reader requires no reads. A missing or corrupt required object, timeout, or
+saturated lookup limit yields a provider error. A verified gap yields `NoMatch`. A source code
+outside the supported country set, such as `XK`, yields `UnsupportedGeography`. Neither is a
+storage error.
 
 With celld, grant the application only `read` on the Geo alias. With DynamoDB, the serving role
 needs `DescribeTable` and `GetItem` on the chosen table; restrict `GetItem` to the Geo namespace
@@ -233,8 +240,8 @@ let _capability = options.geo_capability()?;
 ```
 
 Provider IDs are public diagnostic labels, never secrets. They match
-`[a-z][a-z0-9._-]{0,63}`. The built-in `cloudfront` identity is reserved and cannot label a
-supplied provider, including when obtained through `GeoProviderId::cloudfront()`.
+`[a-z][a-z0-9._-]{0,63}`. Built-in IDs `cloudfront`, `cloudflare`, `fastly`, and `kv` are
+reserved. Use an application-specific label for a supplied provider, not a built-in ID.
 
 `GeoProvider::resolve(&self, input: &GeoInput) -> GeoResolution` is synchronous, bounded local
 computation. The input has only a country slot of at most two bytes and a subdivision slot of
@@ -278,19 +285,26 @@ fn describe(outcome: &GeoOutcome) -> &'static str {
         GeoOutcome::Selected { status, .. } => match status {
             GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress) => "source not admitted",
             GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata) => "metadata missing",
+            GeoStatus::Unavailable(GeoUnavailableReason::MissingReaderIp) => "no checked reader",
+            GeoStatus::Unavailable(GeoUnavailableReason::NoMatch) => "no geographic coverage",
+            GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography) => "unknown country code",
+            GeoStatus::Unavailable(_) => "geography unavailable",
             GeoStatus::Error(GeoError::InvalidAssertion) => "assertion rejected",
             GeoStatus::Error(GeoError::ProviderFailure) => "provider failed",
             GeoStatus::Located { location, .. } if location.subdivision().is_none() => "country only",
-            GeoStatus::Located { .. } => "country and unverified subdivision assertion",
+            GeoStatus::Located { .. } => "country and estimated subdivision",
         },
     }
 }
 ```
 
-Every selected outcome retains the selected provider identity, even when source admission
-fails before invocation. Located results carry `GeoSource::CloudFront` and
-`GeoTrustBasis::DeclaredProtectedAlb`. These describe the source and operator-declared path,
-not a cryptographic attestation of distribution identity.
+Every selected outcome retains the provider identity, even when source admission fails before
+invocation. Located results also identify the source and trust basis: protected CloudFront
+assertions through a declared ALB path, Fastly or Cloudflare platform metadata, or a KV lookup
+using a checked direct peer or forwarded client. None attests to the reader's identity.
+
+This diagram shows the protected CloudFront path, including application-supplied providers
+using the same ingress policy:
 
 ```mermaid
 flowchart TD
@@ -306,11 +320,12 @@ flowchart TD
 ```
 
 Ordinary trusted-proxy configuration, effective reader IP, forwarding headers, public
-extensions, and caller-supplied `ConnectInfo` cannot create Geo source admission. Admission
-callbacks run before Geo exists. Header changes or extension insertion/removal by application
-code cannot replace the managed outcome. Response finalization never resolves it again.
+extensions, and caller-supplied `ConnectInfo` cannot admit protected CloudFront assertions.
+Admission callbacks run before Geo exists. Header changes or extension insertion/removal by
+application code cannot replace the managed outcome. Response finalization never resolves it again.
 
-The unmanaged request converter, legacy dispatch, Fastly, Cloudflare, and Spin expose
+Managed Fastly and Cloudflare requests report `Selected` with platform geography or
+`MissingMetadata`. Spin, the unmanaged request converter, and legacy dispatch expose
 `NoSelection`. Returning a context to an ordinary request and constructing a new unmanaged
 context does not preserve its private Geo result.
 

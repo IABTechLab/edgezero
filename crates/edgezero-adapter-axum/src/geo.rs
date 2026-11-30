@@ -83,6 +83,7 @@
 //!             GeoStatus::Unavailable(GeoUnavailableReason::MissingReaderIp) => "no checked reader",
 //!             GeoStatus::Unavailable(GeoUnavailableReason::NoMatch) => "no geographic coverage",
 //!             GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography) => "unknown country code",
+//!             GeoStatus::Unavailable(_) => "geography unavailable",
 //!             GeoStatus::Error(GeoError::InvalidAssertion) => "assertion rejected",
 //!             GeoStatus::Error(GeoError::ProviderFailure) => "provider failed",
 //!             GeoStatus::Located { location, .. } if location.subdivision().is_none() => "country only",
@@ -124,6 +125,7 @@ use crate::diagnostics::NativeIngressMetadata;
 use crate::native_stores::NativeSourcePlan;
 
 use crate::peer_networks::PeerNetworks;
+use crate::trusted_proxy::TrustedProxyPolicy;
 
 /// Native KV Geo selection and checked reader-IP policy.
 #[cfg(feature = "geo-kv")]
@@ -280,6 +282,7 @@ pub(crate) fn resolve(
     explicit: Option<&NativeGeoSelection>,
     env: &EnvConfig,
     manifest: &BakedManifest,
+    proxy_policy: &TrustedProxyPolicy,
 ) -> Result<NativeGeoPlan, NativeGeoConfigError> {
     let configured = match explicit {
         Some(selection) => selection.clone(),
@@ -287,8 +290,11 @@ pub(crate) fn resolve(
     };
     #[cfg(feature = "geo-kv")]
     if let NativeGeoSelection::Kv(selection) = configured {
+        selection.validate_proxy_policy(proxy_policy)?;
         return Ok(NativeGeoPlan::Kv(selection));
     }
+    #[cfg(not(feature = "geo-kv"))]
+    let _: &TrustedProxyPolicy = proxy_policy;
     NativeGeo::validate(&configured).map(NativeGeoPlan::Ready)
 }
 
@@ -685,7 +691,8 @@ mod tests {
         manifest: &BakedManifest,
     ) -> Result<NativeGeoCapability, NativeGeoConfigError> {
         let env = EnvConfig::from_vars(vars.iter().copied());
-        resolve(explicit, &env, manifest).map(|geo| geo.capability())
+        resolve(explicit, &env, manifest, &TrustedProxyPolicy::no_trust())
+            .map(|geo| geo.capability())
     }
 
     fn baked(geo: &'static str) -> BakedManifest {
@@ -830,6 +837,43 @@ mod tests {
         assert_eq!(
             disabled.geo_capability_for::<GeoApp>(),
             Ok(NativeGeoCapability::Off)
+        );
+    }
+
+    #[cfg(feature = "geo-kv")]
+    #[test]
+    fn geo_kv_manifest_defaults_and_overrides_require_usable_forwarding() {
+        let manifest = baked(concat!(
+            r#"{"provider":"kv","store_id":"geo_index","reader_ip":"direct-peer","pin":"#,
+            "\"0000000000000000000000000000000000000000000000000000000000000000@",
+            "1111111111111111111111111111111111111111111111111111111111111111\"",
+            r#", "lookup_timeout_ms":100,"max_in_flight":32}"#,
+        ));
+        let capability = |trust_basis| {
+            Ok(NativeGeoCapability::Selected {
+                provider: GeoProviderId::kv(),
+                source: GeoSource::Kv,
+                trust_basis,
+            })
+        };
+        assert_eq!(
+            resolved(None, &[], &manifest),
+            capability(GeoTrustBasis::CheckedDirectPeer)
+        );
+        let forwarded = ("EDGEZERO__ADAPTER__GEO__READER_IP", "forwarded-required");
+        let family = ("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", "forwarded");
+        let cidrs = ("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.1/32");
+        let plan =
+            |options: &AxumRunOptions| options.native_geo(&manifest).map(|geo| geo.capability());
+        let no_peers = AxumRunOptions::from_vars([forwarded, family]).unwrap();
+        assert_eq!(plan(&no_peers), Err(NativeGeoConfigError::InvalidSelection));
+        assert_eq!(
+            plan(&no_peers.with_geo(NativeGeoSelection::Off)),
+            Ok(NativeGeoCapability::Off)
+        );
+        assert_eq!(
+            plan(&AxumRunOptions::from_vars([forwarded, family, cidrs]).unwrap()),
+            capability(GeoTrustBasis::CheckedForwardedClient)
         );
     }
 

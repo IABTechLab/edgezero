@@ -224,7 +224,8 @@ jobs:
           cargo test --offline --locked --manifest-path examples/geo-kv-prototype/Cargo.toml
           cargo test --offline --locked --manifest-path examples/geo-kv-prototype/Cargo.toml --all-features
           node --test scripts/run_geo_kv_integration.test.mjs
-          cargo test --offline --locked -p edgezero-core --features geo-kv-build --lib geo::kv
+          scripts/run_test_nonzero.sh conflicting_rebuild_keeps_the_existing_pin_readable cargo test --offline --locked -p edgezero-core --features geo-kv-build --lib geo::kv
+          scripts/run_test_nonzero.sh geo_kv_manifest_defaults_and_overrides_require_usable_forwarding cargo test --offline --locked -p edgezero-adapter-axum --features geo-kv --lib geo_kv_manifest_defaults_and_overrides_require_usable_forwarding
           cargo check --offline --locked -p edgezero-core --no-default-features --features geo-kv --target wasm32-unknown-unknown
           scripts/run_test_nonzero.sh kv_geo_listener_checks_reader_provenance_and_pinned_objects cargo test --offline --locked -p edgezero-adapter-axum --features geo-kv,geo-cloudfront,test-utils --test production_hosting kv_geo
 

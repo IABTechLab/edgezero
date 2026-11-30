@@ -386,13 +386,15 @@ impl AxumRunOptions {
     /// runner will actually use.
     ///
     /// # Errors
-    /// Rejects unavailable implementations and invalid protected-source policies.
+    /// Rejects unavailable implementations and invalid protected-source policies,
+    /// including a KV forwarded-reader selection without trusted peers.
     #[inline]
     pub fn geo_capability(&self) -> Result<NativeGeoCapability, NativeGeoConfigError> {
         geo::resolve(
             self.geo.as_ref(),
             &EnvConfig::default(),
             &BakedManifest::Absent,
+            &self.trusted_proxy_policy,
         )
         .map(|geo| geo.capability())
     }
@@ -401,7 +403,8 @@ impl AxumRunOptions {
     /// then `EDGEZERO__ADAPTER__GEO__*` settings, then its baked `[adapters.axum.geo]`.
     ///
     /// # Errors
-    /// Rejects unavailable implementations and invalid protected-source policies.
+    /// Rejects unavailable implementations and invalid protected-source policies,
+    /// including a KV forwarded-reader selection without trusted peers.
     #[inline]
     pub fn geo_capability_for<A>(&self) -> Result<NativeGeoCapability, NativeGeoConfigError>
     where
@@ -414,7 +417,12 @@ impl AxumRunOptions {
         &self,
         manifest: &BakedManifest,
     ) -> Result<NativeGeoPlan, NativeGeoConfigError> {
-        geo::resolve(self.geo.as_ref(), &self.env, manifest)
+        geo::resolve(
+            self.geo.as_ref(),
+            &self.env,
+            manifest,
+            &self.trusted_proxy_policy,
+        )
     }
 
     pub(crate) fn request_records(&self) -> bool {

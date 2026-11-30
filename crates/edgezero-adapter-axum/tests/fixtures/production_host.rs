@@ -966,6 +966,7 @@ fn geo_json(outcome: &GeoOutcome) -> Value {
                     GeoUnavailableReason::MissingReaderIp => "missing_reader_ip",
                     GeoUnavailableReason::NoMatch => "no_match",
                     GeoUnavailableReason::UnsupportedGeography => "unsupported_geography",
+                    _ => "unavailable",
                 }})
             }
             GeoStatus::Error(error) => {

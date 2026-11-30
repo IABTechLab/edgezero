@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### KV-backed Geo
+
+- Axum can opt into lookup from a pinned KV dataset with the `geo-kv` feature. Off is still
+  the default. See the [native Geo guide](docs/guide/native-geo.md#serve-a-csv-backed-kv-index)
+  for setup and request budgets.
+- `GeoUnavailableReason` adds `MissingReaderIp`, `NoMatch`, and `UnsupportedGeography` and is
+  now non-exhaustive. Handle the new reasons where relevant and keep a wildcard that treats
+  unknown reasons as unavailable. Add wildcard arms to exhaustive matches on `GeoSource` and
+  `GeoTrustBasis` when upgrading from the earlier CloudFront-only API. Axum callers that
+  match `NativeGeoSelection` or `NativeGeoConfigError` must also account for the new KV
+  variants.
+- `kv` is reserved for the built-in provider. If an application uses `kv` as a supplied
+  provider label, rename it to an application-specific value, such as `example.kv`.
+
 ### Axum buffered JSON limits and body API
 
 Axum now defaults framework-managed JSON buffering to 2 MiB, exactly 2,097,152 bytes.

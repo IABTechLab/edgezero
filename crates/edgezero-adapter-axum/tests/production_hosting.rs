@@ -2516,17 +2516,37 @@ mod tests {
         assert_eq!(failed["geo"]["status"], "provider_failure");
         finish_geo(&mut server, &cwd);
 
+        let no_proxy_addr = address();
+        let mut no_proxy = kv_geo_command(&cwd, no_proxy_addr, &pin, "forwarded-required");
+        no_proxy
+            .env_remove("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS")
+            .env("FIXTURE_GEO_ARTIFACT", artifact_dir.path());
+        assert_kv_geo_startup_rejected(
+            no_proxy,
+            no_proxy_addr,
+            "native_geo: invalid provider selection",
+        );
+
         fs::remove_file(artifact.path(&v4_root)).expect("remove root");
         let failed_addr = address();
         let mut failed_command = kv_geo_command(&cwd, failed_addr, &pin, "direct-peer");
         failed_command.env("FIXTURE_GEO_ARTIFACT", artifact_dir.path());
-        let mut failed_startup = Server::spawn(failed_command, failed_addr);
-        assert!(!failed_startup.wait().success());
-        let log = failed_startup.log();
-        assert!(log.contains("pinned KV data could not be prepared"));
+        assert_kv_geo_startup_rejected(
+            failed_command,
+            failed_addr,
+            "pinned KV data could not be prepared",
+        );
+    }
+
+    #[cfg(feature = "geo-kv")]
+    fn assert_kv_geo_startup_rejected(command: Command, addr: SocketAddr, expected: &str) {
+        let mut startup = Server::spawn(command, addr);
+        assert!(!startup.wait().success());
+        let log = startup.log();
+        assert!(log.contains(expected), "{log}");
         assert!(!log.contains("INITIALIZED"));
-        TcpStream::connect_timeout(&failed_addr, Duration::from_millis(50))
-            .expect_err("invalid root never binds");
+        TcpStream::connect_timeout(&addr, Duration::from_millis(50))
+            .expect_err("invalid KV Geo configuration never binds");
     }
 
     fn finish_geo(server: &mut Server, cwd: &TempDir) {

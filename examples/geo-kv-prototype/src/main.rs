@@ -13,8 +13,10 @@ use edgezero_core::key_value_store::KvHandle;
 use futures::executor::block_on;
 use serde_json::json;
 
-use index::{Receipt, Resolver, digest, hex};
+use index::{Receipt, Resolver, hex};
 use store::ArtifactStore;
+
+const PATH_LIMIT: &str = "Geo index exceeds the path object limit; increase object-bytes";
 
 fn peak_rss_bytes() -> Option<u64> {
     // Linux process high-water mark, including importer/oracle/backend/cache.
@@ -32,7 +34,10 @@ fn peak_rss_bytes() -> Option<u64> {
 }
 
 fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    fs::write(path, serde_json::to_vec_pretty(value)?)?;
+    let parent = path.parent().context("missing metadata directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temp, value)?;
+    temp.persist(path)?;
     Ok(())
 }
 
@@ -70,16 +75,16 @@ async fn build(source: &Path, out: &Path, object_bytes: usize) -> Result<()> {
         index::build(&kv, imported.source, &v4, &v6, object_bytes).await?;
     let build_seconds = build_started.elapsed().as_secs_f64();
     let verify_started = Instant::now();
-    for item in &inventory {
-        let bytes = kv
-            .get_bytes(&item.key)
-            .await?
-            .context("published object missing")?;
-        ensure!(
-            bytes.len() == item.bytes && hex(&digest(&bytes)) == item.sha256,
-            "published object read-back mismatch"
-        );
-    }
+    ensure!(
+        [&manifest.ipv4, &manifest.ipv6]
+            .into_iter()
+            .flatten()
+            .all(|root| usize::from(root.level) < index::limits(0).max_path_objects),
+        PATH_LIMIT
+    );
+    let artifact = publication::Artifact::validate(store.clone(), receipt, inventory).await?;
+    let receipt = &artifact.receipt;
+    let inventory = &artifact.inventory;
     let report = json!({
         "format": "geo/v1 production candidate",
         "transport": "local artifact files through KvHandle; no remote KV measurements",
@@ -103,10 +108,10 @@ async fn build(source: &Path, out: &Path, object_bytes: usize) -> Result<()> {
         "process_peak_rss_bytes": peak_rss_bytes(),
         "store": store.stats(),
     });
-    write_json(&out.join("receipt.json"), &receipt)?;
-    write_json(&out.join("inventory.json"), &inventory)?;
+    write_json(&out.join("inventory.json"), inventory)?;
     write_json(&out.join("build-report.json"), &report)?;
-    publication::Artifact::open(out).await?;
+    // Lookup and publication can only discover the generation after validation and metadata installation.
+    write_json(&out.join("receipt.json"), receipt)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -325,7 +330,9 @@ fn main() {
         let stage = error.to_string();
         if matches!(
             stage.as_str(),
-            "check existing object"
+            PATH_LIMIT
+                | "immutable Geo manifest conflict"
+                | "check existing object"
                 | "write absent object"
                 | "read back written object"
                 | "immutable remote object conflict"

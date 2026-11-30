@@ -1064,7 +1064,7 @@ where
     let (env, json_body_limit, mut native) = capture_dev_environment(vars_os())?;
     // The dev server ignores the manifest table: its deployment-only values are
     // usually absent locally. Settings alone opt a dev run into geo.
-    let geo = geo::resolve(None, &env, &BakedManifest::Absent)?;
+    let geo = geo::resolve(None, &env, &BakedManifest::Absent, &native.policy)?;
     if !A::owns_logging() {
         app_logger(&env)
             .init()

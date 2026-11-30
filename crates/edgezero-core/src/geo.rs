@@ -318,6 +318,7 @@ pub trait GeoProvider {
 
 /// Why a selected provider could not supply geography.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GeoUnavailableReason {
     MissingMetadata,
     MissingReaderIp,
