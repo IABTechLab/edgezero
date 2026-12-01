@@ -286,7 +286,11 @@ The function deserialises, runs the `validator` rules (e.g.
 Runtime extraction and typed CLI `config validate`, `config push`, and `config diff`
 never print validator messages or parameter maps. By default they report a generic
 failure and redact validator field names, since a custom validator may use a
-stored map key as a field name. Numeric list positions can remain visible.
+stored map key as a field name. Even a borrowed (`Cow::Borrowed`) name can
+come from runtime data held in static storage; its lifetime does not establish
+that it belongs to the schema. Numeric list positions can remain visible.
+To restore an operator location such as `service.timeout_ms`, register that exact
+path and its validator code (for example, `range`) with a fixed explanation.
 
 To approve an operator explanation, register a fixed structural path, code, and
 explanation on the **root** config type:
@@ -324,6 +328,7 @@ and complete path; a matching code elsewhere does not approve a diagnostic.
 Use `ValidationPathSegment::Each` for a numeric list position, for example
 `[Field("bidders"), Each, Field("implementation")]`. Wildcards never match string
 map keys. Nested diagnostics must be registered with their full path at the root.
+Registries on nested types are not inherited.
 Handwritten `AppConfigMeta` implementations can override `validation_diagnostics()`;
 its default is an empty registry.
 
@@ -335,8 +340,10 @@ implementation requires rebuilding both binaries with matching features; pushing
 configuration again cannot add code to the guest.
 
 Approved failures use `EdgeError::ConfigValidation`; unapproved failures retain
-`ConfigOutOfDate`. Applications opting in should account for the new variant and
-use `err.validation_diagnostics()` or `err.operator_message()` for operator output.
+`ConfigOutOfDate`. Replace checks such as
+`matches!(err, EdgeError::ConfigOutOfDate { .. })` with
+`err.is_config_out_of_date()` to classify both variants. Use
+`err.validation_diagnostics()` or `err.operator_message()` for operator output.
 `RequestLogger` uses the operator view through `tracing`. To receive these events,
 configure a tracing subscriber, or enable tracing's `log` feature and initialize a
 `log` logger. Adapter logger initialization alone does not guarantee that tracing

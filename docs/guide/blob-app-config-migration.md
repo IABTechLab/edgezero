@@ -396,6 +396,8 @@ features; another config push cannot add missing compiled code.
 Applications can register [safe operator diagnostics](./configuration.md#safe-operator-validation-diagnostics)
 from compiled declarations to identify the required feature. Approved failures use
 `EdgeError::ConfigValidation`; CLI errors include the approved explanation.
+Replace `matches!(err, EdgeError::ConfigOutOfDate { .. })` with
+`err.is_config_out_of_date()` when both generic and approved failures should match.
 `RequestLogger` includes it when a tracing subscriber or tracing-to-`log` bridge
 is configured; applications can also log `err.operator_message()` explicitly.
 Public responses retain the coarse `config_out_of_date` 503 and `Retry-After: 60`.

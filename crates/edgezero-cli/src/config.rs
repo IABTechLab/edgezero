@@ -3066,6 +3066,31 @@ timeout_ms = 1500
 
     #[test]
     fn typed_errors_on_validator_rule_failure() {
+        use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[
+                ValidationPathSegment::Field("service"),
+                ValidationPathSegment::Field("timeout_ms"),
+            ],
+            code: "range",
+            explanation: "Set timeout_ms between 100 and 60000.",
+        }];
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct RegisteredConfig(FixtureConfig);
+        impl Validate for RegisteredConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                self.0.validate()
+            }
+        }
+        impl AppConfigMeta for RegisteredConfig {
+            fn secret_fields() -> Vec<SecretField> {
+                FixtureConfig::secret_fields()
+            }
+            fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+                RULES
+            }
+        }
         let app_config = r#"
 api_token = "x"
 greeting = "hi"
@@ -3078,9 +3103,21 @@ timeout_ms = 50
         let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
             .expect_err("validator rule must error");
         assert!(
-            err.to_lowercase().contains("validation"),
-            "error mentions validation: {err}"
+            err.contains("app config failed validation for field `<redacted>.<redacted>`"),
+            "{err}"
         );
+        assert!(
+            !err.contains("service.timeout_ms"),
+            "unregistered path: {err}"
+        );
+
+        let approved = run_config_validate_typed::<RegisteredConfig>(&args_for(&manifest))
+            .expect_err("registered rule still rejects invalid config");
+        assert!(
+            approved.contains("service.timeout_ms [range]: Set timeout_ms between 100 and 60000."),
+            "{approved}"
+        );
+        assert!(!approved.contains("<redacted>"), "{approved}");
     }
 
     #[test]

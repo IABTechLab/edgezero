@@ -2597,7 +2597,8 @@ mod tests {
     }
 
     // The existing test-utils feature stands in for a compiled implementation.
-    // Run this same policy with and without that Cargo feature.
+    // Adapter dev-dependencies enable it during workspace feature unification,
+    // so CI also runs this test with core alone to exercise the refusal branch.
     #[test]
     fn runtime_approved_diagnostic_tracks_compiled_availability() {
         use crate::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
@@ -2665,6 +2666,14 @@ mod tests {
             let response = error.into_response().expect("public error");
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.headers()["retry-after"], "60");
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("buffered"))
+                    .expect("JSON");
+            assert_eq!(payload["error"]["field_path"], "<redacted>");
+            assert_eq!(
+                payload["error"]["message"],
+                "app config failed validation for field `<redacted>`"
+            );
             let body = String::from_utf8_lossy(response.body().as_bytes().expect("buffered"));
             for hidden in [
                 RULES[0].explanation,
@@ -2729,9 +2738,14 @@ mod tests {
 
     #[test]
     fn runtime_validation_redacts_untrusted_map_keys() {
+        use crate::response::IntoResponse as _;
+        use std::sync::OnceLock;
+        static RUNTIME_KEY: OnceLock<String> = OnceLock::new();
         #[derive(Debug, Deserialize)]
         struct HostileConfig {
-            _unused: Option<String>,
+            borrowed: bool,
+            key: String,
+            nested: bool,
         }
         impl AppConfigMeta for HostileConfig {
             fn secret_fields() -> Vec<SecretField> {
@@ -2741,25 +2755,72 @@ mod tests {
         impl Validate for HostileConfig {
             fn validate(&self) -> Result<(), validator::ValidationErrors> {
                 let mut errors = validator::ValidationErrors::new();
-                errors.errors_mut().insert(
-                    Cow::Owned("SECRET_MAP_KEY_CANARY".to_owned()),
-                    validator::ValidationErrorsKind::Field(vec![validator::ValidationError::new(
-                        "custom",
-                    )]),
-                );
+                let error = validator::ValidationError::new("custom");
+                if self.borrowed {
+                    // A static lifetime does not prove schema provenance: this
+                    // borrowed key was read from configuration at runtime.
+                    let key = RUNTIME_KEY.get_or_init(|| self.key.clone()).as_str();
+                    errors.add(key, error);
+                } else {
+                    errors.errors_mut().insert(
+                        Cow::Owned(self.key.clone()),
+                        validator::ValidationErrorsKind::Field(vec![error]),
+                    );
+                }
+                if self.nested {
+                    let mut parent = validator::ValidationErrors::new();
+                    parent.errors_mut().insert(
+                        Cow::Borrowed("items"),
+                        validator::ValidationErrorsKind::List(
+                            [(2, Box::new(errors))].into_iter().collect(),
+                        ),
+                    );
+                    errors = parent;
+                }
                 Err(errors)
             }
         }
-        struct HostileStore;
+        struct HostileStore {
+            borrowed: bool,
+            nested: bool,
+        }
         #[async_trait(?Send)]
         impl ConfigStore for HostileStore {
             async fn get(&self, _key: &str) -> Result<Option<String>, ConfigStoreError> {
-                Ok(Some(make_envelope(serde_json::json!({}))))
+                Ok(Some(make_envelope(serde_json::json!({
+                    "key": "SECRET_MAP_KEY_CANARY",
+                    "borrowed": self.borrowed,
+                    "nested": self.nested,
+                }))))
             }
         }
-        let ctx = ctx_with_config_store(HostileStore, "key");
-        let error = block_on(AppConfig::<HostileConfig>::from_request(&ctx)).expect_err("invalid");
-        assert!(!format!("{error:?}").contains("SECRET_MAP_KEY_CANARY"));
+        for borrowed in [true, false] {
+            for nested in [false, true] {
+                let ctx = ctx_with_config_store(HostileStore { borrowed, nested }, "key");
+                let error =
+                    block_on(AppConfig::<HostileConfig>::from_request(&ctx)).expect_err("invalid");
+                let output = format!(
+                    "{error:?} {error} {} {}",
+                    error.message(),
+                    error.operator_message()
+                );
+                assert!(!output.contains("SECRET_MAP_KEY_CANARY"), "{output}");
+                assert!(error.validation_diagnostics().is_empty());
+                let expected_path = if nested {
+                    "<redacted>[2].<redacted>"
+                } else {
+                    "<redacted>"
+                };
+                let response = error.into_response().expect("public error");
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()["retry-after"], "60");
+                let body: serde_json::Value =
+                    serde_json::from_slice(response.body().as_bytes().expect("buffered"))
+                        .expect("JSON");
+                assert_eq!(body["error"]["field_path"], expected_path);
+                assert!(!body.to_string().contains("SECRET_MAP_KEY_CANARY"));
+            }
+        }
     }
 
     #[test]

@@ -149,6 +149,17 @@ impl EdgeError {
         }
     }
 
+    /// Whether this error reports an out-of-date or rejected typed app configuration.
+    /// Covers both generic failures and failures with approved operator diagnostics.
+    #[must_use]
+    #[inline]
+    pub fn is_config_out_of_date(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfigOutOfDate { .. } | Self::ConfigValidation { .. }
+        )
+    }
+
     fn kind_str(&self) -> &'static str {
         match self {
             EdgeError::BadRequest { .. } => "bad_request",
@@ -304,10 +315,7 @@ impl IntoResponse for EdgeError {
     #[inline]
     fn into_response(self) -> Result<Response, EdgeError> {
         let kind = self.kind_str();
-        let is_config_out_of_date = matches!(
-            self,
-            EdgeError::ConfigOutOfDate { .. } | EdgeError::ConfigValidation { .. }
-        );
+        let is_config_out_of_date = self.is_config_out_of_date();
         // `ConfigOutOfDate { field_path: String::new(), .. }` (the missing-blob
         // path) must OMIT the `field_path` JSON key entirely, not emit
         // `"field_path": ""`. Per spec 6.3.1.
@@ -416,6 +424,40 @@ mod tests {
         let err = EdgeError::bad_request("oops");
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
         assert_eq!(err.message(), "oops");
+    }
+
+    #[test]
+    fn config_out_of_date_classifies_generic_and_approved_failures() {
+        use crate::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[ValidationPathSegment::Field("implementation")],
+            code: "implementation_unavailable",
+            explanation: "Rebuild both CLI and guest with the required feature.",
+        }];
+        let mut errors = validator::ValidationErrors::new();
+        errors.add(
+            "implementation",
+            validator::ValidationError::new(RULES[0].code),
+        );
+        let report = ValidationReport::from_errors(&errors, RULES);
+        assert_eq!(report.diagnostics().len(), 1);
+        assert!(EdgeError::config_validation(report).is_config_out_of_date());
+        assert!(
+            EdgeError::config_validation(ValidationReport::from_errors(&errors, &[]))
+                .is_config_out_of_date()
+        );
+        assert!(EdgeError::config_out_of_date("mismatch", "field").is_config_out_of_date());
+        for error in [
+            EdgeError::bad_request("bad"),
+            EdgeError::internal(anyhow::anyhow!("internal")),
+            EdgeError::method_not_allowed(&Method::GET, &[Method::POST]),
+            EdgeError::not_found("/"),
+            EdgeError::not_implemented("missing"),
+            EdgeError::service_unavailable("down"),
+            EdgeError::validation("invalid"),
+        ] {
+            assert!(!error.is_config_out_of_date(), "{error:?}");
+        }
     }
 
     #[test]

@@ -106,7 +106,7 @@ impl ValidationReport {
         walker.report
     }
 
-    /// First failing path, with unapproved names redacted.
+    /// First failing public path, with all field names redacted and numeric indices retained.
     #[must_use]
     #[inline]
     pub fn field_path(&self) -> &str {
@@ -138,7 +138,11 @@ impl ValidationReport {
     #[must_use]
     #[inline]
     pub fn operator_message(&self) -> String {
-        let mut output = self.public_message();
+        let mut output = if self.diagnostics.is_empty() {
+            self.public_message()
+        } else {
+            "app config failed validation".to_owned()
+        };
         for diagnostic in &self.diagnostics {
             output.push_str("; ");
             output.push_str(&diagnostic.field_path);
@@ -236,11 +240,16 @@ impl Walker<'_> {
                                 && path_matches(path, rule.path)
                                 && let Some(field_path) = render_path(path, Some(rule.path))
                             {
-                                self.report.diagnostics.push(ValidationDiagnostic {
-                                    field_path,
-                                    code: rule.code,
-                                    explanation: rule.explanation,
-                                });
+                                if !self.report.diagnostics.iter().any(|diagnostic| {
+                                    diagnostic.field_path == field_path
+                                        && diagnostic.code == rule.code
+                                }) {
+                                    self.report.diagnostics.push(ValidationDiagnostic {
+                                        field_path,
+                                        code: rule.code,
+                                        explanation: rule.explanation,
+                                    });
+                                }
                                 break;
                             }
                         }
@@ -451,6 +460,62 @@ mod tests {
     }
 
     #[test]
+    fn repeated_diagnostics_leave_room_for_distinct_codes_and_indices() {
+        let rules = [
+            RULES[0],
+            ApprovedDiagnostic {
+                code: "other",
+                ..RULES[0]
+            },
+        ];
+        let mut leaf = ValidationErrors::new();
+        for _ in 0..MAX_DIAGNOSTICS {
+            for code in ["implementation_unavailable", "other"] {
+                leaf.add("implementation", ValidationError::new(code));
+            }
+        }
+        let mut errors = ValidationErrors::new();
+        errors.errors_mut().insert(
+            Cow::Borrowed("bidders"),
+            ValidationErrorsKind::List(
+                [(0, Box::new(leaf.clone())), (1, Box::new(leaf))]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        let report = ValidationReport::from_errors(&errors, &rules);
+        let found: Vec<_> = report
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| (diagnostic.field_path(), diagnostic.code()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("bidders[0].implementation", "implementation_unavailable"),
+                ("bidders[0].implementation", "other"),
+                ("bidders[1].implementation", "implementation_unavailable"),
+                ("bidders[1].implementation", "other"),
+            ]
+        );
+    }
+
+    #[test]
+    fn operator_message_uses_approved_locations_without_redacted_prefix() {
+        let report = ValidationReport::from_errors(&refusal("implementation_unavailable"), RULES);
+        assert_eq!(
+            report.operator_message(),
+            format!(
+                "app config failed validation; bidders[2].implementation [implementation_unavailable]: {}",
+                RULES[0].explanation,
+            )
+        );
+        let fallback = ValidationReport::from_errors(&refusal("unknown"), RULES);
+        assert_eq!(fallback.operator_message(), fallback.public_message());
+        assert_eq!(fallback.field_path(), "<redacted>[2].<redacted>");
+    }
+
+    #[test]
     fn unknown_codes_and_different_paths_are_generic() {
         let unknown = ValidationReport::from_errors(&refusal("unknown"), RULES);
         assert!(unknown.diagnostics().is_empty());
@@ -489,17 +554,18 @@ mod tests {
             );
         }
         let mut many = ValidationErrors::new();
-        let mut leaf = ValidationErrors::new();
-        for _ in 0..=MAX_DIAGNOSTICS {
-            leaf.add(
-                "implementation",
-                ValidationError::new("implementation_unavailable"),
-            );
-        }
-        many.errors_mut().insert(
-            Cow::Borrowed("bidders"),
-            ValidationErrorsKind::List([(0, Box::new(leaf))].into_iter().collect()),
-        );
+        let items = (0..=MAX_DIAGNOSTICS)
+            .map(|index| {
+                let mut leaf = ValidationErrors::new();
+                leaf.add(
+                    "implementation",
+                    ValidationError::new("implementation_unavailable"),
+                );
+                (index, Box::new(leaf))
+            })
+            .collect();
+        many.errors_mut()
+            .insert(Cow::Borrowed("bidders"), ValidationErrorsKind::List(items));
         assert_eq!(
             ValidationReport::from_errors(&many, RULES)
                 .diagnostics()
@@ -644,7 +710,7 @@ mod tests {
             ValidationReport::from_errors(&errors, RULES)
                 .diagnostics()
                 .len(),
-            MAX_DIAGNOSTICS
+            1
         );
         // An approved error beyond the field budget must not be visited.
         let mut exhausted_leaf = ValidationErrors::new();
