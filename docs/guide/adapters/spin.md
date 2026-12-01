@@ -91,6 +91,20 @@ response completion, limits, and the guest-visible deadline race share one owner
 `spin.toml` files default `allowed_outbound_hosts` to `https://*:*`; cleartext requires an explicit
 manifest declaration.
 
+`edgezero build`, `serve` and `deploy` for Spin require the selected component's
+`allowed_outbound_hosts` to equal `[capabilities.outbound].hosts` from `edgezero.toml` once both are
+canonicalized (order, case, duplicates and default ports are ignored). A missing field, or a list
+wider or narrower than the manifest, fails before the Spin CLI runs. With no `hosts` declaration,
+the expected field is:
+
+```toml
+# spin.toml
+[component.my-app]
+allowed_outbound_hosts = ["https://*:*"]
+```
+
+With `hosts = ["api.example.com"]`, declare `allowed_outbound_hosts = ["https://api.example.com"]`.
+
 Spin exposes raw header bytes and drives isolated batch slots in completion order. Cache bypass
 adds no synthetic origin header because the adapter owns no intermediary cache. A wire-authority
 override is rejected during preflight: WASI HTTP uses the same authority for connection routing,
