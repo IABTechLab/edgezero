@@ -249,12 +249,18 @@ fn record_table() -> Value {
 fn list_response(state: &State, body: &Value, query: bool) -> Value {
     let after = body.get("ExclusiveStartKey").map(wire_key);
     let values = &body["ExpressionAttributeValues"];
+    let sort_key_condition = body["KeyConditionExpression"]
+        .as_str()
+        .is_some_and(|condition| condition.contains("begins_with(#sk, :prefix)"));
     let evaluated: Vec<_> = state
         .rows
         .iter()
         .filter(|(key, _)| {
             after.as_ref().is_none_or(|previous| *key > previous)
-                && (!query || key.0 == values[":pk"]["S"].as_str().unwrap())
+                && (!query
+                    || (key.0 == values[":pk"]["S"].as_str().unwrap()
+                        && (!sort_key_condition
+                            || key.1.starts_with(values[":prefix"]["S"].as_str().unwrap()))))
         })
         .take(usize::try_from(body["Limit"].as_u64().unwrap()).unwrap())
         .collect();
@@ -364,6 +370,47 @@ fn resolved_endpoint_and_table_account_bind_native_cursors() {
         Err(KvError::Validation(_))
     ));
     assert!(first_fixture.requests().is_empty());
+}
+
+#[test]
+fn client_cursors_omit_the_endpoint_and_table_arn() {
+    let runtime = runtime();
+    let fixture = Fixture::start();
+    let kv = KvHandle::new(Arc::new(store(&runtime, &fixture, &settings())));
+    let records = kv.require_records().unwrap();
+    let partition = records.partition("a/").unwrap();
+    let cursors = runtime.block_on(async {
+        for key in ["a/one", "a/two"] {
+            records
+                .insert(key, write(b"body", RecordWriteMode::Add))
+                .await
+                .unwrap();
+        }
+        [
+            records
+                .list_partition(&partition, None, 1)
+                .await
+                .unwrap()
+                .cursor
+                .unwrap(),
+            kv.list_keys_page("", None, 1)
+                .await
+                .unwrap()
+                .cursor
+                .unwrap(),
+        ]
+    });
+    let endpoint = fixture.address.to_string();
+    for cursor in cursors {
+        for private in [
+            "111111111111",
+            "arn:aws",
+            "fixture-table-id",
+            endpoint.as_str(),
+        ] {
+            assert!(!cursor.contains(private), "cursor exposes {private}");
+        }
+    }
 }
 
 #[test]
@@ -794,7 +841,7 @@ fn query_and_scan_keep_empty_filtered_pages_and_native_foreign_positions() {
     let partition = provider.binding.layout.partition("a/").unwrap();
     let pk = provider.partition_key(&partition).unwrap();
     fixture.state.lock().unwrap().query_pages.push_back(
-        json!({"Items": [], "LastEvaluatedKey": {"pk": {"S": pk}, "sk": {"S": "g#a/internal"}}}),
+        json!({"Items": [], "LastEvaluatedKey": {"pk": {"S": pk}, "sk": {"S": "r#a/filtered"}}}),
     );
     fixture.state.lock().unwrap().scan_pages.push_back(json!({"Items": [], "LastEvaluatedKey": {"pk": {"S": "foreign-namespace"}, "sk": {"S": "foreign-key"}}}));
     runtime.block_on(async {
@@ -823,14 +870,38 @@ fn query_and_scan_keep_empty_filtered_pages_and_native_foreign_positions() {
             .page("", None, Some(&scan_cursor), 1)
             .await
             .unwrap();
+        let allocator_cursor = provider
+            .next_cursor(
+                "query",
+                "a/",
+                None,
+                Some(physical_key(pk.clone(), "g#a/one".to_owned())),
+                Some(&partition),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            provider
+                .record_list_partition(&partition, Some(&allocator_cursor), 1)
+                .await,
+            Err(KvError::Validation(_))
+        ));
     });
     let requests = fixture.requests();
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].1["ConsistentRead"], true);
+    assert_eq!(
+        requests[0].1["KeyConditionExpression"],
+        "#pk = :pk AND begins_with(#sk, :prefix)"
+    );
     assert_eq!(requests[0].1["ExpressionAttributeValues"][":pk"]["S"], pk);
     assert_eq!(
+        requests[0].1["ExpressionAttributeValues"][":prefix"]["S"],
+        "r#a/"
+    );
+    assert_eq!(
         requests[1].1["ExclusiveStartKey"]["sk"]["S"],
-        "g#a/internal"
+        "r#a/filtered"
     );
     assert_eq!(
         requests[3].1["ExclusiveStartKey"]["pk"]["S"],
@@ -1012,7 +1083,7 @@ fn metadata_and_body_share_the_configured_native_payload_budget() {
 }
 
 #[test]
-fn multi_partition_scan_and_query_traverse_values_once_through_allocator_pages() {
+fn partition_query_skips_allocators_and_scan_traverses_values_once() {
     let runtime = runtime();
     let fixture = Fixture::start();
     let provider = store(&runtime, &fixture, &settings());
@@ -1056,7 +1127,7 @@ fn multi_partition_scan_and_query_traverse_values_once_through_allocator_pages()
             }
         }
         assert_eq!(keys.into_iter().collect::<Vec<_>>(), ["a/one", "a/two"]);
-        assert_eq!(empty_pages, 2);
+        assert_eq!(empty_pages, 0);
         for prefix in ["", "a", "a/o", "missing"] {
             let mut scan_cursor = None;
             let mut scan_keys = BTreeSet::new();

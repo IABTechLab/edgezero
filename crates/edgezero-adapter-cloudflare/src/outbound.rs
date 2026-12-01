@@ -34,7 +34,7 @@ use edgezero_core::error::{BadGatewayReason, BudgetSource};
     all(feature = "cloudflare", target_arch = "wasm32"),
     feature = "test-utils"
 ))]
-use edgezero_core::outbound::OutboundRequest;
+use edgezero_core::outbound::{OutboundCachePolicy, OutboundRequest};
 #[cfg(feature = "test-utils")]
 use edgezero_core::outbound::{OutboundSendMode, validate_for_dispatch};
 
@@ -1901,6 +1901,65 @@ mod worker_impl {
         }
 
         #[wasm_bindgen_test]
+        async fn tagged_default_is_rejected_before_body_poll_or_fetch() {
+            let _timers = NumericTimeoutGuard::install();
+            let (probe, _restore) = fetch_probe(false);
+            let client = HttpClient::with_client(CloudflareOutboundClient::new());
+            let polls = Rc::new(Cell::new(0_usize));
+            let tagged = || {
+                OutboundRequest::get("https://fixture.invalid/tagged")
+                    .expect("request")
+                    .cache_policy(OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
+                        HeaderValue::from_static("example-all"),
+                    ))
+            };
+            let streamed = || {
+                let observed = Rc::clone(&polls);
+                tagged().body(Body::from_stream(stream::poll_fn(move |_cx| {
+                    observed.set(observed.get().saturating_add(1));
+                    Poll::Ready(None)
+                })))
+            };
+            let check = |error: &EdgeError| {
+                assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+                assert!(error.message().contains("surrogate keys"));
+                assert!(error.message().contains("cloudflare"));
+            };
+
+            check(&client.send(streamed()).await.expect_err("tagged send"));
+            check(&client.begin(streamed()).await.expect_err("tagged begin"));
+            let results = client
+                .send_all_until(
+                    vec![
+                        tagged(),
+                        OutboundRequest::get("https://fixture.invalid/untagged").expect("request"),
+                    ],
+                    Deadline::after(Duration::from_secs(1)),
+                )
+                .await
+                .expect("batch outcomes");
+            check(
+                resolved_slot(&results.slots()[0])
+                    .outcome
+                    .as_ref()
+                    .expect_err("tagged batch slot"),
+            );
+            let untagged = resolved_slot(&results.slots()[1])
+                .outcome
+                .as_ref()
+                .expect("untagged batch slot");
+            assert_eq!(untagged.status(), StatusCode::OK);
+            assert_eq!(polls.get(), 0);
+            assert_eq!(
+                Reflect::get(&probe, &JsValue::from_str("calls"))
+                    .expect("calls")
+                    .as_f64(),
+                Some(1.0_f64),
+                "only the untagged batch slot should fetch"
+            );
+        }
+
+        #[wasm_bindgen_test]
         async fn begin_dispatches_without_collection_and_drop_aborts() {
             let _timers = NumericTimeoutGuard::install();
             let (probe, _restore) = fetch_probe(true);
@@ -2233,22 +2292,9 @@ mod worker_impl {
         }
 
         #[wasm_bindgen_test]
-        fn tagged_default_keeps_worker_default_cache_mode_without_wire_tags() {
+        fn untagged_cache_policies_keep_worker_default_and_no_store_modes() {
             for (policy, expected) in [
                 (OutboundCachePolicy::PlatformDefault, "default"),
-                (
-                    OutboundCachePolicy::PlatformDefaultWithSurrogateKey(HeaderValue::from_static(
-                        "example-all example-reader-0123",
-                    )),
-                    "default",
-                ),
-                (
-                    OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
-                        HeaderValue::from_bytes(b"example-all opaque-\xff")
-                            .expect("opaque metadata"),
-                    ),
-                    "default",
-                ),
                 (OutboundCachePolicy::Bypass, "no-store"),
             ] {
                 let request = build_worker_request(
@@ -2870,7 +2916,7 @@ mod worker_impl {
 
             let slot = resolved_slot(&results.slots()[0]);
             assert_eq!(slot.elapsed, Duration::from_millis(9));
-            assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+            assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
         }
 
         #[wasm_bindgen_test]
@@ -3749,7 +3795,7 @@ mod worker_impl {
                                 && response_mode == ResponseMode::Streamed
                             {
                                 assert!(
-                                    matches!(result, Err(EdgeError::BadRequest { .. })),
+                                    matches!(result, Err(EdgeError::Internal { .. })),
                                     "streamed batches reject before response processing"
                                 );
                             } else if offset < 10 {
@@ -3848,6 +3894,14 @@ fn validate_supported_options(request: &OutboundRequest) -> Result<(), EdgeError
             "image_optimizer is not supported by cloudflare",
         ));
     }
+    if matches!(
+        request.cache_policy_setting(),
+        OutboundCachePolicy::PlatformDefaultWithSurrogateKey(_)
+    ) {
+        return Err(EdgeError::bad_request(
+            "outbound cache surrogate keys are not supported by cloudflare",
+        ));
+    }
     Ok(())
 }
 
@@ -3888,24 +3942,18 @@ mod header_bridge_tests {
 
     #[cfg(feature = "test-utils")]
     #[test]
-    fn tagged_default_is_an_accepted_cache_noop() {
-        use edgezero_core::outbound::validate_for_dispatch;
-        let request = edgezero_core::OutboundRequest::get("https://origin.example.com/resource")
+    fn tagged_default_is_unsupported_in_batch_preflight() {
+        let request = OutboundRequest::get("https://origin.example.com/resource")
             .expect("request")
             .cache_policy(
                 edgezero_core::OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
                     HeaderValue::from_static("example-all"),
                 ),
             );
-        super::validate_supported_options(&request).expect("metadata ignored on Workers");
-        for mode in [
-            edgezero_core::OutboundSendMode::Send,
-            edgezero_core::OutboundSendMode::Begin,
-            edgezero_core::OutboundSendMode::Batch,
-        ] {
-            validate_for_dispatch(&request, mode).expect("valid metadata");
-        }
-        assert!(!request.headers().contains_key("surrogate-key"));
+        let error = validate_batch_request_for_test(&request).expect_err("tagged request");
+        assert!(matches!(error, EdgeError::BadRequest { .. }));
+        assert!(error.message().contains("surrogate keys"));
+        assert!(error.message().contains("cloudflare"));
     }
 
     #[derive(Default)]

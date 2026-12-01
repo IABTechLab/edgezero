@@ -46,6 +46,7 @@
 #[path = "key_value_store_records.rs"]
 mod records;
 
+use std::io;
 use std::ops::Bound;
 use std::path::Path;
 use std::time::Duration;
@@ -57,7 +58,10 @@ use edgezero_core::record_store::{
     Record, RecordBinding, RecordLayout, RecordPage, RecordPartition, RecordWrite,
     RecordWriteOutcome,
 };
-use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
+use redb::{
+    Database, DatabaseError, ReadableDatabase as _, ReadableTable as _, StorageError,
+    TableDefinition,
+};
 use std::time::SystemTime;
 
 /// Table definition for the KV store.
@@ -74,6 +78,65 @@ type KvTable<'txn> = redb::Table<'txn, &'static str, (&'static [u8], Option<u128
 pub struct PersistentKvStore {
     db: Database,
     record_binding: Option<RecordBinding>,
+}
+
+#[derive(Debug)]
+pub(crate) enum KvOpenFailure {
+    Corrupted,
+    DirectoryUnavailable,
+    Initialize(KvError),
+    Locked,
+    PermissionDenied,
+    Unavailable,
+    UpgradeRequired,
+}
+
+impl KvOpenFailure {
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::Corrupted => "database corrupted",
+            Self::DirectoryUnavailable => "database directory unavailable",
+            Self::Initialize(_) => "database initialization failed",
+            Self::Locked => "locked by another owner",
+            Self::PermissionDenied => "permission denied",
+            Self::Unavailable => "database unavailable",
+            Self::UpgradeRequired => "file format upgrade required",
+        }
+    }
+
+    pub(crate) fn create_directory(kind: io::ErrorKind) -> Self {
+        if kind == io::ErrorKind::PermissionDenied {
+            Self::PermissionDenied
+        } else {
+            Self::DirectoryUnavailable
+        }
+    }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "unclassified and future redb errors share a redacted fallback"
+    )]
+    fn from_database(error: &DatabaseError) -> Self {
+        match error {
+            DatabaseError::DatabaseAlreadyOpen => Self::Locked,
+            DatabaseError::UpgradeRequired(_) => Self::UpgradeRequired,
+            DatabaseError::Storage(StorageError::Corrupted(_)) => Self::Corrupted,
+            DatabaseError::Storage(StorageError::Io(io_error))
+                if io_error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Self::PermissionDenied
+            }
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn into_kv_error(self) -> KvError {
+        if let Self::Initialize(error) = self {
+            error
+        } else {
+            KvError::Internal(anyhow::anyhow!(self.category()))
+        }
+    }
 }
 
 impl PersistentKvStore {
@@ -169,24 +232,7 @@ impl PersistentKvStore {
     where
         P: AsRef<Path>,
     {
-        let db = Database::create(path).map_err(|_error| {
-            KvError::Internal(anyhow::anyhow!(
-                "KV database unavailable; release other owners or check storage permissions, capacity and integrity"
-            ))
-        })?;
-
-        // Initialize the table
-        let store = Self {
-            db,
-            record_binding: None,
-        };
-        let write_txn = store.begin_write()?;
-        {
-            let _table = Self::open_table(&write_txn)?;
-        }
-        Self::commit(write_txn)?;
-
-        Ok(store)
+        Self::open(path.as_ref()).map_err(KvOpenFailure::into_kv_error)
     }
 
     /// Opens an explicit record format without converting ordinary-only rows.
@@ -222,6 +268,21 @@ impl PersistentKvStore {
             record_binding: Some(record_binding),
         };
         records::initialize(&store)?;
+        Ok(store)
+    }
+
+    pub(crate) fn open(path: &Path) -> Result<Self, KvOpenFailure> {
+        let db = Database::create(path).map_err(|error| KvOpenFailure::from_database(&error))?;
+        let store = Self {
+            db,
+            record_binding: None,
+        };
+        let write_txn = store.begin_write().map_err(KvOpenFailure::Initialize)?;
+        {
+            let _table = Self::open_table(&write_txn).map_err(KvOpenFailure::Initialize)?;
+        }
+        Self::commit(write_txn).map_err(KvOpenFailure::Initialize)?;
+
         Ok(store)
     }
 

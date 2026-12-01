@@ -320,10 +320,12 @@ async fn build_family(
     Ok(children.pop())
 }
 
-/// Build a generation in an artifact store. Use the standalone publisher for remote writes.
+/// Build a generation in an artifact store owned by a single writer.
+/// Use the standalone publisher for remote writes.
 ///
 /// # Errors
-/// Rejects invalid ranges, object budgets, encoding failures and storage errors.
+/// Rejects invalid ranges, object budgets, encoding failures, storage errors, and an
+/// existing manifest with different bytes. The manifest check is not a writer lock.
 #[cfg(feature = "geo-kv-build")]
 #[inline]
 pub async fn build(
@@ -368,7 +370,14 @@ pub async fn build(
         sha256: hex(&receipt.manifest_hash),
         bytes: bytes.len(),
     });
-    kv.put_bytes(&receipt.manifest_key, bytes.into()).await?;
+    if let Some(existing) = kv.get_bytes(&receipt.manifest_key).await? {
+        ensure!(
+            existing.as_ref() == bytes.as_slice(),
+            "immutable Geo manifest conflict"
+        );
+    } else {
+        kv.put_bytes(&receipt.manifest_key, bytes.into()).await?;
+    }
     Ok((receipt, manifest, inventory))
 }
 
@@ -867,6 +876,35 @@ mod tests {
                 }
                 assert!(resolver.cache_stats().peak_payload_bytes <= budget);
             }
+        });
+    }
+
+    #[test]
+    fn conflicting_rebuild_keeps_the_existing_pin_readable() {
+        block_on(async {
+            let kv = KvHandle::new(Arc::new(MemoryStore::default()));
+            let first = Range {
+                start: 0,
+                end: 0,
+                location: Location::new("US", "CA").unwrap(),
+            };
+            let (receipt, _, _) = build(&kv, source(), &[first], &[], 1024).await.unwrap();
+            let changed = Range {
+                location: Location::new("GB", "").unwrap(),
+                ..first
+            };
+            assert_eq!(
+                build(&kv, source(), &[changed], &[], 1024)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "immutable Geo manifest conflict"
+            );
+            let resolver = Resolver::open(kv, &receipt, limits(0)).await.unwrap();
+            assert_eq!(
+                resolver.lookup("0.0.0.0".parse().unwrap()).await.unwrap(),
+                Some(first.location)
+            );
         });
     }
 

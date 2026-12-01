@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(forward_result.elapsed, Duration::from_millis(9));
         assert!(matches!(
             forward_result.outcome,
-            Err(EdgeError::BadRequest { .. })
+            Err(EdgeError::Internal { .. })
         ));
 
         let earlier = start
@@ -865,7 +865,7 @@ mod tests {
             .slots()
             .iter()
             .map(|slot| match &resolved_slot(slot).outcome {
-                Err(EdgeError::BadRequest { message, .. }) => Some(message.as_str()),
+                Err(EdgeError::Internal { source, .. }) => Some(source.to_string()),
                 _ => None,
             })
             .collect();
@@ -875,11 +875,13 @@ mod tests {
             [
                 Some(
                     "outbound batches require buffered request bodies; use send for a streamed upload"
+                        .to_owned()
                 ),
                 Some(
                     "outbound batches require buffered responses; use send for a streamed response"
+                        .to_owned()
                 ),
-                Some("outbound batches require buffered request bodies"),
+                Some("outbound batches require buffered request bodies".to_owned()),
             ]
         );
         assert!(results.slots().iter().all(|slot| {
@@ -908,7 +910,7 @@ mod tests {
                     "unresolved outbound result"
                 )));
             };
-            if !matches!(&result.outcome, Err(EdgeError::BadRequest { .. })) {
+            if !matches!(&result.outcome, Err(EdgeError::Internal { .. })) {
                 return Err(EdgeError::internal(anyhow::anyhow!(
                     "clock probe did not fail during batch preflight"
                 )));
@@ -1820,8 +1822,8 @@ mod native_tests {
         }
 
         fn message(result: Result<(), EdgeError>) -> Option<String> {
-            if let Err(EdgeError::BadRequest { message, .. }) = result {
-                Some(message)
+            if let Err(EdgeError::Internal { source, .. }) = result {
+                Some(source.to_string())
             } else {
                 None
             }

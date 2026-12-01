@@ -91,6 +91,20 @@ response completion, limits, and the guest-visible deadline race share one owner
 `spin.toml` files default `allowed_outbound_hosts` to `https://*:*`; cleartext requires an explicit
 manifest declaration.
 
+`edgezero build`, `serve` and `deploy` for Spin require the selected component's
+`allowed_outbound_hosts` to equal `[capabilities.outbound].hosts` from `edgezero.toml` once both are
+canonicalized (order, case, duplicates and default ports are ignored). A missing field, or a list
+wider or narrower than the manifest, fails before the Spin CLI runs. With no `hosts` declaration,
+the expected field is:
+
+```toml
+# spin.toml
+[component.my-app]
+allowed_outbound_hosts = ["https://*:*"]
+```
+
+With `hosts = ["api.example.com"]`, declare `allowed_outbound_hosts = ["https://api.example.com"]`.
+
 Spin exposes raw header bytes and drives isolated batch slots in completion order. Cache bypass
 adds no synthetic origin header because the adapter owns no intermediary cache. A wire-authority
 override is rejected during preflight: WASI HTTP uses the same authority for connection routing,
@@ -238,7 +252,7 @@ test in `edgezero-adapter-spin/src/cli/push_sqlite.rs` asserts
 byte-equality against the upstream Spin 4.1.0 strings. The workspace's
 exact registry SDK 8.0.0 pin, shared with the demo, reusable fixture and generator,
 makes every SDK upgrade explicit. The
-[dependency audit](../../audits/2026-10-27-spin-sdk-eager-progress.md) records the executor
+[dependency audit](https://github.com/IABTechLab/edgezero/blob/main/docs/audits/2026-10-27-spin-sdk-eager-progress.md) records the executor
 repair and upstream PR; callers use the SDK's `wasip3::spawn_local` re-export.
 The CLI warns when the installed Spin runtime major is outside the
 schema-verified 2.x through 4.x range.
@@ -451,6 +465,10 @@ async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
 
 Spin exposes this data through the `spin-client-addr` and `spin-full-url` headers
 rather than a separate runtime object.
+
+The Spin adapter does not trust-check forwarded hosts. `ForwardedHost` returns the raw
+`X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
+choose the value. Only the managed Axum host checks it against trusted proxies.
 
 ## Testing
 

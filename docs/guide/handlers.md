@@ -103,22 +103,28 @@ Portable ordinary JSON extraction defaults to 8 MiB. On Axum, ordinary `Json` an
 `ValidatedJson` instead use the native ceiling, which defaults to 2 MiB, exactly 2,097,152 bytes.
 See [Axum body-limit configuration](./adapters/axum.md#buffered-json-body-limits).
 
-`json_within(max)` and `ValidatedJsonWithin<T, MAX>` may tighten that ceiling but cannot
-raise it. Native JSON-policy overflow returns typed HTTP 413; malformed JSON remains 400.
-JSON helpers apply the ceiling even without a JSON Content-Type. Generic buffered reads,
-including `body_bytes`, `form_within`, and the Form family, also apply it on original
-`application/json` or `application/*+json` ingress. Ordinary Form keeps its 1 MiB caller cap;
-non-JSON generic reads keep their existing caps and typed 413 overflow behavior.
+`json_within(max)` and `ValidatedJsonWithin<T, MAX>` use the lower of the caller cap and the
+Axum ceiling, even without a JSON Content-Type. Generic buffered reads do the same only on
+original `application/json` or `application/*+json` ingress. That includes `body_bytes`,
+`form_within`, the Form family, and pre-dispatch buffered reads. Ordinary Form still asks for
+at most 1 MiB. Other generic reads keep their existing caps. Size overflow returns typed
+HTTP 413; malformed JSON within the limit remains 400.
 
 The original ceiling and classification survive `into_request` followed by fresh or routed
-context construction, even after headers or extensions change. Successful cached reconstruction
-reuses the same bytes and retains non-poisoning stricter rechecks. Initial overflow stays sticky.
+context construction with the same `Body`, even after headers or extensions change. Successful
+cached reconstruction reuses the bytes. A tighter size check does not poison that cache, but
+a failure during the initial drain stays sticky.
+
+If middleware extracts raw bytes or a stream and constructs a new body, it discards that policy.
+Ordinary JSON extraction on the replacement body uses the portable 8 MiB default. For protected
+pre-dispatch rewrites, use `PreDispatchRequest::map_body` or `PreDispatchRequest::transform_body`
+to keep the policy for subsequent buffered reads.
 
 `take_body` and stream forwarding remain incremental without a new total-size cap. Low-level
 manual collection uses only its supplied cap and retains typed 413 overflow behavior.
-The existing `Body` struct and exhaustive `BodyPayload` remain unchanged. Raw transport
-splitting with `Body::into_parts` removes ingress metadata while retaining the exact optional
-egress owner, which the transport must keep through terminal response egress.
+`Body` remains a struct and `BodyPayload` is still exhaustive. Raw transport splitting with
+`Body::into_parts` removes ingress metadata while retaining the exact optional egress owner,
+which the transport must keep through terminal response egress.
 
 ### Validated Extractors
 

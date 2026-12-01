@@ -405,10 +405,11 @@ export async function runIntegration({ env = process.env, log = console.log, bac
           });
         return JSON.parse(result);
       };
-      const expectFailure = async (args, reader = false) => {
+      const expectFailure = async (args, reason, reader = false) => {
         const child = start(binaries.tool, args, { env: reader ? servingEnv : publisherEnv });
         const outcome = await within(child.done, "expected CLI rejection", 30_000);
         assert.equal(outcome.code, 1, `expected failed command, got ${JSON.stringify(outcome)}\n${child.output}`);
+        assert(child.output.split(/\r?\n/).includes(`geo publication failed: ${reason}`), child.output);
       };
       const cellRequest = (operation, objectKey, value, token = publisher) => request(
         `${cellEndpoint}/v1/stores/geo/${operation}?key=${encodeURIComponent(objectKey)}`,
@@ -448,11 +449,14 @@ export async function runIntegration({ env = process.env, log = console.log, bac
       const damaged = a.inventory.find((item) => item.key !== a.receipt.manifest_key);
       const original = await readFile(join(a.dir, damaged.key));
       await put(damaged.key, Buffer.from("conflicting immutable bytes"));
-      await expectFailure(["publish", a.dir, publisherFile]);
+      await expectFailure(["publish", a.dir, publisherFile], "immutable remote object conflict");
       assert.equal((await read(damaged.key)).toString(), "conflicting immutable bytes", "conflict must not be overwritten");
       await put(damaged.key, original);
       await remove(damaged.key);
-      await expectFailure(["verify-remote", a.dir, servingFile, a.source, "256"], true);
+      assert.equal(await read(damaged.key), null, "required object must be absent before verification");
+      await expectFailure(
+        ["verify-remote", a.dir, servingFile, a.source, "256"], "verify serving index tree", true,
+      );
       await publish(a);
       assert.equal((await verify(a)).status, "verified");
       await publish(b);

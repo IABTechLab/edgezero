@@ -275,7 +275,7 @@ async fn forward(ctx: RequestContext, State(signal): State<Value>) -> Result<Res
             let rejection = match error.message().as_str() {
                 "inbound body read deadline exceeded" => "inbound_timeout",
                 "GET/HEAD request must not carry a body" => "get_body",
-                "begin requires a buffered request body; use send for a streamed upload" => {
+                "internal error: begin requires a buffered request body; use send for a streamed upload" => {
                     "streamed_begin"
                 }
                 "image_optimizer is not supported by fastly begun requests or batches"

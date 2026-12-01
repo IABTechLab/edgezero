@@ -153,7 +153,7 @@ impl ScopedClient {
         limits: CelldPreparationLimits,
         root: Option<reqwest::Certificate>,
     ) -> Result<Self, PreparationError> {
-        let mut builder = Client::builder()
+        let base = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
             .retry(never())
@@ -165,9 +165,13 @@ impl ScopedClient {
             .http1_only()
             .connect_timeout(Duration::from_millis(limits.connect_timeout_ms))
             .timeout(Duration::from_millis(limits.operation_timeout_ms));
-        if let Some(certificate) = root {
-            builder = builder.tls_certs_only([certificate]);
-        }
+        let builder = match root {
+            Some(certificate) => base.tls_certs_only([certificate]),
+            // Reqwest loads system roots at build time, even for validated
+            // plaintext origins that will never use TLS.
+            None if endpoint.scheme() == "http" => base.tls_certs_only([]),
+            None => base,
+        };
         let authorization = token
             .map(|credential| {
                 let mut header = HeaderValue::from_str(&format!("Bearer {}", credential.expose()))
@@ -754,6 +758,64 @@ mod tests {
         );
         assert_eq!(fixture.count().await, 1);
         println!("CELLD_DIRECT_TRANSPORT_PROVEN");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trusted_http_prepares_without_system_roots() {
+        let output = Command::new(current_exe().unwrap())
+            .env("SSL_CERT_FILE", "/dev/null")
+            .env("SSL_CERT_DIR", "/dev/null/certs")
+            .env("CELLD_ROOTLESS_FIXTURE_CHILD", "selected")
+            .args([
+                "--exact",
+                "client::tests::rootless_http_child",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("CELLD_ROOTLESS_HTTP_PROVEN"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::print_stdout,
+        reason = "the parent requires an explicit child execution marker"
+    )]
+    async fn rootless_http_child() {
+        use bytes::Bytes;
+
+        use crate::CelldPreparation;
+        use crate::settings::{CelldAccess, CelldKvSettings};
+
+        if var("CELLD_ROOTLESS_FIXTURE_CHILD").as_deref() != Ok("selected") {
+            return;
+        }
+        let fixture = Fixture::new(vec![]).await;
+        fixture.seed("state", "key", b"direct").await;
+        let settings = CelldKvSettings {
+            endpoint: fixture.endpoint().to_owned(),
+            access: CelldAccess::TrustedNetwork {
+                allow_remote_http: false,
+            },
+            store: "state".to_owned(),
+        };
+        let mut preparation =
+            CelldPreparation::new(MonotonicClock::default(), CelldPreparationLimits::default())
+                .unwrap();
+        let kv = preparation.prepare_kv(&settings, None).await.unwrap();
+        assert_eq!(
+            kv.get_bytes("key").await.unwrap(),
+            Some(Bytes::from_static(b"direct"))
+        );
+        assert_eq!(fixture.count().await, 1);
+        println!("CELLD_ROOTLESS_HTTP_PROVEN");
     }
 
     #[tokio::test(flavor = "current_thread")]
