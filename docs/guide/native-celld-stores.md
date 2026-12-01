@@ -85,7 +85,7 @@ Give the service its own celld fleet and bucket. celld runs one application per 
 2. Write the policy into `vars.EDGEZERO_STORE_POLICY` as a JSON string.
 3. Run `celld deploy <dir> --bucket s3://<fleet-bucket>`. Nodes adopt the new version within `CELLD_DEPLOY_POLL_S` (default 30 seconds) without restarting.
 
-Keep the template's `name`, binding and class name. celld derives each Durable Object's identity from the script and class names, so a rename reaches new, empty storage. The client notices the changed store instance and fails rather than mixing old and new data.
+Keep the template's `name`, binding and class name. celld derives each Durable Object's identity from the script and class names, so a rename reaches new, empty storage. The client notices the changed store instance and fails rather than mixing old and new data; see [store resets](#store-resets).
 
 The policy lists aliases and grants:
 
@@ -202,6 +202,12 @@ The client sends each mutation once with a fresh `x-edgezero-mutation-id`. It ne
 Inside the fleet, celld can deliver one call twice when a peer connection fails after the owner ran it. Proxies can retry too. The service records each mutation ID in the same transaction as the write and answers a repeat with the first outcome, so a repeat never applies again. A mutation that reaches its object more than 10 seconds after the Worker received it is rejected without applying. The ordinary KV provider still does not promise exactly-once operations from the caller's point of view, CAS or transactions.
 
 Provider errors and Debug output redact credentials and omit remote payloads, URLs and source chains.
+
+### Store resets
+
+Each namespace's storage holds a random store instance ID, created when that storage starts empty. A new or wiped bucket, a renamed script or class, or an alias pointed at another namespace all reach a different instance. Each KV handle pins the instance from its first response and fails with `KvError::Unavailable` when a later response comes from another one.
+
+The pin never resets. After a reset, every call on a handle that saw the old instance fails until the application restarts, so restart the application after any reset. Ordinary KV requests carry no expected instance, so the service applies a write on the new instance and the client only learns of the change from the reply: a write that failed this way may already have committed.
 
 ## Validation and proofs
 

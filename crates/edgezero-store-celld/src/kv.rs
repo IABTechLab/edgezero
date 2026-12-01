@@ -372,10 +372,10 @@ mod tests {
     use url::Url;
 
     use super::{CelldKvStore, ttl_seconds};
-    use crate::CelldPreparation;
     use crate::client::ScopedClient;
     use crate::settings::{CelldAccess, CelldKvSettings, CelldPreparationLimits};
     use crate::test_support::{Fixture, Reply};
+    use crate::{CelldPreparation, PreparationError};
 
     fn store(fixture: &Fixture, alias: &str) -> CelldKvStore {
         let endpoint = Url::parse(fixture.endpoint()).unwrap();
@@ -863,6 +863,48 @@ mod tests {
                 .await
                 .expect_err("success without exactly one valid instance must be rejected");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_from_a_new_instance_commits_and_later_calls_keep_failing() {
+        let other =
+            "x-edgezero-store-version: 1\r\nx-edgezero-store-instance: BBBBBBBBBBBBBBBBBBBBBB\r\n";
+        let fixture = Fixture::new(vec![
+            Reply::response(204, "application/octet-stream", b""),
+            Reply::custom(204, "application/octet-stream", other, b""),
+            Reply::custom(204, "application/octet-stream", other, b""),
+            Reply::custom(
+                200,
+                "application/json",
+                other,
+                br#"{"keys":["k"],"cursor":null}"#,
+            ),
+        ])
+        .await;
+        let kv = store(&fixture, "state");
+        kv.put("k", Bytes::from_static(b"old"), None).await.unwrap();
+        assert_eq!(
+            kv.put("k", Bytes::from_static(b"new"), None).await,
+            Err(PreparationError::InstanceChanged)
+        );
+        assert_eq!(
+            fixture.value("state", "k").await.as_deref(),
+            Some(&b"new"[..]),
+            "the service committed the write before the client saw the new instance"
+        );
+        assert_eq!(
+            kv.put("k", Bytes::from_static(b"later"), None).await,
+            Err(PreparationError::InstanceChanged),
+            "the handle keeps its first instance"
+        );
+        assert_eq!(
+            fixture.value("state", "k").await.as_deref(),
+            Some(&b"later"[..])
+        );
+        assert!(matches!(
+            kv.page("", None, 10).await,
+            Err(PreparationError::InstanceChanged)
+        ));
     }
 
     #[test]
