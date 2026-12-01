@@ -65,6 +65,7 @@ pub(crate) struct HeaderIo {
     /// When Hyper last read request bytes, which shows whether an upload is still active.
     last_read: Option<TokioInstant>,
     linger: Linger,
+    responses: EgressConnection,
     stream: TcpStream,
 }
 
@@ -162,11 +163,16 @@ impl Timer for HeaderDeadline {
 }
 
 impl HeaderIo {
-    pub(crate) fn new(stream: TcpStream, deadline: HeaderDeadline) -> Self {
+    pub(crate) fn new(
+        stream: TcpStream,
+        deadline: HeaderDeadline,
+        responses: EgressConnection,
+    ) -> Self {
         Self {
             deadline,
             last_read: None,
             linger: Linger::Open,
+            responses,
             stream,
         }
     }
@@ -197,7 +203,12 @@ impl AsyncWrite for HeaderIo {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.deadline.check_io()?;
-        Pin::new(&mut this.stream).poll_flush(cx)
+        let flushed = Pin::new(&mut this.stream).poll_flush(cx);
+        if matches!(flushed, Poll::Ready(Ok(()))) {
+            // Hyper flushes its transport only after writing every queued response byte.
+            this.responses.flushed();
+        }
+        flushed
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

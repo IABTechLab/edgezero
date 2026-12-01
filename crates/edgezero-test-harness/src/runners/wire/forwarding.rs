@@ -11,6 +11,17 @@ fn unknown_late(case: &Case, adapter: &str, report: &Value) -> bool {
     case.mode == "late" && adapter == "cloudflare" && report["host_signal"]["body_absent"] == false
 }
 
+/// Status and error kind of a case rejected before dispatch. A client's GET/HEAD body and an
+/// unsupported option answer 400; a streamed `begin` upload is the handler's own contract
+/// violation and answers 500.
+fn rejection(mode: &str) -> Option<(u16, &'static str)> {
+    match mode {
+        "reject" | "unsupported" => Some((400, "bad_request")),
+        "begin-post" => Some((500, "internal")),
+        _ => None,
+    }
+}
+
 fn cases(adapter: &str) -> Vec<Case> {
     let mut cases = Vec::new();
     for method in ["GET", "HEAD"] {
@@ -166,8 +177,8 @@ fn validate_case(event: &Value, adapter: &str, ports: [u64; 2]) -> Result<usize>
             }
         }
     }
-    let expected_status = if rejected {
-        400
+    let expected_status = if let Some((status, _)) = rejection(case.mode) {
+        status
     } else if unknown_late {
         408
     } else {
@@ -192,8 +203,8 @@ fn validate_case(event: &Value, adapter: &str, ports: [u64; 2]) -> Result<usize>
             && report["redirects"] == if case.mode == "follow" { 1 } else { 0 }
             && if unknown_late {
                 report["error"] == "request_timeout"
-            } else if rejected {
-                report["error"] == "bad_request"
+            } else if let Some((_, kind)) = rejection(case.mode) {
+                report["error"] == kind
             } else {
                 report["error"].is_null()
             },
@@ -443,8 +454,8 @@ pub(super) fn run(adapter: &str, port: u16, records: &mut Records) -> Result<()>
             let unknown_late = unknown_late(case, adapter, &observed_report);
             let expected_status = if unknown_late {
                 408
-            } else if matches!(case.mode, "reject" | "begin-post" | "unsupported") {
-                400
+            } else if let Some((status, _)) = rejection(case.mode) {
+                status
             } else {
                 201
             };
@@ -708,7 +719,7 @@ pub(super) mod tests {
             let idle = matches!(case.mode, "begin-post" | "unsupported") || !streamed;
             let source = json!({"polls":if idle {0} else if matches!(case.method,"POST"|"PUT"|"PATCH") {2} else {1},"bytes":if case.mode == "reject" {5} else if matches!(case.method,"POST"|"PUT"|"PATCH") && !idle {3} else {0},"eofs":u8::from(!idle && case.mode != "reject"),"drops":u8::from(streamed),"nonempty":u8::from(!idle && (case.mode=="reject" || matches!(case.method,"POST"|"PUT"|"PATCH")))});
             let report = json!({"case":case.mode,"token":token,"before":"Initial","cached":case.mode=="batch","streamed":streamed,
-                "source":source,"begun":case.mode=="begin","redirects":u8::from(case.mode=="follow"),"error":rejected.then_some("bad_request"),
+                "source":source,"begun":case.mode=="begin","redirects":u8::from(case.mode=="follow"),"error":rejection(case.mode).map(|(_, kind)| kind),
                 "rejection":match case.mode {"reject"=>json!("get_body"),"begin-post"=>json!("streamed_begin"),"unsupported"=>json!("unsupported_option"),_=>Value::Null},
                 "backend_before":if adapter=="fastly" {Some(json!({"configurations":0,"registrations":0}))} else {None},
                 "backend_after":if adapter=="fastly" {Some(json!({"configurations":u8::from(!rejected),"registrations":u8::from(!rejected)}))} else {None},
@@ -727,7 +738,7 @@ pub(super) mod tests {
                     "content_length":[payload.len().to_string()],"transfer_encoding":[],"encoded_body_hex":payload.as_bytes().iter().map(|b|format!("{b:02x}")).collect::<String>(),"payload":payload})
             }).collect();
             total += count;
-            let response = json!({"status":if rejected {400} else {201},"headers":[["x-forward-report",report.to_string()]],"body_bytes":if rejected || case.method=="HEAD" {b"".as_slice()} else {b"end".as_slice()}});
+            let response = json!({"status":rejection(case.mode).map_or(201, |(status, _)| status),"headers":[["x-forward-report",report.to_string()]],"body_bytes":if rejected || case.method=="HEAD" {b"".as_slice()} else {b"end".as_slice()}});
             events.push(json!({"event":"inbound-forwarding-case","adapter":adapter,"case":index,"method":case.method,"framing":format!("{:?}",case.framing),"token":token,"report":report,"response":response,"origin":origin,"accepted":count,"status":"pass","qualification":false}));
         }
         events.push(json!({"event":"inbound-forwarding-inventory","adapter":adapter,"ports":[4001,4002],"cases":cases(adapter).len(),"accepted":total,"origin_requests":total,"status":"pass","qualification":false}));

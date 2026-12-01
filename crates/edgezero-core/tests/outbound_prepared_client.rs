@@ -443,6 +443,65 @@ mod tests {
     }
 
     #[test]
+    fn malformed_surrogate_keys_fail_before_upload_or_dispatch() {
+        use std::convert::Infallible;
+
+        use edgezero_core::{OutboundFollowFailure, OutboundRedirectLimit};
+
+        let fixture = Fixture::new();
+        let client = fixture.client(false);
+        let polls = Arc::new(AtomicUsize::new(0));
+        for keys in [
+            b"".as_slice(),
+            b"   ",
+            b"bad-\xff",
+            b"first caf\xc3\xa9 last",
+            b"first bad\tkey last",
+        ] {
+            let request = || {
+                OutboundRequest::get("https://origin.example.com/resource")
+                    .expect("request")
+                    .cache_policy(OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
+                        HeaderValue::from_bytes(keys).expect("valid header bytes"),
+                    ))
+            };
+            let streamed = || {
+                let observed = Arc::clone(&polls);
+                request().body(edgezero_core::Body::from_stream(poll_fn(move |_cx| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(None)
+                })))
+            };
+            let check = |error: &EdgeError| {
+                assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+                assert!(error.message().contains("surrogate"));
+            };
+
+            check(&block_on(client.send(streamed())).expect_err("malformed send"));
+            check(&block_on(client.begin(streamed())).expect_err("malformed begin"));
+            let follow = block_on(client.follow(
+                streamed(),
+                OutboundRedirectLimit::new(1).expect("limit"),
+                |_| -> Result<_, Infallible> { panic!("malformed request must not redirect") },
+            ))
+            .expect_err("malformed first hop");
+            let OutboundFollowFailure::Hop { index: 0, error } = follow else {
+                panic!("expected first-hop preflight error");
+            };
+            check(&error);
+            let cutoff = fixture.clock.clock().deadline_after(Duration::from_secs(1));
+            let batch =
+                block_on(client.send_all_until(vec![request()], cutoff)).expect("batch outcomes");
+            let [OutboundCollectedSlot::Resolved(slot)] = batch.slots() else {
+                panic!("expected a resolved preflight slot");
+            };
+            check(slot.outcome.as_ref().expect_err("malformed batch slot"));
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert!(fixture.state.lock().expect("recording").requests.is_empty());
+    }
+
+    #[test]
     fn tagged_optimizer_preflight_has_no_upload_or_provider_io_in_any_mode() {
         let fixture = Fixture::new();
         let client = fixture.client(false);
@@ -513,7 +572,7 @@ mod tests {
             assert_eq!(preflight.index(), 1);
             assert!(matches!(
                 &preflight.result().outcome,
-                Err(EdgeError::BadRequest { .. })
+                Err(EdgeError::Internal { .. })
             ));
             accumulator
                 .insert(preflight)

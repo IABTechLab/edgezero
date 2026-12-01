@@ -32,13 +32,13 @@ fi
 # Celld settings are present in bindings-only builds, but live transport is not.
 celld_features() {
   local graph
-  graph="$(cargo tree --offline --locked --edges normal --prefix none --format '{p}|{f}' "$@")"
+  graph="$(cargo tree --offline --locked --edges normal --prefix none --format '{p}|{f}' "$@")" || return
   awk -F'|' '/^edgezero-store-celld v/ { sub(/ [(][*][)]$/, "", $2); print $2; exit }' <<< "$graph"
 }
 
 assert_celld_off() {
   local selected
-  selected="$(celld_features "$@")"
+  selected="$(celld_features "$@")" || exit 1
   if [[ -n "$selected" ]]; then
     printf 'Live celld features leaked into isolated graph: %s: %s\n' "$*" "$selected" >&2
     exit 1
@@ -59,7 +59,7 @@ if grep -Eq '^(celld(-[^ ]+)?|v8|worker|worker-build|edgezero-adapter-[^ ]+) v' 
   printf 'Server/Worker/adapter dependency leaked into the celld KV provider.\n' >&2
   exit 1
 fi
-selected="$(celld_features -p edgezero-store-celld --no-default-features --features kv)"
+selected="$(celld_features -p edgezero-store-celld --no-default-features --features kv)" || exit 1
 if ! grep -Eq '(^|,)kv(,|$)' <<< "$selected"; then
   printf 'Celld KV feature selection failed: %s\n' "$selected" >&2
   exit 1

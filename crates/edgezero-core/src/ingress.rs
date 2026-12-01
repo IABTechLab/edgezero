@@ -359,7 +359,8 @@ impl CheckedEffectiveHost {
         self.authority.as_ref().map(Authority::as_str)
     }
 
-    /// Constructs a witness only after adapter-owned trust and syntax checks.
+    /// For adapters that already performed the trust and syntax checks.
+    /// Inserting a witness from application code does not establish transport trust.
     #[doc(hidden)]
     #[must_use]
     #[inline]
@@ -383,16 +384,19 @@ pub struct NormalizedIngressHeadSummary {
 }
 
 impl NormalizedIngressHeadSummary {
+    /// Normalized name and value bytes, plus four bytes per field line and two final CRLF bytes.
     #[must_use]
     #[inline]
     pub const fn header_bytes(self) -> u64 {
         self.header_bytes
     }
+    /// Header field count, counting repeated values separately.
     #[must_use]
     #[inline]
     pub const fn header_count(self) -> u64 {
         self.header_count
     }
+    /// Byte length of the normalized request target's URI string.
     #[must_use]
     #[inline]
     pub const fn target_bytes(self) -> u64 {

@@ -68,20 +68,20 @@ assert_portable() {
   if grep -Eq '^(edgezero-adapter-axum|edgezero-store-(aws|celld)|axum(-[^ ]+)?|tokio-[^ ]+|reqwest|hyper(-[^ ]+)?|mio|socket2|ipnet|aws-config|aws-sdk-[^ ]+) v' "$scratch/$name"; then
     fail "native runtime/store/SDK leaked into $name"
   fi
-  # Pinned worker 0.8.5 already uses tokio 1.52.3 with default-features=false
+  # Pinned worker 0.8.5 already uses tokio 1.53.1 with default-features=false
   # and no selected features on wasm32-unknown-unknown. That empty-feature
   # dependency is not the native executor. Keep the exception exact so a worker
   # upgrade or enabling runtime/net features requires a fresh isolation review.
   if [[ "$name" == cloudflare ]]; then
     grep -Eq '^worker v0[.]8[.]5[|]' "$scratch/$name" \
       || fail 'Cloudflare worker pin changed; review its empty-feature tokio exception'
-    grep -Eq '^tokio v1[.]52[.]3[|]$' "$scratch/$name" \
+    grep -Eq '^tokio v1[.]53[.]1[|]$' "$scratch/$name" \
       || fail 'missing expected Cloudflare empty-feature tokio dependency'
   fi
   if ! awk -F '|' -v name="$name" '
     /^tokio v/ {
       sub(/ [(][*][)]$/, "", $2)
-      if (name != "cloudflare" || $1 != "tokio v1.52.3" || $2 != "") exit 1
+      if (name != "cloudflare" || $1 != "tokio v1.53.1" || $2 != "") exit 1
     }
   ' "$scratch/$name"; then
     fail "unexpected tokio version or native runtime features in $name"

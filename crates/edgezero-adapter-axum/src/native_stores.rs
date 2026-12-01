@@ -42,9 +42,9 @@ use edgezero_store_celld::settings::{CelldAccessToken, CelldKvSettings};
 
 use crate::config_store_limits::ConfigStoreLimits;
 use crate::native_bindings::{
-    NativeBindingSource, NativeConfigBinding, NativeKvBinding, NativePreparationPolicies,
-    NativeProviderCapabilities, NativeSecretBinding, NativeSourceSelection, NativeStoreBindings,
-    NativeSuppliedIds,
+    NativeBindingSource, NativeBindingsError, NativeConfigBinding, NativeKvBinding,
+    NativePreparationPolicies, NativeProviderCapabilities, NativeSecretBinding,
+    NativeSourceSelection, NativeStoreBindings, NativeSuppliedIds,
 };
 use crate::run_options::{AxumRunOptions, failure};
 
@@ -291,21 +291,36 @@ impl NativeSourcePlan {
             kv: overrides.kv.keys().cloned().collect(),
             secrets: overrides.secrets.keys().cloned().collect(),
         };
+        let capabilities = NativeProviderCapabilities {
+            appconfig_agent: cfg!(feature = "aws-appconfig-agent"),
+            secrets_manager: cfg!(feature = "aws-secrets-manager"),
+            dynamodb: cfg!(feature = "aws-dynamodb"),
+            celld_kv: cfg!(feature = "celld-kv"),
+        };
         let selection = NativeSourceSelection::validate_with_policies(
             metadata,
             bindings,
             &supplied,
             options.env_config(),
-            NativeProviderCapabilities {
-                appconfig_agent: cfg!(feature = "aws-appconfig-agent"),
-                secrets_manager: cfg!(feature = "aws-secrets-manager"),
-                dynamodb: cfg!(feature = "aws-dynamodb"),
-                celld_kv: cfg!(feature = "celld-kv"),
-            },
+            capabilities,
             options.bindings_limits(),
             options.preparation_policies(),
         )
-        .map_err(|category| failure("sources", "bindings", &category.to_string()))?;
+        .map_err(|category| {
+            if category == NativeBindingsError::UnsupportedProvider
+                && let Some(feature) = capabilities.missing_feature(bindings)
+            {
+                return failure(
+                    "sources",
+                    "bindings",
+                    &format!("{category}; enable Cargo feature `{feature}`"),
+                );
+            }
+            failure("sources", "bindings", &category.to_string())
+        })?;
+        selection
+            .validate_local_secret_namespace()
+            .map_err(|category| failure("sources", "bindings", &category.to_string()))?;
         let plan = Self {
             config_limits: ConfigStoreLimits::from_env(options.env_config())?,
             policies: bindings
@@ -856,6 +871,52 @@ mod tests {
         } else {
             assert!(error.to_string().contains("provider not compiled"));
         }
+    }
+
+    #[test]
+    fn strict_secret_selection_rejects_aliases_but_accepts_a_supplied_id() {
+        use crate::secret_store::EnvSecretStore;
+        use edgezero_core::secret_store::SecretHandle;
+        use edgezero_core::store_registry::BoundSecretStore;
+        use std::sync::Arc;
+
+        let metadata = StoresMetadata {
+            secrets: Some(StoreMetadata {
+                ids: &["first", "second"],
+                default: "first",
+            }),
+            ..StoresMetadata::default()
+        };
+        let options = AxumRunOptions::new("127.0.0.1:8787".parse().unwrap()).unwrap();
+        let error = NativeSourcePlan::validate(metadata, &options, NativeStoreOverrides::default())
+            .err()
+            .expect("two local IDs would read the same variables");
+        assert!(
+            error
+                .to_string()
+                .contains("one implicit environment-backed secret store")
+        );
+
+        let mut overrides = NativeStoreOverrides::default();
+        // Source selection is independent of the implementation of a caller-supplied handle.
+        overrides
+            .insert_secrets(
+                "second",
+                BoundSecretStore::new(
+                    SecretHandle::new(Arc::new(EnvSecretStore::new())),
+                    "supplied".to_owned(),
+                ),
+            )
+            .unwrap();
+        let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
+        assert!(matches!(
+            plan.secrets.get("first"),
+            Some(NativeStoreSource::Local)
+        ));
+        assert!(matches!(
+            plan.secrets.get("second"),
+            Some(NativeStoreSource::Ready(_))
+        ));
     }
 
     #[cfg(feature = "aws-dynamodb")]
