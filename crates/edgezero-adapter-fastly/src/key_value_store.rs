@@ -507,7 +507,7 @@ fn decode_ordinary_cursor(
     };
     let parsed: OrdinaryCursor = serde_json::from_str(token)
         .map_err(|_error| KvError::Validation("invalid ordinary list cursor".to_owned()))?;
-    if parsed.scope != binding.scope
+    if parsed.scope != binding.scope_digest()
         || parsed.format != binding.format
         || parsed.layout != binding.layout.id()
         || parsed.version != binding.layout.version()
@@ -529,7 +529,7 @@ fn encode_ordinary_cursor(
     cursor
         .map(|native| {
             serde_json::to_string(&OrdinaryCursor {
-                scope: binding.scope.clone(),
+                scope: binding.scope_digest(),
                 format: binding.format.clone(),
                 layout: binding.layout.id().to_owned(),
                 version: binding.layout.version(),
@@ -797,6 +797,7 @@ mod tests {
         let cursor = encode_ordinary_cursor(&binding, "", Some("native-position".to_owned()))
             .unwrap()
             .unwrap();
+        assert!(!cursor.contains("first"));
         assert_eq!(
             decode_ordinary_cursor(&binding, "", Some(&cursor))
                 .unwrap()

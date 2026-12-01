@@ -425,7 +425,7 @@ impl DynamoDbRecordStore {
         if cursor.format != FORMAT
             || cursor.layout_id != self.binding.layout.id()
             || cursor.layout_version != self.binding.layout.version()
-            || cursor.scope != self.binding.scope
+            || cursor.scope != self.binding.scope_digest()
             || cursor.mode != mode
             || cursor.prefix != prefix
         {
@@ -479,7 +479,7 @@ impl DynamoDbRecordStore {
             mode: mode.to_owned(),
             pk: pk.to_owned(),
             prefix: prefix.to_owned(),
-            scope: self.binding.scope.clone(),
+            scope: self.binding.scope_digest(),
             sk: sk.to_owned(),
         })
         .map_err(|_error| KvError::Unavailable)?;

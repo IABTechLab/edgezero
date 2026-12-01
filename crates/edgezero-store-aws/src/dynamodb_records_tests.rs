@@ -373,6 +373,47 @@ fn resolved_endpoint_and_table_account_bind_native_cursors() {
 }
 
 #[test]
+fn client_cursors_omit_the_endpoint_and_table_arn() {
+    let runtime = runtime();
+    let fixture = Fixture::start();
+    let kv = KvHandle::new(Arc::new(store(&runtime, &fixture, &settings())));
+    let records = kv.require_records().unwrap();
+    let partition = records.partition("a/").unwrap();
+    let cursors = runtime.block_on(async {
+        for key in ["a/one", "a/two"] {
+            records
+                .insert(key, write(b"body", RecordWriteMode::Add))
+                .await
+                .unwrap();
+        }
+        [
+            records
+                .list_partition(&partition, None, 1)
+                .await
+                .unwrap()
+                .cursor
+                .unwrap(),
+            kv.list_keys_page("", None, 1)
+                .await
+                .unwrap()
+                .cursor
+                .unwrap(),
+        ]
+    });
+    let endpoint = fixture.address.to_string();
+    for cursor in cursors {
+        for private in [
+            "111111111111",
+            "arn:aws",
+            "fixture-table-id",
+            endpoint.as_str(),
+        ] {
+            assert!(!cursor.contains(private), "cursor exposes {private}");
+        }
+    }
+}
+
+#[test]
 fn endpoint_scope_excludes_userinfo_query_and_fragment() {
     assert_eq!(
         endpoint_identity(
