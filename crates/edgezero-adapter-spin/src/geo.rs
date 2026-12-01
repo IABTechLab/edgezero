@@ -244,7 +244,6 @@ impl SpinKvGeo {
             GeoError, GeoSource, GeoStatus, GeoTrustBasis, GeoUnavailableReason,
         };
         use edgezero_core::time::Deadline;
-        use futures_util::future::{Either, select};
         use subtle::ConstantTimeEq as _;
         let failure = || self.outcome(GeoStatus::Error(GeoError::ProviderFailure));
         let untrusted = || {
@@ -266,16 +265,11 @@ impl SpinKvGeo {
             128,
             128,
         );
-        let remaining = admitted_deadline
-            .instant()
-            .saturating_duration_since(clock.now());
-        let read_value = match select(Box::pin(secret), Box::pin(make_timer(remaining))).await {
-            Either::Left((Ok(read), _)) if !admitted_deadline.is_expired_at(clock.now()) => {
-                read.value
-            }
-            Either::Left(_) | Either::Right(_) => return failure(),
+        let Some(Ok(read)) = before_deadline(secret, clock, admitted_deadline, &make_timer).await
+        else {
+            return failure();
         };
-        let Some(expected) = read_value.filter(|value| ingress::valid_token(value)) else {
+        let Some(expected) = read.value.filter(|value| ingress::valid_token(value)) else {
             return failure();
         };
         if !bool::from(token.as_ref().ct_eq(expected.as_ref())) {
@@ -314,22 +308,19 @@ impl SpinKvGeo {
             resolver.verify_roots().await?;
             resolver.lookup(ip).await
         };
-        let lookup_remaining = deadline.instant().saturating_duration_since(clock.now());
-        match select(Box::pin(lookup), Box::pin(make_timer(lookup_remaining))).await {
-            Either::Left((Ok(found), _)) if !deadline.is_expired_at(clock.now()) => {
-                self.outcome(match found {
-                    None => GeoStatus::Unavailable(GeoUnavailableReason::NoMatch),
-                    Some(raw_location) => match raw_location.geo_location() {
-                        Some(location) => GeoStatus::Located {
-                            location,
-                            source: GeoSource::Kv,
-                            trust_basis: GeoTrustBasis::AuthenticatedIngressHeader,
-                        },
-                        None => GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography),
+        match before_deadline(lookup, clock, deadline, &make_timer).await {
+            Some(Ok(found)) => self.outcome(match found {
+                None => GeoStatus::Unavailable(GeoUnavailableReason::NoMatch),
+                Some(raw_location) => match raw_location.geo_location() {
+                    Some(location) => GeoStatus::Located {
+                        location,
+                        source: GeoSource::Kv,
+                        trust_basis: GeoTrustBasis::AuthenticatedIngressHeader,
                     },
-                })
-            }
-            Either::Left(_) | Either::Right(_) => failure(),
+                    None => GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography),
+                },
+            }),
+            Some(Err(_)) | None => failure(),
         }
     }
 
@@ -337,6 +328,33 @@ impl SpinKvGeo {
     pub(crate) fn handle(&self, configured_registry: Option<&KvRegistry>) -> Option<KvHandle> {
         let registry = configured_registry?;
         registry.named(&self.store_id)
+    }
+}
+
+/// Polls `work` until it completes before `deadline`, or `None` once the deadline passes.
+///
+/// A timer that fires while time remains is an early wake: re-arm it for the remaining time
+/// and keep polling the same in-flight `work`, as the Spin config and secret reads do.
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+async fn before_deadline<Work, Timer, MakeTimer>(
+    work: Work,
+    clock: &MonotonicClock,
+    deadline: Deadline,
+    make_timer: &MakeTimer,
+) -> Option<Work::Output>
+where
+    Work: Future,
+    Timer: Future<Output = ()>,
+    MakeTimer: Fn(Duration) -> Timer,
+{
+    use futures_util::future::{Either, select};
+    futures_util::pin_mut!(work);
+    loop {
+        let timer = make_timer(deadline.remaining_at(clock.now())?);
+        futures_util::pin_mut!(timer);
+        if let Either::Left((output, _timer)) = select(work.as_mut(), timer).await {
+            return (!deadline.is_expired_at(clock.now())).then_some(output);
+        }
     }
 }
 
