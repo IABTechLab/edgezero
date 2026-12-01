@@ -53,19 +53,19 @@ fn kv_selection_uses_manifest_and_validated_overrides() {
         ("TYPO", "private"),
     ] {
         let env = EnvConfig::from_vars([(format!("EDGEZERO__ADAPTER__GEO__{key}"), value)]);
-        assert!(
-            SpinKvGeo::from_config(baked, &env, metadata()).is_err(),
-            "{key}"
-        );
+        assert_deployment_error(SpinKvGeo::from_config(baked, &env, metadata()), key);
     }
-    assert!(SpinKvGeo::from_config(baked, &EnvConfig::default(), None).is_err());
-    assert!(
+    assert_deployment_error(
+        SpinKvGeo::from_config(baked, &EnvConfig::default(), None),
+        "undeclared store",
+    );
+    assert_deployment_error(
         SpinKvGeo::from_config(
             BakedManifest::Malformed("broken"),
             &EnvConfig::default(),
-            metadata()
-        )
-        .is_err()
+            metadata(),
+        ),
+        "malformed manifest",
     );
     assert!(
         SpinKvGeo::from_config(BakedManifest::Absent, &EnvConfig::default(), metadata())
@@ -73,7 +73,21 @@ fn kv_selection_uses_manifest_and_validated_overrides() {
             .is_none()
     );
     let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo")]);
-    assert!(SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata()).is_err());
+    assert_deployment_error(
+        SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata()),
+        "settings without a provider",
+    );
+}
+
+/// Selection errors come from the deployment, so assembly answers every request with a 500
+/// whose body the default renderer redacts, never a 4xx that blames the visitor.
+fn assert_deployment_error(result: Result<Option<SpinKvGeo>, EdgeError>, case: &str) {
+    let error = result.expect_err(case);
+    assert_eq!(
+        error.status(),
+        edgezero_core::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "{case}"
+    );
 }
 
 use bytes::Bytes;

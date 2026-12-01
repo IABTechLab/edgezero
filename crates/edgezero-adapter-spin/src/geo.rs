@@ -33,8 +33,9 @@ pub struct SpinKvGeo {
     store_id: String,
 }
 
+/// A deployment misconfiguration, never a client error: assembly renders it as a redacted 500.
 fn invalid_selection() -> EdgeError {
-    EdgeError::validation("invalid Spin KV geo selection")
+    EdgeError::internal(anyhow::anyhow!("invalid Spin KV geo selection"))
 }
 
 impl SpinKvGeo {
