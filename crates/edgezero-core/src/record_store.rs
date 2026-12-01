@@ -323,8 +323,8 @@ pub enum RecordUpdateOutcome<Reason> {
     Conflict,
     /// The planner declined the record as read, with its reason.
     Skipped(Reason),
-    /// A re-read after a lost precondition was older than the rejection. Nothing
-    /// was written.
+    /// A re-read after a lost precondition was older than the rejection, or
+    /// hid an expired row that still blocks Add/CAS. Nothing was written.
     StaleRead,
     /// One replacement won its precondition and was acknowledged.
     Written,
@@ -771,11 +771,14 @@ impl RecordHandle {
     /// again; the update stops at the first acknowledged write, so at most one
     /// replacement lands.
     ///
-    /// A lost precondition proves the record exists under another generation. A
-    /// re-read that returns the rejected generation or misses is older than that
-    /// rejection, as an eventually consistent lookup can be, and ends the update
-    /// with [`RecordUpdateOutcome::StaleRead`]. A record deleted after the
-    /// rejection reads the same way. Generations are not ordered, so an older
+    /// A lost precondition proves the record exists under another generation,
+    /// or, on a provider whose lookup hides expired rows that still block
+    /// Add/CAS (celld until its sweep), that an expired row remains. A re-read
+    /// that returns the rejected generation or misses is older than that
+    /// rejection, as an eventually consistent lookup can be, or sees past such
+    /// an expired row, and ends the update with
+    /// [`RecordUpdateOutcome::StaleRead`]. A record deleted after the rejection
+    /// reads the same way. Generations are not ordered, so an older
     /// distinct generation cannot be detected; a replacement planned on it loses
     /// its precondition.
     ///
