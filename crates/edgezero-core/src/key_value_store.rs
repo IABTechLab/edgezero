@@ -847,9 +847,9 @@ impl From<KvError> for EdgeError {
             KvError::Validation(msg) => {
                 EdgeError::bad_request(format!("kv validation error: {msg}"))
             }
-            KvError::TtlLimitExceeded { requested, maximum } => EdgeError::bad_request(format!(
-                "kv validation error: TTL {requested:?} exceeds maximum of {maximum:?}"
-            )),
+            error @ KvError::TtlLimitExceeded { .. } => {
+                EdgeError::bad_request(format!("kv validation error: {error}"))
+            }
             KvError::Serialization(msg) => {
                 EdgeError::internal(anyhow::anyhow!("kv serialization error: {msg}"))
             }
