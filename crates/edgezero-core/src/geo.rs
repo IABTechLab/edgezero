@@ -118,6 +118,12 @@ impl CountryCode {
 
 /// A syntax-checked ISO 3166-2 component assertion, without a country prefix.
 ///
+/// The value is the first-level subdivision where the provider supplies one, as
+/// `CloudFront` and Cloudflare do. Fastly supplies the more specific subdivision
+/// in countries with several levels: `BNH` (Brighton and Hove) rather than `ENG`
+/// (England) in `GB`. Single-level countries such as `US` give the same code on
+/// every provider.
+///
 /// This does not verify membership in a country's subdivision catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SubdivisionCode(String);
@@ -178,6 +184,9 @@ impl GeoLocation {
     }
 
     /// Return the asserted subdivision, if present. Absence remains unknown.
+    ///
+    /// This is the first-level subdivision where the provider supplies one; Fastly
+    /// supplies the more specific level. See [`SubdivisionCode`].
     #[inline]
     #[must_use]
     pub fn subdivision(&self) -> Option<&SubdivisionCode> {
