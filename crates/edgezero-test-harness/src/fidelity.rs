@@ -824,13 +824,14 @@ fn verify_observation(platform: &str, case: &str, status: u16, verdict: &Value) 
             case,
             "order capability and origin provenance must remain explicit",
         )?;
-        // Local runtimes serve plain HTTP: Fastly and Cloudflare expose JA4
-        // but have none to report; Spin never exposes it. Spoofed JA4 headers
-        // in the `spoof` case must not change this.
-        let expected_ja4_state = if platform == "spin" {
-            "not_exposed"
-        } else {
+        // Local runtimes serve plain HTTP: Fastly exposes JA4 but has none to
+        // report. Spin never exposes it, and Cloudflare reads `cf` only with a
+        // direct-ingress declaration, which this fixture does not make. Spoofed
+        // JA4 headers in the `spoof` case must not change this.
+        let expected_ja4_state = if platform == "fastly" {
             "missing"
+        } else {
+            "not_exposed"
         };
         require(
             verdict["ja4_state"] == expected_ja4_state,

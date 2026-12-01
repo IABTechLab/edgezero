@@ -564,7 +564,8 @@ ordinary runtime logging is `Off`. See [Logging Initialisation](/guide/adapters/
 ### Geo (Axum only)
 
 `[adapters.axum.geo]` selects native geo so `RequestContext::geo()` works without application
-code. Fastly and Cloudflare always report their platform's geo, and other adapters reject the
+code. Fastly always reports its platform's geo, Cloudflare does with
+[direct ingress](#client-info-cloudflare-and-spin) declared, and other adapters reject the
 table.
 
 ```toml
@@ -593,9 +594,9 @@ for [`ctx.client_info()`](./handlers.md#client-metadata). Other adapters reject 
 direct_ingress = true
 ```
 
-| Field            | Default | Description                                                                                            |
-| ---------------- | ------- | ------------------------------------------------------------------------------------------------------ |
-| `direct_ingress` | `false` | Visitors reach the entrypoint directly. Cloudflare: client IP and viewer TLS. Spin: `spin-client-addr` |
+| Field            | Default | Description                                                                                                      |
+| ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------- |
+| `direct_ingress` | `false` | Visitors reach the entrypoint directly. Cloudflare: client IP, viewer TLS, geo and JA4. Spin: `spin-client-addr` |
 
 The setting is read from the baked manifest and has no runtime override. On Spin it cannot be
 combined with an authenticated-header Geo selection. See the

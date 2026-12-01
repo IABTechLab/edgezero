@@ -22,14 +22,14 @@ use edgezero_core::config_store::{ConfigStoreHandle, ConfigStoreOpenFailure};
 use edgezero_core::context::RuntimeVariables;
 use edgezero_core::env_config::EnvConfig;
 use edgezero_core::error::EdgeError;
-use edgezero_core::geo::{GeoOutcome, GeoSource};
+use edgezero_core::geo::{GeoOutcome, GeoSource, GeoStatus, GeoUnavailableReason};
 use edgezero_core::http::{HeaderValue, Method as CoreMethod, Request, Uri, request_builder};
 use edgezero_core::ingress::{
     CapturedTarget, HeaderFidelity, InboundOrigin, IngressBeginOutcome, IngressDispatchOutcome,
     IngressFraming, IngressHeadAccounting, IngressHeadParts, OriginSource, PreparedIngress,
     Preservation, RequestIngress, TargetSource,
 };
-use edgezero_core::ja4::CapturedJa4;
+use edgezero_core::ja4::{CapturedJa4, Ja4Unavailable};
 use edgezero_core::key_value_store::{KvError, KvHandle};
 use edgezero_core::outbound::HttpClient;
 use edgezero_core::response_egress::ResponseEgressEnvelope;
@@ -322,6 +322,9 @@ fn detached_error_envelope(
 
 /// Convert a Cloudflare Worker request into an `EdgeZero` core request.
 ///
+/// The converter has no manifest and so no `direct_ingress` declaration: it never reads `cf`,
+/// and JA4 is `Unavailable(NotExposed)`.
+///
 /// # Errors
 /// Returns [`EdgeError::bad_request`] for invalid runtime methods, header values,
 /// URLs or URIs,
@@ -337,7 +340,8 @@ pub async fn into_core_request(
     env: Env,
     ctx: Context,
 ) -> Result<Request, EdgeError> {
-    let mut request = into_core_request_head(&req, env, Arc::new(ctx), MonotonicClock::default())?;
+    let mut request =
+        into_core_request_head(&req, env, Arc::new(ctx), MonotonicClock::default(), false)?;
     *request.body_mut() =
         cloudflare_body_stream(req)?.map_or_else(Body::empty, Body::from_external_stream);
     Ok(request)
@@ -348,6 +352,7 @@ fn into_core_request_head(
     env: Env,
     ctx: Arc<Context>,
     outbound_clock: MonotonicClock,
+    direct_ingress: bool,
 ) -> Result<Request, EdgeError> {
     let method = CoreMethod::from_bytes(req.inner().method().as_bytes())
         .map_err(|_error| EdgeError::bad_request("invalid runtime method"))?;
@@ -371,12 +376,17 @@ fn into_core_request_head(
             InboundOrigin::parse(scheme, authority.as_str(), OriginSource::RuntimeUri).ok()
         });
     let fidelity = HeaderFidelity::RUNTIME_HEADER_MAP;
-    let ja4 = req
-        .cf()
-        .and_then(worker::Cf::bot_management)
-        .and_then(|bot| bot.ja4());
-    let ingress = RequestIngress::new(target, origin, fidelity)
-        .with_ja4(CapturedJa4::from_runtime_tls(ja4.as_deref()));
+    // Without `direct_ingress`, a service-binding caller can supply its own `cf` object.
+    let ja4 = if direct_ingress {
+        let value = req
+            .cf()
+            .and_then(worker::Cf::bot_management)
+            .and_then(|bot| bot.ja4());
+        CapturedJa4::from_runtime_tls(value.as_deref())
+    } else {
+        CapturedJa4::Unavailable(Ja4Unavailable::NotExposed)
+    };
+    let ingress = RequestIngress::new(target, origin, fidelity).with_ja4(ja4);
 
     let mut builder = request_builder().method(method).uri(uri);
     let headers = req.headers();
@@ -619,9 +629,15 @@ pub(crate) async fn dispatch_with_handles(
         CoreMethod::from_bytes(req.inner().method().as_bytes()).unwrap_or(CoreMethod::GET);
     let context = Arc::new(ctx);
     let runtime = CloudflareEgressRuntime::new(signal, Arc::clone(&context));
-    let geo = request_geo(&req);
+    let geo = request_geo(&req, stores.direct_ingress);
     let client_info = request_client_info(&req, stores.direct_ingress);
-    let head_request = match into_core_request_head(&req, env, context, app.monotonic_clock()) {
+    let head_request = match into_core_request_head(
+        &req,
+        env,
+        context,
+        app.monotonic_clock(),
+        stores.direct_ingress,
+    ) {
         Ok(request) => request,
         Err(error) => {
             drop(req);
@@ -753,7 +769,19 @@ fn cf_tls_field(cf: &Result<JsValue, JsValue>, name: &str) -> Capture<ViewerTlsV
 }
 
 /// Cloudflare's own geolocation from the request's `cf` metadata.
-fn request_geo(req: &CfRequest) -> GeoOutcome {
+///
+/// Without `direct_ingress`, a service-binding caller can supply its own `cf` object, so the
+/// source is not admitted and `cf` is not read.
+fn request_geo(req: &CfRequest, direct_ingress: bool) -> GeoOutcome {
+    if !direct_ingress {
+        return match GeoOutcome::platform(GeoSource::Cloudflare, None, None) {
+            GeoOutcome::Selected { provider, .. } => GeoOutcome::Selected {
+                provider,
+                status: GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress),
+            },
+            GeoOutcome::NoSelection => GeoOutcome::NoSelection,
+        };
+    }
     let cf = req.cf();
     GeoOutcome::platform(
         GeoSource::Cloudflare,
@@ -1994,30 +2022,97 @@ mod tests {
         let platform =
             |country, region| GeoOutcome::platform(GeoSource::Cloudflare, country, region);
         let us_ca = request_with_cf(&[("country", "US"), ("regionCode", "CA")]);
-        assert_eq!(request_geo(&us_ca), platform(Some("US"), Some("CA")));
+        assert_eq!(request_geo(&us_ca, true), platform(Some("US"), Some("CA")));
         assert!(matches!(
-            request_geo(&us_ca),
+            request_geo(&us_ca, true),
             GeoOutcome::Selected {
                 status: GeoStatus::Located { .. },
                 ..
             }
         ));
         let country_only = request_with_cf(&[("country", "GB")]);
-        assert_eq!(request_geo(&country_only), platform(Some("GB"), None));
+        assert_eq!(request_geo(&country_only, true), platform(Some("GB"), None));
         // Cloudflare reports unknown and Tor traffic with placeholder countries.
         let tor = request_with_cf(&[("country", "T1")]);
-        assert_eq!(request_geo(&tor), platform(Some("T1"), None));
+        assert_eq!(request_geo(&tor, true), platform(Some("T1"), None));
         assert!(matches!(
-            request_geo(&tor),
+            request_geo(&tor, true),
             GeoOutcome::Selected {
                 status: GeoStatus::Unavailable(_),
                 ..
             }
         ));
         assert_eq!(
-            request_geo(&native_request(Method::Get, "/", None)),
+            request_geo(&native_request(Method::Get, "/", None), true),
             platform(None, None)
         );
+    }
+
+    #[wasm_bindgen_test]
+    fn cf_geo_is_untrusted_without_direct_ingress() {
+        let us_ca = request_with_cf(&[("country", "US"), ("regionCode", "CA")]);
+        let GeoOutcome::Selected { provider, status } = request_geo(&us_ca, false) else {
+            panic!("Cloudflare geo stays selected without direct ingress");
+        };
+        assert_eq!(provider.as_str(), "cloudflare");
+        assert_eq!(
+            status,
+            GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress)
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn cf_bot_management_ja4_is_read_only_with_direct_ingress() {
+        use edgezero_core::ja4::{Ja4Fingerprint, Ja4Source};
+
+        let fingerprint = "t13d1516h2_8daaf6152771_e5627efa2ab1";
+        for (value, expected) in [
+            (
+                fingerprint,
+                CapturedJa4::Captured {
+                    fingerprint: Ja4Fingerprint::parse(fingerprint).expect("valid JA4"),
+                    source: Ja4Source::RuntimeTls,
+                },
+            ),
+            (
+                "not-a-ja4",
+                CapturedJa4::Unavailable(Ja4Unavailable::Malformed),
+            ),
+            ("", CapturedJa4::Unavailable(Ja4Unavailable::Missing)),
+        ] {
+            for direct_ingress in [true, false] {
+                let inner = Clone::clone(native_request(Method::Get, "/", None).inner());
+                let bot = Object::new();
+                Reflect::set(&bot, &JsValue::from_str("ja4"), &JsValue::from_str(value))
+                    .expect("ja4");
+                let cf = Object::new();
+                Reflect::set(&cf, &JsValue::from_str("botManagement"), &bot)
+                    .expect("botManagement");
+                Reflect::set(&inner, &JsValue::from_str("cf"), &cf).expect("cf");
+                let (env, context) = env_context();
+                let head = into_core_request_head(
+                    &CfRequest::from(inner),
+                    env,
+                    Arc::new(context),
+                    MonotonicClock::default(),
+                    direct_ingress,
+                )
+                .expect("request head");
+                let captured = head
+                    .extensions()
+                    .get::<RequestIngress>()
+                    .and_then(RequestIngress::ja4);
+                if direct_ingress {
+                    assert_eq!(captured, Some(&expected), "{value:?}");
+                } else {
+                    assert_eq!(
+                        captured,
+                        Some(&CapturedJa4::Unavailable(Ja4Unavailable::NotExposed)),
+                        "{value:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn native_request(method: Method, path: &str, body: Option<&[u8]>) -> CfRequest {
@@ -2052,8 +2147,9 @@ mod tests {
         req: CfRequest,
     ) -> Result<ResponseEgressEnvelope, WorkerError> {
         let (env, context) = env_context();
-        let head = into_core_request_head(&req, env, Arc::new(context), app.monotonic_clock())
-            .expect("request head");
+        let head =
+            into_core_request_head(&req, env, Arc::new(context), app.monotonic_clock(), false)
+                .expect("request head");
         dispatch_ingress_stream_and(
             app,
             head,
