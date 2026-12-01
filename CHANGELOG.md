@@ -1333,6 +1333,10 @@ checkpoints and unverified qualification gates rather than presenting them as ne
   deadline. Excess/late-error tails fail, pending/empty tails stay deadline-bounded, detached finite
   fallbacks retain GET payloads, and HEAD remains bodyless. Registration expiry selects 504 rather
   than a conversion 500.
+- Keep an Axum response's write deadline on its HTTP/1 connection after Hyper takes the final
+  frame, until the queued bytes flush. A client that stops reading is closed at that deadline
+  instead of holding a connection slot; the attempt still reports `HostHandoff`, which can now be
+  followed by the deadline close.
 - Make assembly core-owned and fallible through `App::build::<A>(platform)` and
   `Hooks::configure(&mut App) -> Result<(), EdgeError>`. Install target metadata before configuration,
   propagate hook errors unchanged, and reject successful configuration that changes any platform
@@ -1466,6 +1470,8 @@ errors remain visible on stderr regardless of runtime logging level.
 | Public Axum `EdgeZeroAxumService` and the `service` / `response` modules (now private)                | `dev_server::run_app` / `run_app_with_preflight`, or `AxumDevServer::with_config` with its store setters and `run()` / `serve(listener, shutdown)`                 |
 | Unknown top-level `edgezero.toml` keys, previously ignored                                            | Rejected at load and when `app!` compiles. Use only `adapters`, `app`, `capabilities`, `environment`, `logging`, `stores` and `triggers`                           |
 | Spin `allowed_outbound_hosts`, previously unchecked                                                   | Spin `build` / `serve` / `deploy` require it to equal the canonical `[capabilities.outbound].hosts` (default `["https://*:*"]`)                                    |
+| `validate_for_dispatch` / `image_optimizer::validate_options` contract violations as 400              | 500 `Internal`, `message()` `internal error: <text>`; match `EdgeError::Internal`. Forwarding a non-portable method or buffered GET/HEAD body answers 500          |
+| Validated extractor 422 messages echoing rejected values from the validator's `Display`               | `` {field}: failed `{rule}` validation ``, naming only the first violating field                                                                                   |
 
 Earlier PR revisions additionally require these migrations:
 
