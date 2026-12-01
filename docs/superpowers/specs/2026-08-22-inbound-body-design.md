@@ -13,22 +13,25 @@
 
 ## Native JSON policy addendum, issue #393
 
-The portable 8 MiB JSON default and unmanaged overflow 400 described below remain unchanged.
-Axum-managed JSON buffering now selects a configurable 2 MiB default, exactly 2,097,152 bytes,
-and typed `PayloadTooLarge`/413. JSON helpers always select the policy; generic buffering selects
-it for captured JSON/+json ingress. Explicit caller caps may tighten it, and ordinary Form keeps
-its 1 MiB cap. Taken streams, fallback discard, forwarding, and manual collection remain excluded.
+The portable 8 MiB JSON default stays in place. The shared collector on the #275 baseline
+already reports overflow as typed `PayloadTooLarge`/413, including for generic non-JSON
+buffering. Older 400 overflow examples below predate that change.
 
-Public `Body` is non-exhaustive with an opaque, nonrecursive policy carrier. Private initial/cache
-provenance preserves the original ceiling/classification across successful fresh/routed context
-reconstruction despite head mutation. Cached rechecks stay stateless. Exhaustive `BodyContent`
-exposes raw buffered/streamed ownership to transports without policy; no grant, clock, route,
-deadline, or completion is added to the metadata carrier.
+Axum-managed JSON buffering defaults to a configurable 2 MiB (2,097,152 bytes). JSON helpers
+always use the policy; generic buffering uses it on captured JSON or +json ingress. Explicit
+caller caps can tighten the ceiling. Ordinary Form retains its 1 MiB caller cap. Taken streams,
+fallback discard, forwarding, and manual collection do not acquire the native JSON ceiling.
 
-Implementation is provisional on the hosting stack by explicit user approval. Accepted #275
-integration and affected evidence must be re-audited after the later rebase. See the
-[#393 spec](2026-10-06-axum-buffered-json-body-limit-design.md) and its implementation plan for
-configuration, compatibility, and required evidence. Historical examples below are not rewritten.
+The existing `Body` struct carries private policy and initial/cache provenance. Reconstructing
+a request with the same body preserves them even if the head changes. Cached caller-cap checks
+do not poison the cache; on re-entry through protected dispatch the new input guard still
+accounts for the original bytes once. Raw `BodyPayload` handoff through `Body::into_parts` drops
+the metadata while preserving the exact optional egress owner. Admission and completion
+ownership are not part of the policy.
+
+See the [#393 spec](2026-10-06-axum-buffered-json-body-limit-design.md) and its implementation plan
+for configuration and required evidence. Re-audit the inherited paths and rerun affected checks
+once the prerequisite stack is accepted.
 
 ## 1. Scope
 

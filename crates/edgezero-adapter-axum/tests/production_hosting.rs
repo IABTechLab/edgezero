@@ -13,10 +13,10 @@ mod native_proxy;
 mod tests {
     use super::native_proxy::{Assertions, LocalProxy, verified_tls_request};
     use std::collections::HashSet;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::{self, BufRead as _, BufReader, Read, Write as _};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -30,6 +30,10 @@ mod tests {
     use tokio::net::TcpSocket;
 
     const WAIT: Duration = Duration::from_secs(5);
+    const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+    const BIND_IN_USE: &str = "startup bind: listener: address in use";
+    const PROXY_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+    const INGRESS_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
     /// Launch attempts before a host that keeps losing its released port fails the test.
     const SPAWN_ATTEMPTS: usize = 3;
 
@@ -74,7 +78,7 @@ mod tests {
     /// reservations, client streams and spawns hold this lock so they never overlap.
     static RESERVE_OR_SPAWN: Mutex<()> = Mutex::new(());
 
-    fn reserve_or_spawn() -> MutexGuard<'static, ()> {
+    pub(super) fn reserve_or_spawn() -> MutexGuard<'static, ()> {
         RESERVE_OR_SPAWN
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -92,10 +96,8 @@ mod tests {
     }
 
     /// Reserves a loopback port and keeps it bound, but not listening, until the holder drops.
-    /// No parallel test can bind the port meanwhile and nothing accepts a connection to it, so
-    /// a "nothing answers" check cannot reach a server that reused a released reservation.
-    /// While held, the check cannot fail by itself: callers also assert that the server never
-    /// reached its listener bind.
+    /// Use this to prove failure before bind: an early bind would produce the same
+    /// address-in-use error as the occupied-bind control, not the expected startup category.
     fn reserved_address() -> (SocketAddr, TcpSocket) {
         let _reserving = reserve_or_spawn();
         let socket = TcpSocket::new_v4().expect("port reservation socket");
@@ -232,25 +234,16 @@ mod tests {
             for reader in self.readers.drain(..) {
                 let _joined = reader.join();
             }
-            let previous = (self.addr().to_string(), self.addr().port().to_string());
+            let old_port = self.addr.port().to_string();
+            let uses_ambient_port = self.command.get_envs().any(|(key, value)| {
+                key == "EDGEZERO__ADAPTER__PORT"
+                    && value.and_then(OsStr::to_str) == Some(old_port.as_str())
+            });
             let addr = address();
-            let replacements: Vec<_> = self
-                .command
-                .get_envs()
-                .filter_map(|(key, value)| {
-                    let current = value?.to_str()?;
-                    let replacement = if current == previous.0 {
-                        addr.to_string()
-                    } else if current == previous.1 {
-                        addr.port().to_string()
-                    } else {
-                        return None;
-                    };
-                    Some((key.to_owned(), replacement))
-                })
-                .collect();
-            for (key, value) in replacements {
-                self.command.env(key, value);
+            self.command.env("FIXTURE_BIND", addr.to_string());
+            if uses_ambient_port {
+                self.command
+                    .env("EDGEZERO__ADAPTER__PORT", addr.port().to_string());
             }
             self.addr = addr;
             self.token = spawn_token();
@@ -293,27 +286,30 @@ mod tests {
                         reader.join().expect("output reader");
                     }
                     let log = self.log();
-                    assert!(log.contains("startup bind"), "early process failure: {log}");
-                    self.respawn("bind lost", &mut attempts);
+                    assert!(log.contains(BIND_IN_USE), "early process failure: {log}");
+                    self.respawn(BIND_IN_USE, &mut attempts);
                     deadline = Instant::now().checked_add(WAIT).expect("startup timer");
                     continue;
                 }
-                if let Ok(response) = self.request("/fixture-ready")
+                if let Ok(response) =
+                    self.request_with_timeout("/fixture-ready", STARTUP_PROBE_TIMEOUT)
                     && response.starts_with("HTTP/1.1 200")
+                    && self.serves_own_token(&response)
                 {
-                    if self.serves_own_token(&response) {
-                        return;
-                    }
-                    self.respawn("port taken by another listener", &mut attempts);
-                    deadline = Instant::now().checked_add(WAIT).expect("startup timer");
-                    continue;
+                    return;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
         }
 
         fn request(&self, path: &str) -> io::Result<String> {
+            self.request_with_timeout(path, WAIT)
+        }
+
+        fn request_with_timeout(&self, path: &str, timeout: Duration) -> io::Result<String> {
             let mut socket = self.socket()?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.set_write_timeout(Some(timeout))?;
             write!(
                 socket,
                 "GET {path} HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
@@ -387,7 +383,8 @@ mod tests {
         }
     }
 
-    fn failed(command: Command, addr: SocketAddr, category: &str) -> String {
+    fn failed(mut command: Command, addr: SocketAddr, category: &str) -> String {
+        command.env("FIXTURE_LOG_STARTUP", "1");
         let mut server = Server::spawn(command, addr);
         assert!(!server.wait().success());
         let log = server.log();
@@ -401,8 +398,10 @@ mod tests {
             !log.contains("startup bind"),
             "failed startup reached bind: {log}"
         );
-        TcpStream::connect_timeout(&addr, Duration::from_millis(50))
-            .expect_err("failed startup never accepts connections");
+        assert!(
+            !log.contains("native server ready"),
+            "failed startup became ready: {log}"
+        );
         log
     }
 
@@ -435,7 +434,7 @@ mod tests {
         );
         let sending = thread::spawn(move || -> io::Result<()> {
             writer.write_all(request_head.as_bytes())?;
-            for chunk in body.chunks(0x4000) {
+            for chunk in body.chunks(16 * 1024) {
                 if chunked {
                     write!(writer, "{:x}\r\n", chunk.len())?;
                 }
@@ -552,11 +551,20 @@ mod tests {
         )
     }
 
-    fn assert_metadata(value: &Value, client: &str, host: &str, scheme: &str, result: &str) {
+    fn assert_metadata(
+        value: &Value,
+        client: Option<&str>,
+        host: &str,
+        scheme: &str,
+        result: &str,
+    ) {
         let facts = &value["handler"];
         assert_eq!(value["admission"], *facts, "admission view");
         assert_eq!(value["middleware"], *facts, "middleware view");
-        assert_eq!(facts["client"], client);
+        assert_eq!(facts["client"], json!(client));
+        if client.is_none() {
+            assert_eq!(facts["client_source"], "unavailable");
+        }
         assert_eq!(facts["host"], host);
         assert_eq!(facts["scheme"], scheme);
         assert_eq!(facts["forwarding_result"], result);
@@ -568,6 +576,15 @@ mod tests {
         let id = facts["request_id"].as_str().expect("application ID");
         assert_eq!(id.len(), 64);
         assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    fn assert_peer_ip(value: &Value, expected: Ipv4Addr) {
+        let peer: SocketAddr = value["handler"]["peer"]
+            .as_str()
+            .expect("owned peer")
+            .parse()
+            .expect("socket peer");
+        assert_eq!(peer.ip(), IpAddr::V4(expected));
     }
 
     fn assert_no_diagnostic_headers(response: &str) {
@@ -598,6 +615,31 @@ mod tests {
             .env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", networks)
             .env("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", family);
         launch
+    }
+
+    fn require_proxy_sources(test: &str, sources: &[Ipv4Addr]) -> bool {
+        let mut available = true;
+        for &source in sources {
+            let _reserving = reserve_or_spawn();
+            let socket = TcpSocket::new_v4().expect("proxy source probe socket");
+            match socket.bind(SocketAddr::from((source, 0))) {
+                Ok(()) => {}
+                Err(error)
+                    if cfg!(target_os = "macos")
+                        && error.kind() == io::ErrorKind::AddrNotAvailable =>
+                {
+                    // Write directly to stderr so libtest does not capture a passing skip.
+                    writeln!(
+                        io::stderr().lock(),
+                        "skipping {test}: cannot bind {source}; run `sudo ifconfig lo0 alias {source} up` and rerun"
+                    )
+                    .expect("proxy skip notice");
+                    available = false;
+                }
+                Err(error) => panic!("{test} requires binding {source}: {error}"),
+            }
+        }
+        available
     }
 
     fn assert_final_zero(server: &Server) {
@@ -666,6 +708,10 @@ mod tests {
         )));
         assert!(message.contains("duration_us="));
         assert!(message.contains("bytes_written=") || record["bytes_written"].is_null());
+        let source_failure = message
+            .split_ascii_whitespace()
+            .find_map(|field| field.strip_prefix("source_failure="));
+        assert_eq!(source_failure, record["source_failure"].as_str());
     }
 
     #[test]
@@ -681,7 +727,7 @@ mod tests {
         let value = response_json(&response);
         assert_metadata(
             &value,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             "direct.example:8080",
             "http",
             "untrusted_peer",
@@ -689,12 +735,7 @@ mod tests {
         for field in ["client_source", "host_source", "scheme_source"] {
             assert_eq!(value["handler"][field], "direct");
         }
-        let peer: SocketAddr = value["handler"]["peer"]
-            .as_str()
-            .expect("owned peer")
-            .parse()
-            .expect("socket peer");
-        assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
         let expected_bytes = request
             .split("\r\n")
             .skip(1)
@@ -723,6 +764,9 @@ mod tests {
 
     #[test]
     fn native_source_bound_single_proxy_and_mapped_cidr_match_only_owned_peers() {
+        if !require_proxy_sources("native single-proxy test", &[PROXY_SOURCE]) {
+            return;
+        }
         for networks in [
             "127.0.0.2/32",
             "::ffff:127.0.0.2/128",
@@ -738,7 +782,7 @@ mod tests {
             server.ready();
             let proxy = LocalProxy::start(
                 server.addr(),
-                Ipv4Addr::new(127, 0, 0, 2),
+                PROXY_SOURCE,
                 Assertions::AppendForwarded {
                     host: "public.example",
                     scheme: "https",
@@ -755,7 +799,7 @@ mod tests {
             let trusted = networks != "127.0.0.3/32";
             assert_metadata(
                 &value,
-                if trusted { "127.0.0.1" } else { "127.0.0.2" },
+                Some(if trusted { "127.0.0.1" } else { "127.0.0.2" }),
                 if trusted {
                     "public.example"
                 } else {
@@ -768,12 +812,7 @@ mod tests {
                     "untrusted_peer"
                 },
             );
-            let peer: SocketAddr = value["handler"]["peer"]
-                .as_str()
-                .expect("proxy peer")
-                .parse()
-                .expect("peer address");
-            assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+            assert_peer_ip(&value, PROXY_SOURCE);
             assert_no_diagnostic_headers(&response);
             server.signal("TERM");
             assert!(server.wait().success());
@@ -783,6 +822,9 @@ mod tests {
 
     #[test]
     fn native_two_proxy_chain_stops_at_untrusted_hop_and_gateway_replaces_prefix() {
+        if !require_proxy_sources("native two-proxy test", &[PROXY_SOURCE, INGRESS_SOURCE]) {
+            return;
+        }
         for (networks, boundary) in [
             ("127.0.0.2/32,127.0.0.3/32", "127.0.0.1"),
             ("127.0.0.3/32", "127.0.0.2"),
@@ -796,7 +838,7 @@ mod tests {
             server.ready();
             let ingress = LocalProxy::start(
                 server.addr(),
-                Ipv4Addr::new(127, 0, 0, 3),
+                INGRESS_SOURCE,
                 Assertions::AppendForwarded {
                     host: "final.example",
                     scheme: "https",
@@ -805,7 +847,7 @@ mod tests {
             );
             let first = LocalProxy::start(
                 ingress.addr(),
-                Ipv4Addr::new(127, 0, 0, 2),
+                PROXY_SOURCE,
                 Assertions::AppendForwarded {
                     host: "earlier.example",
                     scheme: "http",
@@ -818,14 +860,9 @@ mod tests {
                     "Forwarded: for=198.51.100.99;host=attacker.example;proto=http\r\n",
                 ),
             ));
-            assert_metadata(&value, boundary, "final.example", "https", "accepted");
+            assert_metadata(&value, Some(boundary), "final.example", "https", "accepted");
             assert_eq!(value["handler"]["host_source"], "trusted_forwarded");
-            assert!(
-                value["handler"]["peer"]
-                    .as_str()
-                    .expect("last proxy peer")
-                    .starts_with("127.0.0.3:")
-            );
+            assert_peer_ip(&value, INGRESS_SOURCE);
             server.signal("TERM");
             assert!(server.wait().success());
             assert_final_zero(&server);
@@ -839,7 +876,7 @@ mod tests {
         server.ready();
         let gateway = LocalProxy::start(
             server.addr(),
-            Ipv4Addr::new(127, 0, 0, 3),
+            INGRESS_SOURCE,
             Assertions::ReplaceForwarded {
                 client: "203.0.113.7".parse().expect("verified gateway client"),
                 host: "gateway.example",
@@ -855,7 +892,7 @@ mod tests {
         ));
         assert_metadata(
             &value,
-            "203.0.113.7",
+            Some("203.0.113.7"),
             "gateway.example",
             "https",
             "accepted",
@@ -867,21 +904,34 @@ mod tests {
 
     fn assert_missing_unresolved_and_duplicate_family(addr: SocketAddr, family: &str) {
         // This source-bound relay preserves deliberate bad inputs rather than sanitizing them.
-        let gateway = LocalProxy::start(
-            addr,
-            Ipv4Addr::new(127, 0, 0, 2),
-            Assertions::Preserve,
-            false,
+        let gateway = LocalProxy::start(addr, PROXY_SOURCE, Assertions::Preserve, false);
+        let absent = response_json(&raw_request(gateway.addr(), &metadata_request("")));
+        assert_metadata(
+            &absent,
+            Some("127.0.0.2"),
+            "direct.example:8080",
+            "http",
+            "absent",
         );
-        let absent = if family == "forwarded" {
+        assert_peer_ip(&absent, PROXY_SOURCE);
+        assert_eq!(absent["handler"]["client_source"], "direct");
+
+        let without_address = if family == "forwarded" {
             "Forwarded: host=partial.example;proto=https\r\nX-Forwarded-For: 198.51.100.9\r\n"
         } else {
             "X-Forwarded-Host: partial.example\r\nX-Forwarded-Proto: https\r\nForwarded: for=198.51.100.9\r\n"
         };
-        let missing_client = response_json(&raw_request(gateway.addr(), &metadata_request(absent)));
+        let missing_client = response_json(&raw_request(
+            gateway.addr(),
+            &metadata_request(without_address),
+        ));
         assert_metadata(
             &missing_client,
-            "127.0.0.2",
+            if family == "forwarded" {
+                None
+            } else {
+                Some("127.0.0.2")
+            },
             "partial.example",
             "https",
             if family == "forwarded" {
@@ -890,6 +940,7 @@ mod tests {
                 "partial"
             },
         );
+        assert_peer_ip(&missing_client, PROXY_SOURCE);
         for headers in [
             if family == "forwarded" {
                 "Forwarded: for=unknown;host=gap.example;proto=https\r\n"
@@ -903,13 +954,15 @@ mod tests {
             },
         ] {
             let value = response_json(&raw_request(gateway.addr(), &metadata_request(headers)));
-            assert_metadata(
-                &value,
-                "127.0.0.2",
-                "gap.example",
-                "https",
-                "unresolved_chain",
-            );
+            assert_metadata(&value, None, "gap.example", "https", "unresolved_chain");
+            assert_peer_ip(&value, PROXY_SOURCE);
+            let source = if family == "forwarded" {
+                "trusted_forwarded"
+            } else {
+                "trusted_x_forwarded"
+            };
+            assert_eq!(value["handler"]["host_source"], source);
+            assert_eq!(value["handler"]["scheme_source"], source);
         }
         let duplicate = if family == "forwarded" {
             "Forwarded: for=198.51.100.8;for=203.0.113.9;host=good.example;proto=https\r\n"
@@ -920,15 +973,19 @@ mod tests {
             response_json(&raw_request(gateway.addr(), &metadata_request(duplicate)));
         assert_metadata(
             &malformed_duplicate,
-            "127.0.0.2",
+            None,
             "direct.example:8080",
             "http",
             "malformed",
         );
+        assert_peer_ip(&malformed_duplicate, PROXY_SOURCE);
     }
 
     #[test]
     fn native_selected_families_conflicts_malformed_sets_gaps_and_exhaustion() {
+        if !require_proxy_sources("native forwarding-family test", &[PROXY_SOURCE]) {
+            return;
+        }
         for family in ["forwarded", "x-forwarded"] {
             let roots = Roots::new();
             let addr = address();
@@ -948,17 +1005,12 @@ mod tests {
                     scheme: "https",
                 }
             };
-            let proxy = LocalProxy::start(
-                server.addr(),
-                Ipv4Addr::new(127, 0, 0, 2),
-                assertions,
-                false,
-            );
+            let proxy = LocalProxy::start(server.addr(), PROXY_SOURCE, assertions, false);
             for (prefix, expected_result, client, host, scheme) in [
                 (
                     "Forwarded: for=198.51.100.1;host=wrong.example;proto=http\r\nX-Forwarded-For: 203.0.113.1\r\nX-Forwarded-Host: wrong.example\r\nX-Forwarded-Proto: http\r\n",
                     "accepted",
-                    "127.0.0.1",
+                    Some("127.0.0.1"),
                     "selected.example",
                     "https",
                 ),
@@ -969,7 +1021,7 @@ mod tests {
                         "X-Forwarded-For: bad-address\r\n"
                     },
                     "malformed",
-                    "127.0.0.2",
+                    None,
                     "direct.example:8080",
                     "http",
                 ),
@@ -980,13 +1032,14 @@ mod tests {
                         "X-Forwarded-For: unknown\r\n"
                     },
                     "accepted",
-                    "127.0.0.1",
+                    Some("127.0.0.1"),
                     "selected.example",
                     "https",
                 ),
             ] {
                 let value = response_json(&raw_request(proxy.addr(), &metadata_request(prefix)));
                 assert_metadata(&value, client, host, scheme, expected_result);
+                assert_peer_ip(&value, PROXY_SOURCE);
             }
             assert_missing_unresolved_and_duplicate_family(server.addr(), family);
             server.signal("TERM");
@@ -996,7 +1049,7 @@ mod tests {
                 .into_iter()
                 .filter(|record| record["route"] == "/native-metadata")
                 .collect::<Vec<_>>();
-            assert_eq!(records.len(), 7);
+            assert_eq!(records.len(), 8);
             for record in records {
                 assert_record_log(&server, &record);
                 if record["forwarding_result"] == "malformed" {
@@ -1008,6 +1061,9 @@ mod tests {
 
     #[test]
     fn native_verified_tls_ingress_overwrites_public_assertions_and_rejects_wrong_name() {
+        if !require_proxy_sources("native verified TLS test", &[PROXY_SOURCE]) {
+            return;
+        }
         let roots = Roots::new();
         let addr = address();
         let mut server = Server::spawn(
@@ -1017,7 +1073,7 @@ mod tests {
         server.ready();
         let proxy = LocalProxy::start(
             server.addr(),
-            Ipv4Addr::new(127, 0, 0, 2),
+            PROXY_SOURCE,
             Assertions::AppendForwarded {
                 host: "native-proxy.test",
                 scheme: "https",
@@ -1032,7 +1088,7 @@ mod tests {
         let value = response_json(&response);
         assert_metadata(
             &value,
-            "127.0.0.1",
+            Some("127.0.0.1"),
             "native-proxy.test",
             "https",
             "accepted",
@@ -1430,17 +1486,19 @@ mod tests {
 
     #[test]
     fn native_actual_wire_prefix_precedes_source_and_deadline_failure_without_second_response() {
-        for (path, prefix, outcome, dropped) in [
+        for (path, prefix, outcome, source_failure, dropped) in [
             (
                 "/native-source",
                 b"source-prefix".as_slice(),
                 "source_error",
+                Some("internal"),
                 "SOURCE_DROPPED",
             ),
             (
                 "/native-deadline",
                 b"deadline-prefix".as_slice(),
                 "deadline_exceeded",
+                None,
                 "DEADLINE_DROPPED",
             ),
         ] {
@@ -1484,6 +1542,7 @@ mod tests {
                 "selected status is not successful delivery"
             );
             assert_eq!(record["outcome"], outcome);
+            assert_eq!(record["source_failure"], json!(source_failure));
             assert_eq!(record["level"], "WARN");
             assert_eq!(record["bytes_written"], prefix.len());
             assert_eq!(record["body_kind"], "application");
@@ -1763,7 +1822,7 @@ mod tests {
     #[test]
     fn native_invalid_proxy_and_record_settings_fail_before_ready_without_input_disclosure() {
         let roots = Roots::new();
-        for (networks, family, records, category) in [
+        let cases = [
             (
                 Some("NETWORK_SENTINEL.invalid"),
                 Some("forwarded"),
@@ -1803,9 +1862,13 @@ mod tests {
             ),
             (None, None, Some("RECORDS_SENTINEL"), "REQUEST_RECORDS"),
             (None, None, Some("FALSE"), "REQUEST_RECORDS"),
-        ] {
+        ];
+        for (mode, (networks, family, records, category)) in ["diagnostics", "bare-dev"]
+            .into_iter()
+            .flat_map(|mode| cases.map(|case| (mode, case)))
+        {
             let (addr, _addr_held) = reserved_address();
-            let mut launch = command("diagnostics", &roots, addr);
+            let mut launch = command(mode, &roots, addr);
             if let Some(value) = networks {
                 launch.env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", value);
             }
@@ -1827,6 +1890,7 @@ mod tests {
             if let Some(value) = records {
                 assert!(!log.contains(value), "record-setting input leaked: {log}");
             }
+            assert!(!log.contains("FAMILY_SENTINEL"));
         }
     }
 
@@ -1834,7 +1898,7 @@ mod tests {
     fn native_non_unicode_proxy_and_record_settings_fail_instead_of_defaulting() {
         use std::os::unix::ffi::OsStringExt as _;
         let roots = Roots::new();
-        for (key, category) in [
+        let cases = [
             (
                 "EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS",
                 "TRUSTED_PROXY_CIDRS",
@@ -1844,9 +1908,13 @@ mod tests {
                 "FORWARDING_HEADER_FAMILY",
             ),
             ("EDGEZERO__LOGGING__REQUEST_RECORDS", "REQUEST_RECORDS"),
-        ] {
+        ];
+        for (mode, (key, category)) in ["diagnostics", "bare-dev"]
+            .into_iter()
+            .flat_map(|mode| cases.map(|case| (mode, case)))
+        {
             let (addr, _addr_held) = reserved_address();
-            let mut launch = command("diagnostics", &roots, addr);
+            let mut launch = command(mode, &roots, addr);
             let mut raw = b"NON_UNICODE_SENTINEL".to_vec();
             raw.push(0xff);
             launch.env(key, OsString::from_vec(raw));
@@ -1857,14 +1925,58 @@ mod tests {
             );
             assert!(!log.contains("HOOK_ENTERED") && !log.contains("phase=ready"));
             assert!(
-                !log.contains('\u{fffd}'),
+                !log.contains('\u{fffd}') && !log.contains("NON_UNICODE_SENTINEL"),
                 "no lossy rendering of non-Unicode input"
             );
         }
     }
 
     #[test]
+    fn native_explicit_builders_use_the_supplied_policy_and_keep_observing_with_logs_disabled() {
+        for (mode, shutdown) in [
+            ("diagnostics-explicit-options", "TERM"),
+            ("diagnostics-explicit-server", "INT"),
+        ] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut launch = native_command(mode, &roots, addr, "INVALID_CIDR", "INVALID_FAMILY");
+            launch.env("EDGEZERO__LOGGING__REQUEST_RECORDS", "INVALID_RECORDS");
+            let mut server = Server::spawn(launch, addr);
+            server.ready();
+            let response = raw_request(
+                server.addr(),
+                &metadata_request(
+                    "Forwarded: for=198.51.100.7;host=explicit.example;proto=https\r\n",
+                ),
+            );
+            let value = response_json(&response);
+            assert_metadata(
+                &value,
+                Some("198.51.100.7"),
+                "explicit.example",
+                "https",
+                "accepted",
+            );
+            assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+
+            server.signal(shutdown);
+            assert!(server.wait().success(), "{}", server.log());
+            assert_final_zero(&server);
+            let record = route_record(&server, "/native-metadata");
+            assert_eq!(record["id"], value["handler"]["request_id"]);
+            assert_eq!(record["forwarding_result"], "accepted");
+            assert!(framework_logs(&server).iter().all(|entry| {
+                let message = entry["message"].as_str().expect("framework message");
+                !message.starts_with("request_terminal ")
+                    && !message.starts_with("request_ingress ")
+            }));
+        }
+    }
+
+    #[test]
     fn json_body_limit_wire_content_length_and_chunked() {
+        const DEFAULT_LIMIT: usize = 2 * 1024 * 1024;
+
         let roots = Roots::new();
         let addr = address();
         let mut server = Server::spawn(command("bare", &roots, addr), addr);
@@ -1876,7 +1988,7 @@ mod tests {
                     &server,
                     "/json",
                     Some("application/json"),
-                    exact_json(0x0020_0000),
+                    exact_json(DEFAULT_LIMIT),
                     chunked,
                 ),
                 200,
@@ -1887,7 +1999,7 @@ mod tests {
                     &server,
                     "/json",
                     Some("application/json"),
-                    exact_json(0x0020_0001),
+                    exact_json(DEFAULT_LIMIT + 1),
                     chunked,
                 ),
                 413,
@@ -1940,23 +2052,23 @@ mod tests {
             );
             for media in [
                 "application/json",
-                "Application/Problem+JSON; charset=utf-8",
+                "Application/Problem+JSON \t;\tcharset=utf-8; profile=\"\"",
             ] {
+                assert_upload_status(
+                    &upload(&server, "/generic", Some(media), exact_json(64), false),
+                    200,
+                );
                 assert_upload_status(
                     &upload(&server, "/generic", Some(media), exact_json(65), true),
                     413,
                 );
             }
-            assert_upload_status(
-                &upload(
-                    &server,
-                    "/generic",
-                    Some("text/plain"),
-                    exact_json(65),
-                    false,
-                ),
-                200,
-            );
+            for media in ["text/plain", "application/json+xml"] {
+                assert_upload_status(
+                    &upload(&server, "/generic", Some(media), exact_json(65), false),
+                    200,
+                );
+            }
             for media in ["application/json", "application/octet-stream"] {
                 assert_upload_status(
                     &upload(&server, "/taken", Some(media), exact_json(4096), true),
@@ -2007,6 +2119,79 @@ mod tests {
             server.signal(signal);
             assert!(server.wait().success(), "{}", server.log());
         }
+    }
+
+    #[test]
+    fn legacy_dev_ctrl_c_cancels_without_a_drain_budget() {
+        for mode in ["bare-dev", "dev-server", "dev-serve"] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut cmd = command(mode, &roots, addr);
+            cmd.env(
+                "EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS",
+                "not-a-dev-setting",
+            );
+            let mut server = Server::spawn(cmd, addr);
+            server.ready();
+            let mut client = server.socket().expect("dev socket");
+            client
+                .write_all(b"GET /pending HTTP/1.1\r\nHost: fixture\r\n\r\n")
+                .expect("request");
+            server.wait_line("DISPATCH");
+            server.signal("INT");
+            assert!(server.wait().success(), "{mode}: {}", server.log());
+            assert_eq!(server.log().matches("WORK_DROPPED").count(), 1);
+            assert!(!server.log().contains("grace exhausted"));
+            if mode == "bare-dev" {
+                assert!(
+                    server
+                        .log()
+                        .contains(&format!("native server ready on http://{}", server.addr()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_dev_leaves_sigterm_to_the_host() {
+        for mode in ["bare-dev", "dev-server", "dev-serve"] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut server = Server::spawn(command(mode, &roots, addr), addr);
+            server.ready();
+            server.signal("TERM");
+            assert_eq!(
+                server.wait().signal(),
+                Some(libc::SIGTERM),
+                "{mode}: {}",
+                server.log()
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_logs_during_configuration_before_readiness() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut server = Server::spawn(command("managed-logging", &roots, addr), addr);
+        server.ready();
+        server.signal("TERM");
+        assert!(server.wait().success());
+        let log = server.log();
+        let configure = log
+            .find("fixture configured")
+            .expect("managed configuration log");
+        let ready = log.find("native server ready").expect("readiness log");
+        assert!(configure < ready, "{log}");
+    }
+
+    #[test]
+    fn repeated_embedding_keeps_the_host_logger_and_filter() {
+        let roots = Roots::new();
+        let (addr, _addr_held) = reserved_address();
+        let mut server = Server::spawn(command("embedding-logging", &roots, addr), addr);
+        assert!(server.wait().success(), "{}", server.log());
+        assert_eq!(server.log().matches("INITIALIZED").count(), 2);
     }
 
     #[test]
@@ -2093,13 +2278,18 @@ mod tests {
     fn stop_during_startup_never_binds_or_becomes_ready() {
         let roots = Roots::new();
         let (addr, _addr_held) = reserved_address();
-        let mut server = Server::spawn(command("starting", &roots, addr), addr);
+        let mut cmd = command("starting", &roots, addr);
+        cmd.env("FIXTURE_LOG_STARTUP", "1");
+        let mut server = Server::spawn(cmd, addr);
         server.wait_line("INITIALIZING");
-        TcpStream::connect_timeout(&addr, Duration::from_millis(50))
-            .expect_err("initialization precedes binding");
         server.signal("TERM");
         assert!(server.wait().success());
-        assert!(server.log().contains("STARTUP_DROPPED"));
+        let log = server.log();
+        assert!(log.contains("STARTUP_DROPPED"));
+        assert!(
+            !log.contains("native server ready") && !log.contains("startup bind"),
+            "{log}"
+        );
     }
 
     #[test]
@@ -2132,7 +2322,10 @@ mod tests {
             failed(cmd, addr, category);
         }
         for (mode, category) in [
-            ("hook-error", "application configuration"),
+            (
+                "hook-error",
+                "startup configure: application: assembly failed",
+            ),
             ("initializer-error", "initializer"),
         ] {
             let (addr, _addr_held) = reserved_address();
@@ -2151,14 +2344,38 @@ mod tests {
     }
 
     #[test]
+    fn store_free_production_validates_explicit_config_limits() {
+        let roots = Roots::new();
+        let (addr, _addr_held) = reserved_address();
+        let mut cmd = command("bare", &roots, addr);
+        cmd.env(
+            "EDGEZERO__ADAPTER__CONFIG_STORE__MAX_ENTRIES",
+            "VALUE_SENTINEL",
+        );
+        failed(cmd, addr, "invalid Axum config-store setting `max_entries`");
+    }
+
+    #[test]
     fn occupied_bind_is_a_real_redacted_process_failure() {
         let roots = Roots::new();
-        let occupied = TcpListener::bind("127.0.0.1:0").expect("occupied port");
-        let addr = occupied.local_addr().expect("address");
+        let (addr, _addr_held) = reserved_address();
         let mut server = Server::spawn(command("bare", &roots, addr), addr);
         assert!(!server.wait().success());
-        assert!(server.log().contains("bind"));
-        assert!(!server.log().contains("SENTINEL"));
+        let log = server.log();
+        assert!(log.contains(BIND_IN_USE), "{log}");
+        assert!(!log.contains("SENTINEL"));
+        assert!(!log.contains(&addr.to_string()));
+    }
+
+    #[test]
+    fn fixture_respawns_only_after_losing_its_bind() {
+        let roots = Roots::new();
+        let (addr, _addr_held) = reserved_address();
+        let mut server = Server::spawn(command("bare", &roots, addr), addr);
+        server.ready();
+        assert_ne!(server.addr(), addr);
+        server.signal("TERM");
+        assert!(server.wait().success(), "{}", server.log());
     }
 
     #[test]
@@ -2285,7 +2502,7 @@ mod tests {
         failed(
             command("initialized", &roots, second_addr),
             second_addr,
-            "locked",
+            "startup KV: first: locked by another owner",
         );
         assert_eq!(
             fs::read_dir(roots.data.path()).expect("databases").count(),
@@ -2331,6 +2548,30 @@ mod tests {
     }
 
     #[test]
+    fn development_kv_aliases_reuse_the_same_database() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut server = Server::spawn(command("development", &roots, addr), addr);
+        server.ready();
+        assert!(
+            server
+                .request("/write")
+                .expect("write to first binding")
+                .ends_with("written")
+        );
+        assert!(
+            server
+                .request("/alias")
+                .expect("read through second binding")
+                .ends_with("durable-value")
+        );
+        let distinct = server.request("/distinct").expect("read third binding");
+        assert!(distinct.starts_with("HTTP/1.1 200") && !distinct.contains("durable-value"));
+        server.signal("INT");
+        assert!(server.wait().success(), "{}", server.log());
+    }
+
+    #[test]
     fn explicit_embedding_ignores_ambient_settings_and_uses_local_rc_stop() {
         let roots = Roots::new();
         let addr = address();
@@ -2350,12 +2591,22 @@ mod tests {
                 .expect("state")
                 .ends_with("configured-greeting")
         );
+        let mut client = server.socket().expect("finite socket");
+        client
+            .write_all(b"GET /finite HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n")
+            .expect("finite request");
+        server.wait_line("DISPATCH");
         assert!(
             server
                 .request("/stop")
                 .expect("caller stop")
                 .ends_with("stopping")
         );
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .expect("embedded drain response");
+        assert!(response.ends_with("finite-complete"), "{response}");
         assert!(server.wait().success(), "{}", server.log());
         assert_eq!(server.log().matches("INITIALIZED").count(), 1);
     }
@@ -2406,6 +2657,11 @@ mod tests {
         let value = response_json(&response);
         assert_eq!(value["immutable"], true);
         assert_eq!(value["credential_absent"], true);
+        assert_eq!(
+            value["received_assertions"],
+            value["geo"]["status"] == "no_selection",
+            "only Geo Off keeps the supplied raw assertions"
+        );
         assert_eq!(value["mutated_country"], "GB");
         value
     }
@@ -2560,12 +2816,22 @@ mod tests {
             let addr = address();
             let mut server = Server::spawn(geo_command(mode, &cwd, addr), addr);
             server.ready();
-            let headers = if mode == "geo-off" {
-                "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\n"
-            } else {
-                "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\nx-origin-verify-fixture: ORIGIN_CREDENTIAL_SENTINEL\r\n"
-            };
-            let value = geo_response(&server, headers);
+            let assertions =
+                "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\n";
+            let mut headers = assertions.to_owned();
+            if mode != "geo-off" {
+                headers.push_str("x-origin-verify-fixture: ORIGIN_CREDENTIAL_SENTINEL\r\n");
+            }
+            if mode == "geo-supplied-untrusted" {
+                headers.push_str("X-Forwarded-For: 192.0.2.1\r\n");
+            }
+            let value = geo_response(&server, &headers);
+            if mode == "geo-supplied-untrusted" {
+                assert_eq!(
+                    value["effective_client"], "192.0.2.1",
+                    "trusted forwarding must resolve to an address in the Geo allowlist"
+                );
+            }
             assert_eq!(value["geo"]["status"], expected);
             assert_eq!(value["geo"]["provider"].as_str(), provider);
             if mode == "geo-provider-failure" {
@@ -2578,20 +2844,28 @@ mod tests {
     }
 
     #[test]
-    fn geo_hosting_invalid_policy_never_initializes_or_listens() {
+    fn geo_hosting_reserved_identity_never_initializes_or_listens() {
         let cwd = tempfile::tempdir().expect("unrelated cwd");
         let (addr, _addr_held) = reserved_address();
-        let mut server = Server::spawn(geo_command("geo-invalid-policy", &cwd, addr), addr);
+        let mut server = Server::spawn(
+            geo_command("geo-supplied-reserved-identity", &cwd, addr),
+            addr,
+        );
         assert!(!server.wait().success());
-        assert!(!server.log().contains("INITIALIZED"));
-        assert!(!server.log().contains("HOOK_ENTERED"));
-        assert!(!server.log().contains("x-origin-verify-fixture"));
+        let log = server.log();
         assert!(
-            !server.log().contains("startup bind"),
-            "invalid policy reached bind"
+            log.contains("native_geo: reserved supplied provider identity"),
+            "runner must fail with the reserved-identity error: {log}"
+        );
+        assert!(!log.contains("INITIALIZED"));
+        assert!(!log.contains("HOOK_ENTERED"));
+        assert!(!log.contains("x-origin-verify-fixture"));
+        assert!(
+            !log.contains("startup bind"),
+            "invalid selection reached bind"
         );
         TcpStream::connect_timeout(&addr, Duration::from_millis(50))
-            .expect_err("invalid policy never binds");
+            .expect_err("invalid selection never binds");
         assert_eq!(fs::read_dir(cwd.path()).expect("unrelated cwd").count(), 0);
     }
 
@@ -2669,12 +2943,14 @@ mod tests {
 
     #[test]
     fn embedding_does_not_install_process_signal_handlers() {
-        let roots = Roots::new();
-        let addr = address();
-        let mut server = Server::spawn(command("embedding-bare", &roots, addr), addr);
-        server.ready();
-        server.signal("TERM");
-        assert_eq!(server.wait().signal(), Some(15_i32));
+        for (name, signal) in [("INT", libc::SIGINT), ("TERM", libc::SIGTERM)] {
+            let roots = Roots::new();
+            let addr = address();
+            let mut server = Server::spawn(command("embedding-bare", &roots, addr), addr);
+            server.ready();
+            server.signal(name);
+            assert_eq!(server.wait().signal(), Some(signal), "{}", server.log());
+        }
     }
 
     #[test]

@@ -366,7 +366,7 @@ impl ResponseEgressSourceFailure {
 }
 
 type ResponseEgressCompletionCallback =
-    Box<dyn FnOnce(&ResponseEgressReport, MonotonicInstant) + Send + 'static>;
+    Box<dyn FnOnce(&ResponseEgressReport, Option<MonotonicInstant>) + Send + 'static>;
 
 /// Bounded reason retained independently of an error renderer's response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -557,10 +557,14 @@ struct ResponseEgressResourceState<T> {
 impl ResponseEgressCompletion {
     #[cfg(test)]
     fn complete(&mut self, report: &ResponseEgressReport) {
-        self.complete_at(report, report.request_start);
+        self.complete_at(report, Some(report.request_start));
     }
 
-    fn complete_at(&mut self, report: &ResponseEgressReport, observed_at: MonotonicInstant) {
+    fn complete_at(
+        &mut self,
+        report: &ResponseEgressReport,
+        observed_at: Option<MonotonicInstant>,
+    ) {
         let Some(callback) = self.callback.take() else {
             return;
         };
@@ -629,13 +633,14 @@ impl ResponseEgressCompletion {
     }
 
     /// Retains a callback receiving the existing terminal transition's instant.
-    /// The instant is captured before any application callback or logger runs.
+    /// The instant is captured before any application callback or logger runs, and is absent
+    /// if the observation is earlier than the start of egress.
     #[doc(hidden)]
     #[must_use]
     #[inline]
     pub fn new_with_terminal_time<Complete>(complete: Complete) -> Self
     where
-        Complete: FnOnce(&ResponseEgressReport, MonotonicInstant) + Send + 'static,
+        Complete: FnOnce(&ResponseEgressReport, Option<MonotonicInstant>) + Send + 'static,
     {
         Self {
             callback: Some(Box::new(complete)),
@@ -1209,13 +1214,13 @@ impl ResponseEgressAttempt {
         mut outcome: ResponseEgressOutcome,
         observed_at: MonotonicInstant,
     ) -> ResponseEgressReport {
-        let elapsed =
+        let (elapsed, terminal) =
             if let Some(elapsed) = observed_at.checked_duration_since(self.egress_started_at) {
-                elapsed
+                (elapsed, Some(observed_at))
             } else {
-                log::error!("response-egress monotonic clock moved backwards");
+                log_callback_fault("response-egress monotonic clock moved backwards");
                 outcome = ResponseEgressOutcome::Unspecified;
-                Duration::ZERO
+                (Duration::ZERO, None)
             };
         let report = ResponseEgressReport {
             bytes_written: self.bytes_written,
@@ -1231,9 +1236,11 @@ impl ResponseEgressAttempt {
         self.state = AttemptState::Terminal(report.clone());
         let cleanup = catch_unwind(AssertUnwindSafe(|| drop(self.outbound_scope.take())));
         if cleanup.is_err() {
-            log::error!("response-egress outbound cleanup panicked after terminal transition");
+            log_callback_fault(
+                "response-egress outbound cleanup panicked after terminal transition",
+            );
         }
-        self.completion.complete_at(&report, observed_at);
+        self.completion.complete_at(&report, terminal);
         self.observer.complete(&report);
         report
     }
@@ -3149,7 +3156,7 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "one isolated facade fixture exercises all three owner fault boundaries"
+        reason = "one isolated facade fixture exercises the owner fault boundaries"
     )]
     fn core_fault_reporting_with_panicking_facade_is_isolated() {
         use log::{Level, LevelFilter, Log, Metadata, Record, set_logger, set_max_level};
@@ -3198,8 +3205,8 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let app_events = Arc::clone(&events);
         let native_events = Arc::clone(&events);
-        let observed = Arc::new(Mutex::new(None));
-        let native_observed = Arc::clone(&observed);
+        let timed_sample = Arc::new(Mutex::new(None));
+        let native_sample = Arc::clone(&timed_sample);
         let callback_current = Arc::clone(&current);
         let completion = ResponseEgressCompletion::new(move |_| {
             app_events.lock().expect("events").push("app");
@@ -3209,7 +3216,7 @@ mod tests {
         .join(ResponseEgressCompletion::new_with_terminal_time(
             move |_, at| {
                 native_events.lock().expect("events").push("native");
-                *native_observed.lock().expect("observed") = Some(at);
+                *native_sample.lock().expect("observed") = at;
             },
         ));
         let headers = HeaderMap::new();
@@ -3234,7 +3241,7 @@ mod tests {
             *events.lock().expect("events"),
             vec!["app", "native", "observer"]
         );
-        assert_eq!(*observed.lock().expect("observed"), Some(terminal));
+        assert_eq!(*timed_sample.lock().expect("observed"), Some(terminal));
         assert_eq!(clock.now(), after_callback);
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
 
@@ -3269,13 +3276,58 @@ mod tests {
         let (mut policy_attempt, _clock, cause) = failure.into_parts();
         assert_eq!(cause, ResponseEgressOutcome::ConversionError);
         assert!(policy_attempt.terminate(cause, after_callback));
-        assert_eq!(*policy_calls.lock().expect("calls"), vec![after_callback]);
+        assert_eq!(
+            *policy_calls.lock().expect("calls"),
+            vec![Some(after_callback)]
+        );
         assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+
+        let owner = OutboundScopeOwner::response_body();
+        let drops = Arc::new(AtomicUsize::new(0));
+        drop(
+            owner
+                .scope()
+                .provider_state(|| PanickingProvider(Arc::clone(&drops)))
+                .expect("provider state"),
+        );
+        let observer = RecordingObserver::default();
+        let faults = Arc::new(Mutex::new(Vec::new()));
+        let observed_faults = Arc::clone(&faults);
+        let mut fault_envelope = ResponseEgressEnvelope::detached(
+            owner
+                .attach(Response::new(Body::empty()))
+                .expect("attached response"),
+            started,
+            Method::GET,
+            ResponseEgressCompletion::new_with_terminal_time(move |report, sample| {
+                observed_faults
+                    .lock()
+                    .expect("faults")
+                    .push((report.outcome, sample));
+            }),
+            MonotonicClock::new(move || terminal),
+        );
+        fault_envelope.observer = ResponseEgressObserverHandle::new(observer.clone());
+        let Ok((_prepared, _, mut fault_attempt, _)) =
+            fault_envelope.begin(ResponseEgressFramingMode::ExplicitBufferedLength)
+        else {
+            panic!("valid egress");
+        };
+        assert!(fault_attempt.begin_writing());
+        assert!(fault_attempt.complete(started));
+        assert!(!fault_attempt.complete(terminal));
+        assert_eq!(
+            *faults.lock().expect("faults"),
+            vec![(ResponseEgressOutcome::Unspecified, None)]
+        );
+        assert_eq!(observer.reports().len(), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 5);
     }
 
     #[test]
     fn timed_nested_completion_preserves_terminal_instant_and_order() {
-        let events = Arc::new(Mutex::new(Vec::<(u8, MonotonicInstant)>::new()));
+        let events = Arc::new(Mutex::new(Vec::<(u8, Option<MonotonicInstant>)>::new()));
         let started = MonotonicInstant::now();
         let terminal = started
             .checked_add(Duration::from_millis(42))
@@ -3284,7 +3336,7 @@ mod tests {
         let second = Arc::clone(&events);
         let third = Arc::clone(&events);
         let mut completion = ResponseEgressCompletion::new(move |_| {
-            first.lock().expect("events").push((1, terminal));
+            first.lock().expect("events").push((1, Some(terminal)));
         })
         .join(ResponseEgressCompletion::new_with_terminal_time(
             move |_, at| second.lock().expect("events").push((2, at)),
@@ -3293,11 +3345,15 @@ mod tests {
             move |_, at| third.lock().expect("events").push((3, at)),
         ));
         let report = completed_report(started);
-        completion.complete_at(&report, terminal);
-        completion.complete_at(&report, started);
+        completion.complete_at(&report, Some(terminal));
+        completion.complete_at(&report, Some(started));
         assert_eq!(
             *events.lock().expect("events"),
-            vec![(1, terminal), (2, terminal), (3, terminal)]
+            vec![
+                (1, Some(terminal)),
+                (2, Some(terminal)),
+                (3, Some(terminal))
+            ]
         );
     }
 

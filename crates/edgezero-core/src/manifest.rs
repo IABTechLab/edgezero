@@ -3462,6 +3462,21 @@ ids = ["default"]
     }
 
     #[test]
+    fn manifest_rejects_unknown_top_level_table() {
+        let err = ManifestLoader::try_load_from_str(
+            "[app]\nname = \"demo\"\n\n[deployment]\nregion = \"us-east\"\n",
+        )
+        .err()
+        .expect("unknown top-level table must fail to load");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown field") && msg.contains("deployment"),
+            "error must name the unknown top-level key: {msg}"
+        );
+    }
+
+    #[test]
     fn store_declaration_rejects_id_with_path_separator() {
         // `foo/bar` would let the axum config writer create
         // `.edgezero/local-config-foo/bar.json`, which traverses

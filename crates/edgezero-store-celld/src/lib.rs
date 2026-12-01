@@ -55,6 +55,11 @@ pub enum PreparationError {
     Malformed,
     #[error("unsupported version")]
     UnsupportedVersion,
+    /// A response came from a different store instance than the handle's first response,
+    /// for example after the store's storage was reset. The handle never re-pins, so every
+    /// later call fails this way until the application restarts. Ordinary KV requests carry
+    /// no expected instance, so a write that fails this way may already have committed on
+    /// the new instance. `KvStore` callers see it as `KvError::Unavailable`.
     #[error("store instance changed")]
     InstanceChanged,
     #[error("provider unavailable")]

@@ -69,7 +69,10 @@ cargo run -p edgezero-cli --features demo-example -- demo
 `edgezero demo` always runs the built-in example — it does not read your
 project's `edgezero.toml` or delegate to its adapters. To run **your project's**
 axum adapter, use `edgezero serve --adapter axum` (which runs
-`[adapters.axum.commands].serve` from `edgezero.toml`).
+`[adapters.axum.commands].serve` from `edgezero.toml`). The bundled `demo` command
+uses local development startup and rejects `EDGEZERO__STORE_BINDINGS_FILE`. The
+standalone `app-demo-adapter-axum` package can opt into bindings like any
+[generated Axum app](./native-aws-stores).
 
 > The subcommand is named `demo` — the name `dev` is reserved for a future
 > dev-workflow command.
@@ -103,6 +106,11 @@ edgezero build --adapter axum
 ```
 
 The command executes the `build` command from `[adapters.<name>.commands]` in `edgezero.toml`, or falls back to the built-in adapter helper.
+
+Generated and built-in Axum `build` and `serve` commands use
+`[adapters.axum.build].features`. Custom Axum commands need their own explicit
+Cargo `--features` flags. The CLI warns when it ignores the manifest feature list
+for a custom command. See [native AWS stores](./native-aws-stores#build-the-providers-you-use).
 
 Any arguments after `--` are forwarded to the adapter command:
 
@@ -355,6 +363,21 @@ edgezero config validate
 app-demo-cli config validate --strict
 ```
 
+#### Validate explicit native bindings
+
+```bash
+edgezero config validate --adapter axum --store-bindings /absolute/path/to/native-stores.toml
+```
+
+This separate mode checks the absolute bindings file against the selected manifest.
+It verifies the schema, declared store IDs, limits, and that at most one secret ID
+would use the implicit local environment namespace. It does not read typed app config,
+`EDGEZERO__STORE_BINDINGS_FILE`, environment overlays, or credentials. It makes no provider
+requests and does not run Cargo. Provider availability is unknown until startup checks the
+compiled binary. Both `--adapter axum` and `--store-bindings` are required. This mode rejects
+`--app-config`, `--strict`, and `--no-env`. Without a bindings file, ordinary validation
+keeps its existing checks.
+
 **Exit codes:** `0` on success, non-zero with a one-line diagnostic on the first failure (the loader / validator returns early at the first mismatch).
 
 ### edgezero config push
@@ -370,7 +393,7 @@ flags and exits `2` with a pointer to the typed CLI — it cannot push (see
 **Two flavours** below).
 
 ```bash
-<your-app>-cli config push --adapter <name> [--manifest <path>] [--app-config <path>] [--store <id>] [--key <key>] [--staging] [--no-env] [--local] [--runtime-config <path>] [--no-diff] [--yes] [--dry-run]
+<your-app>-cli config push --adapter <name> [--manifest <path>] [--app-config <path>] [--store <id>] [--key <key>] [--staging] [--no-env] [--local] [--runtime-config <path>] [--store-bindings <absolute-path>] [--no-diff] [--yes] [--dry-run]
 ```
 
 **Arguments:**
@@ -385,6 +408,10 @@ flags and exits `2` with a pointer to the typed CLI — it cannot push (see
 - `--manifest <path>` — manifest path (default: `edgezero.toml`).
 - `--app-config <path>` — typed app-config path (default: `<app_name>.toml` next to the manifest).
 - `--store <id>` — logical config-store id to push to. Defaults to `[stores.config].default` (or the only declared id when `[stores.config].ids` has length 1).
+- `--store-bindings <absolute-path>` is an Axum-only guard on typed push. If the
+  selected ID is bound to AWS by this file, push stops before reading back, diffing,
+  prompting, or writing. The CLI never consults the ambient `EDGEZERO__STORE_BINDINGS_FILE`
+  for push. With or without the guard, Axum push only writes a local config snapshot.
 - `--key <key>` — override the config-store key the blob is written under (spec §5.4). Fastly accepts only the logical store ID for every target.
 - `--staging` — target the staging publication flow. It does not change the
   config entry key. The selected environment's `__NAME` chooses the physical

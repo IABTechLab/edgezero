@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// The generated TLS proof requires Linux, where SSL_CERT_FILE supplies the fixture CA.
 import { spawn } from "node:child_process";
 import { constants, createReadStream } from "node:fs";
 import { access } from "node:fs/promises";
@@ -50,13 +51,14 @@ export function runCommand(command, args, { cwd, env, timeoutMs = 600_000 }) {
     };
     const stop = (reason) => {
       failure ??= new Error(reason);
+      if (force) return;
       kill("SIGTERM");
-      force ??= setTimeout(() => kill("SIGKILL"), 2_000);
+      force = setTimeout(() => kill("SIGKILL"), 2_000);
       force.unref();
     };
     const onInterrupt = () => stop("native celld proof interrupted");
-    process.once("SIGINT", onInterrupt);
-    process.once("SIGTERM", onInterrupt);
+    process.on("SIGINT", onInterrupt);
+    process.on("SIGTERM", onInterrupt);
     const timer = setTimeout(() => stop("native celld proof deadline exceeded"), timeoutMs);
     child.stdout.on("data", (chunk) => {
       process.stdout.write(chunk);
@@ -75,7 +77,7 @@ export function runCommand(command, args, { cwd, env, timeoutMs = 600_000 }) {
     child.once("error", (error) => { clean(); reject(error); });
     child.once("close", (code, signal) => {
       clean();
-      // Reap any descendant which outlived a failed parent before returning.
+      // Stop any process that outlived the failed command.
       if (failure || code !== 0) kill("SIGKILL");
       if (failure) reject(failure);
       else if (code !== 0) reject(new Error(`${command} failed: code=${code} signal=${signal}\n${stderr}`));

@@ -19,8 +19,6 @@ axum = [
     "dep:tokio",
     "dep:tower",
     "dep:futures-util",
-    "dep:getrandom",
-    "dep:ipnet",
     "dep:http-body",
     "dep:hyper",
     "dep:hyper-util",

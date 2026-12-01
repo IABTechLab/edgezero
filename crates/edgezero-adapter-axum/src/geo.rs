@@ -147,7 +147,8 @@ impl ProtectedCloudFrontAlb {
     /// Validate a nonempty bounded literal peer allowlist and dedicated header name.
     ///
     /// Names must be literal HTTP tokens of at most 128 ASCII bytes beginning with
-    /// `x-`. Forwarding, AWS, `EdgeZero`, real-IP and correlation names are reserved.
+    /// `x-`. The prefixes `x-forwarded-`, `x-amz-`, `x-amzn-`, and `x-edge-` are
+    /// reserved, as are `x-real-ip`, `x-request-id`, and `x-correlation-id`.
     /// Neither malformed names nor network inputs are repaired or logged.
     ///
     /// # Errors
@@ -183,13 +184,14 @@ impl ProtectedCloudFrontAlb {
         })
     }
 
-    fn admit<'request>(
-        &self,
-        peer: Option<SocketAddr>,
-        headers: &'request HeaderMap,
-    ) -> Option<ProtectedAssertions<'request>> {
+    fn admit(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<ProtectedAssertions> {
         peer.filter(|actual_peer| self.networks.trusts(actual_peer.ip()))
-            .map(|_peer| ProtectedAssertions { headers })
+            .map(|_peer| {
+                ProtectedAssertions(GeoInput {
+                    country: assertion(headers, VIEWER_COUNTRY),
+                    subdivision: assertion(headers, VIEWER_REGION),
+                })
+            })
     }
 }
 
@@ -210,6 +212,8 @@ pub enum NativeGeoSelection {
     CloudFront {
         policy: ProtectedCloudFrontAlb,
     },
+    /// A custom resolver for the two bounded assertion slots on the protected CloudFront/ALB
+    /// path. Located results use `GeoSource::CloudFront`, just like the built-in provider.
     Supplied {
         policy: ProtectedCloudFrontAlb,
         id: GeoProviderId,
@@ -376,18 +380,27 @@ impl NativeGeo {
         }
     }
 
-    pub(crate) fn resolve(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> GeoOutcome {
-        let Self::Selected {
-            policy,
-            id,
-            provider,
-        } = self
-        else {
+    pub(crate) fn take_assertions(
+        &self,
+        peer: Option<SocketAddr>,
+        headers: &mut HeaderMap,
+    ) -> Option<ProtectedAssertions> {
+        let Self::Selected { policy, .. } = self else {
+            return None;
+        };
+        let admitted = policy.admit(peer, headers);
+        let _country = headers.remove(VIEWER_COUNTRY);
+        let _region = headers.remove(VIEWER_REGION);
+        admitted
+    }
+
+    pub(crate) fn resolve(&self, assertions: Option<ProtectedAssertions>) -> GeoOutcome {
+        let Self::Selected { id, provider, .. } = self else {
             return GeoOutcome::NoSelection;
         };
-        let status = match policy.admit(peer, headers) {
+        let status = match assertions {
             None => GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress),
-            Some(admitted) => match provider.resolve(&admitted.input()) {
+            Some(ProtectedAssertions(input)) => match provider.resolve(&input) {
                 GeoResolution::MissingMetadata => {
                     GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata)
                 }
@@ -406,19 +419,11 @@ impl NativeGeo {
     }
 }
 
-/// Private witness tied to the admitted request's still-owned header snapshot.
-struct ProtectedAssertions<'request> {
-    headers: &'request HeaderMap,
-}
+/// Bounded assertions captured from the validated received head and owned socket peer.
+pub(crate) struct ProtectedAssertions(GeoInput);
 
-impl ProtectedAssertions<'_> {
-    fn input(&self) -> GeoInput {
-        GeoInput {
-            country: assertion(self.headers, "cloudfront-viewer-country"),
-            subdivision: assertion(self.headers, "cloudfront-viewer-country-region"),
-        }
-    }
-}
+const VIEWER_COUNTRY: &str = "cloudfront-viewer-country";
+const VIEWER_REGION: &str = "cloudfront-viewer-country-region";
 
 fn assertion<const N: usize>(headers: &HeaderMap, name: &'static str) -> GeoAssertion<N> {
     let mut values = headers.get_all(name).iter();
@@ -726,23 +731,39 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append("cloudfront-viewer-country", HeaderValue::from_static("US"));
         headers.append("cloudfront-viewer-country", HeaderValue::from_static("CA"));
+        headers.insert(VIEWER_REGION, HeaderValue::from_static("CA"));
         for peer in [None, Some("192.0.2.1:80".parse().unwrap())] {
+            let mut untrusted = headers.clone();
+            let assertions = selected.take_assertions(peer, &mut untrusted);
+            assert!(assertions.is_none());
+            assert!(
+                untrusted.is_empty(),
+                "strip both fields, including duplicates"
+            );
             assert_eq!(
-                selected.resolve(peer, &headers),
+                selected.resolve(assertions),
                 GeoOutcome::Selected {
                     provider: GeoProviderId::new("counting").unwrap(),
                     status: GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress)
                 }
             );
         }
+        let peer = Some("127.0.0.1:80".parse().unwrap());
+        let off_assertions = NativeGeo::Off.take_assertions(peer, &mut headers);
+        assert!(off_assertions.is_none());
         assert_eq!(
-            NativeGeo::Off.resolve(Some("127.0.0.1:80".parse().unwrap()), &headers),
+            NativeGeo::Off.resolve(off_assertions),
             GeoOutcome::NoSelection
         );
+        assert_eq!(headers.get_all(VIEWER_COUNTRY).iter().count(), 2);
+        assert_eq!(headers[VIEWER_REGION], "CA");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        for values in [&headers, &HeaderMap::new()] {
+        for (before, mut values) in [(0, headers), (1, HeaderMap::new())] {
+            let assertions = selected.take_assertions(peer, &mut values);
+            assert_eq!(calls.load(Ordering::SeqCst), before);
+            assert!(values.is_empty());
             assert_eq!(
-                selected.resolve(Some("127.0.0.1:80".parse().unwrap()), values),
+                selected.resolve(assertions),
                 GeoOutcome::Selected {
                     provider: GeoProviderId::new("counting").unwrap(),
                     status: GeoStatus::Error(GeoError::ProviderFailure)

@@ -15,7 +15,7 @@ Enable `aws-dynamodb` on the generated Axum package, for example in
 features = ["aws-dynamodb"]
 ```
 
-`aws-stores` retains its existing AppConfig Agent and Secrets Manager membership.
+`aws-stores` enables AppConfig Agent and Secrets Manager only.
 Use `aws-stores,aws-dynamodb` to enable all three. DynamoDB is off by default and
 its SDK is absent from settings-only, ordinary CLI/Axum, Agent-only and WASM
 normal dependency graphs.
@@ -42,15 +42,19 @@ work and must not conflict with a binding for the same ID.
 The SDK uses its supported operator-owned credential chain, including workload
 roles and configured developer profiles. Do not put credentials in bindings,
 images or application config. Region/table/namespace are explicit, and the
-binding schema has no endpoint field. SDK profile/environment endpoint settings
-remain operator-owned. Structural CLI validation makes no AWS request and reports
-provider availability as unknown, not an offline Cargo proof.
+binding schema has no endpoint field. SDK profile and environment endpoint settings remain operator-owned. Set
+`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` to ignore configured endpoint overrides.
+See [credentials and permissions](./native-aws-stores#credentials-and-permissions)
+for endpoint settings and SDK pins. Structural CLI validation makes no AWS request
+and reports provider availability as unknown.
 
 ## Operator-owned table
 
-Create the table outside EdgeZero, in the selected region. The first version
-requires an ACTIVE, single-region table with no secondary/vector indexes or
-replicas, and exactly these String keys:
+Create the table outside EdgeZero, in the selected region. Startup accepts
+`ACTIVE` and `UPDATING` tables only if they pass the same checks: the table name
+matches, the table has no secondary or vector indexes, replicas, or global-table
+metadata, and the primary key consists of exactly `pk` and `sk`, both String.
+The provider uses these attributes:
 
 | Attribute       | Role                                                       |
 | --------------- | ---------------------------------------------------------- |
@@ -82,9 +86,11 @@ partition; this provider does not shard or certify throughput.
 
 - Keys retain their exact UTF-8 bytes and portable 512-byte limit. No normalization
   or case folding occurs. Prefix listing uses Query, never a whole-table Scan.
-- Payloads are limited to **384 KiB**, below DynamoDB's 400 KiB whole-item ceiling.
-  The portable 25 MiB validation ceiling does not override this backend limit.
-  Excess input returns a fixed validation error before I/O. There is no chunking,
+- Writes default to a **384 KiB** payload cap and also check DynamoDB's **400 KiB**
+  whole-item ceiling before I/O. The portable 25 MiB ceiling does not override
+  these limits. Lowering `max_value_bytes` restricts new writes only. Get and
+  Exists can still read values up to the fixed 384 KiB provider ceiling; a
+  larger returned value is `Unavailable`, not a miss. There is no chunking,
   S3 fallback or truncation.
 - Put replaces the whole item. Put without TTL removes prior expiration metadata.
   TTL uses millisecond logical expiry and rounded-up seconds for service cleanup.
@@ -97,16 +103,18 @@ partition; this provider does not shard or certify throughput.
 - Each list call makes one Query with an evaluated-item limit. DynamoDB's 1 MiB
   evaluated-data boundary and expired rows can produce short or empty pages with
   a cursor. Continue until `cursor` is absent, not until `keys` is empty. Cursors
-  are bounded and scoped to region/table/namespace/prefix. They are not secret or
-  authenticated tokens and must not be logged.
+  are bounded to 16 KiB and carry the physical region, table, namespace, prefix,
+  and last evaluated sort key. Treat them as opaque continuation values, not
+  authenticated tokens. Do not log cursors.
 - One SDK attempt is made per operation, with no application retry loop. A timeout
   or error can follow a committed Put/Delete. Retrying from application code can
   overwrite or delete a concurrent writer's newer state. No exactly-once claim is
   made. Missing/expired items alone are successful misses; provider failures are
   errors, never misses.
 - Default budgets are 5 seconds per operation, 1 second connect and 2 seconds per
-  attempt. A binding's strict `[kv.state.limits]` table can lower the payload cap
-  and set ordered positive timeout values. Runtime calls receive fresh deadlines;
+  attempt. A binding's `[kv.state.limits]` table can lower `max_value_bytes` and
+  set positive `connect_timeout_ms <= attempt_timeout_ms <= operation_timeout_ms`.
+  Runtime calls receive fresh deadlines;
   the startup deadline is not reused after readiness. Dropping a future does not
   guarantee termination of credential subprocesses, DNS or socket work.
 
@@ -121,17 +129,19 @@ flowchart TD
 
 ## Diagnostics and verification scope
 
-EdgeZero-owned errors/debug output do not retain SDK response details or raw
-keys, values, credentials or cursors. **Dependency DEBUG/TRACE is not suppressed.**
-DynamoDB SDK model Debug can expose item keys and values, including binary bytes,
+At runtime, SDK failures such as access denial, throttling and timeout all return
+`KvError::Unavailable`. EdgeZero does not log each failure or pass through SDK error
+chains. Its diagnostics do not retain raw keys, values, credentials or cursors.
+
+**Dependency DEBUG/TRACE is not suppressed.** DynamoDB SDK model Debug can expose item keys and values, including binary bytes,
 without Secrets Manager's sensitive-output protections. Review application logging
 filters before enabling SDK diagnostics. The provider does not install subscriber
 suppression or change global logging. Do not assume `LOG_SENSITIVE_BODIES=false`
 redacts DynamoDB model Debug.
 
 Default verification uses deterministic fixtures and the actual SDK wire path
-with explicit dummy credentials and literal-loopback endpoints. CI also runs a
-required [independent local-service suite](./native-aws-stores#account-free-integration-tests)
+with explicit dummy credentials and literal-loopback endpoints. The advisory CI job
+runs the [independent local-service suite](./native-aws-stores#account-free-integration-tests)
 against DynamoDB Local, including base-table Query pagination across the 1 MiB
 evaluation boundary. Neither suite proves AWS IAM, capacity, deployed service
 behavior or global-table correctness. Real AWS acceptance requires separate

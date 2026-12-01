@@ -166,6 +166,9 @@ Do not perform blocking I/O, remote requests, filesystem access, or background p
 The portable trait has no `Send`/`Sync` supertraits; native ownership adds these bounds to the
 supplied object. Application Rust is trusted code, not a sandbox. In v1 the supplied provider
 uses the same protected CloudFront/ALB source contract, not an alternative raw-header source.
+Report a recoverable execution failure with `GeoResolution::Error(GeoError::ProviderFailure)`.
+EdgeZero does not turn a panic into a Geo outcome. If the provider panics and unwinds, the
+managed Axum runner closes that connection.
 
 There is exactly one selection. A later `with_geo` call replaces the entire earlier selection;
 it does not merge policies or create a fallback chain. Provider failures do not switch providers.
@@ -214,21 +217,26 @@ not a cryptographic attestation of distribution identity.
 
 ```mermaid
 flowchart TD
-    Head[Account original request head] --> Strip[Remove every configured credential field]
-    Strip --> Admission[Validate and admit ingress]
+    Head[Validate and count the original head] --> Selection{Provider selected?}
+    Selection -->|No| Off[Leave raw Geo headers untouched]
+    Selection -->|Yes| Capture[Capture bounded input only for a matching socket peer]
+    Capture --> Strip[Remove credential and both raw Geo fields]
+    Strip --> Admission[Prepare head and admit ingress]
+    Off --> Admission
     Admission -->|Refused or aborted| Stop[No provider invocation]
-    Admission -->|Admitted| Selection{Provider selected?}
-    Selection -->|No| Off[NoSelection]
-    Selection -->|Yes| Peer{Actual socket peer matches protected policy?}
-    Peer -->|No or missing| Untrusted[UntrustedIngress, no invocation]
-    Peer -->|Yes| Resolve[Resolve bounded assertion slots exactly once]
+    Admission -->|Admitted| Resolve[Resolve captured input once, or report no input]
     Resolve --> Context[Store private outcome before middleware and handlers]
 ```
 
+With Geo selected, the managed Axum runner removes every instance of both raw Geo fields before
+the received-head preparer, admission callbacks, and middleware, even if the socket peer does
+not match the protected policy. The original fields still count toward head limits. With Geo
+`Off`, the headers are untouched and carry no trust. Read `ctx.geo()` for checked facts.
+
 Ordinary trusted-proxy configuration, effective reader IP, forwarding headers, public
-extensions, and caller-supplied `ConnectInfo` cannot create Geo source admission. Admission
-callbacks run before Geo exists. Header changes or extension insertion/removal by application
-code cannot replace the managed outcome. Response finalization never resolves it again.
+extensions, and caller-supplied `ConnectInfo` cannot create Geo source admission. Head preparation
+and admission run before Geo resolution. Header changes or extension insertion/removal by
+application code cannot replace the managed outcome. Response finalization never resolves it again.
 
 The unmanaged request converter, legacy dispatch, Fastly, Cloudflare, and Spin expose
 `NoSelection`. Returning a context to an ordinary request and constructing a new unmanaged
@@ -299,7 +307,8 @@ All of these controls are required together:
 AWS documents that [custom origin headers replace viewer-supplied values](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/add-origin-custom-headers.html).
 The ALB validates the credential. EdgeZero stores only its removal name, strips every occurrence
 before application callbacks, and never receives the expected value as runtime configuration.
-A correctly matched socket peer with an incorrectly configured ALB is still unsafe. EdgeZero
+If your received-head preparer authenticates a forwarder, use a separate header for that
+application credential. A correctly matched socket peer with an incorrectly configured ALB is still unsafe. EdgeZero
 cannot inspect listener rules or security groups.
 
 ### Generated headers and missing subdivision
@@ -350,6 +359,8 @@ Before production use, record separate evidence against the actual distribution,
 - Credential replacement, validation, removal, and value rotation work without exposing name or
   value to application code, responses, or logs.
 - Missing subdivision stays country-only and absent metadata stays missing, without fallback.
+- Observe what country code CloudFront sends for a Kosovo viewer when possible. If it sends
+  `XK`, the current ISO allowlist returns `InvalidAssertion`; record that as a deployment finding.
 - Successful and cacheable error responses are not reused across requests by any shared cache.
 
 A failed deployment check blocks production use of the declared policy. It does not justify
