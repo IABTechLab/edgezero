@@ -1,9 +1,9 @@
 # Portable KV-backed Geo
 
-- Status: design for [#454](https://github.com/IABTechLab/edgezero/pull/454). The prototype is measured; managed serving and backend proofs are not implemented or verified.
+- Status: implemented in [#454](https://github.com/IABTechLab/edgezero/pull/454), with [local backend proof](../plans/2026-11-17-kv-geo-serving-results.md).
 - Drafted: 2026-11-05. Revised: 2026-11-17.
 - Dependencies: [native Geo providers (#439)](https://github.com/IABTechLab/edgezero/pull/439) and [Axum Geo manifest/settings selection (#502)](https://github.com/IABTechLab/edgezero/pull/502). Reconcile the shared settings and outcome changes before adding KV selection.
-- Merge gate: reviewers must agree that the KV checks in [§10](#10-acceptance-and-delivery) replace the MMDB-specific requirements in [#438](https://github.com/IABTechLab/edgezero/issues/438) before claiming closure.
+- Acceptance for [#438](https://github.com/IABTechLab/edgezero/issues/438): verify the full tree through the read-only serving binding before rollout, and validate the pinned manifest and nonempty roots before readiness. These checks replace the MMDB-specific file and mount checks. See [§10](#10-acceptance-and-delivery) for the other checks.
 
 ## 1. Outcome and decisions
 
@@ -24,7 +24,7 @@ Required invariants:
 - Runtime Geo resolution requires no filesystem, local sidecar, MaxMind credentials or downloader.
 - Portable code gains no native SDK, Tokio dependency, mandatory `Send` future or platform-specific timer.
 
-Preserve protected CloudFront and supplied providers. Fastly, Cloudflare, and Spin keep their existing Geo behavior; their managed KV Geo integration is separate work. Trusted Server wiring and deployment are also separate.
+Preserve protected CloudFront and supplied providers. Fastly and Cloudflare platform Geo comes from #502. Managed KV Geo on adapters other than Axum is separate work, as are Trusted Server wiring and deployment.
 
 ## 2. Ownership and flow
 

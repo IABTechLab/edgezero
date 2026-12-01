@@ -62,6 +62,9 @@ for adapter in axum cloudflare fastly spin; do
   run scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p "edgezero-adapter-${adapter}" --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
 done
 
+section "Cloudflare Native Bounded Secret Tests"
+run scripts/run_test_nonzero.sh bounded_secret_read_uses_injected_clock cargo test --offline --locked -p edgezero-adapter-cloudflare --features cloudflare --test secret_store_bounded
+
 section "Workspace Feature Compilation"
 run cargo check --workspace --all-targets --features "fastly cloudflare spin"
 run cargo check --offline --locked -p edgezero-cli --lib --no-default-features --features cli

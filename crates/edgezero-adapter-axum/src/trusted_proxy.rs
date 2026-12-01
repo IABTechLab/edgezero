@@ -11,7 +11,7 @@ use std::str::from_utf8;
 use edgezero_core::client_info::{
     Capture, ClientAddress, ClientInfo, ClientIpSource, PeerAddress, UnavailableReason,
 };
-use edgezero_core::http::{Authority, HeaderMap, HeaderName, RequestParts};
+use edgezero_core::http::{Authority, HeaderMap, HeaderName, RequestParts, header::HOST};
 use edgezero_core::ingress::{CheckedEffectiveHost, CheckedHostSource};
 
 const MAX_BYTES: usize = 0x4000;
@@ -111,6 +111,11 @@ impl TrustedProxyPolicy {
         )
     }
 
+    #[cfg(feature = "geo-kv")]
+    pub(crate) fn has_trusted_peers(&self) -> bool {
+        !self.networks.is_empty()
+    }
+
     /// Validates literal IPs/CIDRs without exposing the network-library type.
     ///
     /// # Errors
@@ -146,6 +151,7 @@ impl TrustedProxyPolicy {
 
 /// A bounded assertion outcome, never a raw header or source error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ForwardingResult {
     Absent,
     Accepted,
@@ -190,7 +196,7 @@ impl Scheme {
 
 /// Checked ingress facts, not host authorization or authenticated visitor identity.
 #[derive(Clone)]
-pub struct CheckedProxyMetadata {
+pub(crate) struct CheckedProxyMetadata {
     client_source: CheckedHostSource,
     direct_peer: Option<SocketAddr>,
     effective_client: Option<IpAddr>,
@@ -222,7 +228,13 @@ impl CheckedProxyMetadata {
             Capture::Unavailable(UnavailableReason::NotExposed),
             |peer| Capture::Captured(PeerAddress::new(peer)),
         );
-        let effective_client = match self.effective_client {
+        // A trusted peer whose chain named no usable client leaves the checked client
+        // unavailable. Report that peer as a labeled fallback, never as the visitor.
+        let fallback = self
+            .direct_peer
+            .filter(|_peer| self.peer_trusted)
+            .map(|peer| canonical_ip(peer.ip()));
+        let effective_client = match self.effective_client.or(fallback) {
             None => Capture::Unavailable(UnavailableReason::NotExposed),
             Some(ip) => Capture::Captured(ClientAddress::new(ip, self.client_ip_source())),
         };
@@ -305,12 +317,14 @@ pub(crate) fn normalize(
     peer: Option<SocketAddr>,
     parts: &RequestParts,
 ) -> CheckedProxyMetadata {
-    let direct_authority = match parts.uri.authority() {
-        Some(authority) => parse_authority(authority.as_str().as_bytes()).ok(),
-        None => parts
-            .headers
-            .get("host")
-            .and_then(|value| parse_authority(value.as_bytes()).ok()),
+    let direct_authority = if let Some(authority) = parts.uri.authority() {
+        parse_authority(authority.as_str().as_bytes()).ok()
+    } else {
+        let mut hosts = parts.headers.get_all(HOST).iter();
+        match (hosts.next(), hosts.next()) {
+            (Some(host), None) => parse_authority(host.as_bytes()).ok(),
+            _ => None,
+        }
     };
     let host_source = if direct_authority.is_some() {
         CheckedHostSource::Direct
@@ -358,11 +372,17 @@ pub(crate) fn normalize(
     };
     let Ok(parsed) = parse_result else {
         metadata.forwarding_result = ForwardingResult::Malformed;
+        metadata.effective_client = None;
+        metadata.client_source = CheckedHostSource::Unavailable;
         return metadata;
     };
     let mut accepted_client = false;
     let mut unresolved = false;
     if !parsed.nodes.is_empty() {
+        // This chain must establish its own boundary. The socket peer remains
+        // available separately, but is not a stand-in for the visitor.
+        metadata.effective_client = None;
+        metadata.client_source = CheckedHostSource::Unavailable;
         unresolved = true;
         for predecessor in parsed.nodes.iter().rev() {
             let Some(address) = predecessor else {
@@ -404,11 +424,12 @@ fn is_forwarding_header(name: &HeaderName) -> bool {
 
 /// Removes all raw forwarding assertions, including unselected extensions.
 pub(crate) fn strip_forwarding_headers(headers: &mut HeaderMap) {
-    while let Some(name) = headers
+    let names: Vec<_> = headers
         .keys()
-        .find(|name| is_forwarding_header(name))
+        .filter(|name| is_forwarding_header(name))
         .cloned()
-    {
+        .collect();
+    for name in names {
         headers.remove(name);
     }
 }
@@ -826,11 +847,12 @@ mod tests {
     fn direct_fallback(metadata: &CheckedProxyMetadata, result: ForwardingResult) {
         assert_eq!(metadata.forwarding_result(), result);
         assert_eq!(metadata.direct_peer(), Some(PEER.parse().unwrap()));
-        assert_eq!(
-            metadata.effective_client(),
-            Some("10.0.0.2".parse().unwrap())
-        );
-        assert_eq!(metadata.client_source(), CheckedHostSource::Direct);
+        if result == ForwardingResult::Malformed {
+            assert_client_unavailable(metadata);
+        } else {
+            assert_client(metadata, "10.0.0.2");
+            assert_eq!(metadata.client_source(), CheckedHostSource::Direct);
+        }
         assert_eq!(
             metadata.effective_host().authority(),
             Some("direct.example:8080")
@@ -845,6 +867,41 @@ mod tests {
 
     fn assert_client(metadata: &CheckedProxyMetadata, client: &str) {
         assert_eq!(metadata.effective_client(), Some(client.parse().unwrap()));
+    }
+
+    fn assert_client_unavailable(metadata: &CheckedProxyMetadata) {
+        assert_eq!(metadata.effective_client(), None);
+        assert_eq!(metadata.client_source(), CheckedHostSource::Unavailable);
+        assert_eq!(metadata.direct_peer(), Some(PEER.parse().unwrap()));
+    }
+
+    #[test]
+    fn duplicate_host_is_not_a_checked_direct_authority() {
+        let headers = [("host", "other.example"), ("forwarded", "for=198.51.100.7")];
+        let duplicate = checked(ForwardingHeaderFamily::Forwarded, &headers);
+        assert_eq!(duplicate.effective_host().authority(), None);
+        assert_eq!(
+            duplicate.effective_host().source(),
+            CheckedHostSource::Unavailable
+        );
+        assert_client(&duplicate, CLIENT);
+
+        let forwarded = checked(
+            ForwardingHeaderFamily::Forwarded,
+            &[
+                ("host", "other.example"),
+                ("forwarded", "host=public.example"),
+            ],
+        );
+        assert_eq!(
+            forwarded.effective_host().authority(),
+            Some("public.example")
+        );
+
+        let mut absolute = parts(&headers);
+        absolute.uri = "http://target.example/path".parse().unwrap();
+        let direct = normalize(&TrustedProxyPolicy::no_trust(), None, &absolute);
+        assert_eq!(direct.effective_host().authority(), Some("target.example"));
     }
 
     #[test]
@@ -1239,7 +1296,7 @@ mod tests {
                         "{value}"
                     );
                 } else {
-                    assert_client(metadata, "10.0.0.2");
+                    assert_client_unavailable(metadata);
                     assert_eq!(
                         metadata.forwarding_result(),
                         ForwardingResult::UnresolvedChain,
@@ -1482,42 +1539,46 @@ mod tests {
         for (chain, expected, result) in [
             (
                 "203.0.113.99,198.51.100.7,10.0.0.1",
-                CLIENT,
+                Some(CLIENT),
                 ForwardingResult::Partial,
             ),
             (
                 "203.0.113.99,198.51.100.7",
-                CLIENT,
+                Some(CLIENT),
                 ForwardingResult::Partial,
             ),
             (
                 "203.0.113.99,10.1.0.1",
-                "10.1.0.1",
+                Some("10.1.0.1"),
                 ForwardingResult::Partial,
             ),
             (
                 "198.51.100.7,unknown,10.0.0.1",
-                "10.0.0.2",
+                None,
                 ForwardingResult::UnresolvedChain,
             ),
             (
                 "198.51.100.7,_gap,10.0.0.1",
-                "10.0.0.2",
+                None,
                 ForwardingResult::UnresolvedChain,
             ),
-            ("10.0.0.1", "10.0.0.2", ForwardingResult::UnresolvedChain),
+            ("10.0.0.1", None, ForwardingResult::UnresolvedChain),
+            ("10.0.0.1,10.0.0.3", None, ForwardingResult::UnresolvedChain),
             (
-                "10.0.0.1,10.0.0.3",
-                "10.0.0.2",
-                ForwardingResult::UnresolvedChain,
+                "unknown,198.51.100.7",
+                Some(CLIENT),
+                ForwardingResult::Partial,
             ),
-            ("unknown,198.51.100.7", CLIENT, ForwardingResult::Partial),
         ] {
             let metadata = checked(
                 ForwardingHeaderFamily::XForwarded,
                 &[("x-forwarded-for", chain)],
             );
-            assert_client(&metadata, expected);
+            if let Some(client) = expected {
+                assert_client(&metadata, client);
+            } else {
+                assert_client_unavailable(&metadata);
+            }
             assert_eq!(metadata.forwarding_result(), result, "{chain}");
         }
         let gap = checked(
@@ -1528,7 +1589,7 @@ mod tests {
             )],
         );
         assert_eq!(gap.forwarding_result(), ForwardingResult::UnresolvedChain);
-        assert_client(&gap, "10.0.0.2");
+        assert_client_unavailable(&gap);
         assert_eq!(gap.effective_host().authority(), Some("public.example"));
         assert_eq!(gap.effective_scheme(), Scheme::Https);
     }

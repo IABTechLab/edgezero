@@ -63,12 +63,12 @@ Do not include reader IP, cookies, authorization, query/path, arbitrary headers,
 
 For managed Axum dispatch:
 
-1. Remove the configured origin-credential header before application callbacks can observe the request. Its contents do not establish trust inside EdgeZero.
-2. Complete framework ingress validation and admission. Refused or aborted ingress performs no provider resolution.
-3. Use the runner-owned socket peer and original ingress snapshot to establish source admission. No selection yields `Unavailable(NoSelection)`; a selected provider without source admission yields `Unavailable(UntrustedIngress)`. Neither invokes the provider.
-4. For an admitted request from the configured source, invoke the selected provider exactly once, including when both assertion slots are absent. Store the outcome before request preparers, application middleware and handlers run.
+1. Validate and account for the original received head. Remove the configured origin credential before handling the validation result. Its contents do not establish trust inside EdgeZero.
+2. When Geo is selected, use the runner-owned socket peer to capture bounded input from the original head. Only a matching peer contributes values. Remove both raw Geo fields before the received-head preparer and admission callbacks, regardless of peer match. With Geo off, leave them untouched.
+3. Complete ingress admission. Refused or aborted ingress performs no provider resolution.
+4. For an admitted request with captured input, invoke the selected provider exactly once, including when both slots are absent. Otherwise return `NoSelection` or `UntrustedIngress` without an invocation. Move the outcome into the request context before middleware and handlers run.
 
-`RequestContext` exposes a read-only accessor. Header mutation or insertion/removal of public extensions cannot replace the runner-owned outcome. All consumers see the same result. Admission callbacks do not have Geo; no new Geo-dependent admission hook is introduced.
+`RequestContext` exposes a read-only accessor. Header mutation or insertion/removal of public extensions cannot replace the runner-owned outcome. Neither the received-head preparer nor admission callbacks have Geo; no new Geo-dependent admission hook is introduced.
 
 No lookup occurs during response finalization. Other adapters and the unmanaged request converter expose `Unavailable(NoSelection)` in v1 and never infer trust from raw headers or caller-inserted extensions. Optional application response middleware can read the outcome, but implementing that middleware is outside this change.
 
@@ -113,7 +113,7 @@ Add one explicit protected-ALB policy to native Geo composition, separate from o
 
 Selecting this policy declares that every deployment control above is enforced. It cannot be inferred from generic trusted-proxy CIDRs, a forwarding header, a claimed distribution ID or an application-provided extension.
 
-After admission, the managed runner compares the actual connection peer with this policy. A match creates an adapter-private, request-bound witness; a missing or nonmatching peer does not. Only this witness admits the two Geo assertion slots. The low-level converter and request preparers cannot create or replace it. Ordinary proxy trust without the separate protected-ALB policy never admits geographic assertions.
+After validating the original head, the managed runner compares the actual connection peer with this policy. A match creates an adapter-private, request-bound witness with the bounded assertion slots; a missing or nonmatching peer does not. Provider resolution still waits for request admission. Only this witness admits the two Geo assertion slots. The low-level converter and request preparers cannot create or replace it. Ordinary proxy trust without the separate protected-ALB policy never admits geographic assertions.
 
 Remove every occurrence of the configured credential header before application admission callbacks, request preparers or middleware run. Neither its name nor value belongs in Geo diagnostics. Live rotation changes the value under a fixed header name: the ALB temporarily accepts old and new values while CloudFront deploys the new value, then removes the old one. Renaming the header requires a coordinated stop/reconfigure/restart; v1 does not add dual-name removal state.
 
@@ -176,9 +176,9 @@ Jurisdiction lists, consent interpretation, assumed-jurisdiction settings, ident
 ### EdgeZero implementation acceptance
 
 1. Selection tests cover off, unavailable implementation, invalid policy and typed supplied-provider composition. Validation precedes runner resource opening and application initialization. No Geo dependency on AWS store features, credentials or local roots appears.
-2. Ingress tests cover the selected policy plus a matching real socket peer, missing/nonmatching peers, ordinary proxy trust without the protected policy, forged public extensions and credential-header removal before application callbacks. They do not claim to validate an ALB rule.
+2. Ingress tests cover the selected policy plus a matching real socket peer, missing/nonmatching peers, ordinary proxy trust that cannot admit Geo, forged public extensions and removal of the origin credential and raw Geo fields before application callbacks. They do not claim to validate an ALB rule.
 3. Parsing fixtures cover every row in section 6, both value-length boundaries, identical duplicates and numeric subdivision components. Supplied providers cannot construct an invalid located value through the shared public types.
-4. Real managed dispatch proves one resolution for a trusted admitted request, zero for rejected/untrusted/off paths, immutable outcomes across consumers and preparers, and no finalization lookup. Other adapters and the unmanaged converter retain no-selection behavior.
+4. Real managed dispatch proves one resolution for a trusted admitted request, zero for rejected/untrusted/off paths, immutable outcomes across middleware and handlers, and no finalization lookup. Other adapters and the unmanaged converter retain no-selection behavior.
 5. Privacy tests prove bounded inputs and diagnostics with no credential, reader IP, arbitrary headers, path/query or raw error chain. A supplied local test provider proves composition without adding remote execution or general preparation machinery.
 6. Default builds, existing adapters and native lifecycle tests remain intact. Fastly, Cloudflare and Spin WASM dependency checks prove no native-runtime/SDK leakage. No new portable `Send` future requirement is introduced.
 

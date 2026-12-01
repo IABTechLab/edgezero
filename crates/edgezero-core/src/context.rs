@@ -1,13 +1,16 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    env, mem,
+    env,
+    fmt::Display,
+    mem,
     rc::Rc,
     task::Poll,
     time::Duration,
 };
 
 use crate::after_response::{AfterResponseHandle, schedule_with};
+use crate::app::FrameworkErrorDetail;
 use crate::body::{Body, BodyStream, BodyTransfer, BufferedJsonPolicy};
 use crate::client_info::ClientInfo;
 use crate::config_store::ConfigExtractionLimits;
@@ -16,6 +19,7 @@ use crate::error::{
     StoreExtractionReason,
 };
 use crate::error_detail::ProviderFailureDetail;
+use crate::extractor::validation_failure;
 use crate::geo::GeoOutcome;
 use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use crate::http::{
@@ -33,8 +37,9 @@ use crate::store_registry::{
 use crate::time::{Deadline, MonotonicClock, MonotonicInstant};
 use futures_util::{StreamExt as _, stream};
 use serde::de::DeserializeOwned;
+use validator::ValidationErrors;
 
-/// Default maximum body size accepted by JSON extractors (8 MiB).
+/// Default maximum body size for ordinary JSON extractors without an adapter ceiling (8 MiB).
 pub const DEFAULT_INBOUND_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum body size accepted by form extractors (1 MiB).
 pub const DEFAULT_INBOUND_FORM_BYTES: usize = 1024 * 1024;
@@ -304,9 +309,9 @@ impl StoredError {
 pub struct RequestContext {
     body: RefCell<BodyState>,
     body_policy: Option<BufferedJsonPolicy>,
-    category_only_json_errors: bool,
     client_info: Option<ClientInfo>,
     config_extraction_limits: ConfigExtractionLimits,
+    framework_error_detail: FrameworkErrorDetail,
     geo: GeoOutcome,
     ingress_grant: RefCell<Option<IngressGrant>>,
     input_guard: Option<Rc<InputGuard>>,
@@ -343,10 +348,6 @@ impl Drop for DrainGuard<'_> {
     }
 }
 
-#[expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "buffer policy resolution stays grouped with the guarded body collector"
-)]
 impl RequestContext {
     /// Registers `task` to run after this request's response leaves the adapter.
     ///
@@ -375,19 +376,27 @@ impl RequestContext {
         )
     }
 
-    /// Drains and caches the inbound body under the caller's byte cap.
+    /// Drains and caches the inbound body under the caller's byte cap. If the adapter
+    /// classified the original ingress as JSON, its buffering ceiling can lower `max`.
     ///
     /// # Errors
-    /// Returns 413 on overflow, 408 on an admitted read deadline, and preserves a sticky
-    /// source error for every later accessor.
+    /// Returns 413 on overflow or 408 on an admitted read deadline. Drain failures
+    /// remain sticky. A tighter caller cap on an intact cache does not poison it.
     #[inline]
     pub async fn body_bytes(&self, max: usize) -> Result<bytes::Bytes, EdgeError> {
         self.buffered_bytes(max, false).await
     }
 
-    pub(crate) fn json_body_default(&self) -> usize {
-        self.body_policy
-            .map_or(DEFAULT_INBOUND_JSON_BYTES, |policy| policy.ceiling().get())
+    #[must_use]
+    #[inline]
+    pub fn body_kind(&self) -> BodyKind {
+        match &*self.body.borrow() {
+            BodyState::Cached(bytes) => BodyKind::Cached { len: bytes.len() },
+            BodyState::Draining => BodyKind::Draining,
+            BodyState::Initial(_) => BodyKind::Initial,
+            BodyState::Poisoned(_) => BodyKind::Poisoned,
+            BodyState::Taken => BodyKind::Taken,
+        }
     }
 
     async fn buffered_bytes(
@@ -405,18 +414,11 @@ impl RequestContext {
         let body = {
             let mut state = self.body.borrow_mut();
             if matches!(&*state, BodyState::Initial(_)) {
-                if let Some(guard) = &self.input_guard
-                    && let Err(error) = guard.check()
-                {
-                    let stored = StoredError::capture(&error);
-                    let returned = stored.to_edge_error();
-                    *state = BodyState::Poisoned(stored);
-                    return Err(returned);
-                }
-                if self.input_guard.is_none()
-                    && let Err(error) =
-                        check_read_deadline(self.read_deadline, &self.monotonic_clock)
-                {
+                let input_check = self.input_guard.as_deref().map_or_else(
+                    || check_read_deadline(self.read_deadline, &self.monotonic_clock),
+                    InputGuard::check,
+                );
+                if let Err(error) = input_check {
                     let stored = StoredError::capture(&error);
                     let returned = stored.to_edge_error();
                     *state = BodyState::Poisoned(stored);
@@ -440,6 +442,12 @@ impl RequestContext {
             }
             match mem::replace(&mut *state, BodyState::Draining) {
                 BodyState::Cached(bytes) => {
+                    if let Err(error) =
+                        prepare_protected_body(self.input_guard.as_deref(), Some(&bytes))
+                    {
+                        *state = BodyState::Poisoned(StoredError::capture(&error));
+                        return Err(error);
+                    }
                     let result = check_cached_body(&bytes, max);
                     *state = BodyState::Cached(bytes);
                     return result;
@@ -470,13 +478,13 @@ impl RequestContext {
             body: &self.body,
         };
         let result = async {
-            let protected_body = prepare_protected_body(body, self.input_guard.as_deref())?;
+            prepare_protected_body(self.input_guard.as_deref(), body.buffered_bytes())?;
             let deadline = if self.input_guard.is_some() {
                 None
             } else {
                 self.read_deadline
             };
-            drain_body(protected_body, max, deadline, &self.monotonic_clock).await
+            drain_body(body, max, deadline, &self.monotonic_clock).await
         }
         .await;
         match result {
@@ -492,18 +500,6 @@ impl RequestContext {
                 guard.disarm();
                 Err(returned)
             }
-        }
-    }
-
-    #[must_use]
-    #[inline]
-    pub fn body_kind(&self) -> BodyKind {
-        match &*self.body.borrow() {
-            BodyState::Cached(bytes) => BodyKind::Cached { len: bytes.len() },
-            BodyState::Draining => BodyKind::Draining,
-            BodyState::Initial(_) => BodyKind::Initial,
-            BodyState::Poisoned(_) => BodyKind::Poisoned,
-            BodyState::Taken => BodyKind::Taken,
         }
     }
 
@@ -573,8 +569,8 @@ impl RequestContext {
         }
         let result = async {
             let unread = self.take_body()?;
-            let body = prepare_protected_body(unread, self.input_guard.as_deref())?;
-            drain_body_discard(body).await
+            prepare_protected_body(self.input_guard.as_deref(), unread.buffered_bytes())?;
+            drain_body_discard(unread).await
         }
         .await;
         if let Some(outcome) = self.fixed_input_outcome() {
@@ -615,9 +611,9 @@ impl RequestContext {
         self.path_params = params;
         self.route_metadata = route_metadata;
         if let Some(mut admitted) = ingress {
-            (self.geo, self.client_info, self.category_only_json_errors) =
-                admitted.take_request_context();
-            let (request_start, read_deadline, grant, limits, clock) = admitted.into_parts();
+            self.client_info = admitted.take_client_info();
+            let (request_start, read_deadline, grant, limits, clock, geo) = admitted.into_parts();
+            self.geo = geo;
             self.config_extraction_limits = limits;
             *self.ingress_grant.get_mut() = Some(grant);
             self.monotonic_clock = clock;
@@ -632,17 +628,8 @@ impl RequestContext {
         guard.outcome()
     }
 
-    /// The adapter's JA4 capture for this request, read from [`RequestIngress`].
-    /// `None` if the request has no ingress metadata or the adapter made no claim.
-    #[inline]
-    pub fn ja4(&self) -> Option<&CapturedJa4> {
-        self.parts
-            .extensions
-            .get::<RequestIngress>()
-            .and_then(RequestIngress::ja4)
-    }
-
     /// Buffers at most `max` bytes and deserializes form-urlencoded data.
+    /// The adapter's buffering ceiling can lower `max` if the original ingress was JSON.
     ///
     /// # Errors
     /// Returns 413 on overflow, 400 on malformed input, and preserves body drain errors.
@@ -653,7 +640,7 @@ impl RequestContext {
     {
         let bytes = self.body_bytes(max).await?;
         serde_urlencoded::from_bytes(bytes.as_ref())
-            .map_err(|err| EdgeError::bad_request(format!("invalid form payload: {err}")))
+            .map_err(|err| self.parse_error("invalid form payload", &err))
     }
 
     /// Returns this request's immutable geographic outcome. Public extensions do not replace it.
@@ -715,7 +702,23 @@ impl RequestContext {
         Ok(Request::from_parts(parts, body))
     }
 
-    /// Buffers at most `max` bytes and deserializes JSON.
+    /// The adapter's JA4 capture for this request, read from [`RequestIngress`].
+    /// `None` if the request has no ingress metadata or the adapter made no claim.
+    #[inline]
+    pub fn ja4(&self) -> Option<&CapturedJa4> {
+        self.parts
+            .extensions
+            .get::<RequestIngress>()
+            .and_then(RequestIngress::ja4)
+    }
+
+    pub(crate) fn json_body_default(&self) -> usize {
+        self.body_policy
+            .map_or(DEFAULT_INBOUND_JSON_BYTES, |policy| policy.ceiling().get())
+    }
+
+    /// Buffers at most `max` bytes and deserializes JSON. An adapter's buffering ceiling
+    /// can lower `max`, regardless of the request's Content-Type.
     ///
     /// # Errors
     /// Returns 413 on overflow, 400 on malformed input, and preserves body drain errors.
@@ -727,7 +730,7 @@ impl RequestContext {
     {
         let bytes = self.buffered_bytes(max, true).await?;
         serde_json::from_slice(bytes.as_ref()).map_err(|err| {
-            if self.category_only_json_errors || self.body_policy.is_some() {
+            if self.body_policy.is_some() {
                 EdgeError::bad_request("invalid JSON payload")
             } else {
                 EdgeError::bad_request(format!("invalid JSON payload: {err}"))
@@ -779,9 +782,9 @@ impl RequestContext {
                 Ok(())
             }
             Err(buffered_source) => {
-                let buffered = prepare_protected_body(buffered_source, Some(&guard))
+                prepare_protected_body(Some(&guard), buffered_source.buffered_bytes())
                     .map_err(|error| self.poison_protected_body(error))?;
-                let input = buffered.into_bytes().ok_or_else(|| {
+                let input = buffered_source.into_bytes().ok_or_else(|| {
                     EdgeError::internal(anyhow::anyhow!("buffered body lost payload"))
                 })?;
                 match map(input).and_then(|bytes| check_cached_body(&bytes, max_output)) {
@@ -820,9 +823,9 @@ impl RequestContext {
             body: RefCell::new(BodyState::from_transfer(transfer)),
             body_policy,
             geo: GeoOutcome::NoSelection,
-            category_only_json_errors: false,
             client_info: None,
             config_extraction_limits: ConfigExtractionLimits::default(),
+            framework_error_detail: FrameworkErrorDetail::Default,
             ingress_grant: RefCell::new(None),
             input_guard: None,
             monotonic_clock: MonotonicClock::default(),
@@ -834,10 +837,7 @@ impl RequestContext {
         }
     }
     pub(crate) fn new_pre_dispatch(request: Request, ingress: Option<&AdmittedIngress>) -> Self {
-        let (geo, client_info, category_only_json_errors) = ingress.map_or(
-            (GeoOutcome::NoSelection, None, false),
-            AdmittedIngress::request_context,
-        );
+        let client_info = ingress.and_then(AdmittedIngress::client_info);
         let clock = ingress.map_or_else(MonotonicClock::default, AdmittedIngress::monotonic_clock);
         let deadline = ingress.map(AdmittedIngress::read_deadline);
         let guard = Rc::new(InputGuard {
@@ -862,17 +862,24 @@ impl RequestContext {
             body: RefCell::new(body),
             body_policy,
             config_extraction_limits: ConfigExtractionLimits::default(),
+            framework_error_detail: FrameworkErrorDetail::Default,
             ingress_grant: RefCell::new(None),
             input_guard: Some(guard),
             monotonic_clock: clock,
-            geo,
-            category_only_json_errors,
+            geo: GeoOutcome::NoSelection,
             client_info,
             parts,
             path_params: PathParams::default(),
             read_deadline: deadline,
             request_start,
             route_metadata: None,
+        }
+    }
+
+    fn parse_error(&self, message: &'static str, error: &impl Display) -> EdgeError {
+        match self.framework_error_detail {
+            FrameworkErrorDetail::CategoryOnly => EdgeError::bad_request(message),
+            FrameworkErrorDetail::Default => EdgeError::bad_request(format!("{message}: {error}")),
         }
     }
 
@@ -896,7 +903,7 @@ impl RequestContext {
     {
         self.path_params
             .deserialize()
-            .map_err(|err| EdgeError::bad_request(format!("invalid path parameters: {err}")))
+            .map_err(|err| self.parse_error("invalid path parameters", &err))
     }
 
     #[inline]
@@ -925,7 +932,7 @@ impl RequestContext {
     {
         let query = self.parts.uri.query().unwrap_or("");
         serde_urlencoded::from_str(query)
-            .map_err(|err| EdgeError::bad_request(format!("invalid query string: {err}")))
+            .map_err(|err| self.parse_error("invalid query string", &err))
     }
 
     /// Absolute deadline governing the admitted inbound body, if this context entered
@@ -1056,6 +1063,13 @@ impl RequestContext {
         &self.parts.uri
     }
 
+    pub(crate) fn validation_error(&self, error: &ValidationErrors) -> EdgeError {
+        match self.framework_error_detail {
+            FrameworkErrorDetail::CategoryOnly => EdgeError::validation("validation failed"),
+            FrameworkErrorDetail::Default => validation_failure(error),
+        }
+    }
+
     /// Reads a request-scoped variable, or the process environment when the adapter provides none.
     #[must_use]
     #[inline]
@@ -1071,19 +1085,29 @@ impl RequestContext {
     pub fn version(&self) -> Version {
         self.parts.version
     }
+
+    pub(crate) fn with_framework_error_detail(mut self, detail: FrameworkErrorDetail) -> Self {
+        self.framework_error_detail = detail;
+        self
+    }
 }
 
-fn prepare_protected_body(body: Body, policy: Option<&InputGuard>) -> Result<Body, EdgeError> {
-    if let Some(guard) = policy {
+fn prepare_protected_body(
+    input_guard: Option<&InputGuard>,
+    buffered: Option<&bytes::Bytes>,
+) -> Result<(), EdgeError> {
+    if let Some(guard) = input_guard {
         guard.check()?;
+        // A restored cache hasn't been observed by this guard. Once it has, leave
+        // repeated reads and transformed output out of raw input accounting.
         if !guard.complete.get()
-            && let Some(bytes) = body.as_bytes()
+            && let Some(bytes) = buffered
         {
             guard.observe(bytes.len())?;
             guard.complete.set(true);
         }
     }
-    Ok(body)
+    Ok(())
 }
 
 fn guard_input(body: Body, guard: Rc<InputGuard>) -> Body {
@@ -1261,37 +1285,7 @@ async fn drain_body_discard(body: Body) -> Result<(), EdgeError> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "managed policy regressions remain grouped in a colocated module"
-)]
 mod tests {
-    use super::*;
-    use crate::config_store::ready_config_store_bounded_read;
-    use crate::http::{HeaderMap, HeaderValue, Method, StatusCode, request_builder};
-    use crate::outbound::{
-        HttpClient, IndependentOutboundProgress, OutboundBatch, OutboundBatchDriverEvent,
-        OutboundDispatchRequest, OutboundExchangeOwner, OutboundFuture, OutboundHead,
-        OutboundHeaderFidelity, OutboundHeaderInput, OutboundHttpClient, OutboundPending,
-        OutboundPreparedBatch, OutboundProgressRuntime, OutboundRequest, OutboundSendMode,
-        OutboundTime,
-    };
-    use crate::params::PathParams;
-    use async_trait::async_trait;
-    use bytes::Bytes;
-    use futures::executor::block_on;
-    use futures::future::pending;
-    use futures::stream;
-    use futures::task::noop_waker_ref;
-    use serde::{Deserialize, Serialize};
-    use std::cell::Cell;
-    use std::collections::HashMap;
-    use std::future::Future as _;
-    use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll};
-    use std::time::Duration;
-
     mod managed_policy_tests {
         use super::*;
         use std::num::NonZeroUsize;
@@ -1474,24 +1468,76 @@ mod tests {
         #[test]
         fn managed_routed_reconstruction_restores_initial_and_cache_after_head_mutation() {
             use crate::app::App;
+            use crate::extractor::{FromRequest as _, Json};
             use crate::ingress::{
                 IngressBeginOutcome, IngressFraming, IngressHeadAccounting, IngressHeadParts,
             };
             use crate::router::RouterService;
+
+            #[derive(Clone)]
+            struct ExpectedBody {
+                bytes: Bytes,
+                kind: BodyKind,
+            }
+
+            #[crate::action]
+            async fn handler(routed: RequestContext) -> Result<(), EdgeError> {
+                let expected = routed.extensions().get::<ExpectedBody>().expect("fixture");
+                assert_eq!(routed.extensions().get::<u32>(), Some(&99));
+                let metadata = RouteMetadata::new(Method::GET, "/body");
+                assert_eq!(routed.route_metadata(), Some(&metadata));
+                assert_eq!(routed.headers()["content-type"], "text/plain");
+                assert_eq!(routed.body_kind(), expected.kind);
+                let policy = routed.body_policy.expect("original policy");
+                assert!(policy.ingress_is_json());
+                assert_eq!(policy.ceiling().get(), expected.bytes.len());
+
+                let Json(value) = Json::<String>::from_request(&routed).await?;
+                assert_eq!(value.len(), DEFAULT_INBOUND_JSON_BYTES);
+                assert_eq!(
+                    routed
+                        .body_bytes(expected.bytes.len().saturating_sub(1))
+                        .await
+                        .expect_err("local cap")
+                        .status(),
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+                let retry = routed.body_bytes(usize::MAX).await?;
+                assert_eq!(retry.as_ptr(), expected.bytes.as_ptr());
+                Ok(())
+            }
+
+            let app = App::new(
+                RouterService::builder()
+                    .with_state(99_u32)
+                    .get("/body", handler)
+                    .build(),
+            );
+            let bytes = Body::json(&"x".repeat(DEFAULT_INBOUND_JSON_BYTES))
+                .expect("JSON above the portable limit")
+                .into_bytes()
+                .expect("buffered JSON");
             for cached in [false, true] {
+                let cap = bytes.len();
                 let original = ctx(
                     "/body",
-                    managed(Body::from("hello"), 5, true),
+                    managed(Body::from(bytes.clone()), cap, true),
                     PathParams::default(),
                 );
-                let retained = cached.then(|| block_on(original.body_bytes(5)).expect("cache"));
+                if cached {
+                    block_on(original.body_bytes(cap)).expect("cache");
+                }
+                let kind = original.body_kind();
                 let mut request = original.into_request().expect("reconstruct");
                 request
                     .headers_mut()
                     .insert("content-type", HeaderValue::from_static("text/plain"));
                 request.extensions_mut().clear();
-                request.extensions_mut().insert(99_u32);
-                let app = App::new(RouterService::builder().build());
+                request.extensions_mut().insert(7_u32);
+                request.extensions_mut().insert(ExpectedBody {
+                    bytes: bytes.clone(),
+                    kind,
+                });
                 let head = IngressHeadParts::from_request(
                     &request,
                     IngressHeadAccounting::HostManaged,
@@ -1503,39 +1549,10 @@ mod tests {
                 else {
                     panic!("admit");
                 };
-                let (_resolved, ingress, _completion) = prepared.into_parts();
-                let metadata = RouteMetadata::new(Method::GET, "/body");
-                let routed = RequestContext::new_pre_dispatch(request, Some(&ingress))
-                    .finish_pre_dispatch(
-                        PathParams::default(),
-                        Some(metadata.clone()),
-                        Some(ingress),
-                    );
-                assert_eq!(routed.route_metadata(), Some(&metadata));
-                assert_eq!(routed.extensions().get::<u32>(), Some(&99));
-                assert_eq!(
-                    block_on(routed.body_bytes(4))
-                        .expect_err("captured JSON cap")
-                        .status(),
-                    StatusCode::PAYLOAD_TOO_LARGE
-                );
-                if let Some(bytes) = retained {
-                    assert_eq!(routed.body_kind(), BodyKind::Cached { len: 5 });
-                    assert_eq!(
-                        block_on(routed.body_bytes(100))
-                            .expect("cache retry")
-                            .as_ptr(),
-                        bytes.as_ptr()
-                    );
-                } else {
-                    assert_eq!(routed.body_kind(), BodyKind::Poisoned);
-                    assert_eq!(
-                        block_on(routed.body_bytes(100))
-                            .expect_err("initial sticky")
-                            .status(),
-                        StatusCode::PAYLOAD_TOO_LARGE
-                    );
-                }
+                let (resolved, ingress, _completion) = prepared.into_parts();
+                let response = block_on(app.router().dispatch_resolved(resolved, request, ingress))
+                    .expect("route with injected state");
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
             }
         }
 
@@ -1670,6 +1687,32 @@ mod tests {
             );
         }
     }
+
+    use super::*;
+    use crate::config_store::ready_config_store_bounded_read;
+    use crate::http::{HeaderMap, HeaderValue, Method, StatusCode, request_builder};
+    use crate::outbound::{
+        HttpClient, IndependentOutboundProgress, OutboundBatch, OutboundBatchDriverEvent,
+        OutboundDispatchRequest, OutboundExchangeOwner, OutboundFuture, OutboundHead,
+        OutboundHeaderFidelity, OutboundHeaderInput, OutboundHttpClient, OutboundPending,
+        OutboundPreparedBatch, OutboundProgressRuntime, OutboundRequest, OutboundSendMode,
+        OutboundTime,
+    };
+    use crate::params::PathParams;
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::executor::block_on;
+    use futures::future::pending;
+    use futures::stream;
+    use futures::task::noop_waker_ref;
+    use serde::{Deserialize, Serialize};
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::future::Future as _;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use std::time::Duration;
 
     struct DummyOutboundClient;
 

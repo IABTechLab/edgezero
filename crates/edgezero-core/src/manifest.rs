@@ -1591,7 +1591,9 @@ fn validate_manifest_adapter_geo(geo: &ManifestAdapterGeo) -> Result<(), Validat
     if (assertion && (kv || geo.provider == Some(ManifestGeoProvider::Kv)))
         || (kv && geo.provider == Some(ManifestGeoProvider::CloudFront))
     {
-        return Err(ValidationError::new("geo_mixed_provider_fields"));
+        let mut error = ValidationError::new("geo_mixed_provider_fields");
+        error.message = Some("KV and CloudFront geo fields cannot be combined".into());
+        return Err(error);
     }
     Ok(())
 }
@@ -3605,6 +3607,21 @@ ids = ["default"]
     }
 
     #[test]
+    fn manifest_rejects_unknown_top_level_table() {
+        let err = ManifestLoader::try_load_from_str(
+            "[app]\nname = \"demo\"\n\n[deployment]\nregion = \"us-east\"\n",
+        )
+        .err()
+        .expect("unknown top-level table must fail to load");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown field") && msg.contains("deployment"),
+            "error must name the unknown top-level key: {msg}"
+        );
+    }
+
+    #[test]
     fn store_declaration_rejects_id_with_path_separator() {
         // `foo/bar` would let the axum config writer create
         // `.edgezero/local-config-foo/bar.json`, which traverses
@@ -3853,6 +3870,10 @@ ids = ["default"]
             (
                 "[adapters.axum.geo]\nprovider = \"off\"\nalb_peer_cidrs = []\n",
                 "must not set source policy fields",
+            ),
+            (
+                "[adapters.axum.geo]\nprovider = \"kv\"\nalb_peer_cidrs = []\n",
+                "KV and CloudFront geo fields cannot be combined",
             ),
             (
                 "[adapters.axum.geo]\nprovider = \"maxmind\"\n",

@@ -18,7 +18,7 @@ use aws_sdk_dynamodb::config::{Builder, retry::RetryConfig};
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::describe_table::DescribeTableError;
 use aws_sdk_dynamodb::primitives::Blob;
-use aws_sdk_dynamodb::types::{AttributeValue, TableDescription};
+use aws_sdk_dynamodb::types::{AttributeValue, TableDescription, TableStatus};
 use aws_smithy_runtime_api::client::behavior_version::BehaviorVersion;
 use aws_types::region::Region;
 use bytes::Bytes;
@@ -29,7 +29,7 @@ use tokio::time::timeout;
 
 use crate::PreparationError;
 use crate::preparation::AwsPreparation;
-use crate::settings::{DynamoDbKvLimits, DynamoDbKvSettings};
+use crate::settings::{DYNAMODB_MAX_VALUE_BYTES, DynamoDbKvLimits, DynamoDbKvSettings};
 
 const MAX_CURSOR_BYTES: usize = 0x4000;
 const MAX_ITEM_BYTES: usize = 409_600;
@@ -196,6 +196,10 @@ impl AwsPreparation {
         settings: &DynamoDbKvSettings,
     ) -> Result<(), PreparationError> {
         settings.validate()?;
+        self.clock
+            .now()
+            .checked_add(Duration::from_millis(settings.limits.operation_timeout_ms))
+            .ok_or(PreparationError::InvalidLimits)?;
         self.check_deadline()?;
         let metadata = settings
             .region
@@ -392,7 +396,7 @@ impl KvStore for DynamoDbStore {
                 let expiry = read_expiry(&item)?;
                 let value = match item.remove("v") {
                     Some(AttributeValue::B(value))
-                        if value.as_ref().len() <= self.limits.max_value_bytes =>
+                        if value.as_ref().len() <= DYNAMODB_MAX_VALUE_BYTES =>
                     {
                         Bytes::from(value.into_inner())
                     }
@@ -516,27 +520,7 @@ impl KvStore for DynamoDbStore {
     }
 }
 
-#[cfg(test)]
-#[expect(
-    clippy::print_stderr,
-    reason = "test-only closed SDK error kind excludes source details and payloads"
-)]
-fn report_sdk_error_kind<E, R>(error: &SdkError<E, R>) {
-    let kind = match error {
-        SdkError::TimeoutError(_) => "Timeout",
-        SdkError::DispatchFailure(failure) if failure.is_timeout() => "DispatchTimeout",
-        SdkError::DispatchFailure(_) => "DispatchOther",
-        SdkError::ServiceError(_) => "Service",
-        SdkError::ResponseError(_) => "Response",
-        SdkError::ConstructionFailure(_) => "Construction",
-        _ => "Other",
-    };
-    eprintln!("sdk-error-kind={kind}");
-}
-
 fn classify_operation_error(error: &SdkError<DescribeTableError>) -> PreparationError {
-    #[cfg(test)]
-    report_sdk_error_kind(error);
     if matches!(error, SdkError::TimeoutError(_))
         || matches!(error, SdkError::DispatchFailure(failure) if failure.is_timeout())
     {
@@ -668,8 +652,10 @@ fn row_key<'row>(
 }
 
 fn timeout_policy(limits: DynamoDbKvLimits, budget: Duration) -> TimeoutConfig {
+    // The SDK caches HTTP connectors by their timeout settings. Keep this setting
+    // stable across calls; the attempt, operation and outer timeouts still bound the wait.
     TimeoutConfig::builder()
-        .connect_timeout(budget.min(Duration::from_millis(limits.connect_timeout_ms)))
+        .connect_timeout(Duration::from_millis(limits.connect_timeout_ms))
         .operation_attempt_timeout(budget.min(Duration::from_millis(limits.attempt_timeout_ms)))
         .operation_timeout(budget)
         .build()
@@ -719,11 +705,10 @@ fn validate_table(table: &TableDescription, expected_name: &str) -> Result<(), P
     if table.table_name.as_deref() != Some(expected_name) {
         return Err(PreparationError::InvalidResource);
     }
-    if table
-        .table_status
-        .as_ref()
-        .is_none_or(|status| status.as_str() != "ACTIVE")
-        || !table.global_secondary_indexes().is_empty()
+    if !matches!(
+        table.table_status(),
+        Some(TableStatus::Active | TableStatus::Updating)
+    ) || !table.global_secondary_indexes().is_empty()
         || !table.local_secondary_indexes().is_empty()
         || table
             .vector_indexes
@@ -777,9 +762,28 @@ mod tests {
     use crate::PreparationError;
 
     use super::{
-        Cursor, MAX_CURSOR_BYTES, decode_cursor, expiry_from_duration, is_expired, read_expiry,
-        read_unsigned, row_key, valid_key, validate_item_size, validate_table,
+        Cursor, DynamoDbKvLimits, MAX_CURSOR_BYTES, decode_cursor, expiry_from_duration,
+        is_expired, read_expiry, read_unsigned, row_key, timeout_policy, valid_key,
+        validate_item_size, validate_table,
     };
+
+    #[test]
+    fn connector_timeout_is_stable_while_request_budgets_shrink() {
+        let limits = DynamoDbKvLimits {
+            connect_timeout_ms: 700,
+            ..DynamoDbKvLimits::default()
+        };
+        for (operation_ms, attempt_ms) in [(5_000, 2_000), (1_500, 1_500), (100, 100)] {
+            let operation = Duration::from_millis(operation_ms);
+            let timeout = timeout_policy(limits, operation);
+            assert_eq!(timeout.connect_timeout(), Some(Duration::from_millis(700)));
+            assert_eq!(
+                timeout.operation_attempt_timeout(),
+                Some(Duration::from_millis(attempt_ms))
+            );
+            assert_eq!(timeout.operation_timeout(), Some(operation));
+        }
+    }
 
     #[test]
     fn typed_sdk_timeouts_are_deadlines() {

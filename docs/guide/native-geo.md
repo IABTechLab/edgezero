@@ -54,8 +54,9 @@ with policy fields fails to load.
    [celld](native-celld-stores.md) or [DynamoDB](dynamodb-kv.md) store configuration.
 3. Select `kv` and supply the pin and lookup budgets. Use `forwarded-required` behind a
    trusted reverse proxy. Configure the trusted peer networks and forwarding family as
-   described in the [Axum ingress guide](adapters/axum.md). Use `direct-peer` only when the
-   listener receives reader connections directly.
+   described in the [Axum ingress guide](adapters/axum.md). Without at least one trusted peer
+   network, `forwarded-required` fails startup. Use `direct-peer` only when the listener
+   receives reader connections directly.
 
 ```toml
 [adapters.axum.geo]
@@ -73,11 +74,17 @@ by `EDGEZERO__ADAPTER__GEO__STORE_ID`, `READER_IP`, `LOOKUP_TIMEOUT_MS` and `MAX
 under the same prefix.
 
 The runner validates the manifest and both nonempty roots before readiness. It does not scan
-the full dataset at startup. A lookup follows at most three index objects and uses a cache
-limited to 4 MiB of validated payload and 256 entries. A missing checked reader requires no
-reads. A missing or corrupt required object, timeout, or saturated lookup limit yields a
-provider error. A verified gap yields `NoMatch`. A source code outside the supported country
-set, such as `XK`, yields `UnsupportedGeography`. Neither is a storage error.
+the full dataset at startup. After admission and before dispatch, Axum awaits KV Geo on every
+request with a usable checked reader IP, even on health and static routes that never read
+`ctx.geo()`. Size `lookup_timeout_ms` and `max_in_flight` for that traffic, not just the routes
+that use the outcome. Each lookup holds one slot; it fails without waiting if all slots are
+busy. A cold lookup can read up to three objects. The cache holds up to 4 MiB of validated
+payload and 256 entries.
+
+A missing checked reader requires no reads. A missing or corrupt required object, timeout, or
+saturated lookup limit yields a provider error. A verified gap yields `NoMatch`. A source code
+outside the supported country set, such as `XK`, yields `UnsupportedGeography`. Neither is a
+storage error.
 
 With celld, grant the application only `read` on the Geo alias. With DynamoDB, the serving role
 needs `DescribeTable` and `GetItem` on the chosen table; restrict `GetItem` to the Geo namespace
@@ -233,8 +240,8 @@ let _capability = options.geo_capability()?;
 ```
 
 Provider IDs are public diagnostic labels, never secrets. They match
-`[a-z][a-z0-9._-]{0,63}`. The built-in `cloudfront` identity is reserved and cannot label a
-supplied provider, including when obtained through `GeoProviderId::cloudfront()`.
+`[a-z][a-z0-9._-]{0,63}`. Built-in IDs `cloudfront`, `cloudflare`, `fastly`, and `kv` are
+reserved. Use an application-specific label for a supplied provider, not a built-in ID.
 
 `GeoProvider::resolve(&self, input: &GeoInput) -> GeoResolution` is synchronous, bounded local
 computation. The input has only a country slot of at most two bytes and a subdivision slot of
@@ -246,6 +253,9 @@ Do not perform blocking I/O, remote requests, filesystem access, or background p
 The portable trait has no `Send`/`Sync` supertraits; native ownership adds these bounds to the
 supplied object. Application Rust is trusted code, not a sandbox. In v1 the supplied provider
 uses the same protected CloudFront/ALB source contract, not an alternative raw-header source.
+Report a recoverable execution failure with `GeoResolution::Error(GeoError::ProviderFailure)`.
+EdgeZero does not turn a panic into a Geo outcome. If the provider panics and unwinds, the
+managed Axum runner closes that connection.
 
 There is exactly one selection. A later `with_geo` call replaces the entire earlier selection;
 it does not merge policies or create a fallback chain. Provider failures do not switch providers.
@@ -278,37 +288,49 @@ fn describe(outcome: &GeoOutcome) -> &'static str {
         GeoOutcome::Selected { status, .. } => match status {
             GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress) => "source not admitted",
             GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata) => "metadata missing",
+            GeoStatus::Unavailable(GeoUnavailableReason::MissingReaderIp) => "no checked reader",
+            GeoStatus::Unavailable(GeoUnavailableReason::NoMatch) => "no geographic coverage",
+            GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography) => "unknown country code",
+            GeoStatus::Unavailable(_) => "geography unavailable",
             GeoStatus::Error(GeoError::InvalidAssertion) => "assertion rejected",
             GeoStatus::Error(GeoError::ProviderFailure) => "provider failed",
             GeoStatus::Located { location, .. } if location.subdivision().is_none() => "country only",
-            GeoStatus::Located { .. } => "country and unverified subdivision assertion",
+            GeoStatus::Located { .. } => "country and estimated subdivision",
         },
     }
 }
 ```
 
-Every selected outcome retains the selected provider identity, even when source admission
-fails before invocation. Located results carry `GeoSource::CloudFront` and
-`GeoTrustBasis::DeclaredProtectedAlb`. These describe the source and operator-declared path,
-not a cryptographic attestation of distribution identity.
+Every selected outcome retains the provider identity, even when source admission fails before
+invocation. Located results also identify the source and trust basis: protected CloudFront
+assertions through a declared ALB path, Fastly or Cloudflare platform metadata, or a KV lookup
+using a checked direct peer or forwarded client. None attests to the reader's identity.
+
+This diagram shows the protected CloudFront path, including application-supplied providers
+using the same ingress policy:
 
 ```mermaid
 flowchart TD
-    Head[Account original request head] --> Strip[Remove every configured credential field]
-    Strip --> Admission[Validate and admit ingress]
+    Head[Validate and count the original head] --> Selection{Provider selected?}
+    Selection -->|No| Off[Leave raw Geo headers untouched]
+    Selection -->|Yes| Capture[Capture bounded input only for a matching socket peer]
+    Capture --> Strip[Remove credential and both raw Geo fields]
+    Strip --> Admission[Prepare head and admit ingress]
+    Off --> Admission
     Admission -->|Refused or aborted| Stop[No provider invocation]
-    Admission -->|Admitted| Selection{Provider selected?}
-    Selection -->|No| Off[NoSelection]
-    Selection -->|Yes| Peer{Actual socket peer matches protected policy?}
-    Peer -->|No or missing| Untrusted[UntrustedIngress, no invocation]
-    Peer -->|Yes| Resolve[Resolve bounded assertion slots exactly once]
+    Admission -->|Admitted| Resolve[Resolve captured input once, or report no input]
     Resolve --> Context[Store private outcome before middleware and handlers]
 ```
 
+With Geo selected, the managed Axum runner removes every instance of both raw Geo fields before
+the received-head preparer, admission callbacks, and middleware, even if the socket peer does
+not match the protected policy. The original fields still count toward head limits. With Geo
+`Off`, the headers are untouched and carry no trust. Read `ctx.geo()` for checked facts.
+
 Ordinary trusted-proxy configuration, effective reader IP, forwarding headers, public
-extensions, and caller-supplied `ConnectInfo` cannot create Geo source admission. Admission
-callbacks run before Geo exists. Header changes or extension insertion/removal by application
-code cannot replace the managed outcome. Response finalization never resolves it again.
+extensions, and caller-supplied `ConnectInfo` cannot admit protected CloudFront assertions.
+Head preparation and admission run before Geo resolution. Header changes or extension insertion/removal by
+application code cannot replace the managed outcome. Response finalization never resolves it again.
 
 The unmanaged request converter, legacy dispatch, and unconfigured Spin applications expose
 `NoSelection`. Fastly and Cloudflare managed dispatch select their own platform geography
@@ -369,7 +391,8 @@ All of these controls are required together:
 AWS documents that [custom origin headers replace viewer-supplied values](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/add-origin-custom-headers.html).
 The ALB validates the credential. EdgeZero stores only its removal name, strips every occurrence
 before application callbacks, and never receives the expected value as runtime configuration.
-A correctly matched socket peer with an incorrectly configured ALB is still unsafe. EdgeZero
+If your received-head preparer authenticates a forwarder, use a separate header for that
+application credential. A correctly matched socket peer with an incorrectly configured ALB is still unsafe. EdgeZero
 cannot inspect listener rules or security groups.
 
 ### Generated headers and missing subdivision
@@ -420,6 +443,8 @@ Before production use, record separate evidence against the actual distribution,
 - Credential replacement, validation, removal, and value rotation work without exposing name or
   value to application code, responses, or logs.
 - Missing subdivision stays country-only and absent metadata stays missing, without fallback.
+- Observe what country code CloudFront sends for a Kosovo viewer when possible. If it sends
+  `XK`, the current ISO allowlist returns `InvalidAssertion`; record that as a deployment finding.
 - Successful and cacheable error responses are not reused across requests by any shared cache.
 
 A failed deployment check blocks production use of the declared policy. It does not justify
