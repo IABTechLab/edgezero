@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Portable conditional KV records
+
+- Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
+  `Hooks::configure`. The application implements `RecordKeyLayout`: a stable ID and version
+  plus disjoint, complete partition prefixes. Assembly validates it into a `RecordLayout` and
+  seals declarations before stores open; an undeclared ID fails assembly. A record-bound store
+  must hold only keys its layout covers. See the [records guide](docs/guide/kv-records.md).
+- `KvHandle::require_records()` returns a `RecordHandle` over the same value rows as ordinary
+  KV. It performs no I/O and never upgrades an ordinary-only binding. `lookup` returns the
+  body, optional UTF-8 metadata and an opaque generation; `exists_strong` checks authoritative
+  existence.
+- `insert` takes a `RecordWrite` with `RecordWriteMode::Add`, `IfGenerationMatch` or
+  `Overwrite` and returns `Written` or `PreconditionFailed`. A mutation that may have
+  committed returns the new `KvError::MutationUncertain` (503) and is never replayed.
+- `list_partition` returns strongly consistent pages of one complete partition. Cursors are
+  opaque and bound to the binding, layout and partition; they carry a SHA-256 digest of the
+  binding scope, never the scope itself. Continue through short or empty pages until the
+  cursor is absent.
+- Fastly KV and Axum's local redb support records natively; existing redb ordinary tables are
+  not converted. Cloudflare and Spin reject record requirements during assembly.
+- Opt into native Axum record providers with the `aws-dynamodb-records` or `celld-records`
+  feature and the matching bindings `provider` tag. Both are off by default; `aws-dynamodb`
+  and `celld-kv` stay ordinary-only and their rows are not migrated. The standalone provider
+  features are `dynamodb-records` on `edgezero-store-aws` and `records` on
+  `edgezero-store-celld`. DynamoDB records need an ACTIVE table with String `pk`/`sk` keys and
+  native TTL on `ttl_epoch_s`; never delete their per-key allocator rows. celld records need
+  the stock store service's record API version 1.
+
 ### Axum buffered JSON limits and body API
 
 Axum now defaults framework-managed JSON buffering to 2 MiB, exactly 2,097,152 bytes.
