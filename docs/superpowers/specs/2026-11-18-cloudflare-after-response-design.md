@@ -21,7 +21,11 @@ and retained handles or recursive registration fail without polling the supplied
 
 Each accepted task is retained with the request's Workers `Context::wait_until` before
 dispatch returns, but awaits a request-local signal first. A fresh outbound callback
-scope and the task deadline are created only after release. The task must construct
+scope is created only after release. The guard broadcasts one release instant to
+all waiters. Each task yields to a host event turn before its first user poll, so
+bodyless response Promise handoff precedes synchronous user work. Its absolute
+deadline is measured from the shared release instant, including host-turn and
+executor delay; expired tasks are dropped without polling their user future. The task must construct
 outbound requests inside its future; futures made earlier keep their original scope.
 The effective cooperative budget is `min(requested budget, 30 seconds)`. A pending
 future is dropped when this expires; a single blocking poll cannot be preempted.
@@ -40,6 +44,9 @@ mutex-protected optional list of oneshot senders. The SDK implements Send/Sync f
 Context; local futures live only in the waitUntil closures. No unsafe trait impls,
 ambient task queue, new dependencies or core API changes are needed.
 
+Scheduling first checks an adapter-local dispatch identity, restored around every
+dispatch and response-pump poll. A foreign invocation cannot use a retained handle
+even while the original gate remains open; nested dispatches have distinct identities.
 Scheduling adds a release receiver while registration is open, then calls waitUntil
 outside the mutex. The queued future awaits release and races its task against the
 adapter's existing deadline timer in a fresh callback scope. Log timeout, timer failure
@@ -71,7 +78,7 @@ release-signal design reuses existing egress ownership and supports concurrent r
 | Pending task                            | Future is dropped at its effective budget                                 |
 | Bodyless/error/fallback/cancel/drop     | Gate releases exactly once after terminal attempt                         |
 | Late/recursive registration             | Typed error; supplied future remains unpolled                             |
-| Multiple tasks and overlapping requests | Every accepted task runs; gates remain independent                        |
+| Multiple tasks and overlapping requests | Every unexpired accepted task runs; gates remain independent              |
 | Outbound inside task                    | Real adapter HTTP client works after original callback scope closes       |
 | Required capability                     | CLI accepts Cloudflare after-response-tasks; Spin remains unsupported     |
 | Existing egress                         | Framing, observations, cancellation and bounded fallback remain correct   |

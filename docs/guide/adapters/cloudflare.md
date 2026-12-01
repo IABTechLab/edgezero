@@ -542,11 +542,6 @@ details. Primary routing still uses the existing SDK URL conversion, including
 Unicode percent encoding and backslash normalization; ingress target metadata is
 captured separately before that conversion.
 
-## Next Steps
-
-- Learn about [Fastly Compute](/guide/adapters/fastly) as an alternative
-- Explore the [Axum adapter](/guide/adapters/axum) for local development
-
 ## After-response tasks
 
 `ctx.after_response(budget, task)` uses Workers `waitUntil` and keeps the task unpolled
@@ -554,12 +549,23 @@ until the adapter's response writer terminates, or a bodyless response is handed
 Errors, cancellation and bounded fallback also release the tasks. This is a terminal
 host handoff, not confirmation that the client received the response.
 
-The effective cooperative budget is `min(budget, 30 seconds)` and starts after release.
+Before the first user-task poll, the adapter yields to a host event turn so synchronous
+work cannot delay the response Promise handoff, including for a 204 response.
+The effective cooperative budget is `min(budget, 30 seconds)`, measured from one
+shared release instant. Host-turn and executor scheduling delays consume that budget;
+a task first polled after expiry is cancelled without polling its user future.
 Construct outbound requests inside the task so they use its fresh callback scope.
-Registration closes at release; retained handles and recursive registrations fail.
+Registration requires the matching active request dispatch and closes at release.
+A handle retained from another request is rejected even while its original response
+is still streaming; late and recursive registrations also fail.
 
 Workers shares up to 30 seconds after response completion or disconnect across all
 `waitUntil` work, independently of these task budgets. CPU/memory limits and platform
 termination can shorten execution. Blocking code cannot be preempted within a poll.
 Tasks are not persistent and have no automatic retries. Use a durable queue for work
 that must survive invocation loss. See the [capability matrix](../capabilities.md#after-response-task-matrix).
+
+## Next Steps
+
+- Learn about [Fastly Compute](/guide/adapters/fastly) as an alternative
+- Explore the [Axum adapter](/guide/adapters/axum) for local development

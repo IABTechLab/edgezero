@@ -35,7 +35,9 @@ mod secret_store_compile_check {
     )
 )]
 mod tests {
-    use crate::test_runtime::NumericTimeoutGuard;
+    use crate::test_runtime::{
+        NumericTimeoutGuard, recording_context as recording_workers_context,
+    };
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -393,6 +395,10 @@ mod tests {
             .call0(&JsValue::UNDEFINED)
             .expect("install guest-only Workers stream fixture");
         let env = Object::new().unchecked_into::<Env>();
+        (env, noop_context(), timers)
+    }
+
+    fn noop_context() -> Context {
         let context_object = Object::new();
         let wait_until = Function::new_with_args("_promise", "return undefined;");
         Reflect::set(
@@ -402,7 +408,7 @@ mod tests {
         )
         .expect("install test waitUntil");
         let js_context = context_object.unchecked_into::<WorkerSysContext>();
-        (env, Context::new(js_context), timers)
+        Context::new(js_context)
     }
 
     #[cfg(feature = "test-utils")]
@@ -412,16 +418,13 @@ mod tests {
     }
 
     fn recording_context() -> (Env, Context, Array, NumericTimeoutGuard) {
-        let (env, _ctx, timers) = test_env_ctx();
-        let object = Function::new_no_args(
-            "return { promises: [], waitUntil(p) { this.promises.push(p); } };",
-        )
-        .call0(&JsValue::UNDEFINED)
-        .expect("recording context");
-        let promises = Reflect::get(&object, &JsValue::from_str("promises"))
-            .expect("promise list")
-            .unchecked_into();
-        (env, Context::new(object.unchecked_into()), promises, timers)
+        let timers = NumericTimeoutGuard::install();
+        Function::new_no_args(include_str!("worker_runtime.js"))
+            .call0(&JsValue::UNDEFINED)
+            .expect("install guest-only Workers stream fixture");
+        let env = Object::new().unchecked_into::<Env>();
+        let (context, promises) = recording_workers_context();
+        (env, context, promises, timers)
     }
 
     #[wasm_bindgen_test]
@@ -481,6 +484,7 @@ mod tests {
             cancelled: AtomicUsize,
             completed: AtomicUsize,
             produced: AtomicUsize,
+            recursive_polled: AtomicUsize,
             retained: Mutex<Option<AfterResponseHandle>>,
             started_early: AtomicUsize,
         }
@@ -498,7 +502,7 @@ mod tests {
                 ctx.extensions().get::<AfterResponseHandle>().cloned();
             let task_state = Arc::clone(&state);
             let local = Rc::new(Cell::new(false));
-            ctx.after_response(Duration::from_millis(60), async move {
+            ctx.after_response(Duration::from_millis(500), async move {
                 if task_state.produced.load(Ordering::SeqCst) == 0 {
                     task_state.started_early.fetch_add(1, Ordering::SeqCst);
                 }
@@ -510,7 +514,7 @@ mod tests {
                 assert!(
                     handle
                         .schedule(Duration::from_secs(1), async move {
-                            late_state.started_early.fetch_add(1, Ordering::SeqCst);
+                            late_state.recursive_polled.fetch_add(1, Ordering::SeqCst);
                         })
                         .is_err()
                 );
@@ -522,7 +526,7 @@ mod tests {
                 pending::<()>().await;
             })?;
             Ok(Response::new(Body::stream(stream::once(async move {
-                worker::Delay::from(Duration::from_millis(100)).await;
+                worker::Delay::from(Duration::from_millis(600)).await;
                 state.produced.store(1, Ordering::SeqCst);
                 Bytes::from_static(b"stream finished")
             }))))
@@ -560,6 +564,11 @@ mod tests {
             state.cancelled.load(Ordering::SeqCst),
             1,
             "pending task dropped at budget"
+        );
+        assert_eq!(
+            state.recursive_polled.load(Ordering::SeqCst),
+            0,
+            "a rejected recursive task must never be polled"
         );
     }
 
@@ -646,6 +655,125 @@ mod tests {
                 .as_f64(),
             Some(1.0_f64)
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn after_response_accepts_own_handle_while_body_is_pumped() {
+        use edgezero_core::after_response::AfterResponseHandle;
+        static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+        #[edgezero_core::action]
+        async fn response_body(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let handle = ctx
+                .extensions()
+                .get::<AfterResponseHandle>()
+                .cloned()
+                .unwrap();
+            Ok(Response::new(Body::stream(stream::once(async move {
+                handle
+                    .schedule(Duration::from_secs(1), async {
+                        COMPLETED.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .expect("the response pump belongs to the original request");
+                assert_eq!(
+                    COMPLETED.load(Ordering::SeqCst),
+                    0,
+                    "body-producer registration must still await terminal egress"
+                );
+                Bytes::from_static(b"body registration")
+            }))))
+        }
+        COMPLETED.store(0, Ordering::SeqCst);
+        let app = App::new(RouterService::builder().get("/body", response_body).build());
+        let (env, context, tasks, _timers) = recording_context();
+        let mut response = CloudflareService::new(&app)
+            .dispatch(cf_request(CfMethod::Get, "/body", None), env, context)
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "body registration");
+        JsFuture::from(Promise::all(&tasks)).await.unwrap();
+        assert_eq!(COMPLETED.load(Ordering::SeqCst), 1);
+    }
+
+    #[wasm_bindgen_test]
+    async fn after_response_rejects_foreign_handle_while_original_stream_is_open() {
+        use edgezero_core::after_response::AfterResponseHandle;
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct State {
+            foreign_polled: AtomicUsize,
+            handle: Mutex<Option<AfterResponseHandle>>,
+            original_completed: AtomicUsize,
+            own_completed: AtomicUsize,
+        }
+        #[edgezero_core::action]
+        async fn original(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let state = Arc::clone(ctx.extensions().get::<Arc<State>>().unwrap());
+            *state.handle.lock().unwrap() = ctx.extensions().get::<AfterResponseHandle>().cloned();
+            ctx.after_response(Duration::from_secs(1), async move {
+                state.original_completed.fetch_add(1, Ordering::SeqCst);
+            })?;
+            Ok(Response::new(Body::stream(stream::once(async {
+                worker::Delay::from(Duration::from_millis(100)).await;
+                Bytes::from_static(b"held stream")
+            }))))
+        }
+        #[edgezero_core::action]
+        async fn foreign(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let state = Arc::clone(ctx.extensions().get::<Arc<State>>().unwrap());
+            let handle = state.handle.lock().unwrap().clone().unwrap();
+            let observed = Arc::clone(&state);
+            let rejected = handle
+                .schedule(Duration::from_secs(1), async move {
+                    observed.foreign_polled.fetch_add(1, Ordering::SeqCst);
+                })
+                .is_err();
+            ctx.after_response(Duration::from_secs(1), async move {
+                state.own_completed.fetch_add(1, Ordering::SeqCst);
+            })?;
+            Ok(Response::new(Body::text(if rejected {
+                "rejected"
+            } else {
+                "accepted"
+            })))
+        }
+        let state = Arc::new(State::default());
+        let app = App::new(
+            RouterService::builder()
+                .with_state(Arc::clone(&state))
+                .get("/original", original)
+                .get("/foreign", foreign)
+                .build(),
+        );
+        let (env, first_context, first_tasks, _timers) = recording_context();
+        let mut first_response = CloudflareService::new(&app)
+            .dispatch(
+                cf_request(CfMethod::Get, "/original", None),
+                env.clone(),
+                first_context,
+            )
+            .await
+            .unwrap();
+        let (_, second_context, second_tasks, _second_timers) = recording_context();
+        let mut second_response = CloudflareService::new(&app)
+            .dispatch(
+                cf_request(CfMethod::Get, "/foreign", None),
+                env,
+                second_context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_response.text().await.unwrap(), "rejected");
+        assert_eq!(
+            state.original_completed.load(Ordering::SeqCst),
+            0,
+            "the original registration gate must still be open"
+        );
+        JsFuture::from(Promise::all(&second_tasks)).await.unwrap();
+        assert_eq!(state.own_completed.load(Ordering::SeqCst), 1);
+        assert_eq!(first_response.text().await.unwrap(), "held stream");
+        JsFuture::from(Promise::all(&first_tasks)).await.unwrap();
+        assert_eq!(state.original_completed.load(Ordering::SeqCst), 1);
+        assert_eq!(state.foreign_polled.load(Ordering::SeqCst), 0);
     }
 
     #[wasm_bindgen_test]

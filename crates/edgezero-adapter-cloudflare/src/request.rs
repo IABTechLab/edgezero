@@ -621,30 +621,37 @@ pub(crate) async fn dispatch_with_handles(
     let context = Arc::new(ctx);
     let (after_response, release) =
         after_response::arm(Arc::clone(&context), app.monotonic_clock());
-    let runtime =
-        CloudflareEgressRuntime::new(signal, Arc::clone(&context)).with_after_response(release);
-    let geo = request_geo(&req);
-    let client_info = request_client_info(&req, stores.direct_ingress);
-    let mut head_request = match into_core_request_head(&req, env, context, app.monotonic_clock()) {
-        Ok(request) => request,
-        Err(error) => {
-            drop(req);
-            let egress = detached_error_envelope(app, error, request_method, request_start)?;
-            return from_egress_response(egress, runtime)
-                .map_err(|delivery_error| edge_error_to_worker(&delivery_error));
-        }
-    };
-    head_request.extensions_mut().insert(after_response);
-    dispatch_ingress_stream_and(
-        app,
-        head_request,
-        stores,
-        request_start,
-        (geo, client_info),
-        move || cloudflare_body_stream(req),
-        move |egress| from_egress_response(egress, runtime),
-    )
-    .await
+    let scope = release.scope();
+    scope
+        .run(async move {
+            let runtime = CloudflareEgressRuntime::new(signal, Arc::clone(&context))
+                .with_after_response(release);
+            let geo = request_geo(&req);
+            let client_info = request_client_info(&req, stores.direct_ingress);
+            let mut head_request =
+                match into_core_request_head(&req, env, context, app.monotonic_clock()) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        drop(req);
+                        let egress =
+                            detached_error_envelope(app, error, request_method, request_start)?;
+                        return from_egress_response(egress, runtime)
+                            .map_err(|delivery_error| edge_error_to_worker(&delivery_error));
+                    }
+                };
+            head_request.extensions_mut().insert(after_response);
+            dispatch_ingress_stream_and(
+                app,
+                head_request,
+                stores,
+                request_start,
+                (geo, client_info),
+                move || cloudflare_body_stream(req),
+                move |egress| from_egress_response(egress, runtime),
+            )
+            .await
+        })
+        .await
 }
 
 async fn dispatch_ingress_stream_and<Source, SourceError, MakeSource, Output, Deliver>(
