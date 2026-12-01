@@ -126,6 +126,12 @@ impl OutboundPending {
 
     /// Checks the completion receiver once without waiting, consuming a result or polling a body.
     /// Success and failure are both ready; repeated checks use the cached original result.
+    ///
+    /// The check polls with a no-op waker and never arranges a wake-up. In a hand-written
+    /// `Future::poll`, call it before, not after, polling a future that waits on this same
+    /// completion: the no-op waker can replace the waker that poll registered, so returning
+    /// `Pending` afterwards may never wake. Otherwise poll the waiting future again before
+    /// returning `Pending`.
     #[must_use]
     #[inline]
     pub fn is_ready(&mut self) -> bool {
