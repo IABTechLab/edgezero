@@ -45,6 +45,14 @@ both write. The repair checks the TTL-aware existing entry, the precondition and
 one write lock. Its test races two writers 1,000 times per mode and requires exactly one winner;
 EdgeZero's native record race in the Fastly record contract relies on that guarantee.
 
+Under the same lock, the repair also fails an if-generation-match insert when the key has no live
+entry. Unmodified Viceroy compares generations only when a live value exists, so a generation
+read before a delete or expiry recreates the key. A generation names one stored version, so with
+nothing stored it cannot match. Its test covers never-written, deleted and expired keys and a live
+item's own generation; the Fastly record contract's stale CAS after deletion relies on it.
+Fastly's documentation does not state hosted behavior for an absent key, so this is
+local-runtime evidence only.
+
 ## Apply and Build
 
 Run from the EdgeZero checkout with Rust 1.98.1. Choose a new temporary source directory;
@@ -75,9 +83,10 @@ cargo test --offline --locked --manifest-path "$VICEROY_SOURCE/Cargo.toml" -p vi
 cargo build --offline --locked --manifest-path "$VICEROY_SOURCE/Cargo.toml" -p viceroy
 ```
 
-Require all 139 library tests, including the ten readiness regressions, the timeout-readback
-boundary test and the conditional-insert race, with zero failures. CI additionally checks that
-the named readiness, timeout and conditional-insert guards actually executed; an empty selection cannot pass. These counts are not hosted cases.
+Require all 140 library tests, including the ten readiness regressions, the timeout-readback
+boundary test, the conditional-insert race and the absent-key generation test, with zero
+failures. CI additionally checks that the named readiness, timeout and conditional-insert guards
+actually executed; an empty selection cannot pass. These counts are not hosted cases.
 The development profile has no debug symbols/incremental state; record actual compiler,
 profile, source, lockfile, patch and binary hashes rather than inferring identity from version text.
 
