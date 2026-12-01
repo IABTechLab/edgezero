@@ -366,6 +366,19 @@ without a country prefix or separator. There is no subdivision catalogue. No tri
 truncation into validity, or guessed geography occurs. These rules apply to values exposed by
 the HTTP parser; upstream parser-stripped whitespace cannot be detected retroactively.
 
+## Subdivision level
+
+`GeoLocation::subdivision()` is the first-level ISO 3166-2 subdivision where the provider
+supplies one. CloudFront's `CloudFront-Viewer-Country-Region` and Cloudflare's `cf.regionCode`
+are both first level. Fastly supplies the more specific subdivision in countries with several
+levels: a visitor in Brighton and Hove is `GB` and `BNH` on Fastly, but `GB` and `ENG` (England)
+on CloudFront and Cloudflare. Spain, France and Italy split the same way. Single-level
+countries, such as US states, give the same code on every provider.
+
+A policy keyed on a first-level code does not match Fastly results in multi-level countries.
+EdgeZero has no subdivision catalogue to map one level to the other, so an application that
+runs on Fastly and another provider must recognize both levels itself.
+
 ## Protect the CloudFront origin
 
 Use AWS's [origin-secret ALB pattern](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/restrict-access-to-load-balancer.html).

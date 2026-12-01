@@ -227,6 +227,29 @@ readiness settings, and request records.
   even after header or extension edits. Raw payload handoff drops the policy and preserves
   exact egress ownership.
 
+### Platform Geo and Axum Geo settings
+
+- Fastly and Cloudflare managed dispatch now report the platform's own geography through
+  `ctx.geo()`, with no setting or store. Fastly looks up the client address; Cloudflare reads
+  `cf.country` and `cf.regionCode`. Results use provider `fastly` or `cloudflare`,
+  `GeoSource::Fastly` or `GeoSource::Cloudflare`, and `GeoTrustBasis::PlatformMetadata`.
+  A missing or unusable country, including Cloudflare's `XX` and `T1`, is `MissingMetadata`;
+  an unusable subdivision leaves a country-only location. For countries with several levels
+  of subdivision, Fastly reports the more specific one. Spin still reports `NoSelection`.
+- Add `GeoOutcome::platform` for adapters that build an outcome from platform metadata.
+- Axum can select Geo from `[adapters.axum.geo]` in `edgezero.toml`, with `provider`
+  (`cloudfront` or `off`), `alb_peer_cidrs` and `origin_credential_header_name`. Each key is a
+  default that the matching `EDGEZERO__ADAPTER__GEO__*` setting overrides at startup, so ALB
+  networks can stay out of the compiled manifest. `AxumRunOptions::with_geo` still takes
+  precedence over both. The development `run_app` reads only the settings. Misconfiguration
+  fails startup instead of turning Geo off. See the
+  [native Geo guide](docs/guide/native-geo.md#select-from-the-manifest-and-settings).
+- `AxumRunOptions::geo_capability()` now reports only an explicit `with_geo` selection. Use
+  `geo_capability_for::<A>()` for the selection the runner will use.
+- `GeoSource` and `GeoTrustBasis` are now non-exhaustive; add wildcard arms to exhaustive
+  matches. `fastly` and `cloudflare` are reserved provider IDs, so rename a supplied provider
+  that uses either. A `geo` table under any adapter other than Axum now fails to load.
+
 ### Native celld KV on Axum
 
 - Opt into live KV backed by celld with the default-off `celld-kv` feature. There is no celld
