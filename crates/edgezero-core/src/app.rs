@@ -44,11 +44,14 @@ enum ErrorResponseRenderer {
     Default,
 }
 
-/// Presentation of framework-generated routing errors on a managed adapter path.
+/// Controls framework-generated routing and extraction error detail on a managed adapter path.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameworkErrorDetail {
+    /// Use fixed text for path, query and form parse errors, ordinary extractor validation
+    /// errors, and default routing responses.
     CategoryOnly,
+    /// Retain the usual framework diagnostics.
     Default,
 }
 
@@ -303,7 +306,7 @@ impl App {
         .await
     }
 
-    /// Dispatches with native default routing-error presentation, preserving custom renderers.
+    /// Dispatches with the requested framework error detail, preserving custom renderers.
     #[doc(hidden)]
     #[inline]
     pub async fn dispatch_admitted_with_framework_error_detail(
@@ -318,7 +321,7 @@ impl App {
         let (resolved, admitted, completion) = prepared.into_parts();
         let (result, route_error, mut failure) = self
             .router
-            .dispatch_resolved_outcome(resolved, request, admitted)
+            .dispatch_resolved_outcome(resolved, request, admitted, detail)
             .await
             .into_parts();
         let synthesized = result.is_err() && route.is_none();
@@ -343,13 +346,7 @@ impl App {
             }
         };
         let envelope = self
-            .response_egress_envelope(
-                response,
-                request_method,
-                request_start,
-                route.clone(),
-                completion,
-            )
+            .response_egress_envelope(response, request_method, request_start, route, completion)
             .with_failure(failure);
         if synthesized {
             envelope.synthesized()
@@ -655,8 +652,9 @@ impl App {
 
     /// Installs routes and router state assembled during exclusive application startup.
     ///
+    /// This replaces router-owned state, middleware and received-head preparation.
     /// Application metadata, clocks and admission/egress policies remain unchanged.
-    /// Previous router dispatch tokens no longer belong to this App. This is not live reload;
+    /// Dispatch tokens from a different router are rejected. This is not live reload;
     /// finish initialization before sharing the App with a listener.
     #[inline]
     pub fn set_router(&mut self, router: RouterService) {
@@ -885,6 +883,232 @@ fn render_default_error_response_with_message(
 
 #[cfg(test)]
 mod tests {
+    mod extraction_detail {
+        use super::*;
+        use crate::extractor::{
+            Form, Json, Path, Query, ValidatedForm, ValidatedFormWithin, ValidatedJson,
+            ValidatedJsonWithin, ValidatedPath, ValidatedQuery,
+        };
+        use serde::Deserialize;
+        use serde_json::json;
+        use std::num::NonZeroUsize;
+        use validator::Validate;
+
+        macro_rules! extraction_action {
+            ($name:ident, $input:ty) => {
+                #[crate::action]
+                async fn $name(_: $input) -> &'static str {
+                    "ok"
+                }
+            };
+        }
+
+        const SENTINEL: &str = "private-sentinel";
+
+        #[derive(Deserialize)]
+        enum Choice {
+            Allowed,
+        }
+
+        #[derive(Deserialize)]
+        struct ParseInput {
+            #[serde(rename = "value")]
+            _value: Choice,
+        }
+
+        #[derive(Deserialize, Validate)]
+        struct ValidateInput {
+            #[validate(length(max = 3_u64))]
+            value: String,
+        }
+
+        extraction_action!(parse_path, Path<ParseInput>);
+        extraction_action!(parse_query, Query<ParseInput>);
+        extraction_action!(parse_form, Form<ParseInput>);
+        extraction_action!(parse_json, Json<ParseInput>);
+        extraction_action!(validate_path, ValidatedPath<ValidateInput>);
+        extraction_action!(validate_query, ValidatedQuery<ValidateInput>);
+        extraction_action!(validate_form, ValidatedForm<ValidateInput>);
+        extraction_action!(validate_form_within, ValidatedFormWithin<ValidateInput, 32>);
+        extraction_action!(validate_json, ValidatedJson<ValidateInput>);
+        extraction_action!(validate_json_within, ValidatedJsonWithin<ValidateInput, 32>);
+
+        #[crate::action]
+        async fn application_validation_error() -> Result<&'static str, EdgeError> {
+            Err(EdgeError::validation(SENTINEL))
+        }
+
+        fn extraction_app() -> App {
+            App::new(
+                RouterService::builder()
+                    .post("/parse-path/{value}", parse_path)
+                    .post("/parse-query", parse_query)
+                    .post("/parse-form", parse_form)
+                    .post("/parse-json", parse_json)
+                    .post("/validate-path/{value}", validate_path)
+                    .post("/validate-query", validate_query)
+                    .post("/validate-form", validate_form)
+                    .post("/validate-form-within", validate_form_within)
+                    .post("/validate-json", validate_json)
+                    .post("/validate-json-within", validate_json_within)
+                    .post("/application-error", application_validation_error)
+                    .build(),
+            )
+        }
+
+        fn dispatch(app: &App, detail: FrameworkErrorDetail, path: &str, body: Body) -> Response {
+            let request = request_builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(body)
+                .expect("request");
+            let envelope = managed_dispatch_request(app, request, detail);
+            complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)))
+        }
+
+        #[test]
+        fn managed_extractor_errors_discard_input_before_rendering() {
+            let app = extraction_app();
+            let mut custom = extraction_app();
+            let seen = Arc::new(Mutex::new(None));
+            let renderer_seen = Arc::clone(&seen);
+            custom.set_error_response_renderer(move |error| {
+                *renderer_seen.lock().expect("seen") = Some(error.message());
+                let mut response = Response::new(Body::from("application-owned"));
+                response
+                    .headers_mut()
+                    .insert("x-renderer", HeaderValue::from_static("custom"));
+                response
+            });
+
+            let form = format!("value={SENTINEL}");
+            let json = json!({"value": SENTINEL}).to_string();
+            let parse_failures = [
+                (
+                    "/parse-path/private-sentinel",
+                    "",
+                    "invalid path parameters",
+                ),
+                (
+                    "/parse-query?value=private-sentinel",
+                    "",
+                    "invalid query string",
+                ),
+                ("/parse-form", form.as_str(), "invalid form payload"),
+            ]
+            .map(|(path, body, fixed)| (path, body, StatusCode::BAD_REQUEST, fixed));
+            let validation_failures = [
+                ("/validate-path/private-sentinel", ""),
+                ("/validate-query?value=private-sentinel", ""),
+                ("/validate-form", form.as_str()),
+                ("/validate-form-within", form.as_str()),
+                ("/validate-json", json.as_str()),
+                ("/validate-json-within", json.as_str()),
+            ]
+            .map(|(path, body)| {
+                (
+                    path,
+                    body,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation failed",
+                )
+            });
+            for detail in [
+                FrameworkErrorDetail::CategoryOnly,
+                FrameworkErrorDetail::Default,
+            ] {
+                for (path, body, status, fixed) in parse_failures
+                    .into_iter()
+                    .chain(validation_failures)
+                    .chain([(
+                        "/application-error",
+                        "",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        SENTINEL,
+                    )])
+                {
+                    let response = dispatch(&custom, detail, path, Body::from(body.to_owned()));
+                    assert_eq!(response.status(), status, "{path}");
+                    assert_eq!(response.headers()["x-renderer"], "custom");
+                    assert_eq!(
+                        response.body().as_bytes().expect("body"),
+                        b"application-owned"
+                    );
+                    let renderer_input = seen.lock().expect("seen").take().expect("rendered error");
+
+                    let default_response =
+                        dispatch(&app, detail, path, Body::from(body.to_owned()));
+                    assert_eq!(default_response.status(), status, "{path}");
+                    for message in [renderer_input, error_message(&default_response)] {
+                        if detail == FrameworkErrorDetail::CategoryOnly
+                            || path == "/application-error"
+                        {
+                            assert_eq!(message, fixed, "{path}");
+                        } else if status == StatusCode::UNPROCESSABLE_ENTITY {
+                            assert_eq!(message, "value: failed `length` validation", "{path}");
+                        } else {
+                            assert!(message.contains(SENTINEL), "{path}: {message}");
+                        }
+                    }
+                }
+            }
+        }
+
+        fn error_message(response: &Response) -> String {
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("body")).expect("json");
+            payload["error"]["message"]
+                .as_str()
+                .expect("message")
+                .to_owned()
+        }
+
+        #[test]
+        fn managed_detail_keeps_body_caps_and_json_parse_policy() {
+            let app = extraction_app();
+            let json = json!({"value": SENTINEL}).to_string();
+            for detail in [
+                FrameworkErrorDetail::Default,
+                FrameworkErrorDetail::CategoryOnly,
+            ] {
+                for buffered in [false, true] {
+                    let raw_body = Body::from(json.clone());
+                    let body = if buffered {
+                        raw_body.with_buffered_json_policy(
+                            NonZeroUsize::new(32).expect("nonzero"),
+                            true,
+                        )
+                    } else {
+                        raw_body
+                    };
+                    let response = dispatch(&app, detail, "/parse-json", body);
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    let message = error_message(&response);
+                    if buffered {
+                        assert_eq!(message, "invalid JSON payload");
+                    } else {
+                        assert!(message.contains(SENTINEL), "{message}");
+                    }
+                }
+
+                for (path, body) in [
+                    ("/validate-form-within", Body::from("x".repeat(33))),
+                    ("/validate-json-within", Body::from("x".repeat(33))),
+                    (
+                        "/parse-json",
+                        Body::from(json.clone()).with_buffered_json_policy(
+                            NonZeroUsize::new(8).expect("nonzero"),
+                            true,
+                        ),
+                    ),
+                ] {
+                    let response = dispatch(&app, detail, path, body);
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+                }
+            }
+        }
+    }
+
     use crate::response::IntoResponse as _;
     use crate::response_egress_framing::ResponseEgressFramingMode;
     use crate::response_egress_framing::prepare_response_egress;
@@ -2612,6 +2836,14 @@ mod tests {
             .uri(path)
             .body(Body::empty())
             .expect("request");
+        managed_dispatch_request(app, request, detail)
+    }
+
+    fn managed_dispatch_request(
+        app: &App,
+        request: Request,
+        detail: FrameworkErrorDetail,
+    ) -> ResponseEgressEnvelope {
         let head = IngressHeadParts::from_request(
             &request,
             IngressHeadAccounting::HostManaged,
@@ -2663,6 +2895,7 @@ mod tests {
             assert!(
                 !str::from_utf8(response.body().as_bytes().expect("body"))
                     .expect("utf8")
+                    .to_ascii_lowercase()
                     .contains("sentinel")
             );
         }
@@ -3800,6 +4033,45 @@ mod tests {
         }
         let response = block_on(peer.router().oneshot(request())).expect("peer response");
         assert_eq!(response.body().as_bytes().expect("body"), b"builder");
+    }
+
+    #[test]
+    fn startup_router_replacement_rejects_admission_for_a_different_router() {
+        #[crate::action]
+        async fn route() -> &'static str {
+            "replacement"
+        }
+        let router = || RouterService::builder().get("/startup", route).build();
+        let mut app = App::new(router());
+        let admit = |application: &App| {
+            let head = IngressHeadParts::new(
+                Method::GET,
+                "/startup".parse().expect("URI"),
+                Version::HTTP_11,
+                HeaderMap::new(),
+            );
+            let IngressBeginOutcome::Admitted(admitted) = application
+                .begin_ingress(head, MonotonicInstant::now())
+                .expect("admission")
+            else {
+                panic!("expected admission")
+            };
+            admitted
+        };
+        let request = || {
+            request_builder()
+                .uri("/startup")
+                .body(Body::empty())
+                .expect("request")
+        };
+        let old = admit(&app);
+        app.set_router(router());
+        let rejected = complete_envelope(block_on(app.dispatch_admitted(old, request())));
+        assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let current = complete_envelope(block_on(app.dispatch_admitted(admit(&app), request())));
+        assert_eq!(current.status(), StatusCode::OK);
+        assert_eq!(current.body().as_bytes().expect("body"), b"replacement");
     }
 
     #[test]

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Axum diagnostics and proxy trust
+
+Managed Axum hosting now removes raw `Forwarded` and `X-Forwarded-*` fields before
+admission, even with the default no-trust policy. Use checked metadata in place of those
+headers. Invalid or unresolved assertions from a trusted proxy leave the client unavailable;
+the socket peer is still available separately. Managed framework extractor errors use fixed
+public text. See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration,
+readiness settings, and request records.
+
 ### Native AWS stores on Axum
 
 - Opt into AppConfig Agent and Secrets Manager for read-only startup snapshots, or DynamoDB
@@ -19,15 +28,19 @@
 
 ### Axum buffered JSON limits and body API
 
-Axum now defaults framework-managed JSON buffering to 2 MiB, exactly 2,097,152 bytes.
-Set `EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES` for standalone hosting, or use the fallible
-`with_json_body_limit_bytes` builder on `AxumRunOptions` or `AxumDevServer`. Explicit
-application caps may tighten the ceiling. Overflow is typed HTTP 413; malformed JSON remains
-400. Taken streams, forwarding, manual collection, and other providers' defaults are unchanged.
-
-The current `Body`/`BodyPayload` representation and exact egress ownership remain unchanged.
-Ingress buffering policy and cache provenance survive context reconstruction independently of
-mutable headers and extensions, and are removed at raw payload transport boundaries.
+- **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB
+  (2,097,152 bytes) instead of 8 MiB. Explicit caps above the native ceiling are clamped
+  for JSON helpers and for generic buffered reads on JSON ingress, including form helpers and
+  pre-dispatch reads. To accept larger requests, set `EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES`
+  for standalone hosting or use the fallible `with_json_body_limit_bytes` builder on
+  `AxumRunOptions` or `AxumDevServer`. Overflow returns typed HTTP 413; malformed JSON
+  remains 400. Taken streams, forwarding, manual collection, and other providers' defaults
+  are unchanged.
+- `Body` still exposes the same struct and exhaustive `BodyPayload`. The private policy
+  field changes `Body`'s size and debug output, but there is no source migration for payload
+  consumers. Policy and cache provenance follow the original body through reconstruction,
+  even after header or extension edits. Raw payload handoff drops the policy and preserves
+  exact egress ownership.
 
 ### Portable HTTP And Request Lifecycles (PR #275)
 
@@ -1360,6 +1373,10 @@ checkpoints and unverified qualification gates rather than presenting them as ne
   deadline. Excess/late-error tails fail, pending/empty tails stay deadline-bounded, detached finite
   fallbacks retain GET payloads, and HEAD remains bodyless. Registration expiry selects 504 rather
   than a conversion 500.
+- Keep an Axum response's write deadline on its HTTP/1 connection after Hyper takes the final
+  frame, until the queued bytes flush. A client that stops reading is closed at that deadline
+  instead of holding a connection slot; the attempt still reports `HostHandoff`, which can now be
+  followed by the deadline close.
 - Make assembly core-owned and fallible through `App::build::<A>(platform)` and
   `Hooks::configure(&mut App) -> Result<(), EdgeError>`. Install target metadata before configuration,
   propagate hook errors unchanged, and reject successful configuration that changes any platform
@@ -1468,6 +1485,10 @@ errors remain visible on stderr regardless of runtime logging level.
   scaffolds retain finite admission/egress policies with core-owned empty lifecycle tokens.
 - Gate `handlebars` behind the existing `edgezero-cli/cli` feature so runtime-only library consumers
   do not pull scaffolding or implicitly enable its `serde_json/preserve_order` dependency feature.
+- Add `cache_option_enabled` to the generated and demo Worker `compatibility_flags`.
+  `OutboundCachePolicy::Bypass` sets the fetch `cache` option, which workerd rejects before
+  compatibility date `2024-11-11`. **Migration:** existing Workers on an older date must add the
+  flag, or every bypass request fails with 500.
 
 ### Additional Hard Migrations
 
@@ -1485,6 +1506,12 @@ errors remain visible on stderr regardless of runtime logging level.
 | Response-returning Fastly entrypoints and `#[fastly::main]`                                           | An undecorated `main` calling a send-owning adapter runner                                                                                                         |
 | Transport-blind response converters and stream-buffer fallback constants                              | Adapter-owned response-egress coordinators                                                                                                                         |
 | Fastly `runtime_env_config(...) -> EnvConfig`                                                         | Removed. Use `run_app`, `run_app_with_hooks`, or `request::send_request_with_registries_and_hooks` with baked `Hooks::stores()` and `Hooks::logging_for("fastly")` |
+| `RequestContext::request()` and `request_mut()`                                                       | `method()`, `uri()`, `version()`, `headers()`/`headers_mut()`, `extensions()`/`extensions_mut()`, `parts()`/`parts_mut()`; `take_body()` or `into_request()`       |
+| Public Axum `EdgeZeroAxumService` and the `service` / `response` modules (now private)                | `dev_server::run_app` / `run_app_with_preflight`, or `AxumDevServer::with_config` with its store setters and `run()` / `serve(listener, shutdown)`                 |
+| Unknown top-level `edgezero.toml` keys, previously ignored                                            | Rejected at load and when `app!` compiles. Use only `adapters`, `app`, `capabilities`, `environment`, `logging`, `stores` and `triggers`                           |
+| Spin `allowed_outbound_hosts`, previously unchecked                                                   | Spin `build` / `serve` / `deploy` require it to equal the canonical `[capabilities.outbound].hosts` (default `["https://*:*"]`)                                    |
+| `validate_for_dispatch` / `image_optimizer::validate_options` contract violations as 400              | 500 `Internal`, `message()` `internal error: <text>`; match `EdgeError::Internal`. Forwarding a non-portable method or buffered GET/HEAD body answers 500          |
+| Validated extractor 422 messages echoing rejected values from the validator's `Display`               | `` {field}: failed `{rule}` validation ``, naming only the first violating field                                                                                   |
 
 Earlier PR revisions additionally require these migrations:
 
@@ -1499,15 +1526,15 @@ Earlier PR revisions additionally require these migrations:
 
 ### Dependencies And Toolchain
 
-- Hard-cut platform SDKs to Fastly `0.13.1` (SDK/shared/sys/logger), Cloudflare `worker 0.8.5`, and
-  `spin-sdk 7.0.0`, adapting Spin to its WASI HTTP 0.3 response/body/result resource protocol.
-- Pin native outbound dependencies (`reqwest 0.13.4`, `url 2.5.8`) and audited decoder graphs,
+- Hard-cut platform SDKs to Fastly `0.13.3` (SDK/shared/sys/logger), Cloudflare `worker 0.8.5`, and
+  `spin-sdk 8.0.0`, adapting Spin to its WASI HTTP 0.3 response/body/result resource protocol.
+- Pin native outbound dependencies (`reqwest 0.13.4`, `url 2.5.9`) and audited decoder graphs,
   including `async-compression 0.4.43`, `compression-codecs 0.4.38`, `brotli-decompressor 5.0.1`,
   and `flate2 1.1.9`. Decoder charge changes require explicit pin/audit updates, not lockfile-only
   assumptions. Spin's SQLite config writer is reverified against Spin 4.1.0.
-- Update runtime/tool pins to Spin CLI `4.1.0`, Viceroy `0.21.0`, and Wasmtime `48.0.2`; generated
+- Update runtime/tool pins to Spin CLI `4.1.0`, Viceroy `0.22.0`, and Wasmtime `48.0.2`; generated
   projects select corresponding SDK generations and applicable platform CLI/Viceroy pins. Root
-  workspace dependencies use exact SDK pins. Rust `1.98.1`, Node `24.20.0`, and Fastly CLI `16.0.0`
+  workspace dependencies use exact SDK pins. Rust `1.98.1`, Node `24.20.0`, and Fastly CLI `17.2.0`
   remain the workspace toolchain.
 
 ### Tests, Documentation, And Maintenance

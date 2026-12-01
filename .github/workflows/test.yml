@@ -147,6 +147,20 @@ jobs:
           # Only hosted target/collector safety remains in Node; evidence validation runs above in Rust.
           node --test scripts/qualify_response_egress.test.mjs
 
+      - name: Run production hosting subprocess tests
+        if: matrix.suite == 'workspace'
+        run: >-
+          scripts/run_test_nonzero.sh both_signals_stop_idle_processes
+          cargo test --offline --locked -p edgezero-adapter-axum
+          --no-default-features --features axum,test-utils --test production_hosting
+
+      - name: Check portable production handlers on WASM
+        if: matrix.suite == 'workspace'
+        run: |
+          for target in wasm32-wasip1 wasm32-wasip2 wasm32-unknown-unknown; do
+            cargo check --offline --locked -p edgezero-core --test production_handlers --target "$target"
+          done
+
       - name: Shared outbound policy contracts
         if: matrix.suite == 'workspace'
         run: >-
@@ -236,6 +250,11 @@ jobs:
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-cloudflare --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-fastly --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-spin --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
+
+      - name: Cloudflare native bounded secret tests
+        if: matrix.suite == 'workspace'
+        run: >-
+          scripts/run_test_nonzero.sh bounded_secret_read_uses_injected_clock cargo test --offline --locked -p edgezero-adapter-cloudflare --features cloudflare --test secret_store_bounded
 
       - name: Check feature compilation
         if: matrix.suite == 'workspace'

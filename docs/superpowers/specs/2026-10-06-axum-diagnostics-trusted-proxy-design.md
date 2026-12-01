@@ -1,15 +1,13 @@
 # Axum safe diagnostics and trusted incoming proxies
 
 Date: 2026-10-06
-Status: finalized design. The policy decisions below are approved, including the seven-item closing batch. Exact API signatures, configuration spellings, and integration hooks require a separate implementation-plan review. No runtime implementation or acceptance proof has been performed.
+Status: finalized design, amended during PR #409 review to leave the effective client unavailable on failed trusted chains and fix text in managed framework extraction errors. This document specifies behavior; see the implementation record for revision-specific evidence.
 
 Issue: [#397](https://github.com/stackpop/edgezero/issues/397), under [Epic #391](https://github.com/stackpop/edgezero/issues/391).
 
 Primary prerequisite: [PR #275](https://github.com/stackpop/edgezero/pull/275). Related timing work: [PR #389](https://github.com/stackpop/edgezero/pull/389). Coordinate portable client metadata with [#92](https://github.com/stackpop/edgezero/issues/92) and observability with [#118](https://github.com/stackpop/edgezero/issues/118) through [#122](https://github.com/stackpop/edgezero/issues/122).
 
 Branch: `issue-397-diagnostics-proxy-trust-spec`, created from `issue-394-395-http-acceptance-spec` at `3ab22096fd117f7506cf437b5ba128e0789e059c`.
-
-Worktree: `/home/pav/worktrees/issue-397-diagnostics-proxy-trust-spec`.
 
 The branch inherits the committed #392/#396 hosting implementation and its #275 base, `5527b58e2a7cb6307d5c7a8926cd5dfc6f4f8b4a`. The #394/#395 spec and plan were untracked when this worktree was created. They remain in their original worktree and were not copied here. Rebase onto the completed preceding work later, with approval, and refresh the affected audit and evidence. This specification does not approve the incremental-upload mechanism or bypass its experiment and implementation gates.
 
@@ -39,7 +37,7 @@ Exclude a replacement observability framework, tracing vendor, metrics server, d
 | Proxy topology       | Support single proxies and proxy chains, including Nginx, Cloudflare, AWS load balancers, and combinations. No provider guessing.                                                             |
 | Trust                | Explicit deployment address/network configuration. Default to no trust in development and production.                                                                                         |
 | Header family        | Configure one family, Forwarded or X-Forwarded-*. Ignore the other; do not combine conflicting assertions.                                                                                    |
-| Malformed metadata   | Ignore the whole selected forwarding assertion and continue using direct connection details. Do not reject an otherwise valid request for malformed optional forwarding metadata.             |
+| Malformed metadata   | Ignore the whole selected forwarding assertion. Continue with direct host/scheme and an unavailable effective client. Do not reject an otherwise valid request for malformed optional forwarding metadata.             |
 | Missing metadata     | Fall back individually for absent fields. Do not repair them using the unselected header family.                                                                                              |
 | Application view     | Remove original forwarding headers after checking them; expose checked effective metadata separately.                                                                                         |
 | Host and scheme      | The final trusted ingress proxy supplies checked public host/HTTPS assertions, replacing client-supplied values. Do not infer them from the client-address chain.                             |
@@ -94,7 +92,7 @@ Do not automatically prefer one family, combine them, or use the unselected fami
 
 Respect repeated-field order and existing received-head limits. The implementation plan must give a finite parsing/allocation bound derived from those limits and the selected parser, including any stricter chain bound. Do not allocate an unbounded vector of forwarding elements or accept a queue/item-count argument as a byte bound.
 
-Malformed syntax, ambiguous duplicate fields, invalid recognized values, or exceeding the forwarding-parser bound invalidates the whole selected assertion. Continue the otherwise valid request with direct client/host/scheme metadata. No partially accepted host or HTTPS assertion survives that malformed result. Existing HTTP head/framing violations still use their established rejection/abort path.
+Malformed syntax, ambiguous duplicate fields, invalid recognized values, or exceeding the forwarding-parser bound invalidates the whole selected assertion. Continue the otherwise valid request with direct host and scheme, but no effective client. The socket peer remains available. No partially accepted host or HTTPS assertion survives that malformed result. Existing HTTP head/framing violations still use their established rejection/abort path.
 
 Absent fields fall back individually to direct facts. Syntactically valid unknown/obfuscated client nodes do not become IP addresses and do not permit traversal past that node. Record only a bounded ignored/unresolved reason, never the raw invalid value.
 
@@ -104,7 +102,7 @@ Start from the direct socket peer. Consume asserted predecessor addresses from r
 
 For `Visitor → Cloudflare → AWS load balancer → EdgeZero`, trust the relevant load-balancer and Cloudflare networks to walk through both. If Cloudflare is not configured as trusted, its address is the effective boundary, not an invented original visitor address. A gateway may instead verify its upstream chain and provide one sanitized assertion.
 
-Never use universal leftmost selection or a fixed hop count. Missing predecessor information, an unknown/obfuscated node, or exhaustion while every represented address is still trusted cannot establish another original visitor. Stop and use direct client fallback, marked as unresolved. Do not skip the gap. A malformed address invalidates the whole selected assertion under the rule above.
+Never use universal leftmost selection or a fixed hop count. Missing predecessor information, an unknown/obfuscated node, or exhaustion while every represented address is still trusted cannot establish another original visitor. Stop and leave the effective client unavailable, marked as unresolved. Valid final-proxy host and scheme may still be accepted. Do not skip the gap. A malformed address invalidates the whole selected assertion under the rule above.
 
 Conceptual pseudocode, not implementation:
 
@@ -115,11 +113,11 @@ client_boundary(peer, ordered_predecessors, trusted_networks):
     current = peer.ip
     for predecessor in ordered_predecessors from right to left:
         if predecessor has no usable numeric IP:
-            return direct_client(peer, reason = unresolved_chain)
+            return unavailable_client(reason = unresolved_chain)
         current = predecessor.ip
         if current is not trusted:
             return asserted_client(current)
-    return direct_client(peer, reason = unresolved_chain)
+    return unavailable_client(reason = unresolved_chain)
 ```
 
 Parse/validate the selected assertion before this walk. This pseudocode does not authorize skipping malformed input or borrowing another header family. A boundary address is not proof of the original visitor when another untrusted proxy stands in front of it.
@@ -147,9 +145,9 @@ FieldSource     = direct | trusted_forwarded | trusted_x_forwarded | unavailable
 ForwardingResult = absent | accepted | partial | untrusted_peer | malformed | unresolved_chain
 ```
 
-This is a conceptual model, not a public type layout. Coordinate naming and portable access with #92. Preserve `AxumRequestContext::remote_addr` as the direct peer. The direct authority comes from the validated request head; the current direct transport scheme is HTTP. Host metadata remains separate from application host authorization.
+This is a conceptual model, not a public type layout. Coordinate naming and portable access with #92. Preserve `AxumRequestContext::remote_addr` as the direct peer. The direct authority comes from the validated request head; the current direct transport scheme is HTTP. Use URI authority when present and otherwise require a single `Host` field. Host metadata remains separate from application host authorization.
 
-Validate/account for the received head before removing forwarding fields so stripping cannot bypass head-size limits. Normalize before admission policy, middleware, handlers, or host/scheme/client metadata consumers. Carry the checked ingress facts in a bounded metadata value.
+Validate/account for the received head before removing forwarding fields so stripping cannot bypass head-size limits. Normalize before admission policy, middleware, handlers, or host/scheme/client metadata consumers. An optional received-head preparer runs before normalization and receives unchecked headers. It must independently authenticate any assertion it uses to retain a fact. Carry the checked ingress facts in a bounded metadata value.
 
 Make `ForwardedHost` use that checked value on the managed native path, including accepted Forwarded host assertions. Retain its existing fallback behavior for other adapters. Do not rewrite Host or the request URI merely to change an extractor result.
 
@@ -160,7 +158,8 @@ Checked metadata describes ingress, not later application mutations. Framework p
 ```mermaid
 flowchart TD
     A[Owned socket peer and received HTTP head] --> B[Existing head validation and accounting]
-    B --> C[Explicit peer trust and selected family]
+    B --> P[Optional application preparer sees unchecked headers]
+    P --> C[Explicit peer trust and selected family]
     C --> D[Bounded validation and client-chain walk]
     D --> E[Checked effective facts with provenance]
     E --> F[Remove original forwarding headers]
@@ -243,7 +242,7 @@ Distinguish selected status from proven wire commitment. The body-poll boundary 
 
 Reuse #275's category-only internal/upstream renderer and fixed native egress fallback bodies. Audit conversion, route/dispatch errors, upstream failures, body-source errors, framing fallback, and startup/shutdown errors for residual exposure. Log typed categories, not Display/Debug of error sources or requests. Safe reason labels such as `invalid_forwarding` are permitted; raw source strings are not.
 
-The accepted renderer intentionally preserves some application-controlled messages in validation and related categories. Do not claim every EdgeError message is redacted. Framework call sites must use safe fixed messages where they create those categories. Custom renderers and application-generated responses remain application policy and can override the safe defaults.
+The accepted renderer intentionally preserves some application-controlled messages in validation and related categories. Do not claim every EdgeError message is redacted. Managed framework path, query, form, and payload validation call sites use safe fixed messages when creating those errors. This discards parser and validator detail before a custom renderer receives the error. Existing JSON fixed text follows the native body policy, including the low-level converter. Other low-level and portable extraction detail is unchanged. Custom renderers and application-generated responses remain application policy.
 
 No source detail is permitted in ordinary framework request records. Any separately requested internal detail requires a named field and explicit privacy approval. Regex masking after formatting a raw error is not a substitute for bounded categories.
 
@@ -281,8 +280,8 @@ Exercise the supported production/managed native host over real HTTP/1 sockets w
 | Family selection                   | Conflicting families, missing selected fields, and an apparently valid unselected family follow configured selection with no borrowing.                                                                                    |
 | Parsing                            | Repeated field order, lists, quoting/escaping, IPv6, duplicates, unknown/obfuscated nodes, invalid ports/schemes/authorities, and parser limits follow deterministic policy.                                               |
 | Spoofed prefix                     | Local single-/multi-proxy fixtures cannot select attacker-added prefixes beyond the first untrusted hop. Cover partial trust, gaps, all-trusted exhaustion, and a gateway replacing the chain.                             |
-| Malformed whole-set fallback       | A trusted proxy supplies a bad client address plus otherwise valid host/HTTPS assertions. The request continues, but all selected forwarding metadata falls back to direct facts, with a safe reason and no raw value.     |
-| Missing/unknown values             | Absent fields fall back individually. Unknown nodes or missing predecessor links cannot enable traversal past the gap. No fallback address is labeled as a verified original visitor.                                      |
+| Malformed whole-set fallback       | A trusted proxy supplies a bad client address plus otherwise valid host/HTTPS assertions. The request continues with no effective client and direct host/scheme. The direct peer and a safe reason remain available; stripped forwarding values do not.     |
+| Missing/unknown values             | Absent fields fall back individually. Unknown nodes or missing predecessor links cannot enable traversal past the gap. An unresolved chain leaves the effective client unavailable while preserving any valid final-proxy host/scheme.                                      |
 | Host/HTTPS provenance              | Final-proxy assertions survive a controlled HTTPS-at-ingress/HTTP-at-EdgeZero deployment. Client-supplied values and earlier-hop host/proto assertions cannot override them.                                               |
 | Configuration                      | Empty/default trust, CIDR edges, mapped IPv6 equivalence, invalid entries/modes, missing family, `/0`, and equivalent trust-all policies are exercised. Invalid configuration fails before Ready.                          |
 | Consumer order and compatibility   | Admission, middleware, handlers, and ForwardedHost agree on checked facts. Received-head accounting does not shrink after stripping. Raw-header applications have documented migration.                                    |

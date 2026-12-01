@@ -108,6 +108,59 @@ cargo build -p my-app-adapter-axum --release
 
 The binary is placed in `target/release/my-app-adapter-axum`.
 
+## Choose an entrypoint
+
+- **Development.** `run_app` is the default in generated Axum apps and keeps local
+  bind and store defaults. After binding, it logs the listening URL. Ctrl-C closes
+  owned connections, including in-flight requests, and returns success. The
+  lower-level `AxumDevServer::run` and `serve` do the same on Ctrl-C when
+  `enable_ctrl_c` is true. With `serve`, a caller can also cancel using its shutdown
+  future. These dev paths do not handle SIGTERM or read a shutdown grace setting.
+- **Standalone production.** Call `dev_server::run_production_app` to validate
+  native settings, required declared stores, application assembly, and HTTP
+  transport before binding. Use `run_production_app_with_initializer` when
+  the app must check its own settings or bootstrap state before readiness. The
+  managed logger is available during app configuration unless the app owns logging.
+- **Embedded production.** Use `run_app_with_options` or
+  `run_app_with_options_and_initializer` with explicit `AxumRunOptions` and a
+  caller-owned stop future. The host owns logging and signal handling. These
+  entrypoints do not merge ambient hosting or store settings unless the caller
+  explicitly builds options with `AxumRunOptions::from_env`. Environment-backed
+  secret values still use the existing secret backend.
+
+Production requires explicit absolute roots for declared local config and KV
+stores. Set `EDGEZERO__ADAPTER__CONFIG_DIR` and `EDGEZERO__ADAPTER__DATA_DIR`
+for standalone production, or use `with_config_dir` and `with_data_dir` when
+building embedding options explicitly. A required config snapshot is read
+from `local-config-<id>.json` under the config root. A supplied config `NAME` override is validated, but
+the filename still uses the logical ID. The `KEY` override controls the default
+lookup key. Development does not require either root.
+
+The initializer receives the same `PreparedStores` bindings handlers will use.
+Load required typed config with `AppConfig::from_binding` and retain it for
+handlers with `App::insert_state`. If an initializer assembles a new router
+with `App::set_router`, install that router before inserting state into it.
+Readiness does not imply app-specific checks unless the app performs them.
+
+Bind `edgezero_core::probe::readiness` and `liveness` as ordinary app routes
+at paths you choose. No routes are reserved or added by the adapter.
+Readiness returns 200 only in Ready. After the listener closes, a new health
+check can get a connection failure rather than an HTTP response.
+
+### Production shutdown
+
+| Setting                                     | Default    | Behavior                                                                                                                                                          |
+| ------------------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS` | 10 seconds | Positive integer seconds, used by standalone production and by embedders that explicitly load options from the environment. Invalid supplied values fail startup. |
+
+In a standalone process, SIGINT or Unix SIGTERM stops acceptance, revokes
+readiness, and allows already dispatched work to finish. Embedding starts the
+same bounded drain when its stop future resolves. A completed drain returns
+success. Grace expiry, or a second observed termination signal in standalone
+mode, cancels remaining work and returns an error. Give the supervisor a
+longer stop timeout than the drain budget. The runner cannot preempt blocking
+application code.
+
 ## Buffered JSON body limits
 
 Every standard Axum hosting path defaults framework-managed JSON buffering to 2 MiB,
@@ -123,7 +176,9 @@ EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES=4194304 cargo run -p my-app-adapter-axu
 The value must be positive and representable by the collector. Zero, signs, whitespace,
 suffixes, fractions, overflowing values, and non-Unicode values fail startup before application
 configuration or readiness. There is no unlimited sentinel, CLI flag, or manifest setting.
-The selected value is captured once per run.
+The selected value is captured once per run. It governs buffering after admission. The separate
+[`AxumIngressConfig` settings](#bounded-http-1-ingress) govern HTTP/1 connections and request heads
+before admission.
 
 For explicit production embedding or a router-only server, use the fallible builder:
 
@@ -140,10 +195,16 @@ is the deliberate environment-driven alternative. The low-level `into_core_reque
 attaches the finite default without reading this environment setting.
 
 Ordinary `Json` and `ValidatedJson` use the selected ceiling, including overrides above the
-portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap and native ceiling.
-JSON helpers enforce it regardless of Content-Type; generic buffered helpers enforce it for the
-original `application/json` or `application/*+json` ingress classification. Ordinary Form retains
-its 1 MiB caller cap. Header/extension mutation and context reconstruction cannot loosen policy.
+portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap and native ceiling,
+regardless of Content-Type. Generic buffered helpers clamp their caller cap only when the original
+ingress media type is `application/json` or `application/*+json`. For classification, the adapter
+uses the first Content-Type field value. A missing or malformed value does not classify the body as
+JSON or cause the adapter to reject it. Ordinary Form retains its 1 MiB caller cap, which the
+native ceiling can lower on JSON ingress.
+
+Header and extension edits do not change policy, and rebuilding a request with the original
+`Body` preserves it. Extracting the raw payload and constructing a new body does not carry it
+over. See [buffered body limits](../handlers.md#buffered-body-limits) for middleware options.
 
 Native-managed JSON deserialization failures return HTTP 400 with the fixed text
 `invalid JSON payload`. Custom renderers receive that same fixed error, not serde detail.
@@ -202,8 +263,8 @@ permit-waiter queue. The accept loop may own **one additional transient accepted
 capacity is exhausted it closes that socket immediately, without a parser, response, or
 background task. Completed connections are reaped before accepting more work. Disconnect,
 parser failure, timeout, cancellation, and shutdown drop the single connection owner and release
-capacity; unwinding handler failures are isolated to their connection. Shutdown closes the
-owned connections rather than waiting indefinitely for a graceful drain.
+capacity; unwinding handler failures are isolated to their connection. On shutdown,
+development cancels owned connections and production drains within its grace budget.
 
 The first absolute idle-plus-header deadline starts when the accepted socket enters the pool,
 before its future is first polled. Each subsequent deadline starts when Hyper first polls the

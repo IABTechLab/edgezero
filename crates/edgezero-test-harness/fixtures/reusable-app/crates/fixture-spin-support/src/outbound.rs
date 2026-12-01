@@ -367,7 +367,7 @@ pub async fn eager_outbound_paths_hold() -> Result<(), EdgeError> {
         .map_err(|failure| failure.into_parts().0)?;
     if results.termination() != OutboundBatchTermination::Completed
         || !matches!(results.slots(), [OutboundCollectedSlot::Resolved(rejected), OutboundCollectedSlot::Resolved(ready)]
-            if matches!(&rejected.outcome, Err(EdgeError::BadRequest { .. })) && ready.outcome.is_ok())
+            if matches!(&rejected.outcome, Err(EdgeError::Internal { .. })) && ready.outcome.is_ok())
     {
         return Err(EdgeError::internal(anyhow::anyhow!(
             "eager batch lost an original index, preflight outcome or on-time arrival"

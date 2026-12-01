@@ -242,7 +242,7 @@ where
 ///
 /// # Errors
 /// Returns an internal error if any dispatch mode polls the source, arms a timer, or fails
-/// to return the specific client error within a finite number of polls.
+/// to return the specific contract error within a finite number of polls.
 #[inline]
 pub async fn check_zero_connect_timeout_preflight<Client, Factory>(
     factory: Factory,
@@ -288,8 +288,8 @@ where
             }
             let error = bounded_error(error_for(&client, mode, request, cutoff)).await?;
             ensure(
-                matches!(error, EdgeError::BadRequest { .. })
-                    && error.message() == "connect timeout must be positive"
+                matches!(error, EdgeError::Internal { .. })
+                    && error.message() == "internal error: connect timeout must be positive"
                     && calls.timers.load(Ordering::SeqCst) == 0
                     && calls.bodies_polled.load(Ordering::SeqCst) == 0,
             )?;
