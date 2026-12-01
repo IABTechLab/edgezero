@@ -171,6 +171,38 @@ test("values round trip as exact bytes, distinct from missing keys", async () =>
   });
 });
 
+test("form-encoded keys and leading BOMs remain distinct through reads and cursors", async () => {
+  const env = environment(trustedPolicy);
+  const values = new Map([
+    ["plain", "without BOM"],
+    ["\uFEFFplain", "with BOM"],
+    ["\uFEFFplain2", "next with BOM"],
+    ["a b", "space"],
+    ["a+b", "plus"],
+    ["a%&b", "percent and ampersand"],
+  ]);
+  for (const [key, body] of values) {
+    const query = new URLSearchParams({ key });
+    const response = await call(env, `/v1/stores/state/put?${query}`, { method: "POST", body, id: mutationId() });
+    assert.equal(response.status, 204);
+  }
+  for (const [key, expected] of values) {
+    const response = await call(env, `/v1/stores/state/value?${new URLSearchParams({ key })}`);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), expected, JSON.stringify(key));
+  }
+  const query = new URLSearchParams({ prefix: "\uFEFFplain", limit: "1" });
+  const first = await call(env, `/v1/stores/state/keys?${query}`);
+  assert.equal(first.status, 200);
+  const page = await first.json();
+  assert.deepEqual(page.keys, ["\uFEFFplain"]);
+  assert.ok(page.cursor);
+  query.set("cursor", page.cursor);
+  const next = await call(env, `/v1/stores/state/keys?${query}`);
+  assert.equal(next.status, 200);
+  assert.deepEqual(await next.json(), { keys: ["\uFEFFplain2"], cursor: null });
+});
+
 test("a duplicate delivery applies once and returns the first outcome", async () => {
   const env = environment(trustedPolicy);
   env.EDGEZERO_STORE.deliveries = 2;

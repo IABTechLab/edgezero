@@ -83,6 +83,7 @@
 //!             GeoStatus::Unavailable(GeoUnavailableReason::MissingReaderIp) => "no checked reader",
 //!             GeoStatus::Unavailable(GeoUnavailableReason::NoMatch) => "no geographic coverage",
 //!             GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography) => "unknown country code",
+//!             GeoStatus::Unavailable(_) => "geography unavailable",
 //!             GeoStatus::Error(GeoError::InvalidAssertion) => "assertion rejected",
 //!             GeoStatus::Error(GeoError::ProviderFailure) => "provider failed",
 //!             GeoStatus::Located { location, .. } if location.subdivision().is_none() => "country only",
@@ -124,6 +125,7 @@ use crate::diagnostics::NativeIngressMetadata;
 use crate::native_stores::NativeSourcePlan;
 
 use crate::peer_networks::PeerNetworks;
+use crate::trusted_proxy::TrustedProxyPolicy;
 
 /// Native KV Geo selection and checked reader-IP policy.
 #[cfg(feature = "geo-kv")]
@@ -168,7 +170,8 @@ impl ProtectedCloudFrontAlb {
     /// Validate a nonempty bounded literal peer allowlist and dedicated header name.
     ///
     /// Names must be literal HTTP tokens of at most 128 ASCII bytes beginning with
-    /// `x-`. Forwarding, AWS, `EdgeZero`, real-IP and correlation names are reserved.
+    /// `x-`. The prefixes `x-forwarded-`, `x-amz-`, `x-amzn-`, and `x-edge-` are
+    /// reserved, as are `x-real-ip`, `x-request-id`, and `x-correlation-id`.
     /// Neither malformed names nor network inputs are repaired or logged.
     ///
     /// # Errors
@@ -209,12 +212,13 @@ impl ProtectedCloudFrontAlb {
         peer.is_some_and(|actual_peer| self.networks.trusts(actual_peer.ip()))
     }
 
-    fn admit<'request>(
-        &self,
-        peer: Option<SocketAddr>,
-        headers: &'request HeaderMap,
-    ) -> Option<ProtectedAssertions<'request>> {
-        self.admits(peer).then_some(ProtectedAssertions { headers })
+    fn admit(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<ProtectedAssertions> {
+        self.admits(peer).then(|| {
+            ProtectedAssertions(GeoInput {
+                country: assertion(headers, VIEWER_COUNTRY),
+                subdivision: assertion(headers, VIEWER_REGION),
+            })
+        })
     }
 }
 
@@ -237,6 +241,8 @@ pub enum NativeGeoSelection {
     CloudFront {
         policy: ProtectedCloudFrontAlb,
     },
+    /// A custom resolver for the two bounded assertion slots on the protected CloudFront/ALB
+    /// path. Located results use `GeoSource::CloudFront`, just like the built-in provider.
     Supplied {
         policy: ProtectedCloudFrontAlb,
         id: GeoProviderId,
@@ -284,6 +290,7 @@ pub(crate) fn resolve(
     explicit: Option<&NativeGeoSelection>,
     env: &EnvConfig,
     manifest: &BakedManifest,
+    proxy_policy: &TrustedProxyPolicy,
 ) -> Result<NativeGeoPlan, NativeGeoConfigError> {
     let configured = match explicit {
         Some(selection) => selection.clone(),
@@ -291,8 +298,11 @@ pub(crate) fn resolve(
     };
     #[cfg(feature = "geo-kv")]
     if let NativeGeoSelection::Kv(selection) = configured {
+        selection.validate_proxy_policy(proxy_policy)?;
         return Ok(NativeGeoPlan::Kv(selection));
     }
+    #[cfg(not(feature = "geo-kv"))]
+    let _: &TrustedProxyPolicy = proxy_policy;
     NativeGeo::validate(&configured).map(NativeGeoPlan::Ready)
 }
 
@@ -613,7 +623,7 @@ impl NativeGeo {
     pub(crate) async fn resolve_request(
         &self,
         peer: Option<SocketAddr>,
-        headers: &HeaderMap,
+        assertions: Option<ProtectedAssertions>,
         checked: Option<&NativeIngressMetadata>,
     ) -> GeoOutcome {
         #[cfg(feature = "geo-kv")]
@@ -623,22 +633,34 @@ impl NativeGeo {
                 status: provider.resolve(peer, checked).await,
             };
         }
-        let _: Option<&NativeIngressMetadata> = checked;
-        self.resolve(peer, headers)
+        let _: (Option<SocketAddr>, Option<&NativeIngressMetadata>) = (peer, checked);
+        self.resolve(assertions)
     }
 
-    pub(crate) fn resolve(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> GeoOutcome {
-        let Self::Selected {
-            policy,
-            id,
-            provider,
-        } = self
-        else {
+    pub(crate) fn take_assertions(
+        &self,
+        peer: Option<SocketAddr>,
+        headers: &mut HeaderMap,
+    ) -> Option<ProtectedAssertions> {
+        let admitted = match self {
+            Self::Off => return None,
+            Self::Selected { policy, .. } => policy.admit(peer, headers),
+            // KV Geo reads the checked reader IP, but selected Geo never forwards raw fields.
+            #[cfg(feature = "geo-kv")]
+            Self::Kv(_) => None,
+        };
+        let _country = headers.remove(VIEWER_COUNTRY);
+        let _region = headers.remove(VIEWER_REGION);
+        admitted
+    }
+
+    pub(crate) fn resolve(&self, assertions: Option<ProtectedAssertions>) -> GeoOutcome {
+        let Self::Selected { id, provider, .. } = self else {
             return GeoOutcome::NoSelection;
         };
-        let status = match policy.admit(peer, headers) {
+        let status = match assertions {
             None => GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress),
-            Some(admitted) => match provider.resolve(&admitted.input()) {
+            Some(ProtectedAssertions(input)) => match provider.resolve(&input) {
                 GeoResolution::MissingMetadata => {
                     GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata)
                 }
@@ -657,19 +679,11 @@ impl NativeGeo {
     }
 }
 
-/// Private witness tied to the admitted request's still-owned header snapshot.
-struct ProtectedAssertions<'request> {
-    headers: &'request HeaderMap,
-}
+/// Bounded assertions captured from the validated received head and owned socket peer.
+pub(crate) struct ProtectedAssertions(GeoInput);
 
-impl ProtectedAssertions<'_> {
-    fn input(&self) -> GeoInput {
-        GeoInput {
-            country: assertion(self.headers, "cloudfront-viewer-country"),
-            subdivision: assertion(self.headers, "cloudfront-viewer-country-region"),
-        }
-    }
-}
+const VIEWER_COUNTRY: &str = "cloudfront-viewer-country";
+const VIEWER_REGION: &str = "cloudfront-viewer-country-region";
 
 fn assertion<const N: usize>(headers: &HeaderMap, name: &'static str) -> GeoAssertion<N> {
     let mut values = headers.get_all(name).iter();
@@ -705,7 +719,8 @@ mod tests {
         manifest: &BakedManifest,
     ) -> Result<NativeGeoCapability, NativeGeoConfigError> {
         let env = EnvConfig::from_vars(vars.iter().copied());
-        resolve(explicit, &env, manifest).map(|geo| geo.capability())
+        resolve(explicit, &env, manifest, &TrustedProxyPolicy::no_trust())
+            .map(|geo| geo.capability())
     }
 
     fn baked(geo: &'static str) -> BakedManifest {
@@ -876,6 +891,43 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "geo-kv")]
+    #[test]
+    fn geo_kv_manifest_defaults_and_overrides_require_usable_forwarding() {
+        let manifest = baked(concat!(
+            r#"{"provider":"kv","store_id":"geo_index","reader_ip":"direct-peer","pin":"#,
+            "\"0000000000000000000000000000000000000000000000000000000000000000@",
+            "1111111111111111111111111111111111111111111111111111111111111111\"",
+            r#", "lookup_timeout_ms":100,"max_in_flight":32}"#,
+        ));
+        let capability = |trust_basis| {
+            Ok(NativeGeoCapability::Selected {
+                provider: GeoProviderId::kv(),
+                source: GeoSource::Kv,
+                trust_basis,
+            })
+        };
+        assert_eq!(
+            resolved(None, &[], &manifest),
+            capability(GeoTrustBasis::CheckedDirectPeer)
+        );
+        let forwarded = ("EDGEZERO__ADAPTER__GEO__READER_IP", "forwarded-required");
+        let family = ("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", "forwarded");
+        let cidrs = ("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.1/32");
+        let plan =
+            |options: &AxumRunOptions| options.native_geo(&manifest).map(|geo| geo.capability());
+        let no_peers = AxumRunOptions::from_vars([forwarded, family]).unwrap();
+        assert_eq!(plan(&no_peers), Err(NativeGeoConfigError::InvalidSelection));
+        assert_eq!(
+            plan(&no_peers.with_geo(NativeGeoSelection::Off)),
+            Ok(NativeGeoCapability::Off)
+        );
+        assert_eq!(
+            plan(&AxumRunOptions::from_vars([forwarded, family, cidrs]).unwrap()),
+            capability(GeoTrustBasis::CheckedForwardedClient)
+        );
+    }
+
     #[test]
     fn geo_protected_policy_reuses_network_bounds() {
         assert_eq!(
@@ -1000,23 +1052,39 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append("cloudfront-viewer-country", HeaderValue::from_static("US"));
         headers.append("cloudfront-viewer-country", HeaderValue::from_static("CA"));
+        headers.insert(VIEWER_REGION, HeaderValue::from_static("CA"));
         for peer in [None, Some("192.0.2.1:80".parse().unwrap())] {
+            let mut untrusted = headers.clone();
+            let assertions = selected.take_assertions(peer, &mut untrusted);
+            assert!(assertions.is_none());
+            assert!(
+                untrusted.is_empty(),
+                "strip both fields, including duplicates"
+            );
             assert_eq!(
-                selected.resolve(peer, &headers),
+                selected.resolve(assertions),
                 GeoOutcome::Selected {
                     provider: GeoProviderId::new("counting").unwrap(),
                     status: GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress)
                 }
             );
         }
+        let peer = Some("127.0.0.1:80".parse().unwrap());
+        let off_assertions = NativeGeo::Off.take_assertions(peer, &mut headers);
+        assert!(off_assertions.is_none());
         assert_eq!(
-            NativeGeo::Off.resolve(Some("127.0.0.1:80".parse().unwrap()), &headers),
+            NativeGeo::Off.resolve(off_assertions),
             GeoOutcome::NoSelection
         );
+        assert_eq!(headers.get_all(VIEWER_COUNTRY).iter().count(), 2);
+        assert_eq!(headers[VIEWER_REGION], "CA");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        for values in [&headers, &HeaderMap::new()] {
+        for (before, mut values) in [(0, headers), (1, HeaderMap::new())] {
+            let assertions = selected.take_assertions(peer, &mut values);
+            assert_eq!(calls.load(Ordering::SeqCst), before);
+            assert!(values.is_empty());
             assert_eq!(
-                selected.resolve(Some("127.0.0.1:80".parse().unwrap()), values),
+                selected.resolve(assertions),
                 GeoOutcome::Selected {
                     provider: GeoProviderId::new("counting").unwrap(),
                     status: GeoStatus::Error(GeoError::ProviderFailure)

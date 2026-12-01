@@ -1,13 +1,11 @@
 # Axum startup, storage, and bounded shutdown
 
 Date: 2026-10-05
-Status: initial implementation for review. The worktree implements the combined lifecycle and production-startup APIs below. Deployment guidance and the remaining acceptance checks are still open.
+Status: [PR #406](https://github.com/IABTechLab/edgezero/pull/406) implements the combined lifecycle and production startup APIs. Deployment acceptance remains open.
 
-Issues: [#392 lifecycle](https://github.com/stackpop/edgezero/issues/392) and [#396 configuration/storage](https://github.com/stackpop/edgezero/issues/396), under [Epic #391](https://github.com/stackpop/edgezero/issues/391).
+Issues: [#392 lifecycle](https://github.com/IABTechLab/edgezero/issues/392) and [#396 configuration/storage](https://github.com/IABTechLab/edgezero/issues/396), under [epic #391](https://github.com/IABTechLab/edgezero/issues/391).
 
-Base: [PR #275](https://github.com/stackpop/edgezero/pull/275), inspected at `5527b58e2a7cb6307d5c7a8926cd5dfc6f4f8b4a`.
-
-Worktree: `/home/pav/worktrees/issue-392-396-production-hosting-spec`.
+Review base: [PR #460](https://github.com/IABTechLab/edgezero/pull/460), which carries the [#275](https://github.com/IABTechLab/edgezero/pull/275) HTTP foundation.
 
 ## Goal
 
@@ -69,15 +67,15 @@ Directory values are not required for undeclared store kinds. Validate supplied 
 
 The production standalone entrypoint reads environment settings once into native options. Embedding accepts explicit options and does not silently merge ambient hosting settings. An embedding caller can deliberately use the environment-loading constructor. Store-name/key overrides belong to that selected configuration snapshot too; this does not remove the environment-backed secret backend.
 
-Strictness includes recognized supplied native settings that previously fell back, such as logging level or declared-store name/key overrides. Keep shared EnvConfig fallback semantics unchanged for other adapters; perform strict native validation before using normalized values. Preserve `Hooks::owns_logging` and avoid installing a competing logger.
+Strictness includes recognized supplied native settings that previously fell back, such as logging level or declared-store name/key overrides. Keep shared EnvConfig fallback semantics unchanged for other adapters; perform strict native validation before using normalized values. Standalone sets up logging before app assembly unless `Hooks::owns_logging` is true. Embedding leaves the logger and filter to the host.
 
-There is no new CLI flag or runtime configuration file for these settings. Preserve development bind warnings/fallbacks, local config discovery, missing-file empty stores, malformed-binding warnings/omission, and cwd-relative KV defaults. Declared KV initialization failure remains fatal. Explicit production options never use those fallbacks. The new shutdown duration has no legacy permissive behavior to preserve; a supplied invalid duration fails in either entrypoint.
+There is no new CLI flag or runtime configuration file for these settings. Preserve development bind warnings/fallbacks, local config discovery, missing-file empty stores, malformed-binding warnings/omission, and cwd-relative KV defaults. Declared KV initialization failure remains fatal. Explicit production options never use those fallbacks. Only production uses and validates the shutdown duration.
 
 The Axum CLI's existing development serve path keeps its permissive behavior. A wrapper launching a production entrypoint must pass supplied hosting settings through without replacing invalid input with defaults. Keep existing development wrapper normalization out of that production path; do not add a second CLI configuration policy.
 
 ## Startup and initialization
 
-Proposed production ordering for the agreed invariant. Development uses the same lifecycle owner with its existing store/default policy and no additional initializer requirement:
+Proposed production ordering for the agreed invariant. Development uses the same lifecycle owner with its existing store and shutdown policies and no additional initializer requirement:
 
 ```mermaid
 flowchart TD
@@ -152,7 +150,7 @@ where
         -> LocalStartupFuture<'a>;
 
 // Production embedding convenience: explicit options and caller-owned stop.
-// Neither embedding variant installs global signal handlers.
+// Neither embedding variant installs global signal handlers or logging.
 pub fn run_app_with_options<A, Stop>(
     options: AxumRunOptions,
     stop: Stop,
@@ -271,9 +269,9 @@ flowchart TD
     H --> G
 ```
 
-Standalone SIGINT and Unix SIGTERM feed the same first-stop transition. Registration failure is a startup error. A second termination signal of either kind requests immediate forced teardown. Embedding has no implicit global handlers.
+In standalone production, SIGINT and Unix SIGTERM feed the same first-stop transition. Registration failure is a startup error. A second observed termination signal requests immediate forced teardown. Production embedding has no implicit global handlers. Legacy development cancels active connections on Ctrl-C or caller stop and does not register SIGTERM.
 
-On first stop:
+On first production stop:
 
 1. Revoke readiness and stop accepting new connections.
 2. Gate new request dispatch on existing keep-alive connections too. Define existing work at the service-dispatch boundary, not merely an accepted socket or queued pipelined bytes.
@@ -337,11 +335,11 @@ Generated no-store apps retain their runnable development entrypoint. Show the e
 
 The native CLI's serve/push/provision recipes retain local preparation and path conventions. Production adoption documentation supplies explicit absolute roots; development does not acquire a mandatory-root requirement. `config push` retains its current project-local output convention. No automatic production push/deployment mechanism is added.
 
-Post-build state registration remains portable and preserves router state semantics. The context-free config helper preserves all existing request-extraction outcomes on native/WASM targets. Coordinate #379's retained-provider-app work where APIs overlap, without making it a required native hosting dependency or assuming retained provider apps imply process readiness.
+Post-build state registration remains portable and preserves router state semantics. An initializer can install a prepared router with `App::set_router` before sharing the app. The replacement supplies its own router state, middleware and received-head preparation. The app keeps its admission and egress policies, platform and clock. The context-free config helper preserves all existing request-extraction outcomes on native/WASM targets. Coordinate #379's retained-provider-app work where APIs overlap, without making it a required native hosting dependency or assuming retained provider apps imply process readiness.
 
 ## Originally proposed PR split
 
-The original plan below separated the issue boundaries. This worktree delivers the shared runtime and startup/storage changes together in one PR stacked on #275, not old main. The issue ownership and acceptance boundaries still apply.
+The original plan below separated the issue boundaries. #406 delivers the shared runtime and startup/storage changes in one PR on the #275 foundation, with #460 as the immediate base. The issue ownership and acceptance boundaries still apply.
 
 1. **#392 lifecycle PR, first on #275.** Establish the single local runtime owner, explicit initialization barrier, caller/signal stop handling, tracked connections, dispatch gating, drain/result behavior, and core probe observation/helpers. Its initialization barrier can accept a local future without knowing application schemas. Do not claim strict config/value certification before #396 integrates.
 2. **#396 startup/storage PR, stacked on #392.** Supply explicit strict production preparation and optional app initialization to that barrier; implement root/settings validation, alias handle reuse, shared typed loader, startup-only post-build state, production adoption examples, development compatibility, and persistence/permissions/backup checks.
@@ -424,4 +422,4 @@ Read-only audits and alternative proposals were used for lifecycle, configuratio
 
 The interview's policy decisions and subsequent review revisions are recorded here. The initial source and test implementation covers development compatibility, optional application initialization, startup-only state insertion, explicit embedding options, restart-based config updates, and the native lifecycle owner. API and behavioral review remain necessary before merge.
 
-The implementation is based on #275 at `5527b58e2a7cb6307d5c7a8926cd5dfc6f4f8b4a`. Its branch has since advanced to `dfd439c613af4f6ed295e71c032881b15bf7247c`, including overlapping Axum preflight and logging changes. Integration with that newer prerequisite and its accepted-revision re-audit remain open. This work does not certify a deployment or published container image, and it does not complete all acceptance criteria for #392 or #396.
+Review #406 against its immediate base, #460. Re-audit the inherited connection and completion contracts once the #275 foundation is accepted. This work does not certify a deployment or published container image, and it does not complete all acceptance criteria for #392 or #396.

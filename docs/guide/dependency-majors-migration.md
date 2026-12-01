@@ -35,7 +35,7 @@ Keep the audited SDK requirements exact, including
 `worker = { version = "=0.8.5", default-features = false, features = ["http"] }`
 for Cloudflare applications. Spin applications that name the SDK directly must use
 `spin-sdk = "=8.0.0"` from crates.io, not the superseded Git fork.
-The [Spin dependency audit](../audits/2026-10-27-spin-sdk-eager-progress.md) records that source
+The [Spin dependency audit](https://github.com/IABTechLab/edgezero/blob/main/docs/audits/2026-10-27-spin-sdk-eager-progress.md) records that source
 and the upstream contribution. Migrate SDK spawn calls to `wasip3::spawn_local`; no compatibility
 alias or second executor is provided. Exact normal dependencies intentionally constrain
 downstream resolution to the source whose error taxonomy and memory charges were audited.

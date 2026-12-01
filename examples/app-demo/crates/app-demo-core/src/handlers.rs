@@ -1975,7 +1975,7 @@ mod tests {
                         .as_ref()
                         .expect_err("streamed batch response")
                         .status(),
-                    StatusCode::BAD_REQUEST
+                    StatusCode::INTERNAL_SERVER_ERROR
                 );
             } else {
                 assert!(matches!(last, OutboundCollectedSlot::Unresolved));

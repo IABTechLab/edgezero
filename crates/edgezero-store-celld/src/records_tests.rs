@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use edgezero_core::key_value_store::{KvError, KvStore as _};
+use edgezero_core::key_value_store::{KvError, KvHandle, KvStore as _};
 use edgezero_core::record_store::{
     RecordGeneration, RecordKeyLayout, RecordLayout, RecordWrite, RecordWriteMode,
     RecordWriteOutcome,
@@ -206,7 +206,7 @@ async fn ordinary_and_record_methods_use_stock_rows_and_expected_instance_on_eve
     assert_eq!(value.body.as_ref(), b"\0\xff");
     assert_eq!(value.metadata.as_deref(), Some("\u{e9}"));
     assert_eq!(value.generation.as_u64(), u64::MAX);
-    assert!(kv.exists_value("p/k").await.unwrap());
+    assert!(kv.physical_exists("p/k").await.unwrap());
     assert_eq!(
         kv.insert(
             "p/k",
@@ -247,6 +247,38 @@ async fn ordinary_and_record_methods_use_stock_rows_and_expected_instance_on_eve
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn ordinary_exists_hides_expired_rows_but_strong_exists_sees_them_until_sweep() {
+    let fixture = Fixture::new(vec![
+        capabilities(),
+        reply(
+            200,
+            &json!({"body":"dHRs","metadata":null,"generation":"1"}),
+        ),
+        reply(404, &json!({"error":"not_found"})),
+        Reply::custom(200, "application/json", &headers(INSTANCE), b""),
+        Reply::custom(404, "application/json", &headers(INSTANCE), b""),
+    ])
+    .await;
+    let kv = KvHandle::new(Arc::new(store(&fixture).await));
+    let records = kv.require_records().unwrap();
+    let key = "p/ttl";
+    assert!(kv.exists(key).await.unwrap());
+    // Lookup now sees the TTL miss, but the physical row is still present.
+    assert!(!kv.exists(key).await.unwrap());
+    assert!(records.exists_strong(key).await.unwrap());
+    assert!(!records.exists_strong(key).await.unwrap());
+
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 5);
+    for (request, method) in requests[1..].iter().zip(["GET", "GET", "HEAD", "HEAD"]) {
+        assert_eq!(request.method, method);
+        assert_eq!(request.target, "/v1/stores/state/record?key=p%2Fttl");
+        assert_eq!(request.expected_instance.as_deref(), Some(INSTANCE));
+        assert_eq!(request.record_version.as_deref(), Some("1"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn only_validated_conditional_rejection_is_precondition_failed() {
     let rejected = || reply(412, &json!({"error":"precondition_failed"}));
     let fixture = Fixture::new(vec![capabilities(), rejected(), rejected(), rejected()]).await;
@@ -282,7 +314,7 @@ async fn missing_keys_require_a_store_instance_not_a_proxy_404() {
     .await;
     let kv = store(&fixture).await;
     assert!(kv.lookup("p/k").await.unwrap().is_none());
-    assert!(!kv.exists_value("p/k").await.unwrap());
+    assert!(!kv.physical_exists("p/k").await.unwrap());
     assert!(matches!(kv.lookup("p/k").await, Err(KvError::Unavailable)));
 }
 

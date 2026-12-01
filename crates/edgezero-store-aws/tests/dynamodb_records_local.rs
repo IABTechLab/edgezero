@@ -367,9 +367,9 @@ mod tests {
                     keys,
                     BTreeSet::from(["a/one".to_owned(), "a/two".to_owned()])
                 );
-                assert!(
-                    empty_continuations >= 2,
-                    "native Query traverses allocator-only pages"
+                assert_eq!(
+                    empty_continuations, 0,
+                    "partition Query skips allocator rows"
                 );
                 let (global, empty) = global_keys(&listing, "").await;
                 assert_eq!(global, expected);
