@@ -176,9 +176,10 @@ impl SpinClientSource {
             BakedManifest::Malformed(_) | _ => return Err(invalid_selection()),
         };
         match (direct_ingress, geo) {
-            (true, Some(_)) => Err(EdgeError::validation(
-                "Spin client_info direct_ingress cannot be combined with authenticated-header geo",
-            )),
+            // A deployment conflict, never a client error: assembly renders it as a redacted 500.
+            (true, Some(_)) => Err(EdgeError::internal(anyhow::anyhow!(
+                "Spin client_info direct_ingress cannot be combined with authenticated-header geo"
+            ))),
             (true, None) => Ok(Self::DirectIngress),
             (false, Some(selection)) => Ok(Self::AuthenticatedGeo(selection)),
             (false, None) => Ok(Self::Off),
