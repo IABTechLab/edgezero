@@ -53,19 +53,19 @@ fn kv_selection_uses_manifest_and_validated_overrides() {
         ("TYPO", "private"),
     ] {
         let env = EnvConfig::from_vars([(format!("EDGEZERO__ADAPTER__GEO__{key}"), value)]);
-        assert!(
-            SpinKvGeo::from_config(baked, &env, metadata()).is_err(),
-            "{key}"
-        );
+        assert_deployment_error(SpinKvGeo::from_config(baked, &env, metadata()), key);
     }
-    assert!(SpinKvGeo::from_config(baked, &EnvConfig::default(), None).is_err());
-    assert!(
+    assert_deployment_error(
+        SpinKvGeo::from_config(baked, &EnvConfig::default(), None),
+        "undeclared store",
+    );
+    assert_deployment_error(
         SpinKvGeo::from_config(
             BakedManifest::Malformed("broken"),
             &EnvConfig::default(),
-            metadata()
-        )
-        .is_err()
+            metadata(),
+        ),
+        "malformed manifest",
     );
     assert!(
         SpinKvGeo::from_config(BakedManifest::Absent, &EnvConfig::default(), metadata())
@@ -73,7 +73,21 @@ fn kv_selection_uses_manifest_and_validated_overrides() {
             .is_none()
     );
     let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo")]);
-    assert!(SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata()).is_err());
+    assert_deployment_error(
+        SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata()),
+        "settings without a provider",
+    );
+}
+
+/// Selection errors come from the deployment, so assembly answers every request with a 500
+/// whose body the default renderer redacts, never a 4xx that blames the visitor.
+fn assert_deployment_error(result: Result<Option<SpinKvGeo>, EdgeError>, case: &str) {
+    let error = result.expect_err(case);
+    assert_eq!(
+        error.status(),
+        edgezero_core::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "{case}"
+    );
 }
 
 use bytes::Bytes;
@@ -86,7 +100,7 @@ use edgezero_core::time::MonotonicClock;
 use futures::executor::block_on;
 use std::collections::BTreeMap;
 use std::future::pending;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -410,7 +424,13 @@ fn lookup_timeout_drops_pending_backend_work() {
         let selection = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
             .unwrap()
             .unwrap();
-        let clock = MonotonicClock::default();
+        // The clock advances only when a timer fires, by exactly the time it was armed for.
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let observed = elapsed.clone();
+        let started = MonotonicClock::default().now();
+        let clock = MonotonicClock::new(move || {
+            started + Duration::from_nanos(observed.load(Ordering::SeqCst))
+        });
         let drops = Arc::new(AtomicUsize::new(0));
         let timers = std::cell::Cell::new(0);
         let outcome = selection
@@ -420,13 +440,12 @@ fn lookup_timeout_drops_pending_backend_work() {
                 clock.deadline_after(Duration::from_secs(1)),
                 &Secret,
                 Some(KvHandle::new(Arc::new(PendingKv(drops.clone())))),
-                |_| {
-                    let call = timers.get();
-                    timers.set(call + 1);
-                    if call == 0 {
-                        futures::future::Either::Left(pending())
-                    } else {
-                        futures::future::Either::Right(futures::future::ready(()))
+                |remaining: Duration| {
+                    timers.set(timers.get() + 1);
+                    let advance = elapsed.clone();
+                    async move {
+                        let nanos = u64::try_from(remaining.as_nanos()).unwrap();
+                        advance.fetch_add(nanos, Ordering::SeqCst);
                     }
                 },
             )
@@ -677,8 +696,177 @@ fn direct_ingress_is_declared_and_conflicts_with_authenticated_geo() {
     ));
     let error = SpinClientSource::resolve(direct, Some(authenticated_selection())).unwrap_err();
     assert!(error.to_string().contains("direct_ingress"), "{error}");
+    assert_eq!(
+        error.status(),
+        edgezero_core::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "a deployment conflict must not answer visitors with a 4xx"
+    );
     assert!(
         SpinClientSource::resolve(Manifest::from_baked_json("{"), None).is_err(),
         "a malformed manifest must not silently turn the source off"
     );
+}
+
+/// Pending on its first poll, so a timer polled after it can complete first.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+struct YieldingSecret(AtomicUsize);
+#[async_trait::async_trait(?Send)]
+impl SecretStore for YieldingSecret {
+    async fn get_bytes(&self, store_name: &str, key: &str) -> Result<Option<Bytes>, SecretError> {
+        Secret.get_bytes(store_name, key).await
+    }
+    async fn get_bytes_bounded(
+        &self,
+        store_name: &str,
+        key: &str,
+        clock: &MonotonicClock,
+        deadline: edgezero_core::time::Deadline,
+        max_backend_bytes: u64,
+        max_value_bytes: u64,
+    ) -> Result<edgezero_core::config_store::BoundedStoreRead<Bytes>, SecretError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        yield_once().await;
+        Secret
+            .get_bytes_bounded(
+                store_name,
+                key,
+                clock,
+                deadline,
+                max_backend_bytes,
+                max_value_bytes,
+            )
+            .await
+    }
+}
+
+struct YieldingKv(KvHandle);
+#[async_trait::async_trait(?Send)]
+impl KvStore for YieldingKv {
+    async fn get_bytes(&self, key: &str) -> Result<Option<Bytes>, KvError> {
+        yield_once().await;
+        self.0.get_bytes(key).await
+    }
+    async fn put_bytes(&self, _: &str, _: Bytes) -> Result<(), KvError> {
+        panic!("read only")
+    }
+    async fn delete(&self, _: &str) -> Result<(), KvError> {
+        panic!("read only")
+    }
+    async fn list_keys_page(&self, _: &str, _: Option<&str>, _: usize) -> Result<KvPage, KvError> {
+        panic!("read only")
+    }
+    async fn put_bytes_with_ttl(&self, _: &str, _: Bytes, _: Duration) -> Result<(), KvError> {
+        panic!("read only")
+    }
+}
+
+#[test]
+fn early_timer_wakes_rearm_and_keep_in_flight_reads() {
+    block_on(async {
+        let memory = Arc::new(Memory::default());
+        let kv = KvHandle::new(memory.clone());
+        let location = Range {
+            start: 1,
+            end: 10,
+            location: Location::new("US", "CA").unwrap(),
+        };
+        let (receipt, _, _) = build(
+            &kv,
+            Source {
+                edition: "synthetic".into(),
+                files: vec![],
+            },
+            &[location],
+            &[location],
+            1024,
+        )
+        .await
+        .unwrap();
+        let pin = format!(
+            "{}@{}",
+            receipt.manifest_key.split('/').nth(2).unwrap(),
+            hex(&receipt.manifest_hash)
+        );
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+            ("EDGEZERO__ADAPTER__GEO__PIN", pin.as_str()),
+            ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+            ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+        ]);
+        let selected = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
+            .unwrap()
+            .unwrap();
+        let clock = MonotonicClock::default();
+        let token = "0123456789abcdef0123456789abcdef";
+        let before = memory.reads.load(Ordering::SeqCst);
+        let baseline = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                &Secret,
+                Some(kv.clone()),
+                |_| pending(),
+            )
+            .await;
+        let lookup_reads = memory.reads.load(Ordering::SeqCst) - before;
+
+        // The first timer of each race fires at once, with nearly all of its budget left.
+        let secret = YieldingSecret(AtomicUsize::new(0));
+        let timers = std::cell::Cell::new(0_usize);
+        let before = memory.reads.load(Ordering::SeqCst);
+        let outcome = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                &secret,
+                Some(KvHandle::new(Arc::new(YieldingKv(kv)))),
+                |_| {
+                    let call = timers.get();
+                    timers.set(call + 1);
+                    if call.is_multiple_of(2) {
+                        futures::future::Either::Left(futures::future::ready(()))
+                    } else {
+                        futures::future::Either::Right(pending())
+                    }
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(&outcome, GeoOutcome::Selected { status: GeoStatus::Located { location, .. }, .. } if location.country().as_str() == "US"),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome, baseline);
+        assert_eq!(
+            timers.get(),
+            4,
+            "each race re-arms once after its early wake"
+        );
+        assert_eq!(
+            secret.0.load(Ordering::SeqCst),
+            1,
+            "the secret read is not restarted"
+        );
+        assert_eq!(
+            memory.reads.load(Ordering::SeqCst) - before,
+            lookup_reads,
+            "the KV lookup is not restarted"
+        );
+    });
 }

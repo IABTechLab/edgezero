@@ -343,6 +343,17 @@ mod tests {
     }
 
     #[test]
+    fn inclusive_endpoint_overlap_is_rejected_before_projection() {
+        let loc = locations(LOCATIONS.as_bytes()).unwrap();
+        // An unlocated row would disappear during projection, so check the import error.
+        let equal_endpoint = "network,geoname_id\n1.0.0.0/24,1\n1.0.0.255/32,\n";
+        let result = blocks(equal_endpoint.as_bytes(), &loc, 4);
+        assert!(matches!(result, Err(err) if err.to_string() == "overlapping source networks"));
+        let adjacent = "network,geoname_id\n1.0.0.0/24,1\n1.0.1.0/32,\n";
+        assert_eq!(blocks(adjacent.as_bytes(), &loc, 4).unwrap().len(), 2);
+    }
+
+    #[test]
     fn projection_merges_only_adjacent_equal_locations_and_preserves_gaps() {
         let loc = locations(LOCATIONS.as_bytes()).unwrap();
         let raw = blocks("network,geoname_id\n0.0.0.0/32,1\n0.0.0.1/32,1\n0.0.0.2/32,\n0.0.0.3/32,1\n255.255.255.255/32,2\n".as_bytes(), &loc, 4).unwrap();

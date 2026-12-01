@@ -15,7 +15,7 @@ mod tests {
         CapturedTarget, MAX_TARGET_BYTES, OriginSource, Preservation, RequestIngress,
         TargetUnavailable,
     };
-    use edgezero_core::ja4::{CapturedJa4, Ja4Fingerprint, Ja4Source, Ja4Unavailable};
+    use edgezero_core::ja4::{CapturedJa4, Ja4Unavailable};
     use edgezero_core::router::{PreDispatchHook, RouterService};
     use edgezero_core::{Body, EdgeError, PreDispatchRequest};
     use std::sync::Arc;
@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    async fn ingress_ja4_is_missing_without_cf_despite_header() {
+    async fn ingress_ja4_is_not_exposed_despite_header() {
         let raw = web_sys::Request::new_with_str("https://example.com/").expect("should construct");
         raw.headers()
             .set("ja4", "t13d1516h2_8daaf6152771_e5627efa2ab1")
@@ -196,12 +196,12 @@ mod tests {
                 .get::<RequestIngress>()
                 .expect("should insert metadata")
                 .ja4(),
-            Some(&CapturedJa4::Unavailable(Ja4Unavailable::Missing))
+            Some(&CapturedJa4::Unavailable(Ja4Unavailable::NotExposed))
         );
     }
 
     /// Attach a `cf.botManagement.ja4` value the way the Workers runtime does,
-    /// so the adapter's `cf → bot_management → ja4` read actually runs.
+    /// or a service-binding caller can.
     fn request_with_cf_ja4(ja4: &str) -> web_sys::Request {
         let raw = web_sys::Request::new_with_str("https://example.com/").expect("should construct");
         let bot = Object::new();
@@ -212,23 +212,12 @@ mod tests {
         raw
     }
 
+    /// The converter has no `direct_ingress` declaration, so it never reads `cf`. Managed
+    /// dispatch with the declaration is covered by the contract and unit tests.
     #[wasm_bindgen_test]
-    async fn ingress_ja4_reads_cf_bot_management() {
-        let fingerprint = "t13d1516h2_8daaf6152771_e5627efa2ab1";
-        for (value, expected) in [
-            (
-                fingerprint,
-                CapturedJa4::Captured {
-                    fingerprint: Ja4Fingerprint::parse(fingerprint).expect("should accept JA4"),
-                    source: Ja4Source::RuntimeTls,
-                },
-            ),
-            (
-                "not-a-ja4",
-                CapturedJa4::Unavailable(Ja4Unavailable::Malformed),
-            ),
-            ("", CapturedJa4::Unavailable(Ja4Unavailable::Missing)),
-        ] {
+    async fn ingress_converter_ignores_cf_bot_management_ja4() {
+        let expected = CapturedJa4::Unavailable(Ja4Unavailable::NotExposed);
+        for value in ["t13d1516h2_8daaf6152771_e5627efa2ab1", "not-a-ja4", ""] {
             let (env, ctx) = test_env_ctx();
             let converted =
                 into_core_request(CfRequest::from(request_with_cf_ja4(value)), env, ctx)

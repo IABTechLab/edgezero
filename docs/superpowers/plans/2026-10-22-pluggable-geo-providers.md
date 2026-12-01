@@ -209,7 +209,7 @@ Files: core `app.rs`, `ingress.rs`, `context.rs`; tests in those modules and, if
 - [x] Add `App::dispatch_admitted_with_geo(prepared, request, detail, outcome)`, preserving the pinned `FrameworkErrorDetail` parameter and classified failure behavior. This is the explicit public cross-crate handoff, not a public native trust witness.
 - [x] Factor existing admitted dispatch methods through the same implementation with `NoSelection`. Preserve their signatures and existing rendering, response metadata, completion, grant and fallback behavior.
 - [x] Install the owned outcome into private admitted state before passing it through the existing router path. The router's public signature need not change.
-- [x] Transfer the result into a private `RequestContext` field in `new_routed`; add only `geo(&self) -> &GeoOutcome`. `RequestContext::new` explicitly defaults to `NoSelection` regardless of public extensions.
+- [x] Move the result once from admitted state into a private `RequestContext` field after pre-dispatch; add only `geo(&self) -> &GeoOutcome`. `RequestContext::new` explicitly defaults to `NoSelection` regardless of public extensions.
 - [x] Do not preserve Geo by placing it in extensions when converting a context back into an ordinary request. Constructing a later unmanaged context creates a new no-selection dispatch. Keep existing body transfer semantics intact.
 
 ### Tests
@@ -292,10 +292,10 @@ Files: reconciled Axum `service.rs`, `geo.rs` and service tests. Keep the unmana
 - [x] Preserve #409's clock, native request guard, drain gate and actual-peer replacement/removal behavior. These early hooks receive no raw headers; do not change lifecycle timing merely to add Geo.
 - [x] Split the unpolled request. Compute the original normalized-head validation/summary result before removing headers, so credential bytes and duplicate fields still count against limits.
 - [x] Remove every instance of the configured credential header from live parts. Then handle the saved validation result. No callback that can observe the request or its headers may run before removal, including future callbacks added to this path. Do not retain values or reflect the name in validation diagnostics.
-- [x] Run the existing checked forwarding normalization/removal and admission on sanitized parts. Keep #409's original count/byte summary. Refused, aborted, invalid-ingress and draining paths perform no Geo resolution.
-- [x] After admission, use only the runner-owned `remote_addr` and selected protected policy to create the private request-bound witness. Off returns `NoSelection`; missing/nonmatching peer returns selected `UntrustedIngress`. Neither path inspects Geo values or calls a provider.
-- [x] With a witness, inspect both original Geo header names in the still-owned parts. Admission received a cloned immutable head, so it cannot have changed these values. Detect duplicates and oversize input without collecting values or copying more than two/three bytes. Do not retain another raw HeaderMap.
-- [x] Invoke the selected provider exactly once, including both-absent and invalid-slot inputs. Wrap its result with the selection-owned ID and, for located results, source/trust basis. Perform this before `dispatch_prepared` conversion/dispatch; later conversion failures do not retry resolution.
+- [x] On valid heads, use only the runner-owned `remote_addr` and selected policy to capture the private bounded assertion slots. Detect duplicates and overages without collecting values or copying more than two/three bytes. Do not retain another raw HeaderMap.
+- [x] For every valid head with Geo selected, remove both raw Geo fields before the received-head preparer. A missing or nonmatching peer does not contribute values and later yields selected `UntrustedIngress`. Off leaves raw fields untouched and later yields `NoSelection`.
+- [x] Run the preparer with forwarding fields and separate application-auth headers intact, then apply the existing checked forwarding normalization/removal and admission. Keep #409's original count/byte summary.
+- [x] Only after admission, invoke the selected provider exactly once with captured input, including both-absent and invalid-slot inputs. Refused, aborted, invalid-ingress and draining paths never invoke it. Wrap its result with the selection-owned ID and, for located results, source/trust basis. Perform this before `dispatch_prepared` conversion/dispatch; later conversion failures do not retry resolution.
 - [x] Pass the owned outcome separately through `dispatch_prepared` to `App::dispatch_admitted_with_geo`, retaining `FrameworkErrorDetail::CategoryOnly` and the existing native egress owner.
 - [x] Do not expose the witness, policy, provider handle or a mutable outcome to request extensions, middleware, finalizers or the unmanaged converter.
 
@@ -305,9 +305,9 @@ Add sentinel `geo_managed_resolution_runs_once_from_owned_ingress`. Use an atomi
 
 Forge public `ConnectInfo`, `AxumRequestContext`, checked metadata and Geo outcome extensions while passing a missing/nonmatching actual peer. None may establish trust. An ordinary trusted-proxy configuration with Geo off must return `NoSelection`, not a located result. Active selection cannot omit its protected policy. Separately prove that a matching protected ALB peer admits geography without forwarding assertions or ordinary proxy trust. Do not require `effective_client()` to be absent: #409 initializes that field from the direct peer even when no forwarded viewer identity is resolved.
 
-Test credential removal in admission and handler observations, repeated credential fields, and validation-error paths. A request whose original head exceeds a limit must still fail even if stripping the credential would make it fit. Summary counters must include removed bytes/fields while logs and responses contain neither the name nor sentinel value.
+Test credential and assertion removal before the received-head preparer, admission, and middleware. Show that a separate forwarder credential still works and that repeated origin credentials disappear. Oversized credentials or assertions must fail before any preparer runs, even if stripping them would bring the head under the limit. Summary counters still include removed bytes and fields.
 
-No managed-Axum preparer hook exists. Cover mutation at the actual middleware/context boundary and leave that hook absent.
+Cover mutation at the middleware/context boundary. The pre-dispatch hook does not expose Geo.
 
 ```sh
 scripts/run_test_nonzero.sh geo_managed_resolution_runs_once_from_owned_ingress cargo test --locked -p edgezero-adapter-axum --no-default-features --features geo-cloudfront --lib geo_
@@ -324,7 +324,7 @@ Files: existing native production fixture/tests; existing portable adapter contr
 
 ### Work
 
-- [x] Add programmatic fixture modes for off, compiled-out CloudFront, enabled CloudFront, supplied provider, invalid policy and provider failure. Fixture-only CLI/environment knobs must not become production Geo selectors.
+- [x] Add programmatic fixture modes for off, compiled-out CloudFront, enabled CloudFront, supplied provider, reserved supplied-provider identity and provider failure. Fixture-only CLI/environment knobs must not become production Geo selectors.
 - [x] Use a no-store fixture profile so a CloudFront-only application proves it needs no config/data roots or AWS settings. Reuse existing `env_clear`, child output capture, readiness polling and shutdown helpers.
 - [x] Add raw-header request support through the existing socket helper. Use a real loopback listener and a matching `/32` policy for successful source admission. Use a different policy range for real-peer rejection. Missing-peer and forged-extension cases remain private service tests.
 - [x] Observe normalized outcomes and credential absence in a test handler. Do not turn test observation into built-in Geo response headers or a public diagnostics endpoint.

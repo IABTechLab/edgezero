@@ -35,7 +35,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use serde_json::{Value, json};
-        use tempfile::TempDir;
+        use tempfile::{NamedTempFile, TempDir};
 
         const WAIT: Duration = Duration::from_secs(25);
         const TABLE: &str = "edgezero-kv";
@@ -68,8 +68,7 @@ mod tests {
                 let requests = Arc::new(AtomicUsize::new(0));
                 let worker_requests = Arc::clone(&requests);
                 let worker = thread::spawn(move || {
-                    let deadline = deadline_after(Duration::from_mins(3));
-                    while !worker_stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    while !worker_stop.load(Ordering::Relaxed) {
                         match accept_blocking(&listener) {
                             Ok((mut stream, peer)) => {
                                 assert!(peer.ip().is_loopback(), "fixture accepts loopback only");
@@ -293,6 +292,7 @@ mod tests {
         struct GeneratedApp {
             address: SocketAddr,
             child: Child,
+            stderr: NamedTempFile,
         }
 
         impl GeneratedApp {
@@ -306,6 +306,8 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").expect("reserve app port");
                 let address = listener.local_addr().expect("app address");
                 drop(listener);
+                // Use a file so diagnostics cannot fill a pipe while waiting for startup.
+                let stderr = NamedTempFile::new().expect("child stderr file");
                 let mut command = Command::new(executable);
                 command
                     .current_dir(project)
@@ -326,18 +328,27 @@ mod tests {
                     .env("EDGEZERO__ADAPTER__PORT", address.port().to_string())
                     .env("KV_PROOF_MODE", mode)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::from(stderr.reopen().expect("child stderr handle")));
                 Self {
                     child: command.spawn().expect("spawn generated app"),
                     address,
+                    stderr,
                 }
             }
 
-            fn request(&mut self, path: &str, body: Option<&str>) -> String {
+            fn stderr(&self) -> String {
+                String::from_utf8_lossy(&fs::read(self.stderr.path()).expect("read child stderr"))
+                    .into_owned()
+            }
+
+            fn request(&mut self, path: &str) -> String {
                 let deadline = deadline_after(WAIT);
                 loop {
                     if let Some(status) = self.child.try_wait().expect("child status") {
-                        panic!("generated server exited before request {path}: {status}");
+                        panic!(
+                            "generated server exited before request {path}: {status}\n{}",
+                            self.stderr()
+                        );
                     }
                     if let Ok(mut stream) =
                         TcpStream::connect_timeout(&self.address, Duration::from_millis(50))
@@ -345,25 +356,26 @@ mod tests {
                         stream
                             .set_read_timeout(Some(Duration::from_secs(3)))
                             .expect("response timeout");
-                        let (method, content_type, payload) = body
-                            .map_or(("GET", "", ""), |value| {
-                                ("POST", "Content-Type: application/json\r\n", value)
-                            });
-                        write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).expect("send handler request");
+                        write!(
+                            stream,
+                            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                        )
+                        .expect("send handler request");
                         let mut response = String::new();
                         stream
                             .read_to_string(&mut response)
-                            .expect("read handler response");
-                        if !response.starts_with("HTTP/1.1 503")
-                            && !response.starts_with("HTTP/1.1 500")
-                        {
-                            return response;
-                        }
+                            .unwrap_or_else(|error| {
+                                panic!(
+                                    "read generated handler response: {error}\n{}",
+                                    self.stderr()
+                                )
+                            });
                         return response;
                     }
                     assert!(
                         Instant::now() < deadline,
-                        "generated listener did not start"
+                        "generated listener did not start: {}",
+                        self.stderr()
                     );
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -385,8 +397,8 @@ mod tests {
             fn drop(&mut self) {
                 if self.child.try_wait().ok().flatten().is_none() {
                     let _killed = self.child.kill();
-                    let _reaped = self.child.wait();
                 }
+                let _reaped = self.child.wait();
             }
         }
 
@@ -467,7 +479,7 @@ namespace = "{NAMESPACE}"
 
         fn target_dir(project: &Path) -> PathBuf {
             env::var_os("EDGEZERO_GENERATED_TEST_TARGET_DIR")
-                .map_or_else(|| project.join("target"), PathBuf::from)
+                .map_or_else(|| project.join("target"), |target| project.join(target))
         }
 
         fn build_generated(project: &Path, target: &Path, enabled: bool) -> PathBuf {
@@ -500,21 +512,26 @@ namespace = "{NAMESPACE}"
             let mut rejected =
                 GeneratedApp::start(binary, project, bindings, &fixture.endpoint, "read");
             let exit_deadline = deadline_after(WAIT);
-            loop {
-                if rejected
+            let status = loop {
+                if let Some(status) = rejected
                     .child
                     .try_wait()
                     .expect("default-off process state")
-                    .is_some()
                 {
-                    break;
+                    break status;
                 }
                 assert!(
                     Instant::now() < exit_deadline,
-                    "default-off selection unexpectedly listened"
+                    "default-off process did not exit: {}",
+                    rejected.stderr()
                 );
                 thread::sleep(Duration::from_millis(10));
-            }
+            };
+            let stderr = rejected.stderr();
+            assert!(
+                !status.success() && stderr.contains("provider not compiled"),
+                "default-off process must fail at provider selection: {status}\n{stderr}"
+            );
             assert!(
                 !project.join("must-not-create-data").exists(),
                 "default-off selection must not create local DATA_DIR"
@@ -539,7 +556,7 @@ namespace = "{NAMESPACE}"
         ) {
             let mut first =
                 GeneratedApp::start(binary, project, bindings, &fixture.endpoint, "put");
-            let first_response = first.request("/kv-proof", None);
+            let first_response = first.request("/kv-proof");
             assert!(
                 first_response.contains("200 OK") && first_response.contains("persisted-value"),
                 "KV put/get: {first_response}"
@@ -557,7 +574,7 @@ namespace = "{NAMESPACE}"
             // A fresh generated process reads fixture-retained data, not process-local state.
             let mut second =
                 GeneratedApp::start(binary, project, bindings, &fixture.endpoint, "read");
-            let second_response = second.request("/kv-proof", None);
+            let second_response = second.request("/kv-proof");
             assert!(
                 second_response.contains("persisted-value"),
                 "data survives generated process restart: {second_response}"
@@ -566,7 +583,7 @@ namespace = "{NAMESPACE}"
 
             let mut third =
                 GeneratedApp::start(binary, project, bindings, &fixture.endpoint, "delete");
-            let third_response = third.request("/kv-proof", None);
+            let third_response = third.request("/kv-proof");
             assert!(
                 third_response.contains("value=missing")
                     && third_response.contains("ttl=ttl-value"),
@@ -576,7 +593,7 @@ namespace = "{NAMESPACE}"
         }
 
         #[test]
-        #[ignore = "builds and launches a generated native app; coordinator owns Cargo integration"]
+        #[ignore = "builds a generated app twice and launches it against a loopback fixture; run explicitly"]
         fn generated_cli_default_off_and_enabled_dynamodb_crud_list_ttl_restart() {
             let temp = TempDir::new().expect("temp project");
             let output = Command::new(env!("CARGO_BIN_EXE_edgezero"))
@@ -592,14 +609,16 @@ namespace = "{NAMESPACE}"
             let project = temp.path().join("dynamodb-proof");
             install_consumer(&project);
             let bindings = write_bindings(&project);
-            let fixture = DynamoFixture::start();
             let target = target_dir(&project);
 
-            let default_binary = build_generated(&project, &target, false);
-            prove_default_off(&project, &bindings, &fixture, &default_binary);
-
-            // The generated Axum alias opts into the actual provider feature.
+            // The feature-enabled build replaces the executable at the same target path.
+            let default_binary = project.join("dynamodb-proof-default-off");
+            fs::copy(build_generated(&project, &target, false), &default_binary)
+                .expect("preserve the default-off executable");
             let enabled_binary = build_generated(&project, &target, true);
+
+            let fixture = DynamoFixture::start();
+            prove_default_off(&project, &bindings, &fixture, &default_binary);
             prove_enabled_consumer(&project, &bindings, &fixture, &enabled_binary);
         }
     }

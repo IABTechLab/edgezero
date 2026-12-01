@@ -183,27 +183,26 @@ where
         let timer_factory = make_timer.clone();
         async move {
             let mut body_stream = stream_state?;
-            let Some(remaining) = deadline.remaining_at(clock.now()) else {
-                return Some((
-                    Err(EdgeError::request_timeout(
-                        "inbound body read deadline exceeded",
-                    )),
-                    None,
-                ));
-            };
-            let timer = timer_factory(remaining);
-            let next_item = body_stream.next();
-            futures_util::pin_mut!(timer, next_item);
-            let item = match select(timer, next_item).await {
-                Either::Left(((), _next_item)) => {
-                    return Some((
-                        Err(EdgeError::request_timeout(
-                            "inbound body read deadline exceeded",
-                        )),
-                        None,
-                    ));
+            let item = {
+                let next_item = body_stream.next();
+                futures_util::pin_mut!(next_item);
+                loop {
+                    let Some(remaining) = deadline.remaining_at(clock.now()) else {
+                        return Some((
+                            Err(EdgeError::request_timeout(
+                                "inbound body read deadline exceeded",
+                            )),
+                            None,
+                        ));
+                    };
+                    let timer = timer_factory(remaining);
+                    futures_util::pin_mut!(timer);
+                    match select(timer, next_item.as_mut()).await {
+                        // An early timer wake re-arms for the time that remains.
+                        Either::Left(((), _next_item)) => {}
+                        Either::Right((item, _timer)) => break item,
+                    }
                 }
-                Either::Right((item, _timer)) => item,
             };
             if deadline.is_expired_at(clock.now()) {
                 return Some((
@@ -706,11 +705,11 @@ mod synthesis_tests {
     use edgezero_core::key_value_store::{KvStore, NoopKvStore};
     use edgezero_core::router::RouterService;
     use edgezero_core::secret_store::{NoopSecretStore, SecretHandle};
-    use futures_util::stream::pending;
+    use futures_util::stream::{iter, pending};
     use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::collections::VecDeque;
-    use std::future::Pending;
+    use std::future::{Pending, pending as pending_timer};
     use std::io::Error as IoError;
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
@@ -758,6 +757,32 @@ mod synthesis_tests {
 
     fn secret_handle() -> SecretHandle {
         SecretHandle::new(Arc::new(NoopSecretStore))
+    }
+
+    #[test]
+    fn inbound_body_read_rearms_after_an_early_timer_wake() {
+        let timer_calls = Rc::new(Cell::new(0_u8));
+        let observed_timer_calls = Rc::clone(&timer_calls);
+        let body = deadline_body_with_timer(
+            iter([Ok::<_, IoError>(Bytes::from_static(b"body"))]),
+            Deadline::after(Duration::from_secs(1)),
+            MonotonicClock::default(),
+            move |_| {
+                let early_wake = observed_timer_calls.get() == 0;
+                observed_timer_calls.set(observed_timer_calls.get() + 1);
+                async move {
+                    if !early_wake {
+                        pending_timer::<()>().await;
+                    }
+                }
+            },
+        );
+
+        let bytes = block_on(body.into_bytes_bounded(16))
+            .expect("source item must win after an early timer wake");
+
+        assert_eq!(bytes, "body");
+        assert_eq!(timer_calls.get(), 3);
     }
 
     #[test]

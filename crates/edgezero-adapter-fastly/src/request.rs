@@ -1576,8 +1576,11 @@ mod synthesis_tests {
                         )
                         .await
                         .expect_err("preflight rejection");
-                    assert!(matches!(error, EdgeError::BadRequest { .. }));
-                    assert_eq!(error.message(), "GET/HEAD request must not carry a body");
+                    assert!(matches!(error, EdgeError::Internal { .. }));
+                    assert_eq!(
+                        error.message(),
+                        "internal error: GET/HEAD request must not carry a body"
+                    );
                     Ok::<_, EdgeError>("selected")
                 });
             let configured = if state {

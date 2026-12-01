@@ -134,6 +134,7 @@ impl NativeIngressMetadata {
 
 /// One coherent, momentary observation of managed guards, not kernel or detached work.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct NativeDiagnosticsSnapshot {
     pub active_requests: u64,
     /// Includes idle keep-alive connection tasks.
@@ -187,6 +188,7 @@ impl fmt::Debug for NativeDiagnosticsHandle {
 
 /// A no-response disposition, deliberately distinct from response-egress outcomes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum IngressDisposition {
     Aborted,
     Draining,
@@ -194,6 +196,7 @@ pub enum IngressDisposition {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum NativeRequestOutcome {
     Egress(ResponseEgressOutcome),
     Ingress(IngressDisposition),
@@ -201,6 +204,7 @@ pub enum NativeRequestOutcome {
 
 /// Categories captured by owning framework boundaries, never error messages or sources.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum NativeRequestFailure {
     FrameworkRouting { kind: &'static str },
     PropagatedError { kind: &'static str },
@@ -211,6 +215,7 @@ pub enum NativeRequestFailure {
 
 /// Allowlisted observation. Bytes and selected status do not establish client receipt.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct NativeRequestRecord {
     pub event: &'static str,
     pub request_id: RequestId,
@@ -222,6 +227,8 @@ pub struct NativeRequestRecord {
     pub duration: Option<Duration>,
     pub outcome: NativeRequestOutcome,
     pub failure: Option<NativeRequestFailure>,
+    /// Bounded response-body source failure category, distinct from dispatch failures.
+    pub source_failure: Option<&'static str>,
     pub forwarding_result: ForwardingResult,
     pub bytes_written: Option<u64>,
     pub body_kind: Option<ResponseEgressBodyKind>,
@@ -270,11 +277,11 @@ struct SessionIdentity {
     requests: AtomicU64,
 }
 
-static PROCESS_NONCE: OnceLock<Result<[u8; 16], IdentityFault>> = OnceLock::new();
+static PROCESS_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
 static HOST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-enum IdentityFault {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum IdentityFault {
     #[error("native_identity_entropy_failed")]
     Entropy,
     #[error("native_identity_host_sequence_exhausted")]
@@ -290,7 +297,7 @@ impl NativeSession {
         handle: NativeDiagnosticsHandle,
         request_records: bool,
     ) -> anyhow::Result<Self> {
-        let nonce = *PROCESS_NONCE.get_or_init(|| nonce_from(getrandom::fill));
+        let nonce = cached_nonce(&PROCESS_NONCE, getrandom::fill);
         Self::from_sources(handle, request_records, nonce, &HOST_SEQUENCE).map_err(Into::into)
     }
 
@@ -337,19 +344,15 @@ impl NativeSession {
         start: MonotonicInstant,
         clock: MonotonicClock,
         activity: Option<ConnectionActivity>,
-    ) -> anyhow::Result<RequestGuard> {
+    ) -> Result<RequestGuard, IdentityFault> {
         if activity
             .as_ref()
             .is_some_and(|link| !Arc::ptr_eq(&link.counters, &self.handle.counters))
         {
-            return Err(IdentityFault::ConnectionScope.into());
+            return Err(IdentityFault::ConnectionScope);
         }
-        let Some(sequence) = next_sequence(&self.identity.requests) else {
-            isolated(
-                || log::error!(target: "edgezero::native", "lifecycle reason=native_identity_request_sequence_exhausted"),
-            );
-            return Err(IdentityFault::RequestSequence.into());
-        };
+        let sequence =
+            next_sequence(&self.identity.requests).ok_or(IdentityFault::RequestSequence)?;
         if let Some(link) = &activity {
             let mut connection = lock(&link.state);
             let mut counts = lock(&link.counters);
@@ -380,6 +383,18 @@ impl NativeSession {
             released: false,
         })
     }
+}
+
+fn cached_nonce<E>(
+    cache: &OnceLock<[u8; 16]>,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<[u8; 16], IdentityFault> {
+    if let Some(nonce) = cache.get() {
+        return Ok(*nonce);
+    }
+    let nonce = nonce_from(fill)?;
+    // Publish only a successful nonce. Concurrent first callers use the same winner.
+    Ok(*cache.get_or_init(|| nonce))
 }
 
 fn nonce_from<E>(fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<[u8; 16], IdentityFault> {
@@ -461,8 +476,8 @@ impl RequestGuard {
         self.forwarding_result = result;
     }
 
-    pub(crate) fn set_failure(&mut self, failure: Option<ResponseEgressFailureClassification>) {
-        self.failure = failure.map(|classification| match classification.kind() {
+    pub(crate) fn set_failure(&mut self, classification: ResponseEgressFailureClassification) {
+        self.failure = Some(match classification.kind() {
             ResponseEgressFailureKind::PropagatedError => {
                 let kind = classification.error_kind().unwrap_or("unknown");
                 if classification.is_framework_route_error() {
@@ -495,13 +510,14 @@ impl RequestGuard {
         let completion =
             ResponseEgressCompletion::new_with_terminal_time(move |report, terminal| {
                 self.release();
-                let record = self.record(
-                    NativeRequestOutcome::Egress(report.outcome),
-                    terminal,
-                    captured.get(),
-                    Some(report),
-                );
-                self.emit(&record);
+                self.emit(|| {
+                    self.record(
+                        NativeRequestOutcome::Egress(report.outcome),
+                        terminal,
+                        captured.get(),
+                        Some(report),
+                    )
+                });
             });
         (completion, selected)
     }
@@ -512,19 +528,20 @@ impl RequestGuard {
 
     fn finish_ingress_at(&mut self, disposition: IngressDisposition, terminal: MonotonicInstant) {
         self.release();
-        let record = self.record(
-            NativeRequestOutcome::Ingress(disposition),
-            terminal,
-            None,
-            None,
-        );
-        self.emit(&record);
+        self.emit(|| {
+            self.record(
+                NativeRequestOutcome::Ingress(disposition),
+                Some(terminal),
+                None,
+                None,
+            )
+        });
     }
 
     fn record(
         &self,
         outcome: NativeRequestOutcome,
-        terminal: MonotonicInstant,
+        terminal: Option<MonotonicInstant>,
         status: Option<StatusCode>,
         report: Option<&ResponseEgressReport>,
     ) -> NativeRequestRecord {
@@ -540,9 +557,12 @@ impl RequestGuard {
                 .and_then(|terminal_report| terminal_report.route.as_ref())
                 .map_or_else(|| "unknown".into(), |route| route.pattern().to_owned()),
             status,
-            duration: terminal.checked_duration_since(self.start),
+            duration: terminal.and_then(|instant| instant.checked_duration_since(self.start)),
             outcome,
             failure: self.failure,
+            source_failure: report
+                .and_then(|terminal_report| terminal_report.source_failure)
+                .map(|failure| failure.category()),
             forwarding_result: self.forwarding_result,
             bytes_written: report.map(|terminal_report| terminal_report.bytes_written),
             body_kind: report.map(|terminal_report| terminal_report.body_kind),
@@ -551,13 +571,17 @@ impl RequestGuard {
         }
     }
 
-    fn emit(&self, record: &NativeRequestRecord) {
-        emit_with(
-            record,
-            self.session.request_records,
-            |safe_record| log::log!(target: "edgezero::native", safe_record.level(), "{}", SafeRecord(safe_record)),
-            self.session.handle.observer.as_deref(),
-        );
+    fn emit(&self, build_record: impl FnOnce() -> NativeRequestRecord) {
+        let enabled = self.session.request_records;
+        let observer = self.session.handle.observer.as_deref();
+        if enabled || observer.is_some() {
+            emit_with(
+                &build_record(),
+                enabled,
+                |record| log::log!(target: "edgezero::native", record.level(), "{}", SafeRecord(record)),
+                observer,
+            );
+        }
     }
 
     fn release(&mut self) {
@@ -659,6 +683,20 @@ impl fmt::Display for SafeRecord<'_> {
             failure_name(record.failure),
             record.forwarding_result.as_str()
         )?;
+        let failure_owner = match record.failure {
+            Some(NativeRequestFailure::FrameworkRouting { .. }) => "routing",
+            Some(NativeRequestFailure::PropagatedError { .. }) => "request",
+            Some(
+                NativeRequestFailure::FallbackBodyExceeded
+                | NativeRequestFailure::FallbackReadTimedOut,
+            ) => "fallback",
+            Some(NativeRequestFailure::AdmissionRefused) => "admission",
+            None => "none",
+        };
+        write!(f, " failure_owner={failure_owner}")?;
+        if let Some(source_failure) = record.source_failure {
+            write!(f, " source_failure={source_failure}")?;
+        }
         if let Some(bytes) = record.bytes_written {
             write!(f, " bytes_written={bytes}")?;
         }
@@ -877,6 +915,24 @@ mod tests {
         assert_ne!(
             request(&first, None).request_id(),
             request(&other, None).request_id()
+        );
+    }
+
+    #[test]
+    fn failed_entropy_load_does_not_poison_the_process_nonce() {
+        let cache = OnceLock::new();
+        assert_eq!(
+            cached_nonce(&cache, |_| Err(())),
+            Err(IdentityFault::Entropy)
+        );
+        let recovered = cached_nonce(&cache, |bytes| {
+            bytes.fill(0x57);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(recovered, Ok([0x57; 16]));
+        assert_eq!(
+            cached_nonce::<()>(&cache, |_| panic!("already initialized")),
+            recovered
         );
     }
 
@@ -1284,8 +1340,18 @@ mod tests {
         assert_eq!(classified.level(), log::Level::Warn);
         classified.failure = Some(NativeRequestFailure::FrameworkRouting { kind: "not_found" });
         assert_eq!(classified.level(), log::Level::Info);
+        assert!(
+            SafeRecord(&classified)
+                .to_string()
+                .contains("failure_owner=routing")
+        );
         classified.failure = Some(NativeRequestFailure::PropagatedError { kind: "not_found" });
         assert_eq!(classified.level(), log::Level::Warn);
+        assert!(
+            SafeRecord(&classified)
+                .to_string()
+                .contains("failure_owner=request")
+        );
         classified.failure = Some(NativeRequestFailure::FrameworkRouting {
             kind: "method_not_allowed",
         });
@@ -1321,6 +1387,36 @@ mod tests {
         assert_eq!(record.level(), log::Level::Error);
         assert!(
             SafeRecord(&record)
+                .to_string()
+                .contains("clock_fault=backwards")
+        );
+        assert_eq!(session.handle.snapshot().active_requests, 0);
+    }
+
+    #[test]
+    fn terminal_before_egress_start_has_no_duration_even_after_request_start() {
+        let (session, observer) = observed_session(false);
+        let start = MonotonicInstant::now();
+        let terminal = start + Duration::from_millis(1);
+        let egress_start = terminal + Duration::from_millis(1);
+        let clock = MonotonicClock::new(move || terminal);
+        let guard = session
+            .request(&Method::GET, start, clock.clone(), None)
+            .unwrap();
+        let (completion, _) = guard.completion();
+        let mut attempt = attempt(completion, start, egress_start, clock, None);
+        assert!(attempt.terminate(ResponseEgressOutcome::TransportError, terminal));
+        let records = lock(&observer.records);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(
+            record.outcome,
+            NativeRequestOutcome::Egress(ResponseEgressOutcome::Unspecified)
+        );
+        assert_eq!(record.duration, None);
+        assert_eq!(record.level(), log::Level::Error);
+        assert!(
+            SafeRecord(record)
                 .to_string()
                 .contains("clock_fault=backwards")
         );

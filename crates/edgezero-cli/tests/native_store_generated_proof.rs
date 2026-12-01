@@ -28,7 +28,6 @@ mod blocking_accept;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-
     use crate::blocking_accept::accept_blocking;
     use std::env::var_os;
     use std::fs;
@@ -126,6 +125,9 @@ mod tests {
                             extra_stream
                                 .set_read_timeout(Some(Duration::from_secs(2)))
                                 .expect("bounded extra request read");
+                            extra_stream
+                                .set_write_timeout(Some(Duration::from_secs(2)))
+                                .expect("bounded extra response write");
                             let extra_request = read_request(&mut extra_stream);
                             let _sent = request_tx.send(HttpRequest {
                                 body: extra_request.body.clone(),
@@ -620,29 +622,24 @@ mod tests {
         )
     }
 
-    fn run_disabled_child(mut command: Command, address: SocketAddr) -> Output {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().expect("spawn default-off generated app");
+    fn run_disabled_child(command: Command, address: SocketAddr) -> Output {
+        let mut host = RunningHost::spawn(command, address);
         let deadline = deadline_after(WAIT);
         loop {
-            if child
+            if host
+                .child
                 .try_wait()
                 .expect("default-off child status")
                 .is_some()
             {
-                return child
-                    .wait_with_output()
-                    .expect("capture disabled-provider error");
-            }
-            if TcpStream::connect_timeout(&address, Duration::from_millis(25)).is_ok() {
-                let _killed = child.kill();
-                let _output = child.wait_with_output();
-                panic!("default-off generated app accepted traffic for an AWS binding");
+                return host.stop();
             }
             if Instant::now() >= deadline {
-                let _killed = child.kill();
-                let _output = child.wait_with_output();
-                panic!("disabled provider did not fail closed");
+                let output = host.stop();
+                panic!(
+                    "disabled provider did not fail closed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -809,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs the real scaffold and five offline generated native builds; coordinator-owned Cargo check"]
+    #[ignore = "scaffolds a workspace and runs five offline builds; run explicitly with cached dependencies"]
     #[expect(
         clippy::too_many_lines,
         reason = "Keep this generated CLI lifecycle as one readable end-to-end proof."
@@ -821,11 +818,12 @@ mod tests {
         let no_service_endpoint = empty_endpoint();
         bindings_file(&bindings, &no_service_endpoint);
 
-        // Default generated Cargo features stay empty. With an explicit AWS binding selected,
-        // run_generated_app must use strict startup and reject the disabled provider. Port 1 is
-        // just a closed loopback port, so a broken feature guard still cannot reach AWS.
+        // An explicit AWS binding must trigger strict startup with default-off features.
+        // Hold the app port so we can distinguish provider rejection from a bind failure.
         assert_cargo_command(&project, &[]);
-        let disabled_address = reserve_app_address();
+        let disabled_listener =
+            TcpListener::bind("127.0.0.1:0").expect("reserve loopback app port");
+        let disabled_address = disabled_listener.local_addr().expect("app address");
         let disabled = run_disabled_child(
             child_command(
                 &generated_binary(&project),
@@ -841,13 +839,13 @@ mod tests {
             !disabled.status.success(),
             "disabled provider must fail startup"
         );
-        assert_no_listener(disabled_address);
         let disabled_stderr = String::from_utf8_lossy(&disabled.stderr);
         assert!(
             disabled_stderr.contains("provider not compiled"),
-            "disabled provider must report a closed capability error: {disabled_stderr}"
+            "disabled provider must report a capability error before binding: {disabled_stderr}"
         );
         assert_no_sensitive_output(&disabled);
+        drop(disabled_listener);
 
         // The build command under test reads `[adapters.axum.build].features`, not features on
         // this CLI binary or arbitrary dependency unification in the root workspace.

@@ -65,64 +65,7 @@ struct ScopedBodyStream {
     source: Option<Revocable<BodyStream>>,
 }
 
-#[expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "ingress policy transfer helpers precede the existing body accessors"
-)]
 impl Body {
-    /// Captures the immutable ingress JSON buffering policy without polling or copying.
-    /// Reattaching a policy preserves the original ceiling and classification.
-    #[must_use]
-    #[inline]
-    pub fn with_buffered_json_policy(
-        mut self,
-        ceiling: NonZeroUsize,
-        ingress_is_json: bool,
-    ) -> Self {
-        if self.ingress_buffer.is_none() {
-            self.ingress_buffer = Some(IngressBuffer::Initial(BufferedJsonPolicy {
-                ceiling,
-                ingress_is_json,
-            }));
-        }
-        self
-    }
-
-    pub(crate) fn into_transfer(mut self) -> (Option<BufferedJsonPolicy>, BodyTransfer) {
-        match self.ingress_buffer.take() {
-            Some(IngressBuffer::Cached(policy)) => {
-                let (payload, owner) = self.into_parts();
-                match (payload, owner) {
-                    (BodyPayload::Once(bytes), None) => (Some(policy), BodyTransfer::Cached(bytes)),
-                    (retained_payload, retained_owner) => (
-                        Some(policy),
-                        BodyTransfer::Initial(Self::from_parts(retained_payload, retained_owner)),
-                    ),
-                }
-            }
-            Some(IngressBuffer::Initial(policy)) => (Some(policy), BodyTransfer::Initial(self)),
-            None => (None, BodyTransfer::Initial(self)),
-        }
-    }
-
-    pub(crate) fn from_transfer(
-        policy: Option<BufferedJsonPolicy>,
-        transfer: BodyTransfer,
-    ) -> Self {
-        let (mut body, cached) = match transfer {
-            BodyTransfer::Initial(body) => (body, false),
-            BodyTransfer::Cached(bytes) => (Self::from_bytes(bytes), true),
-        };
-        body.ingress_buffer = policy.map(|selected| {
-            if cached {
-                IngressBuffer::Cached(selected)
-            } else {
-                IngressBuffer::Initial(selected)
-            }
-        });
-        body
-    }
-
     /// Returns the in-memory bytes for a buffered body, or `None` if this is
     /// a streaming body. To consume a streaming body into bytes, use
     /// [`Body::into_bytes_bounded`].
@@ -229,6 +172,24 @@ impl Body {
         Self::from_parts(BodyPayload::Stream(stream.boxed_local()), None)
     }
 
+    pub(crate) fn from_transfer(
+        policy: Option<BufferedJsonPolicy>,
+        transfer: BodyTransfer,
+    ) -> Self {
+        let (mut body, cached) = match transfer {
+            BodyTransfer::Initial(body) => (body, false),
+            BodyTransfer::Cached(bytes) => (Self::from_bytes(bytes), true),
+        };
+        body.ingress_buffer = policy.map(|selected| {
+            if cached {
+                IngressBuffer::Cached(selected)
+            } else {
+                IngressBuffer::Initial(selected)
+            }
+        });
+        body
+    }
+
     pub(crate) fn has_egress_owner(&self) -> bool {
         self.egress_owner.is_some()
     }
@@ -306,13 +267,33 @@ impl Body {
     /// stream EOF, error, or drop; canonical egress extracts that owner before conversion.
     ///
     /// # Errors
-    /// Returns the original buffered body, including its owner, rather than discarding it.
+    /// Returns the original buffered body with its policy, cache provenance, and owner intact.
     #[inline]
-    pub fn into_stream(self) -> Result<BodyStream, Self> {
-        let (payload, owner) = self.into_parts();
+    pub fn into_stream(mut self) -> Result<BodyStream, Self> {
+        let payload = mem::replace(&mut self.payload, BodyPayload::Once(Bytes::new()));
         match payload {
-            BodyPayload::Once(bytes) => Err(Self::from_parts(BodyPayload::Once(bytes), owner)),
-            BodyPayload::Stream(source) => Ok(manual_stream(source, owner)),
+            BodyPayload::Once(bytes) => {
+                self.payload = BodyPayload::Once(bytes);
+                Err(self)
+            }
+            BodyPayload::Stream(source) => Ok(manual_stream(source, self.take_egress_owner())),
+        }
+    }
+
+    pub(crate) fn into_transfer(mut self) -> (Option<BufferedJsonPolicy>, BodyTransfer) {
+        match self.ingress_buffer.take() {
+            Some(IngressBuffer::Cached(policy)) => {
+                let (payload, owner) = self.into_parts();
+                match (payload, owner) {
+                    (BodyPayload::Once(bytes), None) => (Some(policy), BodyTransfer::Cached(bytes)),
+                    (retained_payload, retained_owner) => (
+                        Some(policy),
+                        BodyTransfer::Initial(Self::from_parts(retained_payload, retained_owner)),
+                    ),
+                }
+            }
+            Some(IngressBuffer::Initial(policy)) => (Some(policy), BodyTransfer::Initial(self)),
+            None => (None, BodyTransfer::Initial(self)),
         }
     }
 
@@ -369,6 +350,28 @@ impl Body {
                 "streaming body cannot be materialised as JSON",
             ))),
         }
+    }
+
+    /// Attaches the ingress JSON buffering policy without polling or copying.
+    ///
+    /// The adapter must pass an already-validated ceiling and the JSON classification
+    /// of the original ingress headers. Reattaching leaves the first policy and body
+    /// provenance intact.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn with_buffered_json_policy(
+        mut self,
+        ceiling: NonZeroUsize,
+        ingress_is_json: bool,
+    ) -> Self {
+        if self.ingress_buffer.is_none() {
+            self.ingress_buffer = Some(IngressBuffer::Initial(BufferedJsonPolicy {
+                ceiling,
+                ingress_is_json,
+            }));
+        }
+        self
     }
 }
 
@@ -1108,6 +1111,41 @@ mod tests {
         let body = Body::from("payload");
         let returned_body = body.into_stream().err().expect("buffered body");
         assert_eq!(returned_body.as_bytes(), Some(b"payload".as_slice()));
+    }
+
+    #[test]
+    fn into_stream_returns_original_managed_buffered_body() {
+        for cached in [false, true] {
+            let bytes = Bytes::from_static(b"payload");
+            let original = Body::from(bytes.clone())
+                .with_buffered_json_policy(NonZeroUsize::new(7).expect("positive cap"), true);
+            let (policy, initial) = original.into_transfer();
+            let transfer = if cached {
+                BodyTransfer::Cached(bytes.clone())
+            } else {
+                initial
+            };
+            let owner = OutboundScopeOwner::response_body();
+            let scope = owner.scope();
+            let body = Body::from_transfer(policy, transfer)
+                .attach_egress_owner(owner)
+                .expect("attach owner");
+            let returned = body.into_stream().err().expect("original body");
+            let ((false, Some(IngressBuffer::Initial(retained)))
+            | (true, Some(IngressBuffer::Cached(retained)))) = (cached, &returned.ingress_buffer)
+            else {
+                panic!("original policy and provenance");
+            };
+            assert_eq!(retained.ceiling().get(), 7);
+            assert!(retained.ingress_is_json());
+            assert_eq!(
+                returned.as_bytes().expect("buffered").as_ptr(),
+                bytes.as_ptr()
+            );
+            scope.check().expect("original owner stays live");
+            drop(returned);
+            assert!(scope.check().is_err());
+        }
     }
 
     #[test]

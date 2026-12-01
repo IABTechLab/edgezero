@@ -14,7 +14,6 @@ pub use fidelity::{
 
 use std::any::Any;
 use std::fmt;
-use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -232,7 +231,6 @@ pub enum IngressDispatchOutcome {
 
 /// Proof that the application selected one request disposition with a finite read deadline.
 pub struct AdmittedIngress {
-    category_only_json_errors: bool,
     config_extraction_limits: ConfigExtractionLimits,
     dispatch_disposition: IngressDispatchDisposition,
     grant: IngressGrant,
@@ -245,6 +243,10 @@ pub struct AdmittedIngress {
 }
 
 impl AdmittedIngress {
+    pub(crate) fn client_info(&self) -> Option<ClientInfo> {
+        self.request_client_info.as_deref().cloned()
+    }
+
     pub(crate) fn fallback_max_body_bytes(&self) -> Option<usize> {
         match &self.dispatch_disposition {
             IngressDispatchDisposition::Dispatch => None,
@@ -285,6 +287,7 @@ impl AdmittedIngress {
         IngressGrant,
         ConfigExtractionLimits,
         MonotonicClock,
+        GeoOutcome,
     ) {
         (
             self.request_start,
@@ -292,6 +295,7 @@ impl AdmittedIngress {
             self.grant,
             self.config_extraction_limits,
             self.monotonic_clock,
+            self.request_geo,
         )
     }
 
@@ -314,26 +318,19 @@ impl AdmittedIngress {
         self.read_deadline
     }
 
-    pub(crate) fn request_context(&self) -> (GeoOutcome, Option<ClientInfo>, bool) {
-        (
-            self.request_geo.clone(),
-            self.request_client_info.as_deref().cloned(),
-            self.category_only_json_errors,
-        )
-    }
-
     #[must_use]
     #[inline]
     pub fn request_start(&self) -> MonotonicInstant {
         self.request_start
     }
 
-    pub(crate) fn take_request_context(&mut self) -> (GeoOutcome, Option<ClientInfo>, bool) {
-        (
-            mem::replace(&mut self.request_geo, GeoOutcome::NoSelection),
-            self.request_client_info.take().map(|info| *info),
-            self.category_only_json_errors,
-        )
+    pub(crate) fn take_client_info(&mut self) -> Option<ClientInfo> {
+        self.request_client_info.take().map(|info| *info)
+    }
+
+    pub(crate) fn with_client_info(mut self, client_info: Option<ClientInfo>) -> Self {
+        self.request_client_info = client_info.map(Box::new);
+        self
     }
 
     pub(crate) fn with_config_extraction_limits(mut self, limits: ConfigExtractionLimits) -> Self {
@@ -341,20 +338,13 @@ impl AdmittedIngress {
         self
     }
 
-    pub(crate) fn with_head_limits(mut self, limits: IngressHeadLimits) -> Self {
-        self.head_limits = limits;
+    pub(crate) fn with_geo(mut self, geo: GeoOutcome) -> Self {
+        self.request_geo = geo;
         self
     }
 
-    pub(crate) fn with_request_context(
-        mut self,
-        geo: GeoOutcome,
-        client_info: Option<ClientInfo>,
-        category_only_json_errors: bool,
-    ) -> Self {
-        self.request_geo = geo;
-        self.request_client_info = client_info.map(Box::new);
-        self.category_only_json_errors = category_only_json_errors;
+    pub(crate) fn with_head_limits(mut self, limits: IngressHeadLimits) -> Self {
+        self.head_limits = limits;
         self
     }
 }
@@ -384,7 +374,8 @@ impl CheckedEffectiveHost {
         self.authority.as_ref().map(Authority::as_str)
     }
 
-    /// Constructs a witness only after adapter-owned trust and syntax checks.
+    /// For adapters that already performed the trust and syntax checks.
+    /// Inserting a witness from application code does not establish transport trust.
     #[doc(hidden)]
     #[must_use]
     #[inline]
@@ -408,16 +399,19 @@ pub struct NormalizedIngressHeadSummary {
 }
 
 impl NormalizedIngressHeadSummary {
+    /// Normalized name and value bytes, plus four bytes per field line and two final CRLF bytes.
     #[must_use]
     #[inline]
     pub const fn header_bytes(self) -> u64 {
         self.header_bytes
     }
+    /// Header field count, counting repeated values separately.
     #[must_use]
     #[inline]
     pub const fn header_count(self) -> u64 {
         self.header_count
     }
+    /// Byte length of the normalized request target's URI string.
     #[must_use]
     #[inline]
     pub const fn target_bytes(self) -> u64 {
@@ -904,7 +898,6 @@ pub(crate) fn apply_admission_policy(
         ingress: AdmittedIngress {
             request_client_info: None,
             request_geo: GeoOutcome::NoSelection,
-            category_only_json_errors: false,
             config_extraction_limits: ConfigExtractionLimits::default(),
             dispatch_disposition,
             grant,

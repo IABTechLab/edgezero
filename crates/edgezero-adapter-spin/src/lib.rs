@@ -129,9 +129,9 @@ where
         .keys()
         .any(|id| !metadata.is_some_and(|meta| meta.ids.contains(&id.as_str())))
     {
-        return Err(
-            KvError::Validation("record declaration uses an undeclared ID".to_owned()).into(),
-        );
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "record declaration uses an undeclared ID"
+        )));
     }
     if !app.record_store_requirements().is_empty() {
         return Err(KvError::Unsupported {
@@ -448,7 +448,12 @@ mod record_requirement_tests {
         let undeclared = super::build_target_app::<Required<false>>(super::SPIN_PLATFORM)
             .err()
             .expect("undeclared record ID");
-        assert_eq!(undeclared.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(undeclared.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            undeclared
+                .message()
+                .contains("record declaration uses an undeclared ID")
+        );
     }
 }
 

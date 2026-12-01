@@ -21,8 +21,10 @@ Files: create `crates/edgezero-adapter-cloudflare/src/after_response.rs`; modify
 - [x] Implement a shared optional sender list with poison-safe drop, plus a sole release
       guard. Keep mutexes unlocked while signalling or entering the SDK.
 - [x] Implement the platform scheduler using Arc<Context>, a signal receiver and
-      `wait_until`. After release, create a fresh callback owner and clock/deadline;
-      use `native_time` with effective budget capped at 30 seconds, race task/timer,
+      `wait_until`. Broadcast a common release instant, yield to a host event turn,
+      and create a fresh callback owner; derive absolute deadlines from that instant.
+      Check the active dispatch identity before registration and native `wait_until`.
+      Use `native_time` with effective budget capped at 30 seconds, race task/timer,
       drop the loser and log cancellation/timer failure/panic. No unsafe impls or new deps.
 - [x] Run crate tests after this code change and target compilation on wasm32-unknown-unknown.
 
@@ -79,13 +81,11 @@ Files: Cloudflare `src/cli.rs`, `docs/guide/capabilities.md`, `docs/guide/handle
       cloudflare,test-utils features so native all-feature unification cannot hide errors.
 - [x] Reconcile changed documentation and checks with current source. Retain unavailable
       qualification honestly; do not substitute native tests for Workers execution.
-- [ ] Explain the verified changes, sign commits and verify signatures locally. Push and
-      create an assigned draft PR against feature/476-after-response-tasks, using the project
-      template and Closes #478. Confirm GitHub Verified on new commits.
-- [ ] Independently self-review the complete PR against its merge base; resolve findings
-      under the implementation authorization, rerun affected checks, and refresh the draft.
+      Publication and subsequent review status are tracked in [PR #512](https://github.com/IABTechLab/edgezero/pull/512).
 
-## Local verification
+## Historical implementation verification
+
+The following records the original implementation runs; it does not establish current-head verification.
 
 Local checks use Rust 1.98.1, Node 24.20.0 and lock-matched wasm-bindgen 0.2.128.
 Workspace tests passed (2,826 passed, two ignored); final focused Cloudflare host

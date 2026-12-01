@@ -84,10 +84,11 @@ Known gates:
   It consumes chunked framing and removes Transfer-Encoding before the hook in
   `chunked` and `te-cl` cases.
 - JA4: the hook reports only a fixed `ja4_state` label, never the value. The
-  local runtimes serve plain HTTP, so Fastly and Cloudflare report `missing`
-  and Spin reports `not_exposed`; the `spoof` case's `ja4` and
-  `cloudfront-viewer-ja4-fingerprint` headers must not change this. Captured
-  fingerprints need a live TLS deployment.
+  local runtimes serve plain HTTP, so Fastly reports `missing`. Spin reports
+  `not_exposed`, and so does Cloudflare, because `CloudflareService` has no
+  `direct_ingress` declaration and never reads `cf`. The `spoof` case's `ja4`
+  and `cloudfront-viewer-ja4-fingerprint` headers must not change this.
+  Captured fingerprints need a live TLS deployment.
 - Global original field order is unavailable on Axum, Cloudflare and Spin.
   Fastly reports Unknown: original-name/count APIs provide partial evidence,
   without associating original fields with converted values. Local evidence

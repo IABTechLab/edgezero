@@ -35,7 +35,9 @@ mod secret_store_compile_check {
     )
 )]
 mod tests {
-    use crate::test_runtime::NumericTimeoutGuard;
+    use crate::test_runtime::{
+        NumericTimeoutGuard, recording_context as recording_workers_context,
+    };
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,6 +69,7 @@ mod tests {
         GeoUnavailableReason, SubdivisionCode,
     };
     use edgezero_core::http::{Method, Response, StatusCode, response_builder};
+    use edgezero_core::ja4::CapturedJa4;
     use edgezero_core::manifest::{BakedManifest, Manifest};
     use edgezero_core::outbound::{
         HttpClient, OutboundCollectedSlot, OutboundRequest, OutboundSlotResult, OutboundTime,
@@ -114,6 +117,7 @@ mod tests {
         fn routes() -> Result<RouterService, EdgeError> {
             Ok(RouterService::builder()
                 .get("/client", client_info_json)
+                .get("/cf-facts", cf_facts_json)
                 .build())
         }
     }
@@ -256,15 +260,21 @@ mod tests {
         }
     }
 
-    /// Requests built in the test runtime carry no `cf` object, so Cloudflare geo is
-    /// selected but unavailable.
-    fn platform_geo() -> GeoOutcome {
-        GeoOutcome::platform(GeoSource::Cloudflare, None, None)
+    /// `CloudflareService` has no manifest and so no `direct_ingress` declaration: Cloudflare
+    /// geo is selected, but its `cf` source is not admitted.
+    fn untrusted_geo() -> GeoOutcome {
+        match GeoOutcome::platform(GeoSource::Cloudflare, None, None) {
+            GeoOutcome::Selected { provider, .. } => GeoOutcome::Selected {
+                provider,
+                status: GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress),
+            },
+            no_selection @ GeoOutcome::NoSelection => no_selection,
+        }
     }
 
     fn build_test_app() -> App {
         async fn capture_uri(ctx: RequestContext) -> Result<Response, EdgeError> {
-            assert_eq!(ctx.geo(), &platform_geo());
+            assert_eq!(ctx.geo(), &untrusted_geo());
             assert_eq!(ctx.extensions().get::<GeoOutcome>(), Some(&forged_geo()));
             let body = Body::text(ctx.uri().to_string());
             let response = response_builder()
@@ -393,6 +403,10 @@ mod tests {
             .call0(&JsValue::UNDEFINED)
             .expect("install guest-only Workers stream fixture");
         let env = Object::new().unchecked_into::<Env>();
+        (env, noop_context(), timers)
+    }
+
+    fn noop_context() -> Context {
         let context_object = Object::new();
         let wait_until = Function::new_with_args("_promise", "return undefined;");
         Reflect::set(
@@ -402,7 +416,7 @@ mod tests {
         )
         .expect("install test waitUntil");
         let js_context = context_object.unchecked_into::<WorkerSysContext>();
-        (env, Context::new(js_context), timers)
+        Context::new(js_context)
     }
 
     #[cfg(feature = "test-utils")]
@@ -412,16 +426,13 @@ mod tests {
     }
 
     fn recording_context() -> (Env, Context, Array, NumericTimeoutGuard) {
-        let (env, _ctx, timers) = test_env_ctx();
-        let object = Function::new_no_args(
-            "return { promises: [], waitUntil(p) { this.promises.push(p); } };",
-        )
-        .call0(&JsValue::UNDEFINED)
-        .expect("recording context");
-        let promises = Reflect::get(&object, &JsValue::from_str("promises"))
-            .expect("promise list")
-            .unchecked_into();
-        (env, Context::new(object.unchecked_into()), promises, timers)
+        let timers = NumericTimeoutGuard::install();
+        Function::new_no_args(include_str!("worker_runtime.js"))
+            .call0(&JsValue::UNDEFINED)
+            .expect("install guest-only Workers stream fixture");
+        let env = Object::new().unchecked_into::<Env>();
+        let (context, promises) = recording_workers_context();
+        (env, context, promises, timers)
     }
 
     #[wasm_bindgen_test]
@@ -481,6 +492,7 @@ mod tests {
             cancelled: AtomicUsize,
             completed: AtomicUsize,
             produced: AtomicUsize,
+            recursive_polled: AtomicUsize,
             retained: Mutex<Option<AfterResponseHandle>>,
             started_early: AtomicUsize,
         }
@@ -498,7 +510,7 @@ mod tests {
                 ctx.extensions().get::<AfterResponseHandle>().cloned();
             let task_state = Arc::clone(&state);
             let local = Rc::new(Cell::new(false));
-            ctx.after_response(Duration::from_millis(60), async move {
+            ctx.after_response(Duration::from_millis(500), async move {
                 if task_state.produced.load(Ordering::SeqCst) == 0 {
                     task_state.started_early.fetch_add(1, Ordering::SeqCst);
                 }
@@ -510,7 +522,7 @@ mod tests {
                 assert!(
                     handle
                         .schedule(Duration::from_secs(1), async move {
-                            late_state.started_early.fetch_add(1, Ordering::SeqCst);
+                            late_state.recursive_polled.fetch_add(1, Ordering::SeqCst);
                         })
                         .is_err()
                 );
@@ -522,7 +534,7 @@ mod tests {
                 pending::<()>().await;
             })?;
             Ok(Response::new(Body::stream(stream::once(async move {
-                worker::Delay::from(Duration::from_millis(100)).await;
+                worker::Delay::from(Duration::from_millis(600)).await;
                 state.produced.store(1, Ordering::SeqCst);
                 Bytes::from_static(b"stream finished")
             }))))
@@ -560,6 +572,11 @@ mod tests {
             state.cancelled.load(Ordering::SeqCst),
             1,
             "pending task dropped at budget"
+        );
+        assert_eq!(
+            state.recursive_polled.load(Ordering::SeqCst),
+            0,
+            "a rejected recursive task must never be polled"
         );
     }
 
@@ -646,6 +663,125 @@ mod tests {
                 .as_f64(),
             Some(1.0_f64)
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn after_response_accepts_own_handle_while_body_is_pumped() {
+        use edgezero_core::after_response::AfterResponseHandle;
+        static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+        #[edgezero_core::action]
+        async fn response_body(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let handle = ctx
+                .extensions()
+                .get::<AfterResponseHandle>()
+                .cloned()
+                .unwrap();
+            Ok(Response::new(Body::stream(stream::once(async move {
+                handle
+                    .schedule(Duration::from_secs(1), async {
+                        COMPLETED.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .expect("the response pump belongs to the original request");
+                assert_eq!(
+                    COMPLETED.load(Ordering::SeqCst),
+                    0,
+                    "body-producer registration must still await terminal egress"
+                );
+                Bytes::from_static(b"body registration")
+            }))))
+        }
+        COMPLETED.store(0, Ordering::SeqCst);
+        let app = App::new(RouterService::builder().get("/body", response_body).build());
+        let (env, context, tasks, _timers) = recording_context();
+        let mut response = CloudflareService::new(&app)
+            .dispatch(cf_request(CfMethod::Get, "/body", None), env, context)
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "body registration");
+        JsFuture::from(Promise::all(&tasks)).await.unwrap();
+        assert_eq!(COMPLETED.load(Ordering::SeqCst), 1);
+    }
+
+    #[wasm_bindgen_test]
+    async fn after_response_rejects_foreign_handle_while_original_stream_is_open() {
+        use edgezero_core::after_response::AfterResponseHandle;
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct State {
+            foreign_polled: AtomicUsize,
+            handle: Mutex<Option<AfterResponseHandle>>,
+            original_completed: AtomicUsize,
+            own_completed: AtomicUsize,
+        }
+        #[edgezero_core::action]
+        async fn original(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let state = Arc::clone(ctx.extensions().get::<Arc<State>>().unwrap());
+            *state.handle.lock().unwrap() = ctx.extensions().get::<AfterResponseHandle>().cloned();
+            ctx.after_response(Duration::from_secs(1), async move {
+                state.original_completed.fetch_add(1, Ordering::SeqCst);
+            })?;
+            Ok(Response::new(Body::stream(stream::once(async {
+                worker::Delay::from(Duration::from_millis(100)).await;
+                Bytes::from_static(b"held stream")
+            }))))
+        }
+        #[edgezero_core::action]
+        async fn foreign(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let state = Arc::clone(ctx.extensions().get::<Arc<State>>().unwrap());
+            let handle = state.handle.lock().unwrap().clone().unwrap();
+            let observed = Arc::clone(&state);
+            let rejected = handle
+                .schedule(Duration::from_secs(1), async move {
+                    observed.foreign_polled.fetch_add(1, Ordering::SeqCst);
+                })
+                .is_err();
+            ctx.after_response(Duration::from_secs(1), async move {
+                state.own_completed.fetch_add(1, Ordering::SeqCst);
+            })?;
+            Ok(Response::new(Body::text(if rejected {
+                "rejected"
+            } else {
+                "accepted"
+            })))
+        }
+        let state = Arc::new(State::default());
+        let app = App::new(
+            RouterService::builder()
+                .with_state(Arc::clone(&state))
+                .get("/original", original)
+                .get("/foreign", foreign)
+                .build(),
+        );
+        let (env, first_context, first_tasks, _timers) = recording_context();
+        let mut first_response = CloudflareService::new(&app)
+            .dispatch(
+                cf_request(CfMethod::Get, "/original", None),
+                env.clone(),
+                first_context,
+            )
+            .await
+            .unwrap();
+        let (_, second_context, second_tasks, _second_timers) = recording_context();
+        let mut second_response = CloudflareService::new(&app)
+            .dispatch(
+                cf_request(CfMethod::Get, "/foreign", None),
+                env,
+                second_context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_response.text().await.unwrap(), "rejected");
+        assert_eq!(
+            state.original_completed.load(Ordering::SeqCst),
+            0,
+            "the original registration gate must still be open"
+        );
+        JsFuture::from(Promise::all(&second_tasks)).await.unwrap();
+        assert_eq!(state.own_completed.load(Ordering::SeqCst), 1);
+        assert_eq!(first_response.text().await.unwrap(), "held stream");
+        JsFuture::from(Promise::all(&first_tasks)).await.unwrap();
+        assert_eq!(state.original_completed.load(Ordering::SeqCst), 1);
+        assert_eq!(state.foreign_polled.load(Ordering::SeqCst), 0);
     }
 
     #[wasm_bindgen_test]
@@ -782,6 +918,12 @@ mod tests {
             reason = "store-free fixture deliberately uses default application configuration"
         )]
         impl Hooks for GeoApp {
+            fn manifest() -> BakedManifest {
+                Manifest::from_baked_json(
+                    r#"{"adapters":{"cloudflare":{"client_info":{"direct_ingress":true}}}}"#,
+                )
+            }
+
             fn owns_logging() -> bool {
                 true
             }
@@ -812,9 +954,14 @@ mod tests {
                     })
                     .to_string()
                 }
-                GeoStatus::Unavailable(reason) => {
-                    assert_eq!(*reason, GeoUnavailableReason::MissingMetadata);
+                GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata) => {
                     serde_json::json!({"status": "missing"}).to_string()
+                }
+                GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress) => {
+                    serde_json::json!({"status": "untrusted"}).to_string()
+                }
+                GeoStatus::Unavailable(reason) => {
+                    serde_json::json!({"unexpected_reason": format!("{reason:?}")}).to_string()
                 }
                 GeoStatus::Error(error) => {
                     serde_json::json!({"unexpected_error": error.to_string()}).to_string()
@@ -899,7 +1046,13 @@ mod tests {
                 let actual: serde_json::Value =
                     serde_json::from_str(&response.text().await.expect("geo response body"))
                         .expect("geo response JSON");
-                assert_eq!(&actual, expected, "{entrypoint}, metadata {fields:?}");
+                // `CloudflareService` has no manifest, so it never admits `cf`.
+                let wanted = if entrypoint == "service" {
+                    &serde_json::json!({"status": "untrusted"})
+                } else {
+                    expected
+                };
+                assert_eq!(&actual, wanted, "{entrypoint}, metadata {fields:?}");
             }
         }
     }
@@ -994,6 +1147,73 @@ mod tests {
             .await
             .expect("service response");
         assert_eq!(response.text().await.expect("body"), not_exposed);
+    }
+
+    // Test-only labels for the two other `cf` readers, geo and JA4.
+    #[edgezero_core::action]
+    async fn cf_facts_json(ctx: RequestContext) -> String {
+        let geo = match ctx.geo() {
+            GeoOutcome::Selected {
+                status: GeoStatus::Located { location, .. },
+                ..
+            } => location.country().as_str().to_owned(),
+            GeoOutcome::Selected {
+                status: GeoStatus::Unavailable(reason),
+                ..
+            } => format!("{reason:?}"),
+            other @ (GeoOutcome::NoSelection
+            | GeoOutcome::Selected {
+                status: GeoStatus::Error(_),
+                ..
+            }) => format!("unexpected {other:?}"),
+        };
+        let ja4 = match ctx.ja4() {
+            Some(CapturedJa4::Captured { .. }) => "Captured".to_owned(),
+            Some(CapturedJa4::Unavailable(reason)) => format!("{reason:?}"),
+            None => "None".to_owned(),
+        };
+        format!("{geo}|{ja4}")
+    }
+
+    /// A request whose `cf` claims a country and a JA4 fingerprint, as a service-binding
+    /// caller can send.
+    fn cf_facts_request() -> CfRequest {
+        let inner = Clone::clone(cf_request(CfMethod::Get, "/cf-facts", None).inner());
+        let bot = Object::new();
+        Reflect::set(
+            &bot,
+            &JsValue::from_str("ja4"),
+            &JsValue::from_str("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+        )
+        .expect("ja4");
+        let cf = Object::new();
+        Reflect::set(&cf, &JsValue::from_str("country"), &JsValue::from_str("US"))
+            .expect("country");
+        Reflect::set(&cf, &JsValue::from_str("botManagement"), &bot).expect("botManagement");
+        Reflect::set(&inner, &JsValue::from_str("cf"), &cf).expect("cf metadata");
+        CfRequest::from(inner)
+    }
+
+    #[wasm_bindgen_test]
+    async fn geo_and_ja4_read_cf_only_with_direct_ingress() {
+        assert_eq!(
+            client_info_body::<ClientInfoApp<true>>(cf_facts_request()).await,
+            "US|Captured"
+        );
+        let untrusted = "UntrustedIngress|NotExposed";
+        assert_eq!(
+            client_info_body::<ClientInfoApp<false>>(cf_facts_request()).await,
+            untrusted
+        );
+        let app =
+            App::build::<ClientInfoApp<true>>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
+                .expect("store-free application");
+        let (env, ctx, _timers) = test_env_ctx();
+        let mut response = CloudflareService::new(&app)
+            .dispatch(cf_facts_request(), env, ctx)
+            .await
+            .expect("service response");
+        assert_eq!(response.text().await.expect("body"), untrusted);
     }
 
     #[wasm_bindgen_test]
@@ -1262,7 +1482,7 @@ mod tests {
         assert_eq!(forward_result.elapsed, Duration::from_millis(9));
         assert!(matches!(
             forward_result.outcome,
-            Err(EdgeError::BadRequest { .. })
+            Err(EdgeError::Internal { .. })
         ));
 
         let earlier = start
@@ -1356,7 +1576,7 @@ mod tests {
             .slots()
             .iter()
             .map(|slot| match &resolved_slot(slot).outcome {
-                Err(EdgeError::BadRequest { message, .. }) => Some(message.as_str()),
+                Err(EdgeError::Internal { source, .. }) => Some(source.to_string()),
                 _ => None,
             })
             .collect();
@@ -1366,11 +1586,13 @@ mod tests {
             [
                 Some(
                     "outbound batches require buffered request bodies; use send for a streamed upload"
+                        .to_owned()
                 ),
                 Some(
                     "outbound batches require buffered responses; use send for a streamed response"
+                        .to_owned()
                 ),
-                Some("outbound batches require buffered request bodies"),
+                Some("outbound batches require buffered request bodies".to_owned()),
             ]
         );
         assert!(results.slots().iter().all(|slot| {
@@ -1399,7 +1621,7 @@ mod tests {
                     "unresolved outbound result"
                 )));
             };
-            if !matches!(&result.outcome, Err(EdgeError::BadRequest { .. })) {
+            if !matches!(&result.outcome, Err(EdgeError::Internal { .. })) {
                 return Err(EdgeError::internal(anyhow::anyhow!(
                     "clock probe did not fail during batch preflight"
                 )));
@@ -2311,8 +2533,8 @@ mod native_tests {
         }
 
         fn message(result: Result<(), EdgeError>) -> Option<String> {
-            if let Err(EdgeError::BadRequest { message, .. }) = result {
-                Some(message)
+            if let Err(EdgeError::Internal { source, .. }) = result {
+                Some(source.to_string())
             } else {
                 None
             }

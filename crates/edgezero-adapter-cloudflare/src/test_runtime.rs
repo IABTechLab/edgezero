@@ -1,4 +1,5 @@
-use worker::js_sys::{Function, Reflect, global};
+use worker::js_sys::{Array, Function, Reflect, global};
+use worker::wasm_bindgen::JsCast as _;
 use worker::wasm_bindgen::JsValue;
 
 #[derive(Debug)]
@@ -36,4 +37,16 @@ impl Drop for NumericTimeoutGuard {
             &self.original,
         ));
     }
+}
+
+/// A Workers context that retains each accepted promise for deterministic draining.
+pub(crate) fn recording_context() -> (worker::Context, Array) {
+    let tasks = Array::new();
+    let context = Function::new_with_args(
+        "tasks",
+        "return { waitUntil(promise) { tasks.push(promise); } };",
+    )
+    .call1(&JsValue::UNDEFINED, &tasks)
+    .expect("recording Workers context");
+    (worker::Context::new(context.unchecked_into()), tasks)
 }
