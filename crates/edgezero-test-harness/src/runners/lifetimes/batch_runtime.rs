@@ -135,7 +135,7 @@ fn validate_report(case: &str, token: &str, report: &Value) -> Result<()> {
             "recorded_unobserved":0,"recorded_kind":"sdk-buffered-response","delivered":[2],"in_flight":[1],"cancelled":[0,1],"before_cancel":report["batch_state"]["before_cancel"]})
                 && item
                     == &json!({"index":2,"via":"check","elapsed_us":elapsed,"slot_error":true,
-                    "outcome":{"error":{"kind":"bad_request","status":400,"reason":null}}}),
+                    "outcome":{"error":{"kind":"internal","status":500,"reason":null}}}),
             "cancel omitted the recorded or in-flight index",
         )?;
     } else {
@@ -526,7 +526,7 @@ fn validate_upload(token: &str, report: &Value, receipts: &[Value]) -> Result<()
     require(
         report
             == &json!({"schema":1,"case":"begin-upload-rules","token":token,"qualification":false,
-        "begin_post":{"kind":"bad_request","status":400,"reason":null},"begin_post_polls":0,
+        "begin_post":{"kind":"internal","status":500,"reason":null},"begin_post_polls":0,
         "begin_get":{"status":201,"bytes":b"end"},"send_post":{"status":201,"bytes":b"end"},"send_post_polls":1}),
         "Begin/send upload rules did not hold independently",
     )?;
@@ -632,7 +632,7 @@ mod tests {
         }
         let item = if cancel {
             json!({"index":2,"via":"check","elapsed_us":0,"slot_error":true,
-            "outcome":{"error":{"kind":"bad_request","status":400,"reason":null}}})
+            "outcome":{"error":{"kind":"internal","status":500,"reason":null}}})
         } else {
             json!({"index":0,"via":"next","elapsed_us":1000,"slot_error":false,"outcome":{"status":200,"bytes":b"A"}})
         };
@@ -1003,7 +1003,7 @@ mod tests {
     #[test]
     fn upload_rules_require_three_independent_api_results_and_two_actual_wire_receipts() {
         let report = json!({"schema":1,"case":"begin-upload-rules","token":"test","qualification":false,
-            "begin_post":{"kind":"bad_request","status":400,"reason":null},"begin_post_polls":0,
+            "begin_post":{"kind":"internal","status":500,"reason":null},"begin_post_polls":0,
             "begin_get":{"status":201,"bytes":b"end"},"send_post":{"status":201,"bytes":b"end"},"send_post_polls":1});
         let receipts: Vec<_> = ["GET","POST"].into_iter().map(|method| json!({"operation":"send","token":"test",
             "target":"/forward/send/test","method":method,"payload":if method == "GET" {""} else {"POST"},

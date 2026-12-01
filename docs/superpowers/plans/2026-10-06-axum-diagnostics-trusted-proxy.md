@@ -1,7 +1,7 @@
 # Axum diagnostics and trusted incoming proxies implementation plan
 
 Date: 2026-10-06
-Status: local implementation and integration verification complete after plan approval, an authorized open-stack exception, and the approved native JSON privacy extension. Draft stacked PR preparation is authorized. Accepted-stack and final-image acceptance remain deferred.
+Status: historical implementation record. The versions, local evidence paths, and gate status below belong to the checkpoints that recorded them. They do not describe the current PR head. The [specification](../specs/2026-10-06-axum-diagnostics-trusted-proxy-design.md) includes the approved #409 review amendments. Final-image and deployed-ingress acceptance are separate.
 
 Issue: [#397](https://github.com/stackpop/edgezero/issues/397), under [#391](https://github.com/stackpop/edgezero/issues/391).
 

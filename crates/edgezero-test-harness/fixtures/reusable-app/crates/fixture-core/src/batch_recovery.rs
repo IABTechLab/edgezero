@@ -198,10 +198,8 @@ struct ForeignRemainder {
 }
 
 fn foreign_snapshot(index: usize, result: &OutboundSlotResult) -> Result<Value, EdgeError> {
-    ensure(matches!(result.outcome, Err(EdgeError::BadRequest { .. })))?;
-    Ok(
-        json!({"index":index,"kind":"bad_request","elapsed_ns":result.elapsed.as_nanos().to_string()}),
-    )
+    ensure(matches!(result.outcome, Err(EdgeError::Internal { .. })))?;
+    Ok(json!({"index":index,"kind":"internal","elapsed_ns":result.elapsed.as_nanos().to_string()}))
 }
 
 async fn foreign_batch(
