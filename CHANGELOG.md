@@ -5,9 +5,11 @@
 ### After-Response Tasks (#476)
 
 - Add `RequestContext::after_response(budget, task)` and the adapter-facing
-  `edgezero_core::after_response::{AfterResponseScheduler, AfterResponseHandle}`. A task starts
-  after the response attempt ends and is cancelled at its budget. Adapters without support return
-  `501 Not Implemented` at registration.
+  `edgezero_core::after_response::{AfterResponseScheduler, AfterResponseHandle}`. A task becomes
+  eligible after the response attempt ends; its budget starts then, and the adapter cancels it
+  before its next poll once the budget expires. A request may register at most 64 tasks, each with
+  a budget of at most 30 s (`MAX_AFTER_RESPONSE_TASKS`, `MAX_AFTER_RESPONSE_BUDGET`). Adapters
+  without support return `501 Not Implemented` at registration.
 - Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
   Cloudflare and Spin `Unsupported` (tracked in #478 and #483).
 - Axum production, `run_app` and `AxumDevServer::run` shutdown now waits for registered after-response tasks within the

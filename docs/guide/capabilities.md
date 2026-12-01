@@ -351,15 +351,18 @@ not included. These limitations block whole-response-lifetime certification.
 | ---------------------- | ------------------ | ----------- | ------------------ | ----------- |
 | `after-response-tasks` | BoundedCooperative | Unsupported | BoundedCooperative | Unsupported |
 
-`ctx.after_response(budget, task)` registers a task while a request is handled. The adapter starts
-the task once the response attempt ends at its terminal egress boundary, whatever the outcome. That
-boundary is the one the response-egress cells describe, so it does not prove the client received the
-response. The task is dropped, and so cancelled, when its budget elapses. Registration closes when
-the request's tasks are released, so a task cannot register more tasks. Start outbound requests
-inside the task.
+`ctx.after_response(budget, task)` registers a task while a request is handled. The task becomes
+eligible once the response attempt ends at the adapter's terminal egress boundary, whatever the
+outcome, and its budget starts at that point. That boundary is the one the response-egress cells
+describe, so it does not prove the client received the response. Once the budget expires, the
+adapter drops, and so cancels, the task before its next poll. Registration closes when the
+request's tasks are released, so a task cannot register more tasks. A request may register at most
+64 tasks (`MAX_AFTER_RESPONSE_TASKS`), each with a budget of at most 30 s
+(`MAX_AFTER_RESPONSE_BUDGET`); registration beyond either limit returns an internal error. Start
+outbound requests inside the task.
 
-Both supporting adapters are `BoundedCooperative`: the budget cancels a task only when it yields,
-so CPU-bound or blocking work overruns it.
+Both supporting adapters are `BoundedCooperative`: the budget cannot interrupt a running poll, so
+CPU-bound or blocking work overruns it.
 
 - Axum spawns each task on the server's executor and releases it when Hyper drops the response body.
   Shutdown through the production entrypoints, `run_app` and `AxumDevServer::run` (fixed 10 s grace)
@@ -368,9 +371,9 @@ so CPU-bound or blocking work overruns it.
   are cancelled, and the process exits with the existing `grace exhausted` failure; a second signal
   still stops immediately. The prebound `AxumDevServer::serve` embedding cancels them, consistent
   with its cancel-not-drain contract. Blocking work in a task also delays the shared executor.
-- Fastly drives the tasks after the response is sent, before the request callback returns, inside
-  the same outbound scope. The budget is checked whenever a task yields to the adapter's progress
-  driver; a blocked hostcall cannot be preempted. The tasks delay the next request on a reused
+- Fastly drives the tasks after the response attempt ends, before the request callback returns,
+  inside the same outbound scope. The deadline is checked before every poll of a task; a blocked
+  hostcall cannot be preempted. The tasks delay the next request on a reused
   `serve_app` instance, and a caller-sent native replacement after an uncommitted delivery.
 - Cloudflare and Spin install no scheduler, so registration returns `501 Not Implemented`. Cloudflare
   `waitUntil` support is tracked in [#478](https://github.com/IABTechLab/edgezero/issues/478).

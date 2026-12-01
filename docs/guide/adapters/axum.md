@@ -740,8 +740,10 @@ performance or resource lifetimes.
 ## After-response tasks
 
 `ctx.after_response(budget, task)` spawns the task on the server's executor. It starts when Hyper
-drops the response body, after the final frame is handed over or when the connection ends early, and
-is cancelled at its budget. On SIGTERM or SIGINT, the production entrypoints, `run_app` and
+drops the response body, after the final frame is handed over or when the connection ends early. The
+budget starts at that drop, even when the executor reaches the task later, and the task is cancelled
+before its next poll once the budget expires. A request may register at most 64 tasks, each with a
+budget of at most 30 s. On SIGTERM or SIGINT, the production entrypoints, `run_app` and
 `AxumDevServer::run` first drain connections, then wait for registered tasks, all within one grace
 (`EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS`, or a fixed 10 s for `AxumDevServer::run`). Tasks still pending at the grace are cancelled
 and the process exits non-zero with `grace exhausted`; a second signal still stops immediately.

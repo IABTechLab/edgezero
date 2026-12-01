@@ -318,7 +318,9 @@ supplies.
 ### After-Response Tasks
 
 Work that must not delay the response, such as a follow-up store write or a sync request, can run
-after it. The task starts once the response attempt ends and is cancelled when its budget elapses:
+after it. The task becomes eligible once the response attempt ends, and its budget starts then. Once
+the budget expires, the adapter cancels the task before its next poll. A request may register at
+most 64 tasks, each with a budget of at most 30 s:
 
 ```rust
 use std::time::Duration;
