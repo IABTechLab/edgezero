@@ -1441,6 +1441,10 @@ errors remain visible on stderr regardless of runtime logging level.
   scaffolds retain finite admission/egress policies with core-owned empty lifecycle tokens.
 - Gate `handlebars` behind the existing `edgezero-cli/cli` feature so runtime-only library consumers
   do not pull scaffolding or implicitly enable its `serde_json/preserve_order` dependency feature.
+- Add `cache_option_enabled` to the generated and demo Worker `compatibility_flags`.
+  `OutboundCachePolicy::Bypass` sets the fetch `cache` option, which workerd rejects before
+  compatibility date `2024-11-11`. **Migration:** existing Workers on an older date must add the
+  flag, or every bypass request fails with 500.
 
 ### Additional Hard Migrations
 

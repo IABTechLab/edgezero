@@ -1964,7 +1964,11 @@ git = "https://example.invalid/spin-sdk-test"
             .get("compatibility_flags")
             .and_then(toml::Value::as_array)
             .expect("Cloudflare compatibility flags");
-        for required in ["enable_request_signal", "enable_weak_ref"] {
+        for required in [
+            "enable_request_signal",
+            "enable_weak_ref",
+            "cache_option_enabled",
+        ] {
             assert!(
                 flags.iter().any(|flag| flag.as_str() == Some(required)),
                 "generated Cloudflare manifest must enable {required}"
