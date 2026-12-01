@@ -38,6 +38,8 @@ pub enum NativeBindingsError {
     OverlayConflict,
     #[error("undeclared binding")]
     Undeclared,
+    #[error("only one implicit environment-backed secret store is supported")]
+    MultipleLocalSecrets,
     #[error("malformed native bindings")]
     Malformed,
     #[error("native bindings size limit")]
@@ -94,6 +96,22 @@ pub struct NativeProviderCapabilities {
     pub secrets_manager: bool,
     pub dynamodb: bool,
     pub celld_kv: bool,
+}
+
+impl NativeProviderCapabilities {
+    pub(crate) fn missing_feature(self, bindings: &NativeStoreBindings) -> Option<&'static str> {
+        if !bindings.config.is_empty() && !self.appconfig_agent {
+            Some("aws-appconfig-agent")
+        } else if !bindings.secrets.is_empty() && !self.secrets_manager {
+            Some("aws-secrets-manager")
+        } else {
+            bindings.kv.values().find_map(|binding| match binding {
+                NativeKvBinding::DynamoDb(_) if !self.dynamodb => Some("aws-dynamodb"),
+                NativeKvBinding::Celld(_) if !self.celld_kv => Some("celld-kv"),
+                NativeKvBinding::DynamoDb(_) | NativeKvBinding::Celld(_) => None,
+            })
+        }
+    }
 }
 
 /// Strict configuration dispatch. Provider-specific fields are validated by AWS settings.
@@ -665,16 +683,29 @@ impl<'declarations> NativeSourceSelection<'declarations> {
                 "secrets",
             )?,
         };
-        if (!bindings.config.is_empty() && !capabilities.appconfig_agent)
-            || (!bindings.secrets.is_empty() && !capabilities.secrets_manager)
-            || bindings.kv.values().any(|binding| match binding {
-                NativeKvBinding::DynamoDb(_) => !capabilities.dynamodb,
-                NativeKvBinding::Celld(_) => !capabilities.celld_kv,
-            })
-        {
+        if capabilities.missing_feature(bindings).is_some() {
             return Err(NativeBindingsError::UnsupportedProvider);
         }
         Ok(selection)
+    }
+
+    /// Checks that the strict runner won't alias two logical IDs to its shared
+    /// environment-backed secret namespace.
+    ///
+    /// # Errors
+    /// Returns an error if more than one secret ID uses the implicit local source.
+    #[inline]
+    pub fn validate_local_secret_namespace(&self) -> Result<(), NativeBindingsError> {
+        if self
+            .secrets
+            .values()
+            .filter(|source| **source == NativeBindingSource::Local)
+            .nth(1)
+            .is_some()
+        {
+            return Err(NativeBindingsError::MultipleLocalSecrets);
+        }
+        Ok(())
     }
 }
 
@@ -739,11 +770,11 @@ where
         }
         if kind == "secrets" && source != NativeBindingSource::Supplied {
             let namespace = if source == NativeBindingSource::Local {
-                env.store_setting(kind, id, "name").map_or(id, str::trim)
+                env.store_name(kind, id).len()
             } else {
-                id
+                id.len()
             };
-            if namespace.len() > MAX_NAME_LEN {
+            if namespace > MAX_NAME_LEN {
                 return Err(
                     if source == NativeBindingSource::Local
                         && env.store_setting(kind, id, "name").is_some()
@@ -1181,11 +1212,12 @@ mod tests {
             }),
         };
         let bindings = NativeStoreBindings::new(BTreeMap::new(), BTreeMap::new());
-        for (bytes, accepted) in [(512, true), (513, false)] {
-            let env = EnvConfig::from_vars([(
-                "EDGEZERO__STORES__SECRETS__SIGNING__NAME",
-                "x".repeat(bytes),
-            )]);
+        for (name, accepted) in [
+            ("x".repeat(512), true),
+            ("x".repeat(513), false),
+            (format!("{} ", "x".repeat(512)), false),
+        ] {
+            let env = EnvConfig::from_vars([("EDGEZERO__STORES__SECRETS__SIGNING__NAME", name)]);
             let result = NativeSourceSelection::validate(
                 metadata,
                 &bindings,

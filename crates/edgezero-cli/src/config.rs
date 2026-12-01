@@ -32,8 +32,6 @@ use edgezero_adapter_axum::native_bindings::{
     NativeBindingsLimits, NativeConfigBinding, NativeProviderCapabilities, NativeSourceSelection,
     NativeStoreBindings, NativeStoreDeclarations, NativeSuppliedIds,
 };
-#[cfg(feature = "edgezero-adapter-axum")]
-use edgezero_adapter_axum::native_build::NativeCargoSelection;
 use edgezero_core::app_config::{
     self, AppConfigError, AppConfigLoadOptions, AppConfigMeta, SecretField, SecretKind,
     SecretPathSegment,
@@ -237,7 +235,6 @@ pub fn run_config_validate(args: &ConfigValidateArgs) -> Result<(), String> {
     if args.store_bindings.is_some() || args.adapter.is_some() {
         return run_native_bindings_validate(args);
     }
-    reject_target_controls_without_bindings(args)?;
     let ctx = load_validation_context(args)?;
     run_shared_checks(&ctx, AdapterValidationScope::All)?;
     log::info!(
@@ -260,7 +257,6 @@ where
     if args.store_bindings.is_some() || args.adapter.is_some() {
         return run_native_bindings_validate(args);
     }
-    reject_target_controls_without_bindings(args)?;
     let ctx = load_validation_context(args)?;
     run_shared_checks(&ctx, AdapterValidationScope::All)?;
 
@@ -633,10 +629,6 @@ where
         app_config: args.app_config.clone(),
         adapter: None,
         store_bindings: None,
-        target: None,
-        target_features: Vec::new(),
-        target_all_features: false,
-        target_no_default_features: false,
         manifest: args.manifest.clone(),
         no_env: args.no_env,
         strict: false,
@@ -1370,10 +1362,6 @@ fn load_push_context(args: &ConfigPushArgs) -> Result<PushContext, String> {
         app_config: args.app_config.clone(),
         adapter: None,
         store_bindings: None,
-        target: None,
-        target_features: Vec::new(),
-        target_all_features: false,
-        target_no_default_features: false,
         manifest: args.manifest.clone(),
         no_env: args.no_env,
         strict: true,
@@ -1542,51 +1530,52 @@ fn generated_at_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn reject_target_controls_without_bindings(args: &ConfigValidateArgs) -> Result<(), String> {
-    if args.target.is_some()
-        || !args.target_features.is_empty()
-        || args.target_all_features
-        || args.target_no_default_features
-    {
-        return Err(
-            "native target controls require `--adapter axum --store-bindings <absolute-path>`"
-                .to_owned(),
-        );
+#[cfg(feature = "edgezero-adapter-axum")]
+fn load_native_bindings_inputs(
+    manifest_path: &Path,
+    bindings_path: &Path,
+) -> Result<(ManifestLoader, NativeStoreBindings), String> {
+    if !bindings_path.is_absolute() {
+        return Err("`--store-bindings` must be an absolute path".to_owned());
     }
-    Ok(())
+    let manifest = ManifestLoader::from_path(manifest_path).map_err(|error| {
+        format!(
+            "failed to load application manifest {}: {}",
+            manifest_path.display(),
+            error.kind()
+        )
+    })?;
+    let bindings = NativeStoreBindings::read(bindings_path, NativeBindingsLimits::default())
+        .map_err(|error| format!("failed to load `--store-bindings`: {error}"))?;
+    Ok((manifest, bindings))
 }
 
 #[cfg(feature = "edgezero-adapter-axum")]
-fn load_validated_native_bindings(
-    manifest: &Manifest,
-    path: &Path,
-) -> Result<NativeStoreBindings, String> {
-    let limits = NativeBindingsLimits::default();
-    let bindings = NativeStoreBindings::read_with_policy(path, limits, None)
-        .map_err(|_error| "invalid native store bindings".to_owned())?;
+fn validate_native_bindings<'manifest>(
+    manifest: &'manifest Manifest,
+    bindings: &NativeStoreBindings,
+) -> Result<NativeSourceSelection<'manifest>, String> {
     let declarations = NativeStoreDeclarations::try_from(&manifest.stores)
-        .map_err(|_error| "invalid store declarations for native bindings".to_owned())?;
+        .map_err(|error| format!("invalid store declarations for native bindings: {error}"))?;
     NativeSourceSelection::validate(
         declarations,
-        &bindings,
+        bindings,
         &NativeSuppliedIds::default(),
         &EnvConfig::default(),
+        // Validate the source layout without claiming any provider is compiled.
         NativeProviderCapabilities {
             appconfig_agent: true,
             secrets_manager: true,
             dynamodb: true,
             celld_kv: true,
         },
-        limits,
+        NativeBindingsLimits::default(),
         None,
     )
-    .map_err(|_error| "native store bindings do not match manifest declarations".to_owned())?;
-    Ok(bindings)
+    .map_err(|error| format!("invalid native store source selection: {error}"))
 }
 
-/// Validate only a caller-selected native bindings file. This path intentionally
-/// does not load app TOML, ambient overlays, tokens, credentials, or deployment env.
-#[cfg(feature = "edgezero-adapter-axum")]
+/// Validate a caller-selected bindings file without loading app TOML or ambient environment.
 fn run_native_bindings_validate(args: &ConfigValidateArgs) -> Result<(), String> {
     let adapter = args
         .adapter
@@ -1598,46 +1587,34 @@ fn run_native_bindings_validate(args: &ConfigValidateArgs) -> Result<(), String>
     let path = args.store_bindings.as_deref().ok_or_else(|| {
         "bindings-only validation requires `--store-bindings <absolute-path>`".to_owned()
     })?;
-    if args.app_config.is_some() {
-        return Err("`--app-config` cannot be used with bindings-only validation".to_owned());
+    for (present, flag) in [
+        (args.app_config.is_some(), "--app-config"),
+        (args.no_env, "--no-env"),
+        (args.strict, "--strict"),
+    ] {
+        if present {
+            return Err(format!(
+                "`{flag}` cannot be used with bindings-only validation"
+            ));
+        }
     }
-    let manifest = ManifestLoader::from_path(&args.manifest)
-        .map_err(|_error| "failed to load application manifest".to_owned())?;
-    load_validated_native_bindings(manifest.manifest(), path)?;
-    let mut target_args = Vec::new();
-    for feature in &args.target_features {
-        target_args.extend(["--features".to_owned(), feature.clone()]);
-    }
-    if args.target_all_features {
-        target_args.push("--all-features".to_owned());
-    }
-    if args.target_no_default_features {
-        target_args.push("--no-default-features".to_owned());
-    }
-    if let Some(target) = &args.target {
-        target_args.extend(["--target".to_owned(), target.clone()]);
-    }
-    // Normalize and validate target controls, but this first version deliberately
-    // makes no provider-availability claim and runs no Cargo command.
-    let manifest_features = manifest
-        .manifest()
-        .adapter_entry("axum")
-        .map_or_else(Vec::new, |(_name, definition)| {
-            definition.build.features.clone()
-        });
-    let selection = NativeCargoSelection::normalize_args(&manifest_features, &target_args)?;
+    validate_explicit_native_bindings(&args.manifest, path)
+}
+
+#[cfg(feature = "edgezero-adapter-axum")]
+fn validate_explicit_native_bindings(manifest_path: &Path, path: &Path) -> Result<(), String> {
+    let (manifest, bindings) = load_native_bindings_inputs(manifest_path, path)?;
+    validate_native_bindings(manifest.manifest(), &bindings)?
+        .validate_local_secret_namespace()
+        .map_err(|error| format!("invalid native store source selection: {error}"))?;
     log::info!(
-        "[edgezero] native store bindings structurally valid; target provider availability unknown (target={}, requested_features={}, all_features={}, no_default_features={})",
-        selection.target.as_deref().unwrap_or("host"),
-        selection.requested_features.len(),
-        selection.all_features,
-        selection.no_default_features,
+        "[edgezero] native store bindings structurally valid; target provider availability unknown"
     );
     Ok(())
 }
 
 #[cfg(not(feature = "edgezero-adapter-axum"))]
-fn run_native_bindings_validate(_args: &ConfigValidateArgs) -> Result<(), String> {
+fn validate_explicit_native_bindings(_manifest: &Path, _path: &Path) -> Result<(), String> {
     Err("bindings-only validation requires the CLI Axum native-bindings feature".to_owned())
 }
 
@@ -1649,13 +1626,10 @@ fn reject_aws_bound_config_push(args: &ConfigPushArgs) -> Result<(), String> {
     if !args.adapter.eq_ignore_ascii_case("axum") {
         return Err("`--store-bindings` push selection requires `--adapter axum`".to_owned());
     }
-    if !path.is_absolute() {
-        return Err("`--store-bindings` must be an absolute path".to_owned());
-    }
-    let manifest = ManifestLoader::from_path(&args.manifest)
-        .map_err(|_error| "failed to load application manifest".to_owned())?;
+    let (manifest, bindings) = load_native_bindings_inputs(&args.manifest, path)?;
     let logical = resolve_config_store_id(args.store.as_deref(), manifest.manifest())?;
-    let bindings = load_validated_native_bindings(manifest.manifest(), path)?;
+    // Push does not build secret providers; the app may supply its own stores at startup.
+    validate_native_bindings(manifest.manifest(), &bindings)?;
     if matches!(
         bindings.config().get(&logical),
         Some(NativeConfigBinding::AppConfigAgent(_))
@@ -2837,10 +2811,6 @@ source = "target/wasm32-wasip2/release/demo.wasm"
             app_config: None,
             adapter: None,
             store_bindings: None,
-            target: None,
-            target_features: Vec::new(),
-            target_all_features: false,
-            target_no_default_features: false,
             manifest: manifest.to_path_buf(),
             no_env: true, // tests don't want env leakage
             strict: false,
@@ -2903,20 +2873,44 @@ default = "remote"
             app_config: None,
             adapter: Some("axum".to_owned()),
             store_bindings: Some(bindings_path),
-            target: None,
-            target_features: Vec::new(),
-            target_all_features: false,
-            target_no_default_features: false,
             manifest,
             no_env: false,
             strict: false,
         };
         run_config_validate(&args).expect("structural validation does not load app TOML");
+        run_config_validate_typed::<FixtureConfig>(&args)
+            .expect("typed CLI also skips app TOML in bindings-only mode");
+    }
+
+    #[test]
+    fn bindings_only_validation_rejects_app_config_flags() {
+        let check = |flag: &str, args: &ConfigValidateArgs| {
+            let expected = format!("`{flag}` cannot be used with bindings-only validation");
+            assert_eq!(run_config_validate(args).unwrap_err(), expected);
+            assert_eq!(
+                run_config_validate_typed::<FixtureConfig>(args).unwrap_err(),
+                expected
+            );
+        };
+        let mut args = ConfigValidateArgs {
+            adapter: Some("axum".to_owned()),
+            store_bindings: Some(PathBuf::from("/unused/bindings.toml")),
+            ..ConfigValidateArgs::default()
+        };
+        args.app_config = Some(PathBuf::from("unused.toml"));
+        check("--app-config", &args);
+        args.app_config = None;
+        args.no_env = true;
+        check("--no-env", &args);
+        args.no_env = false;
+        args.strict = true;
+        check("--strict", &args);
     }
 
     #[cfg(feature = "edgezero-adapter-axum")]
     #[test]
     fn push_guard_rejects_only_the_selected_aws_config_id() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
         let manifest_text = PUSH_MANIFEST.replace(
             "ids = [\"app_config\"]",
             "ids = [\"app_config\", \"remote\"]\ndefault = \"app_config\"",
@@ -2931,6 +2925,11 @@ default = "remote"
         )
         .expect("write bindings");
         let mut args = push_args(&manifest, "axum");
+        let ambient_result = {
+            let _ambient = EnvOverride::set("EDGEZERO__STORE_BINDINGS_FILE", bindings.as_os_str());
+            reject_aws_bound_config_push(&args)
+        };
+        ambient_result.expect("push never reads ambient bindings");
         args.store_bindings = Some(bindings.clone());
         let error = reject_aws_bound_config_push(&args).expect_err("AWS-bound push is refused");
         assert!(error.contains("does not publish to AWS-bound"));
@@ -2957,22 +2956,18 @@ default = "remote"
     #[cfg(feature = "edgezero-adapter-axum")]
     #[test]
     fn bindings_only_validation_and_push_share_structural_errors() {
+        use std::io::ErrorKind;
+
         let (dir, manifest, app_config) = setup_project(PUSH_MANIFEST, FIXTURE_APP_CONFIG);
         fs::remove_file(app_config).expect("neither path needs app TOML for this rejection");
         let bindings = dir.path().join("bindings.toml");
         let mut validate = args_for(&manifest);
         validate.adapter = Some("axum".to_owned());
-        validate.store_bindings = Some(bindings.clone());
+        validate.no_env = false;
         let mut push = push_args(&manifest, "axum");
-        push.store_bindings = Some(bindings.clone());
-        for (input, expected) in [
-            ("not valid TOML", "invalid native store bindings"),
-            (
-                AWS_BINDINGS_FIXTURE,
-                "native store bindings do not match manifest declarations",
-            ),
-        ] {
-            fs::write(&bindings, input).expect("write invalid bindings");
+        let mut check = |path: &Path, expected: &str| {
+            validate.store_bindings = Some(path.to_path_buf());
+            push.store_bindings = Some(path.to_path_buf());
             assert_eq!(
                 run_config_validate(&validate).expect_err("invalid bindings"),
                 expected
@@ -2982,7 +2977,61 @@ default = "remote"
                 expected,
             );
             assert!(!dir.path().join(".edgezero").exists());
+        };
+        check(
+            Path::new("relative-bindings.toml"),
+            "`--store-bindings` must be an absolute path",
+        );
+        for path in [bindings.as_path(), dir.path()] {
+            check(
+                path,
+                "failed to load `--store-bindings`: native bindings file unavailable",
+            );
         }
+        for (input, expected) in [
+            (
+                "private_input_sentinel = [",
+                "failed to load `--store-bindings`: malformed native bindings",
+            ),
+            (
+                "version = 2",
+                "failed to load `--store-bindings`: invalid native bindings",
+            ),
+            (
+                AWS_BINDINGS_FIXTURE,
+                "invalid native store source selection: undeclared binding",
+            ),
+        ] {
+            fs::write(&bindings, input).expect("write invalid bindings");
+            check(&bindings, expected);
+        }
+        let oversized = NativeBindingsLimits::default()
+            .max_file_bytes
+            .saturating_add(1);
+        fs::write(&bindings, vec![b'x'; oversized]).expect("write oversized bindings");
+        check(
+            &bindings,
+            "failed to load `--store-bindings`: native bindings size limit",
+        );
+        fs::write(&bindings, "version = 1\n").expect("restore valid bindings");
+        fs::remove_file(&manifest).expect("remove manifest");
+        check(
+            &bindings,
+            &format!(
+                "failed to load application manifest {}: {}",
+                manifest.display(),
+                ErrorKind::NotFound,
+            ),
+        );
+        fs::write(&manifest, "private_manifest_sentinel = [").expect("write malformed manifest");
+        check(
+            &bindings,
+            &format!(
+                "failed to load application manifest {}: {}",
+                manifest.display(),
+                ErrorKind::InvalidData,
+            ),
+        );
     }
 
     #[cfg(feature = "edgezero-adapter-axum")]
@@ -3025,8 +3074,7 @@ token_env = "CELLD_TEST_TOKEN_MUST_NOT_BE_RESOLVED"
         let mut args = args_for(&manifest);
         args.adapter = Some("axum".to_owned());
         args.store_bindings = Some(bindings);
-        args.target_features = vec!["a-feature-that-does-not-exist".to_owned()];
-        args.target_no_default_features = true;
+        args.no_env = false;
         run_config_validate(&args).expect("valid structure has unknown target availability");
         assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
         assert!(!dir.path().join(".edgezero").exists());
@@ -3042,6 +3090,7 @@ token_env = "CELLD_TEST_TOKEN_MUST_NOT_BE_RESOLVED"
         let mut validate = args_for(&manifest);
         validate.adapter = Some("axum".to_owned());
         validate.store_bindings = Some(bindings.clone());
+        validate.no_env = false;
         let mut push = push_args(&manifest, "axum");
         push.store_bindings = Some(bindings.clone());
         for input in [
@@ -4154,7 +4203,7 @@ default = "alpha"
 
     #[cfg(feature = "edgezero-adapter-axum")]
     #[test]
-    fn axum_multi_secret_ids_pass_strict_validation_and_typed_push() {
+    fn axum_bindings_validation_rejects_two_implicit_secret_ids_without_blocking_local_push() {
         let _lock = manifest_guard().lock().expect("manifest guard");
         let manifest_text = PUSH_MANIFEST.replace(
             "ids = [\"default\"]",
@@ -4167,10 +4216,35 @@ default = "alpha"
         run_config_validate_typed::<FixtureConfig>(&args)
             .expect("typed Axum validation accepts multiple secret IDs");
 
+        let bindings = dir.path().join("bindings.toml");
+        fs::write(&bindings, "version = 1\n").expect("write empty bindings");
+        args.adapter = Some("axum".to_owned());
+        args.store_bindings = Some(bindings.clone());
+        args.no_env = false;
+        args.strict = false;
+        assert_eq!(
+            run_config_validate(&args).expect_err("both secret IDs would use the process env"),
+            "invalid native store source selection: only one implicit environment-backed secret store is supported"
+        );
+
         let mut push = push_args(&manifest, "axum");
+        push.store_bindings = Some(bindings.clone());
         push.yes = true;
         run_config_push_typed::<FixtureConfig>(&push)
-            .expect("Axum push accepts multiple secret IDs");
+            .expect("local push does not decide how the app supplies its secret stores");
+
+        fs::write(
+            &bindings,
+            r#"version = 1
+[secrets.extra]
+provider = "aws-secrets-manager"
+region = "us-east-1"
+[secrets.extra.entries.api_token]
+secret_id = "arn:aws:secretsmanager:us-east-1:111122223333:secret:cli-proof-AbCdEf"
+"#,
+        )
+        .expect("write explicit remote secret source");
+        run_config_validate(&args).expect("one implicit local and one AWS-backed ID are valid");
         let raw = fs::read_to_string(dir.path().join(".edgezero/local-config-app_config.json"))
             .expect("push wrote the local snapshot");
         let entries: BTreeMap<String, String> = serde_json::from_str(&raw).expect("snapshot map");
@@ -5125,13 +5199,6 @@ default = "one"
         // Only the selected adapter's capability check rejects the push.
         let err = run_config_push_typed::<FixtureConfig>(&push_args(&manifest, "spin"))
             .expect_err("Single-capable adapter with multi-id store must fail preflight");
-        // BTreeMap iteration order on the manifest's adapter set
-        // means the check reports whichever Single-capable
-        // adapter sorts first (axum or spin) — both are
-        // Single-capable for secrets in this fixture. The
-        // contract that matters is "the strict check ran before
-        // the per-adapter push", which the `Single` +
-        // `secrets` substrings prove.
         assert!(
             err.contains("spin") && err.contains("Single") && err.contains("secrets"),
             "error must come from --strict capability check: {err}"

@@ -24,20 +24,27 @@ crates/my-app-adapter-axum/
 
 ### Entrypoint
 
-The Axum entrypoint wires the adapter:
+New scaffolds use `run_generated_app`. If your native `main` calls `run_app` and you want it to
+support native bindings, switch to the generated entrypoint:
 
 ```rust
-use edgezero_adapter_axum::dev_server::run_app;
+use edgezero_adapter_axum::dev_server::run_generated_app;
 use my_app_core::App;
 
 fn main() -> anyhow::Result<()> {
-    run_app::<App>()
+    run_generated_app::<App>()
 }
 ```
 
-`run_app` installs `simple_logger` unless `owns_logging = true`, builds the app, and reads bind,
-store, and logging config at runtime from `EDGEZERO__*` environment
-variables. See [the migration guide](../manifest-store-migration.md).
+Without `EDGEZERO__STORE_BINDINGS_FILE`, this calls the same `run_app` development runner.
+With the locator set, it uses strict startup and requires an absolute bindings file. An empty,
+invalid, or unreadable locator fails startup. The legacy `run_app` and `run_app_with_preflight`
+reject the locator rather than silently starting with local stores. Without it, preflight still
+runs after logging and policy validation and before application configuration.
+
+The runner installs `simple_logger` unless `owns_logging = true` and reads bind, store, and
+logging settings from `EDGEZERO__*` environment variables. See
+[the manifest migration guide](../manifest-store-migration.md).
 
 Incoming proxy trust defaults to no trusted networks. Managed hosting strips raw forwarding
 headers before admission and exposes checked ingress metadata instead. See
@@ -101,6 +108,59 @@ cargo build -p my-app-adapter-axum --release
 
 The binary is placed in `target/release/my-app-adapter-axum`.
 
+## Choose an entrypoint
+
+- **Development.** `run_app` is the default in generated Axum apps and keeps local
+  bind and store defaults. After binding, it logs the listening URL. Ctrl-C closes
+  owned connections, including in-flight requests, and returns success. The
+  lower-level `AxumDevServer::run` and `serve` do the same on Ctrl-C when
+  `enable_ctrl_c` is true. With `serve`, a caller can also cancel using its shutdown
+  future. These dev paths do not handle SIGTERM or read a shutdown grace setting.
+- **Standalone production.** Call `dev_server::run_production_app` to validate
+  native settings, required declared stores, application assembly, and HTTP
+  transport before binding. Use `run_production_app_with_initializer` when
+  the app must check its own settings or bootstrap state before readiness. The
+  managed logger is available during app configuration unless the app owns logging.
+- **Embedded production.** Use `run_app_with_options` or
+  `run_app_with_options_and_initializer` with explicit `AxumRunOptions` and a
+  caller-owned stop future. The host owns logging and signal handling. These
+  entrypoints do not merge ambient hosting or store settings unless the caller
+  explicitly builds options with `AxumRunOptions::from_env`. Environment-backed
+  secret values still use the existing secret backend.
+
+Production requires explicit absolute roots for declared local config and KV
+stores. Set `EDGEZERO__ADAPTER__CONFIG_DIR` and `EDGEZERO__ADAPTER__DATA_DIR`
+for standalone production, or use `with_config_dir` and `with_data_dir` when
+building embedding options explicitly. A required config snapshot is read
+from `local-config-<id>.json` under the config root. A supplied config `NAME` override is validated, but
+the filename still uses the logical ID. The `KEY` override controls the default
+lookup key. Development does not require either root.
+
+The initializer receives the same `PreparedStores` bindings handlers will use.
+Load required typed config with `AppConfig::from_binding` and retain it for
+handlers with `App::insert_state`. If an initializer assembles a new router
+with `App::set_router`, install that router before inserting state into it.
+Readiness does not imply app-specific checks unless the app performs them.
+
+Bind `edgezero_core::probe::readiness` and `liveness` as ordinary app routes
+at paths you choose. No routes are reserved or added by the adapter.
+Readiness returns 200 only in Ready. After the listener closes, a new health
+check can get a connection failure rather than an HTTP response.
+
+### Production shutdown
+
+| Setting                                     | Default    | Behavior                                                                                                                                                          |
+| ------------------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS` | 10 seconds | Positive integer seconds, used by standalone production and by embedders that explicitly load options from the environment. Invalid supplied values fail startup. |
+
+In a standalone process, SIGINT or Unix SIGTERM stops acceptance, revokes
+readiness, and allows already dispatched work to finish. Embedding starts the
+same bounded drain when its stop future resolves. A completed drain returns
+success. Grace expiry, or a second observed termination signal in standalone
+mode, cancels remaining work and returns an error. Give the supervisor a
+longer stop timeout than the drain budget. The runner cannot preempt blocking
+application code.
+
 ## Buffered JSON body limits
 
 Every standard Axum hosting path defaults framework-managed JSON buffering to 2 MiB,
@@ -116,7 +176,9 @@ EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES=4194304 cargo run -p my-app-adapter-axu
 The value must be positive and representable by the collector. Zero, signs, whitespace,
 suffixes, fractions, overflowing values, and non-Unicode values fail startup before application
 configuration or readiness. There is no unlimited sentinel, CLI flag, or manifest setting.
-The selected value is captured once per run.
+The selected value is captured once per run. It governs buffering after admission. The separate
+[`AxumIngressConfig` settings](#bounded-http-1-ingress) govern HTTP/1 connections and request heads
+before admission.
 
 For explicit production embedding or a router-only server, use the fallible builder:
 
@@ -133,10 +195,16 @@ is the deliberate environment-driven alternative. The low-level `into_core_reque
 attaches the finite default without reading this environment setting.
 
 Ordinary `Json` and `ValidatedJson` use the selected ceiling, including overrides above the
-portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap and native ceiling.
-JSON helpers enforce it regardless of Content-Type; generic buffered helpers enforce it for the
-original `application/json` or `application/*+json` ingress classification. Ordinary Form retains
-its 1 MiB caller cap. Header/extension mutation and context reconstruction cannot loosen policy.
+portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap and native ceiling,
+regardless of Content-Type. Generic buffered helpers clamp their caller cap only when the original
+ingress media type is `application/json` or `application/*+json`. For classification, the adapter
+uses the first Content-Type field value. A missing or malformed value does not classify the body as
+JSON or cause the adapter to reject it. Ordinary Form retains its 1 MiB caller cap, which the
+native ceiling can lower on JSON ingress.
+
+Header and extension edits do not change policy, and rebuilding a request with the original
+`Body` preserves it. Extracting the raw payload and constructing a new body does not carry it
+over. See [buffered body limits](../handlers.md#buffered-body-limits) for middleware options.
 
 Native-managed JSON deserialization failures return HTTP 400 with the fixed text
 `invalid JSON payload`. Custom renderers receive that same fixed error, not serde detail.
@@ -195,8 +263,8 @@ permit-waiter queue. The accept loop may own **one additional transient accepted
 capacity is exhausted it closes that socket immediately, without a parser, response, or
 background task. Completed connections are reaped before accepting more work. Disconnect,
 parser failure, timeout, cancellation, and shutdown drop the single connection owner and release
-capacity; unwinding handler failures are isolated to their connection. Shutdown closes the
-owned connections rather than waiting indefinitely for a graceful drain.
+capacity; unwinding handler failures are isolated to their connection. On shutdown,
+development cancels owned connections and production drains within its grace budget.
 
 The first absolute idle-plus-header deadline starts when the accepted socket enters the pool,
 before its future is first polled. Each subsequent deadline starts when Hyper first polls the
@@ -344,9 +412,10 @@ unparseable. It does not read `edgezero.toml`, and `echo_stdout` has no effect o
 the runtime. To install a different logger, set `owns_logging = true` on your `app!`
 declaration so `run_app` skips its own logger, then install yours in `main` **before** `run_app`.
 Logger setup now precedes application configuration, and setup failures are returned rather than
-ignored. For embedding startup validation, `run_app_with_preflight::<App, _>(check)` runs `check`
-after logging is ready and before configuration or listener binding. The bundled `edgezero demo`
-uses this for its capability gate instead of preinstalling a second CLI logger.
+ignored. The contributor-only `edgezero demo` uses `run_app_with_preflight::<App, _>(check)`
+for its capability gate and does not accept the bindings locator. The standalone `app-demo`
+Axum package uses `run_generated_app` and can select native bindings with the same opt-in
+features as a generated project.
 
 Managed boot warnings use `edgezero::boot` at `Warn`, even when runtime logging is `Off`.
 Application-owned loggers can reuse the shared resolver and constants:
@@ -464,9 +533,9 @@ cargo test -p my-app-adapter-axum
 
 ## KV Storage
 
-Each declared `[stores.kv]` id resolves to a `redb`-backed store on disk under
-`.edgezero/`, so values persist across dev-server restarts. The file name is
-derived from the platform store name, which comes from
+In development, each declared `[stores.kv]` ID resolves to a `redb`-backed store in
+`.edgezero/`, so values persist across server restarts. The file name is derived from
+the platform store name, which comes from
 `EDGEZERO__STORES__KV__<ID>__NAME` or defaults to the logical id:
 
 ```
@@ -479,48 +548,53 @@ for the portable API.
 
 ## Native store providers
 
-Axum keeps the existing local defaults, but native applications can select a provider
-per logical store ID. The portable manifest still declares IDs and defaults only. A
-separate, strict native bindings file selects supported providers; it does not change
-store metadata or add AWS dependencies to Fastly, Cloudflare, or Spin builds.
+The portable manifest still declares logical IDs and defaults only. Select a provider per
+ID in a separate native bindings file. Strict startup checks all selected sources and compiled
+features before preparing stores and running the initializer. AppConfig Agent and Secrets
+Manager load snapshots before listening. DynamoDB checks the table at startup and handles live
+KV requests after startup. AWS failures never fall back to a local provider. See the
+[native AWS stores guide](../native-aws-stores.md) for setup and limits.
 
-Without a bindings file, config uses local `.edgezero/local-config-<id>.json`
-snapshots, secrets use environment variables, and KV uses the existing local backend.
-With explicit AWS bindings, the runner fetches mapped values before its initializer
-and before it accepts requests. It does not fall back to a local provider when an AWS
-lookup or preparation fails. See the [native AWS stores guide](../native-aws-stores.md)
-for the schema, feature selection, permissions, and lifecycle limits.
+Strict startup requires an existing absolute `EDGEZERO__ADAPTER__CONFIG_DIR` for any remaining
+local config store and an existing writable absolute `EDGEZERO__ADAPTER__DATA_DIR` for any
+remaining local KV store. Remote, ready, or deferred handles do not require the corresponding
+local root. Local `NAME` and `KEY` overrides cannot be used on an explicitly bound ID.
+
 The independent [native celld KV provider](../native-celld-stores.md) adds live KV
 through the EdgeZero store service, which runs on an official celld release.
 
-A declared `[stores.secrets]` id resolves to an `EnvSecretStore`, which reads
-secret key `api_key` from the environment variable `EDGEZERO__SECRETS__API_KEY`,
-which is the `EDGEZERO__SECRETS__` prefix plus the key in uppercase. Keys may contain only
-ASCII letters, digits, and `_`. `config validate` rejects other keys, and two keys
-that differ only in case. Axum lists `secrets` in its `single_store_kinds`, so
-only one secrets id may be declared:
+Programmatic applications can select bindings explicitly with `AxumRunOptions` and set the
+roots with `with_config_dir` and `with_data_dir`. Options constructed in code do not merge
+ambient EdgeZero settings. `run_app_with_native_stores` also accepts ready handles or deferred
+setup. Construct deferred setup without performing provider work; the runner polls it on its
+current-thread runtime only after validating sources.
+
+## Secret Store
+
+An `EnvSecretStore` reads the uppercase key under `EDGEZERO__SECRETS__`. For example, it reads
+`api_key` from `EDGEZERO__SECRETS__API_KEY`. Env-backed secret key names may contain only ASCII
+letters, digits, and `_`. Typed validation rejects invalid names and case-only collisions.
 
 ```bash
 EDGEZERO__SECRETS__API_KEY=mysecret edgezero serve --adapter axum
 ```
 
-The native binding file path must be absolute. `EDGEZERO__STORE_BINDINGS_FILE` is
-read only by the environment-loading runner. Explicit `AxumRunOptions` selection
-uses only values supplied in code. Programmatic applications may also inject existing
-handles or deferred setup through `run_app_with_native_stores`; deferred setup is
-polled after source validation, in the current native runtime. Its construction must
-not perform provider work.
+With no bindings locator, development keeps existing aliases: all implicit local secret IDs
+read the same `EDGEZERO__SECRETS__` namespace. `EDGEZERO__STORES__SECRETS__<ID>__NAME` does not
+create a separate environment prefix. Strict startup and explicit CLI bindings validation
+reject more than one implicit local environment-backed secret ID. Bind other IDs to Secrets
+Manager or, in a programmatic runner, supply separate ready or deferred handles. Ordinary
+manifest validation without a bindings file keeps its existing checks.
 
-A declared `[stores.secrets]` ID still defaults to an environment-backed store when
-not explicitly bound. It is no longer limited to one ID by Axum. Existing
-`EDGEZERO__STORES__SECRETS__<ID>__NAME` and config/KV local overrides retain their
-meaning for implicit local bindings; they cannot override an explicitly bound ID.
+## Config Store
 
-`config push --adapter axum` remains a local-file writer. It does not publish to
-AppConfig. If passed an explicit `--store-bindings` file that binds the selected ID
-to AWS, the guard rejects the operation before writing anything. A push
-without that explicit file still only updates the local snapshot file; it does not
-update an AWS-bound deployment.
+In development, each declared `[stores.config]` ID reads an immutable snapshot from
+`.edgezero/local-config-<id>.json` before listening. A missing file gives an empty store. A
+malformed file leaves a failing binding, while an allocation-limit violation fails startup.
+Strict startup requires a readable, valid regular snapshot file for every remaining local
+config ID in `CONFIG_DIR`; it does not start with empty or failing bindings. Changes made by
+`config push` take effect at restart. Use a snapshot for defaults instead of the removed
+`[stores.config.defaults]` table. See the [manifest migration guide](../manifest-store-migration.md).
 
 ```toml
 [stores.config]
@@ -557,10 +631,12 @@ hand-seeded flat file returns individual values. Do not pass raw user input
 straight to `store.get(…)` in production handlers; validate or allowlist keys
 first.
 
-Seed the per-id files with `<your-cli> config push --adapter axum` (the typed
-flow — the bundled `edgezero config push` errors), which writes the same
-`.edgezero/local-config-<id>.json` files the runtime reads — no shell-out, no
-server to authenticate against.
+Seed the per-ID files with `<your-cli> config push --adapter axum`. The typed CLI writes
+`.edgezero/local-config-<id>.json` without a shell-out or a server; the bundled `edgezero`
+binary cannot push. For strict startup, put those files in the selected `CONFIG_DIR`.
+The typed push accepts an explicit absolute `--store-bindings` path as a guard. If it finds an
+AWS binding for the selected config ID, it rejects the operation before diffing, prompting, or
+writing. Push does not read the runtime locator and never publishes to AppConfig.
 
 ### Snapshot Allocation Limits
 
@@ -612,19 +688,16 @@ this bounded local config-snapshot path does not certify every secret/provider a
 
 ## Optional AWS features
 
-Generated native targets opt into `aws-appconfig-agent` and
-`aws-secrets-manager` independently, or use the `aws-stores` alias for both. These
-features are separate from the CLI binary's own dependencies. A bindings file cannot
-enable a provider that was not compiled into the application. The AWS SDK and service
-clients stay out of default native and WASM target graphs.
+Generated native targets opt into `aws-appconfig-agent`, `aws-secrets-manager`, and
+`aws-dynamodb` independently. `aws-stores` enables AppConfig Agent and Secrets Manager only;
+combine it with `aws-dynamodb` to enable all three. These are application features, separate
+from the CLI binary's features. They are off by default, and the AWS SDK and provider clients
+stay out of default native and WASM target graphs. A bindings file cannot enable a provider
+that the application did not compile.
 
-The native AWS SDK can emit diagnostic fields at dependency `DEBUG`/`TRACE` levels.
-Those events may include secret ARNs, credential-source metadata, or response details
-when sensitive-body logging is enabled. EdgeZero redacts its own errors and diagnostics,
-but the first version does not suppress dependency events because scoped suppression
-can break an application's tracing-to-log fallback. Do not enable dependency
-`DEBUG`/`TRACE` in production unless the process logging policy has been reviewed.
-This limitation must be disclosed in release and PR review notes.
+EdgeZero adds no per-request store logs and redacts its own provider diagnostics. The AWS SDK
+and its dependencies can still emit sensitive fields at `DEBUG` or `TRACE`. See
+[dependency logging](../native-aws-stores.md#dependency-logging) before enabling those levels.
 
 ## Container Deployment
 

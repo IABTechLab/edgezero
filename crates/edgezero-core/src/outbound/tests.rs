@@ -1798,6 +1798,17 @@ fn bad_request_message(error: EdgeError) -> String {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "EdgeError is non-exhaustive and this assertion helper must reject future variants"
+)]
+fn internal_message(error: EdgeError) -> String {
+    match error {
+        EdgeError::Internal { source, .. } => source.to_string(),
+        other => panic!("expected internal error, got {other:?}"),
+    }
+}
+
 fn response_with_body(body: Body) -> OutboundResponse {
     OutboundResponse::new(
         Method::GET,
@@ -3500,7 +3511,7 @@ fn portable_dispatch_modes_share_batch_shape_validation_without_polling() {
                 || (mode == OutboundSendMode::Begin && streamed_upload)
             {
                 assert_eq!(
-                    bad_request_message(result.expect_err("batch shape")),
+                    internal_message(result.expect_err("batch shape")),
                     if mode == OutboundSendMode::Begin {
                         "begin requires a buffered request body; use send for a streamed upload"
                     } else if streamed_upload {
@@ -3538,7 +3549,7 @@ fn portable_dispatch_modes_keep_method_and_upload_cap_precedence() {
             let result = validate_for_dispatch(&request, mode);
             if mode == OutboundSendMode::Batch {
                 assert_eq!(
-                    bad_request_message(result.expect_err("batch GET/HEAD stream")),
+                    internal_message(result.expect_err("batch GET/HEAD stream")),
                     "outbound batches require buffered request bodies"
                 );
             } else {
@@ -3574,9 +3585,7 @@ fn image_optimizer_mode_rejection_precedes_ordinary_validation() {
             .max_brotli_window_bits(9)
             .timeout(Duration::ZERO);
         assert_eq!(
-            bad_request_message(
-                validate_for_dispatch(&request, mode).expect_err("unsupported mode")
-            ),
+            internal_message(validate_for_dispatch(&request, mode).expect_err("unsupported mode")),
             "image_optimizer is not supported for eager outbound requests"
         );
     }
@@ -3632,7 +3641,7 @@ fn dispatch_validation_precedence_table() {
     )
     .expect("request");
     assert_eq!(
-        bad_request_message(
+        internal_message(
             validate_for_dispatch(&request, OutboundSendMode::Send).expect_err("custom method")
         ),
         "method CONNECT is not portable; supported: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -3642,7 +3651,7 @@ fn dispatch_validation_precedence_table() {
         .expect("request")
         .body("not empty");
     assert_eq!(
-        bad_request_message(
+        internal_message(
             validate_for_dispatch(&request, OutboundSendMode::Send).expect_err("GET body")
         ),
         "GET/HEAD request must not carry a body"

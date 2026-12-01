@@ -215,8 +215,7 @@ Offline validation is structural:
 
 ```sh
 edgezero config validate --adapter axum \
-  --store-bindings /etc/my-app/native-stores.toml \
-  --target-features celld-kv
+  --store-bindings /etc/my-app/native-stores.toml
 ```
 
 It does not resolve features, read tokens, contact endpoints or check grants.

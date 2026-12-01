@@ -969,7 +969,7 @@ region = "us-east-1"
         clippy::too_many_lines,
         reason = "Keep the single-build, startup and restart lifecycle together as one end-to-end proof."
     )]
-    #[ignore = "requires pinned local services; run node scripts/run_native_aws_integration.mjs"]
+    #[ignore = "requires pinned local AWS emulators; run `node scripts/run_native_aws_integration.mjs`"]
     fn generated_native_aws_emulator_contracts() {
         let services = Services::required();
         phase("AWS emulator proof: seed independent services and scaffold real project");

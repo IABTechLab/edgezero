@@ -94,6 +94,8 @@ impl AwsPreparation {
         limits: AwsPreparationLimits,
     ) -> Result<Self, PreparationError> {
         limits.validate()?;
+        // This is the largest configured timeout. Representability belongs to
+        // the native clock; settings validation only checks timeout ordering.
         let duration = Duration::from_millis(limits.preparation_timeout_ms);
         let deadline = clock
             .now()
@@ -152,19 +154,8 @@ impl AwsPreparation {
                 url: url.as_str().to_owned(),
                 auth,
             };
-            let auth_metadata = match &target.auth {
-                AuthorizationIdentity::NoBearer { env_name } => {
-                    env_name.as_ref().map_or(0, String::len)
-                }
-                AuthorizationIdentity::Bearer {
-                    env_name,
-                    token: bearer_token,
-                } => env_name
-                    .as_ref()
-                    .map_or(Some(0), |name| Some(name.len()))
-                    .and_then(|bytes| bytes.checked_add(bearer_token.len()))
-                    .ok_or(PreparationError::SizeLimit)?,
-            };
+            // Bearer bytes, including their length, are private cache identity only.
+            let auth_metadata = settings.access_token_env.as_ref().map_or(0, String::len);
             let target_metadata = target
                 .url
                 .len()
@@ -289,7 +280,8 @@ impl AwsPreparation {
         let cap = usize::try_from(self.limits.max_config_document_bytes.min(remaining_payload))
             .map_err(|_error| PreparationError::InvalidLimits)?;
         let fetched = timeout(budget, async {
-            let response = request.send().await.map_err(map_http_error)?;
+            let classify = |error| map_http_error(&error);
+            let response = request.send().await.map_err(classify)?;
             if !response.status().is_success() {
                 return Err(match response.status().as_u16() {
                     401 | 403 => PreparationError::AccessDenied,
@@ -320,7 +312,7 @@ impl AwsPreparation {
             let mut stream = response.bytes_stream();
             let mut body = Vec::with_capacity(cap.min(16 * 1024));
             while let Some(chunk_result) = stream.next().await {
-                let chunk_bytes = chunk_result.map_err(map_http_error)?;
+                let chunk_bytes = chunk_result.map_err(classify)?;
                 if chunk_bytes.len() > cap.saturating_sub(body.len()) {
                     return Err(PreparationError::SizeLimit);
                 }
@@ -594,8 +586,12 @@ impl SecretStore for SecretSnapshot {
 }
 
 #[cfg(feature = "appconfig-agent")]
-fn map_http_error(_error: reqwest::Error) -> PreparationError {
-    PreparationError::Unavailable
+fn map_http_error(error: &reqwest::Error) -> PreparationError {
+    if error.is_timeout() {
+        PreparationError::Deadline
+    } else {
+        PreparationError::Unavailable
+    }
 }
 
 #[cfg(test)]
@@ -700,6 +696,31 @@ mod tests {
             .expect("entry");
         assert_eq!(value.as_ref(), "{\"x\":\"\u{fc}\"}  ");
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn typed_agent_http_timeout_is_a_deadline() {
+        use tokio::net::TcpListener;
+
+        // Keep a loopback listener open without responding to the request so
+        // reqwest, rather than the outer preparation timer, supplies the error.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("literal loopback");
+        let error = ClientBuilder::new()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(format!(
+                "http://{}",
+                listener.local_addr().expect("address")
+            ))
+            .timeout(Duration::from_millis(100))
+            .send()
+            .await
+            .expect_err("stalled response");
+        assert!(error.is_timeout());
+        assert_eq!(map_http_error(&error), PreparationError::Deadline);
     }
 
     #[test]

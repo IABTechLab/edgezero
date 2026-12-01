@@ -702,7 +702,7 @@ mod tests {
             assert_eq!(forward_result.elapsed, Duration::from_millis(9));
             assert!(matches!(
                 forward_result.outcome,
-                Err(EdgeError::BadRequest { .. })
+                Err(EdgeError::Internal { .. })
             ));
 
             let earlier = start
@@ -794,7 +794,7 @@ mod tests {
                 .slots()
                 .iter()
                 .map(|slot| match &resolved(slot).outcome {
-                    Err(EdgeError::BadRequest { message, .. }) => message.as_str(),
+                    Err(EdgeError::Internal { source, .. }) => source.to_string(),
                     other => panic!("expected preflight rejection, got {other:?}"),
                 })
                 .collect();
@@ -841,8 +841,11 @@ mod tests {
                             )
                             .await
                             .expect_err("preflight rejection");
-                        assert!(matches!(error, EdgeError::BadRequest { .. }));
-                        assert_eq!(error.message(), "GET/HEAD request must not carry a body");
+                        assert!(matches!(error, EdgeError::Internal { .. }));
+                        assert_eq!(
+                            error.message(),
+                            "internal error: GET/HEAD request must not carry a body"
+                        );
                         Ok::<_, EdgeError>("selected")
                     },
                 );
