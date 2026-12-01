@@ -312,7 +312,9 @@ code cannot replace the managed outcome. Response finalization never resolves it
 
 The unmanaged request converter, legacy dispatch, and unconfigured Spin applications expose
 `NoSelection`. Fastly and Cloudflare managed dispatch select their own platform geography
-automatically; absent platform geography yields `MissingMetadata`. Returning a context to an
+automatically; absent platform geography yields `MissingMetadata`. Cloudflare reads it only with
+[direct ingress](./adapters/cloudflare.md#client-info) declared and otherwise reports
+`UntrustedIngress`. Returning a context to an
 ordinary request and constructing a new unmanaged context does not preserve its private Geo result.
 
 ## CloudFront assertion rules

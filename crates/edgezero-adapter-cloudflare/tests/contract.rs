@@ -67,6 +67,7 @@ mod tests {
         GeoUnavailableReason, SubdivisionCode,
     };
     use edgezero_core::http::{Method, Response, StatusCode, response_builder};
+    use edgezero_core::ja4::CapturedJa4;
     use edgezero_core::manifest::{BakedManifest, Manifest};
     use edgezero_core::outbound::{
         HttpClient, OutboundCollectedSlot, OutboundRequest, OutboundSlotResult, OutboundTime,
@@ -113,6 +114,7 @@ mod tests {
         fn routes() -> Result<RouterService, EdgeError> {
             Ok(RouterService::builder()
                 .get("/client", client_info_json)
+                .get("/cf-facts", cf_facts_json)
                 .build())
         }
     }
@@ -255,15 +257,21 @@ mod tests {
         }
     }
 
-    /// Requests built in the test runtime carry no `cf` object, so Cloudflare geo is
-    /// selected but unavailable.
-    fn platform_geo() -> GeoOutcome {
-        GeoOutcome::platform(GeoSource::Cloudflare, None, None)
+    /// `CloudflareService` has no manifest and so no `direct_ingress` declaration: Cloudflare
+    /// geo is selected, but its `cf` source is not admitted.
+    fn untrusted_geo() -> GeoOutcome {
+        match GeoOutcome::platform(GeoSource::Cloudflare, None, None) {
+            GeoOutcome::Selected { provider, .. } => GeoOutcome::Selected {
+                provider,
+                status: GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress),
+            },
+            no_selection @ GeoOutcome::NoSelection => no_selection,
+        }
     }
 
     fn build_test_app() -> App {
         async fn capture_uri(ctx: RequestContext) -> Result<Response, EdgeError> {
-            assert_eq!(ctx.geo(), &platform_geo());
+            assert_eq!(ctx.geo(), &untrusted_geo());
             assert_eq!(ctx.extensions().get::<GeoOutcome>(), Some(&forged_geo()));
             let body = Body::text(ctx.uri().to_string());
             let response = response_builder()
@@ -466,6 +474,12 @@ mod tests {
             reason = "store-free fixture deliberately uses default application configuration"
         )]
         impl Hooks for GeoApp {
+            fn manifest() -> BakedManifest {
+                Manifest::from_baked_json(
+                    r#"{"adapters":{"cloudflare":{"client_info":{"direct_ingress":true}}}}"#,
+                )
+            }
+
             fn owns_logging() -> bool {
                 true
             }
@@ -496,9 +510,14 @@ mod tests {
                     })
                     .to_string()
                 }
-                GeoStatus::Unavailable(reason) => {
-                    assert_eq!(*reason, GeoUnavailableReason::MissingMetadata);
+                GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata) => {
                     serde_json::json!({"status": "missing"}).to_string()
+                }
+                GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress) => {
+                    serde_json::json!({"status": "untrusted"}).to_string()
+                }
+                GeoStatus::Unavailable(reason) => {
+                    serde_json::json!({"unexpected_reason": format!("{reason:?}")}).to_string()
                 }
                 GeoStatus::Error(error) => {
                     serde_json::json!({"unexpected_error": error.to_string()}).to_string()
@@ -583,7 +602,13 @@ mod tests {
                 let actual: serde_json::Value =
                     serde_json::from_str(&response.text().await.expect("geo response body"))
                         .expect("geo response JSON");
-                assert_eq!(&actual, expected, "{entrypoint}, metadata {fields:?}");
+                // `CloudflareService` has no manifest, so it never admits `cf`.
+                let wanted = if entrypoint == "service" {
+                    &serde_json::json!({"status": "untrusted"})
+                } else {
+                    expected
+                };
+                assert_eq!(&actual, wanted, "{entrypoint}, metadata {fields:?}");
             }
         }
     }
@@ -678,6 +703,73 @@ mod tests {
             .await
             .expect("service response");
         assert_eq!(response.text().await.expect("body"), not_exposed);
+    }
+
+    // Test-only labels for the two other `cf` readers, geo and JA4.
+    #[edgezero_core::action]
+    async fn cf_facts_json(ctx: RequestContext) -> String {
+        let geo = match ctx.geo() {
+            GeoOutcome::Selected {
+                status: GeoStatus::Located { location, .. },
+                ..
+            } => location.country().as_str().to_owned(),
+            GeoOutcome::Selected {
+                status: GeoStatus::Unavailable(reason),
+                ..
+            } => format!("{reason:?}"),
+            other @ (GeoOutcome::NoSelection
+            | GeoOutcome::Selected {
+                status: GeoStatus::Error(_),
+                ..
+            }) => format!("unexpected {other:?}"),
+        };
+        let ja4 = match ctx.ja4() {
+            Some(CapturedJa4::Captured { .. }) => "Captured".to_owned(),
+            Some(CapturedJa4::Unavailable(reason)) => format!("{reason:?}"),
+            None => "None".to_owned(),
+        };
+        format!("{geo}|{ja4}")
+    }
+
+    /// A request whose `cf` claims a country and a JA4 fingerprint, as a service-binding
+    /// caller can send.
+    fn cf_facts_request() -> CfRequest {
+        let inner = Clone::clone(cf_request(CfMethod::Get, "/cf-facts", None).inner());
+        let bot = Object::new();
+        Reflect::set(
+            &bot,
+            &JsValue::from_str("ja4"),
+            &JsValue::from_str("t13d1516h2_8daaf6152771_e5627efa2ab1"),
+        )
+        .expect("ja4");
+        let cf = Object::new();
+        Reflect::set(&cf, &JsValue::from_str("country"), &JsValue::from_str("US"))
+            .expect("country");
+        Reflect::set(&cf, &JsValue::from_str("botManagement"), &bot).expect("botManagement");
+        Reflect::set(&inner, &JsValue::from_str("cf"), &cf).expect("cf metadata");
+        CfRequest::from(inner)
+    }
+
+    #[wasm_bindgen_test]
+    async fn geo_and_ja4_read_cf_only_with_direct_ingress() {
+        assert_eq!(
+            client_info_body::<ClientInfoApp<true>>(cf_facts_request()).await,
+            "US|Captured"
+        );
+        let untrusted = "UntrustedIngress|NotExposed";
+        assert_eq!(
+            client_info_body::<ClientInfoApp<false>>(cf_facts_request()).await,
+            untrusted
+        );
+        let app =
+            App::build::<ClientInfoApp<true>>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
+                .expect("store-free application");
+        let (env, ctx, _timers) = test_env_ctx();
+        let mut response = CloudflareService::new(&app)
+            .dispatch(cf_facts_request(), env, ctx)
+            .await
+            .expect("service response");
+        assert_eq!(response.text().await.expect("body"), untrusted);
     }
 
     #[wasm_bindgen_test]
