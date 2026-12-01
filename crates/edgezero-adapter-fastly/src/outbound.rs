@@ -3247,7 +3247,7 @@ mod fastly_impl {
             let slot = resolved(&results.slots()[0]);
 
             assert_eq!(slot.elapsed, Duration::from_millis(9));
-            assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+            assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
         }
 
         #[test]
@@ -3294,7 +3294,7 @@ mod fastly_impl {
                     .slots()
                     .iter()
                     .map(resolved)
-                    .all(|slot| matches!(slot.outcome, Err(EdgeError::BadRequest { .. })))
+                    .all(|slot| matches!(slot.outcome, Err(EdgeError::Internal { .. })))
             );
         }
 
@@ -3416,7 +3416,7 @@ mod fastly_impl {
                     if mixed {
                         assert!(matches!(
                             resolved(&result.slots()[0]).outcome,
-                            Err(EdgeError::BadRequest { .. })
+                            Err(EdgeError::Internal { .. })
                         ));
                         assert!(matches!(
                             result.slots()[2],

@@ -5,7 +5,7 @@ fn pre_separation_inventory(mut inventory: Value) -> Value {
     use super::ownership_tests::{AXUM_CORRECTNESS, AXUM_NATIVE, AXUM_QUALIFICATION};
 
     let previous = "scripts/run_test_nonzero.sh --include-ignored --inventory axum/native-tcp,unit/axum,axum/http1,axum,axum/http1-chunked cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum,test-utils --all-targets";
-    let mut counts = (0, 0);
+    let mut counts = (0, 0, 0);
     for row in inventory["cases"].as_array_mut().unwrap() {
         if row["command"] == AXUM_NATIVE {
             row["command"] = json!(previous);
@@ -22,8 +22,24 @@ fn pre_separation_inventory(mut inventory: Value) -> Value {
                 Some(json!([AXUM_CORRECTNESS]))
             );
         }
+        // The redirect-policy sentinel was renamed when contract violations became internal errors.
+        if let Some(sentinels) = row
+            .get_mut("additional_sentinels")
+            .and_then(Value::as_array_mut)
+        {
+            for sentinel in sentinels {
+                if sentinel
+                    == "outbound::redirect_tests::policy_returned_invalid_request_is_an_internal_error_at_the_selected_hop"
+                {
+                    *sentinel = json!(
+                        "outbound::redirect_tests::policy_returned_invalid_request_remains_a_client_error_at_the_selected_hop"
+                    );
+                    counts.2 += 1;
+                }
+            }
+        }
     }
-    assert_eq!(counts, (37, 1));
+    assert_eq!(counts, (37, 1, 1));
     inventory
 }
 
@@ -84,7 +100,7 @@ fn reviewed_catalog_scenarios_preserve_all_parser_policy_and_selection_outcomes(
     );
     assert_eq!(
         hash(&inventory_bytes),
-        "60d761748e28de9bd1a4d69d43a36c3cbd45ebb1d94cf68ee87b5c95a6810a58"
+        "95f3f0d32f72e322a8bd65905df8b9793d1560789a6624864ea1529e012b0023"
     );
     assert_eq!(
         reviewed["original_test_titles"].as_array().unwrap().len(),

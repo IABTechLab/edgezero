@@ -2829,7 +2829,7 @@ mod worker_impl {
 
             let slot = resolved_slot(&results.slots()[0]);
             assert_eq!(slot.elapsed, Duration::from_millis(9));
-            assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+            assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
         }
 
         #[wasm_bindgen_test]
@@ -3708,7 +3708,7 @@ mod worker_impl {
                                 && response_mode == ResponseMode::Streamed
                             {
                                 assert!(
-                                    matches!(result, Err(EdgeError::BadRequest { .. })),
+                                    matches!(result, Err(EdgeError::Internal { .. })),
                                     "streamed batches reject before response processing"
                                 );
                             } else if offset < 10 {

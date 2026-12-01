@@ -1798,7 +1798,7 @@ fn policy_stop_returns_the_answering_head_as_final() {
 }
 
 #[test]
-fn policy_returned_invalid_request_remains_a_client_error_at_the_selected_hop() {
+fn policy_returned_invalid_request_is_an_internal_error_at_the_selected_hop() {
     let fixture = Fixture::new([Reply::bytes(StatusCode::FOUND, b"")
         .location("/next")
         .step()]);
@@ -1810,7 +1810,7 @@ fn policy_returned_invalid_request_remains_a_client_error_at_the_selected_hop() 
         })),
         1,
     );
-    assert!(matches!(error, EdgeError::BadRequest { .. }));
+    assert!(matches!(error, EdgeError::Internal { .. }));
     assert_eq!(fixture.sent(), 1);
 }
 

@@ -11288,7 +11288,7 @@
         "outbound::redirect_tests::non_http_target_can_be_stopped_rejected_or_replaced_but_not_followed_prepared",
         "outbound::redirect_tests::taking_prepared_request_then_following_prepared_is_a_protocol_failure",
         "outbound::redirect_tests::policy_observes_normalized_head_and_next_request_before_any_next_dispatch",
-        "outbound::redirect_tests::policy_returned_invalid_request_remains_a_client_error_at_the_selected_hop"
+        "outbound::redirect_tests::policy_returned_invalid_request_is_an_internal_error_at_the_selected_hop"
       ],
       "command": "scripts/run_test_nonzero.sh --inventory unit/core cargo test --offline --locked -p edgezero-core --features test-utils --lib",
       "expected": "Unit. A policy rejection returns the application's value with redirect number 1 and no second request. A policy stop returns the 3xx with \"stopped by policy\". A modified next request is sent exactly as returned. A `javascript:` target reaches the policy with no prepared request. A policy that asks to follow a prepared request there gets a 502 protocol failure.",

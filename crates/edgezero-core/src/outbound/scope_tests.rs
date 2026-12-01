@@ -698,7 +698,7 @@ fn response_owned_body_is_rejected_before_any_outbound_transport() {
             }
             OutboundSendMode::Follow => panic!("only direct facade modes are tested"),
         };
-        assert!(matches!(error, EdgeError::BadRequest { .. }));
+        assert!(matches!(error, EdgeError::Internal { .. }));
         assert!(
             observed
                 .entered

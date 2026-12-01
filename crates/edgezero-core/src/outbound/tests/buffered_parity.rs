@@ -235,7 +235,7 @@ fn buffered_begin_collect_matches_send_defaults_status_headers_bytes_limits_and_
                 "upload-cap" => {
                     Some(("payload_too_large", 413, None, None, Some("OutboundUpload")))
                 }
-                "get-body" => Some(("bad_request", 400, None, None, None)),
+                "get-body" => Some(("internal", 500, None, None, None)),
                 "zero-timeout" => {
                     Some(("gateway_timeout", 504, None, Some("PerCallTimeout"), None))
                 }

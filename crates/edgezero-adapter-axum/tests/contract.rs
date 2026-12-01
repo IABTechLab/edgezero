@@ -336,7 +336,7 @@ async fn begin_streamed_upload_rejection_precedes_scheduler_and_body_polling() {
         )
         .await
         .expect_err("streamed Begin upload is unsupported");
-    assert!(matches!(error, EdgeError::BadRequest { .. }));
+    assert!(matches!(error, EdgeError::Internal { .. }));
     assert_eq!(polls.load(Ordering::SeqCst), 0);
 }
 
@@ -778,7 +778,7 @@ async fn batch_preflight_precedence_and_indices() {
         .iter()
         .map(
             |slot| match &resolved_slot(slot).outcome {
-                Err(EdgeError::BadRequest { message, .. }) => message.as_str(),
+                Err(EdgeError::Internal { source, .. }) => source.to_string(),
                 other => panic!("expected preflight rejection, got {other:?}"),
             },
         )

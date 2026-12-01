@@ -199,19 +199,19 @@ pub(super) fn validate_options(request: &OutboundRequest) -> Result<(), EdgeErro
         return Ok(());
     };
     if !matches!(request.method(), &Method::GET | &Method::HEAD) {
-        return Err(EdgeError::bad_request(
-            "image_optimizer requires GET or HEAD",
-        ));
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "image_optimizer requires GET or HEAD"
+        )));
     }
     if request.cache_policy != OutboundCachePolicy::PlatformDefault {
-        return Err(EdgeError::bad_request(
-            "image_optimizer requires default cache policy",
-        ));
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "image_optimizer requires default cache policy"
+        )));
     }
     if options.region_setting().is_none() {
-        return Err(EdgeError::bad_request(
-            "image_optimizer requires an explicit region",
-        ));
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "image_optimizer requires an explicit region"
+        )));
     }
     Ok(())
 }
@@ -244,7 +244,7 @@ mod tests {
         ] {
             let error = validate_for_dispatch(&request, OutboundSendMode::Send)
                 .expect_err("invalid optimizer combination");
-            assert!(matches!(error, EdgeError::BadRequest { .. }));
+            assert!(matches!(error, EdgeError::Internal { .. }));
             assert!(error.message().contains("image_optimizer"));
         }
         for method in [Method::GET, Method::HEAD] {

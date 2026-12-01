@@ -940,7 +940,7 @@ mod tests {
                     .now_or_never()
                     .expect("preflight is immediately ready")
                     .expect_err("streamed Begin upload must be refused");
-                assert!(matches!(error, EdgeError::BadRequest { .. }));
+                assert!(matches!(error, EdgeError::Internal { .. }));
                 assert_eq!(probe.polls.load(Ordering::SeqCst), 0);
                 return Err(error);
             }
@@ -988,7 +988,7 @@ mod tests {
             .expect("bounded Begin forwarding");
             assert_eq!(exit.expect("connection"), ConnectionExit::Completed);
             if method == Method::POST {
-                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+                assert!(response.starts_with("HTTP/1.1 500"), "{response}");
                 assert!(!accepted);
                 assert!(receipt.is_none());
                 assert_eq!(probe.polls.load(Ordering::SeqCst), 0);
