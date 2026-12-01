@@ -431,10 +431,17 @@ impl DynamoDbRecordStore {
         {
             return Err(invalid_input());
         }
+        let value_position = cursor
+            .sk
+            .strip_prefix("r#")
+            .is_some_and(|key| key.starts_with(prefix));
         let key = physical_key(cursor.pk, cursor.sk);
         validate_position(&key).map_err(|_error| invalid_input())?;
+        // A partition Query only ever stops on a value row inside its key range.
         if let Some(expected_partition) = partition
-            && key.get("pk") != Some(&AttributeValue::S(self.partition_key(expected_partition)?))
+            && (!value_position
+                || key.get("pk")
+                    != Some(&AttributeValue::S(self.partition_key(expected_partition)?)))
         {
             return Err(invalid_input());
         }
@@ -555,13 +562,13 @@ impl DynamoDbRecordStore {
                 values.insert(":pk".to_owned(), AttributeValue::S(self.partition_key(query_partition)?));
                 let output = self.inner.client.query().table_name(&self.inner.table).consistent_read(true)
                     .scan_index_forward(true).limit(native_limit)
-                    .key_condition_expression("#pk = :pk")
+                    // Value SKs share `r#<partition>`; allocator `g#` rows sort first
+                    // and stay outside the key range, so `Limit` counts only values.
+                    .key_condition_expression("#pk = :pk AND begins_with(#sk, :prefix)")
                     .filter_expression("#format = :format AND #kind = :kind")
                     .projection_expression("#pk, #sk, #format, #kind")
                     .set_expression_attribute_names(Some(names))
-                    // Query cannot filter a key attribute. Full membership is
-                    // checked below, while the partition PK already bounds keys.
-                    .set_expression_attribute_values(Some(values.into_iter().filter(|(name, _)| name != ":prefix").collect()))
+                    .set_expression_attribute_values(Some(values))
                     .set_exclusive_start_key(after.clone())
                     .customize().config_override(self.inner.operation_policy(deadline)?)
                     .send().await.map_err(|_error| KvError::Unavailable)?;
