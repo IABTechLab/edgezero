@@ -1699,14 +1699,33 @@ fn map_secret_error(
     }
 }
 
+/// Names the first violating field and its failing rule, never the rejected value: the message
+/// reaches the 422 body and the request log, and the validator's own `Display` echoes the value.
+pub(crate) fn validation_failure(errors: &validator::ValidationErrors) -> EdgeError {
+    match first_violation(errors) {
+        Some((field, rule)) => {
+            EdgeError::validation(format!("{field}: failed `{rule}` validation"))
+        }
+        None => EdgeError::validation("request failed validation"),
+    }
+}
+
+fn first_violating_field(errors: &validator::ValidationErrors) -> Option<String> {
+    first_violation(errors).map(|(field, _rule)| field)
+}
+
 /// Walk `errors` recursively and return the first violating field's DOTTED
-/// PATH (e.g. `"service.timeout_ms"` for a nested failure).
+/// PATH (e.g. `"service.timeout_ms"` for a nested failure) with its first rule code.
 ///
 /// Keys are sorted for determinism across runs — required for the 6.3.1
 /// contract test. An earlier draft only looked at top-level keys,
 /// collapsing nested paths like `service.timeout_ms` to `"service"`.
-fn first_violating_field(errors: &validator::ValidationErrors) -> Option<String> {
-    fn walk(errors: &validator::ValidationErrors, prefix: &str, out: &mut Option<String>) {
+fn first_violation(errors: &validator::ValidationErrors) -> Option<(String, String)> {
+    fn walk(
+        errors: &validator::ValidationErrors,
+        prefix: &str,
+        out: &mut Option<(String, String)>,
+    ) {
         if out.is_some() {
             return;
         }
@@ -1721,8 +1740,11 @@ fn first_violating_field(errors: &validator::ValidationErrors) -> Option<String>
                 format!("{prefix}.{key}")
             };
             match errors.errors().get(key) {
-                Some(validator::ValidationErrorsKind::Field(_)) => {
-                    *out = Some(path);
+                Some(validator::ValidationErrorsKind::Field(field_errors)) => {
+                    let rule = field_errors
+                        .first()
+                        .map_or_else(|| "unknown".to_owned(), |error| error.code.to_string());
+                    *out = Some((path, rule));
                     return;
                 }
                 Some(validator::ValidationErrorsKind::Struct(inner)) => {
@@ -1750,7 +1772,7 @@ fn first_violating_field(errors: &validator::ValidationErrors) -> Option<String>
             }
         }
     }
-    let mut out: Option<String> = None;
+    let mut out: Option<(String, String)> = None;
     walk(errors, "", &mut out);
     out
 }
@@ -2187,6 +2209,69 @@ mod tests {
             .err()
             .expect("expected validation error");
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn validation_errors_name_the_field_and_rule_without_the_rejected_value() {
+        let form = || ctx_with_form("username=zq");
+        let json = || {
+            let body = Body::json(&ValidatedPayload {
+                name: String::new(),
+            })
+            .expect("json");
+            ctx(body, PathParams::default())
+        };
+        for (result, expected, rejected) in [
+            (
+                block_on(ValidatedFormWithin::<ValidatedFormData, 64>::from_request(
+                    &form(),
+                ))
+                .err(),
+                "username: failed `length` validation",
+                "zq",
+            ),
+            (
+                block_on(ValidatedForm::<ValidatedFormData>::from_request(&form())).err(),
+                "username: failed `length` validation",
+                "zq",
+            ),
+            (
+                block_on(ValidatedQuery::<ValidatedQueryParams>::from_request(
+                    &ctx_with_query("page=200"),
+                ))
+                .err(),
+                "page: failed `range` validation",
+                "200",
+            ),
+            (
+                block_on(ValidatedPath::<ValidatedPathParams>::from_request(&ctx(
+                    Body::empty(),
+                    params(&[("id", "this-id-is-way-too-long")]),
+                )))
+                .err(),
+                "id: failed `length` validation",
+                "this-id-is-way-too-long",
+            ),
+            (
+                block_on(ValidatedJson::<ValidatedPayload>::from_request(&json())).err(),
+                "name: failed `length` validation",
+                "\"\"",
+            ),
+            (
+                block_on(ValidatedJsonWithin::<ValidatedPayload, 64>::from_request(
+                    &json(),
+                ))
+                .err(),
+                "name: failed `length` validation",
+                "\"\"",
+            ),
+        ] {
+            let error = result.expect("validation error");
+            assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(error.message(), expected);
+            assert!(!error.message().contains(rejected));
+            assert!(!error.to_string().contains(rejected));
+        }
     }
 
     #[test]

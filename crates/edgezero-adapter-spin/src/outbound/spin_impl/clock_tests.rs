@@ -75,7 +75,7 @@ fn method_entry_and_preflight_elapsed_use_the_injected_clock() {
         panic!("resolved slot");
     };
     assert_eq!(slot.elapsed, Duration::from_millis(9));
-    assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+    assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
 }
 
 #[test]

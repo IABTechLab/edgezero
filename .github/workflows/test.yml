@@ -227,6 +227,11 @@ jobs:
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-fastly --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-spin --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
 
+      - name: Cloudflare native bounded secret tests
+        if: matrix.suite == 'workspace'
+        run: >-
+          scripts/run_test_nonzero.sh bounded_secret_read_uses_injected_clock cargo test --offline --locked -p edgezero-adapter-cloudflare --features cloudflare --test secret_store_bounded
+
       - name: Check feature compilation
         if: matrix.suite == 'workspace'
         run: cargo check --workspace --all-targets --features "fastly cloudflare spin"

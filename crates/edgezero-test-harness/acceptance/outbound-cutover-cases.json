@@ -3185,7 +3185,7 @@
         "outbound::fastly_impl::tests::registration_observation_retains_late_success_without_renewing_budget",
         "outbound::fastly_impl::tests::retained_client_records_registration_in_each_invoking_callback",
         "request::synthesis_tests::registration_observation_is_canonical_before_prepare_and_in_handler",
-        "outbound::fastly_impl::tests::b31_registered_transport_preserves_origin_and_wire_authority"
+        "outbound::fastly_impl::tests::backend_registered_transport_preserves_origin_and_wire_authority"
       ],
       "command": "scripts/run_test_nonzero.sh --inventory unit/fastly cargo test --offline --locked -p edgezero-adapter-fastly --no-default-features --features fastly,test-utils --target wasm32-wasip1 --lib",
       "expected": "**EZ-2.13 warning boundary, any host with injected time and a recording logger.** A backend registration lasting just below 50 ms emits no slow-registration warning; durations of exactly 50 ms and above each emit one record at `warn` when that level is enabled. Cover both successful and failed registration. Assert request-local registration/configuration counts and total/longest durations, and unchanged response status/body/public errors. No query, credential or raw header is logged. This is a deterministic log/observation assertion, not a bound on provider registration latency. EdgeZero supplies this result in the EZ-Q1 record.",
@@ -11288,7 +11288,7 @@
         "outbound::redirect_tests::non_http_target_can_be_stopped_rejected_or_replaced_but_not_followed_prepared",
         "outbound::redirect_tests::taking_prepared_request_then_following_prepared_is_a_protocol_failure",
         "outbound::redirect_tests::policy_observes_normalized_head_and_next_request_before_any_next_dispatch",
-        "outbound::redirect_tests::policy_returned_invalid_request_remains_a_client_error_at_the_selected_hop"
+        "outbound::redirect_tests::policy_returned_invalid_request_is_an_internal_error_at_the_selected_hop"
       ],
       "command": "scripts/run_test_nonzero.sh --inventory unit/core cargo test --offline --locked -p edgezero-core --features test-utils --lib",
       "expected": "Unit. A policy rejection returns the application's value with redirect number 1 and no second request. A policy stop returns the 3xx with \"stopped by policy\". A modified next request is sent exactly as returned. A `javascript:` target reaches the policy with no prepared request. A policy that asks to follow a prepared request there gets a 502 protocol failure.",

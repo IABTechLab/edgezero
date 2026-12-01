@@ -16,6 +16,7 @@ use crate::error::{
     StoreExtractionReason,
 };
 use crate::error_detail::ProviderFailureDetail;
+use crate::extractor::validation_failure;
 use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use crate::http::{
     Extensions, HeaderMap, HeaderValue, Method, Request, RequestParts, Uri, Version,
@@ -997,7 +998,7 @@ impl RequestContext {
     pub(crate) fn validation_error(&self, error: &ValidationErrors) -> EdgeError {
         match self.framework_error_detail {
             FrameworkErrorDetail::CategoryOnly => EdgeError::validation("validation failed"),
-            FrameworkErrorDetail::Default => EdgeError::validation(error.to_string()),
+            FrameworkErrorDetail::Default => validation_failure(error),
         }
     }
 

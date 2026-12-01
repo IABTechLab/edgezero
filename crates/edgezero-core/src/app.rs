@@ -1044,6 +1044,8 @@ mod tests {
                             || path == "/application-error"
                         {
                             assert_eq!(message, fixed, "{path}");
+                        } else if status == StatusCode::UNPROCESSABLE_ENTITY {
+                            assert_eq!(message, "value: failed `length` validation", "{path}");
                         } else {
                             assert!(message.contains(SENTINEL), "{path}: {message}");
                         }

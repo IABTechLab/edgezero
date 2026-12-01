@@ -870,6 +870,8 @@ mod tests {
                 drop(body);yield_now().await;
                 assert_eq!(polls.load(Ordering::SeqCst),terminal_polls);
                 assert_eq!(released.load(Ordering::SeqCst),1);
+                assert_eq!(connection.next_deadline().is_some(),mode=="eof","a handed-off response bounds the connection until its bytes flush");
+                connection.flushed();
                 assert!(connection.next_deadline().is_none());
                 let recorded_after=reports.lock().expect("reports");
                 assert_eq!(recorded_after.len(),1);assert_eq!(recorded_after[0].outcome,expected);
