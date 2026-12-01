@@ -1194,18 +1194,18 @@ origin-visible request header. Fastly maps it to request pass; Cloudflare maps i
 semantics are already satisfied without transport mutation. Redirect hops are new requests and
 must clone the policy deliberately.
 
-`PlatformDefaultWithSurrogateKey(HeaderValue)` adds request-local Fastly SDK cache metadata,
-not an outbound request header or TTL/freshness override. It extends origin response surrogate
-keys without making private/no-store responses cacheable. The typed enum cannot also select
-Bypass, whose pass mode would be cleared by Fastly's tag setter. Space-separated keys are
-permitted; the Fastly adapter discards invalid individual space-delimited keys outside
-printable ASCII 0x21..=0x7e before calling SDK 0.13.1, whose whole-value text conversion
-would otherwise discard valid neighboring keys too. No extra key-size/count/ASCII restriction
-is added. Callers preserve their own fail-closed policy if a string cannot become HeaderValue. Axum/Spin ignore this metadata and Cloudflare
-keeps platform-default caching without purge emulation; other capabilities remain unchanged.
-Image Optimizer still requires exactly PlatformDefault because the pinned SDK overrides tags
-on its optimizer path. Tagged+optimizer fails preflight before body polling/provider I/O.
-The enum loses Copy; the borrow-returning cache_policy_setting getter avoids readback clones.
+`PlatformDefaultWithSurrogateKey(HeaderValue)` adds request-local cache metadata through
+Fastly SDK 0.13.3, not an outbound request header or TTL/freshness override. It extends origin
+response surrogate keys without making private/no-store responses cacheable. The enum cannot
+also select `Bypass`, whose pass mode would be cleared by Fastly's tag setter. The list must
+contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e` and are separated by
+ASCII spaces. Common dispatch preflight rejects the entire invalid list as `BadRequest` before
+body polling or provider I/O. It does not deduplicate keys or set size or count limits.
+Axum and Spin accept valid lists without changing transport behavior. Cloudflare rejects
+the tagged policy in adapter preflight before Fetch; its untagged cache modes are unchanged.
+Image Optimizer still requires exactly `PlatformDefault` because the pinned SDK overrides tags
+on its optimizer path. Tagged requests with Image Optimizer fail preflight before body polling
+or provider I/O. The enum loses `Copy`; `cache_policy_setting()` borrows it.
 
 **Authority separation.** The canonical URI remains the only source for DNS/backend target, TLS
 SNI, and certificate verification. `host_authority_override` controls only HTTP `Host` or

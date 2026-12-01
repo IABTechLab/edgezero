@@ -159,9 +159,8 @@ provision --adapter fastly` creates the remote store and writes only the
   `[setup.kv_stores.<logical-id>]` block; the example below assumes `sessions`.
 
   ```toml
-  [[local_server.kv_stores.sessions]]
-  key = "__init__"
-  data = ""
+  [local_server.kv_stores]
+  sessions = []
 
   [setup.kv_stores.sessions]
   description = "Application KV store"

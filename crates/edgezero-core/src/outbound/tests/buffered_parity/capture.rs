@@ -16,16 +16,13 @@ pub fn error_value(error: &EdgeError) -> Value {
     } else {
         None
     };
-    let rejection = if error.kind() == "bad_request" {
-        match error.message().as_str() {
-            "GET/HEAD request must not carry a body" => Some("get_body"),
-            "Spin cannot separate the outbound Host authority from the connection target" => {
-                Some("unsupported_authority")
-            }
-            _ => None,
-        }
-    } else {
-        None
+    let rejection = match (error.kind(), error.message().as_str()) {
+        ("internal", "internal error: GET/HEAD request must not carry a body") => Some("get_body"),
+        (
+            "bad_request",
+            "Spin cannot separate the outbound Host authority from the connection target",
+        ) => Some("unsupported_authority"),
+        _ => None,
     };
     json!({"kind":error.kind(),"status":error.status().as_u16(),"reason":reason,"cause":cause,
     "rejection":rejection,"upload_origin":error.request_body_overflow_origin().map(|origin|format!("{origin:?}")),

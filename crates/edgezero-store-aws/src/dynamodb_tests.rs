@@ -28,7 +28,6 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::config::Credentials;
-use aws_sdk_dynamodb::config::timeout::TimeoutConfig;
 use aws_sdk_dynamodb::config::{Region, retry::RetryConfig};
 use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
 use aws_sdk_dynamodb::primitives::Blob;
@@ -39,6 +38,7 @@ use bytes::Bytes;
 use edgezero_core::key_value_store::{KvError, KvHandle, KvPage, KvStore};
 use serde_json::{Value, json};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
+use tokio::time::sleep;
 
 const TABLE: &str = "fixture-kv";
 const NAMESPACE: &str = "sdk-tests";
@@ -147,6 +147,7 @@ impl DynamoFixture {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         worker_accepted.fetch_add(1, Ordering::Relaxed);
+                        stream.set_nonblocking(false).expect("blocking stream");
                         stream
                             .set_read_timeout(Some(Duration::from_secs(3)))
                             .expect("set read timeout");
@@ -341,20 +342,21 @@ fn respond(state: &mut FixtureState, target: &str, body: &Value) -> (u16, Value)
                 .and_then(|key| key["sk"]["S"].as_str())
                 .unwrap_or("");
             let limit = usize::try_from(body["Limit"].as_u64().unwrap_or(100)).unwrap_or(100);
-            let matching: Vec<_> = state
+            let selected: Vec<_> = state
                 .rows
                 .iter()
                 .filter(|(key, _)| {
                     key.pk == partition && key.sk.starts_with(prefix) && key.sk.as_str() > after
                 })
+                .take(limit)
                 .collect();
-            let selected: Vec<_> = matching.iter().take(limit).copied().collect();
             let rows: Vec<Value> = selected
                 .iter()
                 .map(|(key, row)| row_to_item(key, row))
                 .collect();
             let mut response = json!({"Items": rows});
-            if matching.len() > limit {
+            // Reaching Limit can return a continuation even on the last matching row.
+            if selected.len() == limit {
                 let (last_key, _) = selected
                     .last()
                     .expect("positive query limit has selected row");
@@ -421,16 +423,13 @@ pub(super) fn loopback_client(
         .to_builder()
         .region(Region::new(REGION))
         .endpoint_url(endpoint)
-        .retry_config(RetryConfig::standard().with_max_attempts(1))
-        .timeout_config(
-            TimeoutConfig::builder()
-                .connect_timeout(budget.min(Duration::from_millis(limits.connect_timeout_ms)))
-                .operation_attempt_timeout(
-                    budget.min(Duration::from_millis(limits.attempt_timeout_ms)),
-                )
-                .operation_timeout(budget)
-                .build(),
+        // A retryable 500 would be replayed without the provider's per-call override.
+        .retry_config(
+            RetryConfig::standard()
+                .with_max_attempts(3)
+                .with_initial_backoff(Duration::from_millis(10)),
         )
+        .timeout_config(timeout_policy(limits, budget))
         .build();
     Client::from_conf(config)
 }
@@ -593,6 +592,17 @@ fn malformed_and_cross_scope_cursors_fail_before_http() {
         .block_on(store.store.list_keys_page("", Some("not-a-cursor"), 2));
     assert!(matches!(malformed, Err(KvError::Validation(_))));
     assert_eq!(store.fixture.request_count(), before);
+    for limit in [
+        0,
+        MAX_PAGE_KEYS
+            .checked_add(1)
+            .expect("page limit has headroom"),
+    ] {
+        let result = store
+            .runtime
+            .block_on(store.store.list_keys_page("", None, limit));
+        assert!(matches!(result, Err(KvError::Validation(_))));
+    }
     let cursor = store
         .store
         .encode_cursor("p/", "p/after".to_owned())
@@ -657,6 +667,61 @@ fn empty_expired_query_page_with_last_evaluated_key_is_not_filled() {
     assert_eq!(queries.len(), 2);
 }
 
+#[test]
+fn query_at_exact_limit_can_require_one_final_empty_page() {
+    let store = RuntimeStore::new();
+    store.runtime.block_on(async {
+        store.store.put_bytes("p/only", Bytes::new()).await.unwrap();
+        let first = store.store.list_keys_page("p/", None, 1).await.unwrap();
+        assert_eq!(first.keys, ["p/only"]);
+        let cursor = first.cursor.as_deref().expect("limit reached");
+        let second = store
+            .store
+            .list_keys_page("p/", Some(cursor), 1)
+            .await
+            .unwrap();
+        assert!(second.keys.is_empty());
+        assert!(second.cursor.is_none());
+    });
+    let queries: Vec<_> = store
+        .fixture
+        .requests()
+        .into_iter()
+        .filter(|(target, _)| target.ends_with("Query"))
+        .collect();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0].1["Limit"], 1_u64);
+    assert_eq!(
+        queries[1].1["ExclusiveStartKey"],
+        json!({"pk":{"S":NAMESPACE}, "sk":{"S":"p/only"}})
+    );
+}
+
+#[test]
+fn query_rejects_invalid_rows_and_continuations() {
+    let store = RuntimeStore::new();
+    let cursor = store.store.encode_cursor("p/", "p/b".to_owned()).unwrap();
+    let row = |partition: &str, key: &str| json!({"pk":{"S":partition}, "sk":{"S":key}});
+    for page in [
+        json!({"Items": [row("wrong-namespace", "p/c")]}),
+        json!({"Items": [row(NAMESPACE, "z/wrong-prefix")]}),
+        json!({"Items": [row(NAMESPACE, "p/b")]}),
+        json!({"Items": [row(NAMESPACE, "p/d"), row(NAMESPACE, "p/c")]}),
+        json!({"Items": [row(NAMESPACE, "p/c"), row(NAMESPACE, "p/d"), row(NAMESPACE, "p/e")]}),
+        json!({"LastEvaluatedKey": row(NAMESPACE, "p/b")}),
+        json!({"LastEvaluatedKey": {"pk":{"S":NAMESPACE}, "sk":{"S":"p/c"}, "extra":{"S":"x"}}}),
+        json!({"Items": [row(NAMESPACE, "p/d")], "LastEvaluatedKey": row(NAMESPACE, "p/c")}),
+    ] {
+        store.fixture.push_query_page(page);
+        let count = store.fixture.request_count();
+        let result = store
+            .runtime
+            .block_on(store.store.list_keys_page("p/", Some(&cursor), 2));
+        assert!(matches!(result, Err(KvError::Unavailable)));
+        assert_eq!(store.fixture.request_count(), count.checked_add(1).unwrap());
+    }
+}
+
 fn run_prepare(
     fixture: &DynamoFixture,
     settings: &DynamoDbKvSettings,
@@ -672,14 +737,40 @@ fn run_prepare(
 }
 
 #[test]
-fn preparation_describes_and_accepts_only_the_supported_active_schema() {
-    let fixture = DynamoFixture::start();
-    let result = run_prepare(&fixture, &settings());
-    result.unwrap();
-    let requests = fixture.requests();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].0.ends_with("DescribeTable"));
-    assert_eq!(requests[0].1["TableName"], TABLE);
+fn preparation_describes_and_accepts_supported_active_and_updating_tables() {
+    for status in ["ACTIVE", "UPDATING"] {
+        let fixture = DynamoFixture::start();
+        let mut table = active_table();
+        table["Table"]["TableStatus"] = json!(status);
+        fixture.set_describe_response(table);
+        run_prepare(&fixture, &settings()).unwrap();
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.ends_with("DescribeTable"));
+        assert_eq!(requests[0].1["TableName"], TABLE);
+    }
+}
+
+#[test]
+fn preparation_rejects_tables_that_are_not_ready() {
+    for status in ["CREATING", "DELETING", "FUTURE_STATUS", ""] {
+        let fixture = DynamoFixture::start();
+        let mut table = active_table();
+        if status.is_empty() {
+            table["Table"]
+                .as_object_mut()
+                .unwrap()
+                .remove("TableStatus");
+        } else {
+            table["Table"]["TableStatus"] = json!(status);
+        }
+        fixture.set_describe_response(table);
+        assert_eq!(
+            run_prepare(&fixture, &settings()).err(),
+            Some(PreparationError::InvalidResource),
+        );
+        assert_eq!(fixture.request_count(), 1);
+    }
 }
 
 #[test]
@@ -688,23 +779,32 @@ fn preparation_rejects_missing_denied_and_unsupported_tables_closed() {
         (
             400,
             json!({"__type":"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException", "message":"fixture-secret-marker"}),
+            PreparationError::Missing,
         ),
         (
             400,
             json!({"__type":"com.amazonaws.dynamodb.v20120810#AccessDeniedException", "message":"fixture-secret-marker"}),
+            PreparationError::AccessDenied,
+        ),
+        (
+            500,
+            json!({"__type":"InternalServerError", "message":"fixture-secret-marker"}),
+            PreparationError::Unavailable,
         ),
     ];
-    for (status, response) in cases {
+    for (status, response, expected) in cases {
         let fixture = DynamoFixture::start();
         fixture.fail_target("DynamoDB_20120810.DescribeTable", status, response);
         let result = run_prepare(&fixture, &settings());
         let failure = result.unwrap_err();
+        assert_eq!(failure, expected);
         assert_eq!(fixture.request_count(), 1);
         assert!(!format!("{failure:?}").contains("fixture-secret-marker"));
     }
 
     let fixture = DynamoFixture::start();
     let mut wrong_schema = active_table();
+    wrong_schema["Table"]["TableStatus"] = json!("UPDATING");
     wrong_schema["Table"]["KeySchema"][0]["AttributeName"] = json!("wrong-pk");
     fixture.set_describe_response(wrong_schema);
     let result = run_prepare(&fixture, &settings());
@@ -717,7 +817,9 @@ fn preparation_rejects_indexes_and_global_table_metadata() {
     let indexed = [
         ("GlobalSecondaryIndexes", json!([{"IndexName":"gsi"}])),
         ("LocalSecondaryIndexes", json!([{"IndexName":"lsi"}])),
+        ("VectorIndexes", json!([{"IndexName":"vector"}])),
         ("Replicas", json!([{"RegionName":"us-west-2"}])),
+        ("GlobalTableVersion", json!("2019.11.21")),
     ];
     for (field, value) in indexed {
         let fixture = DynamoFixture::start();
@@ -790,6 +892,65 @@ fn provider_enforces_value_and_key_boundaries_before_io() {
 }
 
 #[test]
+fn lowering_write_limit_preserves_reads_and_expiry_of_preexisting_values() {
+    let store = RuntimeStore::new();
+    let value = Bytes::from(vec![0x5a; DYNAMODB_MAX_VALUE_BYTES]);
+    let mut reduced = settings();
+    reduced.limits.max_value_bytes = 1;
+    let reader = DynamoDbStore::new(
+        &reduced,
+        store.store.client.clone(),
+        MonotonicClock::default(),
+    );
+    store.runtime.block_on(async {
+        store.store.put_bytes("live", value.clone()).await.unwrap();
+        store
+            .store
+            .put_bytes_with_ttl("expired", value.clone(), Duration::from_millis(1))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(5)).await;
+        assert_eq!(reader.get_bytes("live").await.unwrap(), Some(value.clone()));
+        assert!(reader.exists("live").await.unwrap());
+        assert_eq!(reader.get_bytes("expired").await.unwrap(), None);
+        assert!(!reader.exists("expired").await.unwrap());
+
+        let count = store.fixture.request_count();
+        assert!(matches!(
+            reader.put_bytes("new", value).await,
+            Err(KvError::Validation(_))
+        ));
+        assert_eq!(store.fixture.request_count(), count);
+    });
+}
+
+#[test]
+fn oversized_provider_values_fail_validation_even_if_expired() {
+    let store = RuntimeStore::new();
+    let size = DYNAMODB_MAX_VALUE_BYTES.checked_add(1).unwrap();
+    for (key, expiry) in [("over-cap", None), ("over-cap-expired", Some(1))] {
+        store.fixture.seed(
+            key,
+            Row {
+                expires_at_ms: expiry,
+                ttl_epoch_s: expiry,
+                value: vec![0x5a; size],
+            },
+        );
+        store.runtime.block_on(async {
+            assert!(matches!(
+                store.store.get_bytes(key).await,
+                Err(KvError::Unavailable)
+            ));
+            assert!(matches!(
+                store.store.exists(key).await,
+                Err(KvError::Unavailable)
+            ));
+        });
+    }
+}
+
+#[test]
 fn malformed_stored_expiry_fails_closed() {
     let store = RuntimeStore::new();
     store.fixture.seed(
@@ -852,6 +1013,33 @@ fn ttl_renewal_survives_and_plain_put_clears_expiry_fields() {
     assert!(puts[0].1["Item"].get("ttl_epoch_s").is_some());
     assert!(puts[2].1["Item"].get("expires_at_ms").is_none());
     assert!(puts[2].1["Item"].get("ttl_epoch_s").is_none());
+}
+
+#[test]
+fn baseline_sdk_client_retries_the_fixture_500() {
+    let store = RuntimeStore::new();
+    store.fixture.fail_target(
+        "DynamoDB_20120810.GetItem",
+        500,
+        json!({"__type":"InternalServerError", "message":"fixture"}),
+    );
+    let result = store.runtime.block_on(
+        store
+            .store
+            .client
+            .get_item()
+            .table_name(TABLE)
+            .set_key(Some(store.store.key_attributes("baseline")))
+            .send(),
+    );
+    let error = result.expect_err("fixture always returns 500");
+    assert_eq!(
+        error
+            .raw_response()
+            .map(|response| response.status().as_u16()),
+        Some(500)
+    );
+    assert_eq!(store.fixture.request_count(), 3);
 }
 
 #[test]
@@ -920,14 +1108,46 @@ fn ambiguous_delete_can_remove_row_before_unavailable_response() {
 
 #[test]
 fn operation_stall_is_bounded() {
-    let store = RuntimeStore::new();
+    let mut store = RuntimeStore::new();
+    store.store.limits = DynamoDbKvLimits {
+        connect_timeout_ms: 200,
+        attempt_timeout_ms: 300,
+        operation_timeout_ms: 500,
+        ..DynamoDbKvLimits::default()
+    };
     store.fixture.stall_target("DynamoDB_20120810.GetItem");
     let start = Instant::now();
     let result = store.runtime.block_on(store.store.get_bytes("stall"));
     assert!(matches!(result, Err(KvError::Unavailable)));
     assert!(
-        start.elapsed() < Duration::from_secs(4),
-        "operation timeout did not bound stall"
+        start.elapsed() < Duration::from_secs(2),
+        "operation must time out before the fixture closes the socket"
+    );
+    assert_eq!(store.fixture.request_count(), 1);
+}
+
+#[test]
+fn preparation_stall_obeys_the_shorter_session_deadline() {
+    let store = RuntimeStore::new();
+    store
+        .fixture
+        .stall_target("DynamoDB_20120810.DescribeTable");
+    let limits = AwsPreparationLimits {
+        connect_timeout_ms: 250,
+        attempt_timeout_ms: 250,
+        operation_timeout_ms: 250,
+        preparation_timeout_ms: 250,
+        ..AwsPreparationLimits::default()
+    };
+    let start = Instant::now();
+    let mut preparation = AwsPreparation::new(MonotonicClock::default(), limits).unwrap();
+    let result = store.runtime.block_on(
+        preparation.prepare_dynamodb_with_client(&settings(), store.store.client.clone()),
+    );
+    assert_eq!(result.err(), Some(PreparationError::Deadline));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "session must time out before the fixture closes the socket"
     );
     assert_eq!(store.fixture.request_count(), 1);
 }

@@ -435,8 +435,8 @@ fn validate_report(
             "post" | "body" | "bypass" => {
                 typed_error(
                     outcome,
-                    "bad_request",
-                    400,
+                    "internal",
+                    500,
                     None,
                     None,
                     Some(match case {
@@ -884,7 +884,7 @@ pub(super) mod tests {
                 "post" | "body" | "bypass" => {
                     activity["dispatches"] = json!(0);
                     vec![
-                        json!({"step":"optimizer","outcome":failed("bad_request",400,None,None,Some(match *case {"post"=>"optimizer_method","body"=>"get_body",_=>"optimizer_cache"}),None)}),
+                        json!({"step":"optimizer","outcome":failed("internal",500,None,None,Some(match *case {"post"=>"optimizer_method","body"=>"get_body",_=>"optimizer_cache"}),None)}),
                     ]
                 }
                 "mixed" => vec![

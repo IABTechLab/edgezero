@@ -96,7 +96,7 @@ pub fn error_spec(
             (adapter == "cloudflare").then_some("Unspecified"),
             None,
         )),
-        Kind::GetBody => Some(("bad_request", 400, None, None)),
+        Kind::GetBody => Some(("internal", 500, None, None)),
         Kind::Upload { cap: 0..=2 } => Some(("payload_too_large", 413, None, None)),
         Kind::Authority if adapter == "spin" => Some(("bad_request", 400, None, None)),
         _ => None,

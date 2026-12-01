@@ -28,8 +28,9 @@ EDGEZERO__LOGGING__REQUEST_RECORDS=true \
 An unset trust list, an empty string, or a string containing only spaces/tabs means no trust.
 The network parser trims spaces/tabs around entries. It rejects empty entries inside a list,
 other control characters, invalid literals, DNS names, and tokens such as `private`, `all`, or
-provider names. Family names are lowercase, with surrounding spaces/tabs allowed. Unknown
-supplied families fail even with an empty trust list. A valid family alone enables nothing.
+provider names. Family names are lowercase, with surrounding spaces/tabs allowed. An invalid
+or blank supplied family fails even with an empty trust list. Unset the family when it is not
+needed. A valid family alone enables nothing.
 Request-record booleans accept no case changes or whitespace.
 
 Invalid supplied values, including non-Unicode environment values for these settings, fail
@@ -90,13 +91,19 @@ It uses direct facts instead.
 ```mermaid
 flowchart TD
     A[Owned socket peer and received head] --> B[Validate and account original normalized head]
-    B --> C[Match explicit proxy policy]
+    B --> P[Optional application preparer sees unchecked headers]
+    P --> C[Match explicit proxy policy]
     C --> D[Validate selected family within bounds]
     D --> E[Compute checked facts and provenance]
     E --> F[Remove both raw forwarding families]
     F --> G[Admission policy]
     G --> H[Middleware and handlers]
 ```
+
+The optional received-head preparer runs after normalized head validation, before proxy checks
+or stripping. Its headers are still unchecked, regardless of peer. If the preparer needs to
+retain a fact derived from a forwarded value, authenticate the assertion independently first.
+Admission, middleware, and handlers run after the forwarding check and stripping.
 
 Select exactly one family. `forwarded` reads ordered RFC 7239 elements, including repeated
 field lines and quoted IPv6 nodes. `x-forwarded` reads an ordered X-Forwarded-For chain and
@@ -108,19 +115,20 @@ that the eventual trust walk will ignore. The service walks predecessors right t
 the current hop is trusted. The first untrusted numeric predecessor is the effective client
 boundary. It never selects the leftmost value unconditionally or skips an unknown hop.
 
-| `ForwardingResult` | Meaning                                                                                                                             |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `Absent`           | No usable selected assertions                                                                                                       |
-| `UntrustedPeer`    | Forwarding fields are present but the direct peer cannot supply trusted assertions                                                  |
-| `Accepted`         | Client, host, and scheme assertions were accepted                                                                                   |
-| `Partial`          | Some fields were accepted; missing fields use direct facts                                                                          |
-| `UnresolvedChain`  | A valid chain has a missing/unknown/obfuscated predecessor or exhausts only trusted addresses; client falls back to the direct peer |
-| `Malformed`        | Invalid syntax, recognized values, ambiguity, or bounds invalidate the whole selected assertion                                     |
+| `ForwardingResult` | Meaning                                                                                                                       |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `Absent`           | No usable selected assertions                                                                                                 |
+| `UntrustedPeer`    | Forwarding fields are present but the direct peer cannot supply trusted assertions                                            |
+| `Accepted`         | Client, host, and scheme assertions were accepted                                                                             |
+| `Partial`          | Some fields were accepted; missing fields use direct facts                                                                    |
+| `UnresolvedChain`  | A valid chain has a missing, unknown, or obfuscated predecessor or exhausts only trusted addresses; the client is unavailable |
+| `Malformed`        | Invalid syntax, recognized values, ambiguity, or bounds invalidate the whole selected assertion                               |
 
 An unresolved client chain can still supply valid final-proxy host and scheme assertions.
-Malformed client text cannot. With malformed optional forwarding metadata, an otherwise valid
-request continues using direct facts for every selected field. Existing HTTP head/framing
-violations still follow their normal rejection or abort path.
+Malformed input invalidates the entire selected assertion. An otherwise valid request continues
+with direct host and scheme and no effective client. In both cases the socket peer is still
+available from `direct_peer()`. Existing HTTP head and framing violations still follow their
+normal rejection or abort path.
 
 The selected assertion has a 16,384-byte budget, counting conceptual separators between
 repeated field values, and at most 64 chain/list slots. Forwarded allows at most 16 parameter
@@ -147,8 +155,8 @@ route. The final hop's own connection scheme is not necessarily the visitor's sc
 Hosts must be valid nonempty authorities with an optional numeric port, without userinfo,
 whitespace, path, query, or fragment. Schemes normalize only `http` and `https`. There is no DNS
 or IDNA lookup. Missing fields fall back independently. Direct host comes from the
-HTTP-authoritative request head; unavailable authority stays unavailable. The native direct
-transport scheme is HTTP, even when an absolute request URI says HTTPS.
+URI authority when present, or a singleton `Host` otherwise. Duplicate `Host` fields cannot
+establish a direct authority. The native direct transport scheme is HTTP, even when an absolute request URI says HTTPS.
 
 ## Nginx terminating public TLS
 
@@ -235,8 +243,8 @@ Forwarded: for=203.0.113.7;host=app.example.com;proto=https
 
 Trust only that gateway's actual outgoing peer and select `forwarded`. Emit HTTPS only after
 verifying the public TLS assertion or enforcing the HTTPS-only public route. If the gateway
-cannot establish the client boundary, `for=unknown` is honest; EdgeZero then uses direct client
-fallback while retaining valid host/proto. Renaming untouched client input to a new header
+cannot establish the client boundary, `for=unknown` is honest. EdgeZero leaves the client
+unavailable while retaining valid host/proto. Renaming untouched client input to a new header
 does not verify it.
 
 ## Migrate applications from raw headers
@@ -247,6 +255,13 @@ metadata extensions with its own results. Host, URI, and
 `context::AxumRequestContext::remote_addr` remain unchanged; `remote_addr` is always the direct
 peer, not the effective client.
 
+This also removes `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Access-Token`,
+`X-Forwarded-Client-Cert`, and `X-Forwarded-Prefix`. Migrate applications that depend on those
+fields before switching to managed hosting. Bare `X-Forwarded`, underscore spellings such as
+`X_Forwarded_For`, and vendor headers such as `CF-Connecting-IP` and `X-Real-IP` are outside this
+rule. They remain unchecked. Do not use them as identity or relay them to systems that treat
+underscore aliases as equivalent to hyphenated names.
+
 At admission, read `IngressHead::extension::<NativeIngressMetadata>()`. In middleware or a
 handler, read the same facts from the request context:
 
@@ -256,8 +271,9 @@ use edgezero_adapter_axum::diagnostics::NativeIngressMetadata;
 if let Some(metadata) = ctx.extensions().get::<NativeIngressMetadata>() {
     let authority = metadata.effective_host().authority();
     let scheme = metadata.effective_scheme().as_str();
-    let client_boundary = metadata.effective_client();
-    let source = metadata.host_source();
+    let client = metadata.effective_client();
+    let client_source = metadata.client_source();
+    let host_source = metadata.host_source();
     // Apply application host authorization before using the public origin.
 }
 ```
@@ -266,7 +282,9 @@ if let Some(metadata) = ctx.extensions().get::<NativeIngressMetadata>() {
 `received_normalized_head` are also read-only accessors. Per-field sources use
 `edgezero_core::ingress::CheckedHostSource`: `Direct`, `TrustedForwarded`,
 `TrustedXForwarded`, or `Unavailable`. Read each source independently from the aggregate
-forwarding result. Metadata describes original ingress, not later application mutations.
+forwarding result. A `Direct` client source describes the socket peer, not a verified original
+visitor. An unavailable client is not permission to fall back to the proxy for client policy.
+Metadata describes original ingress, not later application mutations.
 
 `edgezero_core::ForwardedHost` now reads `CheckedEffectiveHost` first on the managed native
 path, including accepted RFC Forwarded host values. Checked-unavailable uses its existing
@@ -286,11 +304,15 @@ outbound propagation; outbound assertions need their own explicit authorization 
 
 Default facade records use target `edgezero::native`. `request_terminal` describes begun
 egress attempts; `request_ingress` describes no-response abort, draining, or abandonment.
-`lifecycle` describes runner transitions and fixed failure categories.
+`lifecycle` describes runner transitions and fixed failure categories. These records and
+request counts start at the parsed service boundary. Header timeouts and HTTP parser rejections
+before that boundary do not appear as managed requests.
 
 Request records contain a generated ID, known method or `other`, registered route template or
 `unknown`, optional selected status and total duration, typed outcome/failure/forwarding
-categories, and optional egress bytes/body/fallback accounting. Default framework request
+categories, and optional egress bytes/body/fallback accounting. `failure_owner` distinguishes
+router misses from other request errors with the same category. `source_failure`
+is a bounded body-source category, separate from dispatch failure. Default framework request
 records do not contain addresses, hosts, raw paths/queries, headers, payloads, config/secret values,
 origin URLs, or source error strings. Route templates are application-owned names; do not
 put secrets in them. Default output escapes route text to one line.
@@ -329,10 +351,12 @@ Native and application observers, lifecycle events, counts, and snapshots remain
 `RequestId` displays 64 hexadecimal characters derived from a process nonce, hosting sequence,
 and request sequence. IDs do not repeat within the process; separation between processes is
 entropy-based, not a mathematical global uniqueness guarantee. Entropy failure prevents
-startup; sequence exhaustion never wraps or reuses an ID.
+that startup attempt; a later start can retry. Sequence exhaustion never wraps or reuses an ID.
 
 Incoming IDs are not adopted. There is no automatic response ID header, tracing-header
-propagation, or authentication meaning. Applications can expose an ID deliberately.
+propagation, or authentication meaning. Applications can expose an ID deliberately, but the
+cleartext sequences reveal request counts within a runner and hosting instance order. A changed
+process nonce can reveal a process change. Keep the ID internal if those details are sensitive.
 Changing the public metadata extension cannot change the framework's private correlation ID.
 Never use request IDs as metric labels.
 
@@ -385,7 +409,7 @@ struct Metrics(Arc<Mutex<Totals>>);
 
 impl NativeRequestObserver for Metrics {
     fn observe(&self, record: &NativeRequestRecord) {
-        if let Ok(mut totals) = self.0.lock() {
+        if let Ok(mut totals) = self.0.try_lock() {
             totals.observed = totals.observed.saturating_add(1);
             if let Some(duration) = record.duration {
                 totals.timed = totals.timed.saturating_add(1);
@@ -400,8 +424,9 @@ let diagnostics = NativeDiagnosticsHandle::new()
     .with_request_observer(Metrics(Arc::clone(&totals)));
 ```
 
-Use your metrics library for histograms and bounded method, registered-route, status-class, or
-outcome labels. Handle missing status/duration and future enum variants. Never label metrics
+This example skips samples while the lock is busy. If an observer hands off to another task,
+use a bounded channel and `try_send` with an explicit policy for dropped samples. Use your metrics
+library for histograms and bounded method, registered-route, status-class, or outcome labels. Handle missing status/duration and future enum variants. Never label metrics
 with IDs, addresses, raw URLs, payloads, or secrets. The native observer adds no exporter,
 queue, metrics server, or public diagnostics endpoint and does not replace application egress
 observers/completions. Do not capture an observer-bearing handle in its own observer and
@@ -420,24 +445,30 @@ Selected status is not proof that headers reached the wire or that the client re
 A selected 200 may end with `SourceError`, `DeadlineExceeded`, `ClientDisconnected`, or
 `TransportError`. A precommit fallback can select 500/504; a post-commit failure does not send
 a second error response. `bytes_written` counts egress-accounted bytes, not delivered TCP
-bytes. No-response paths have no invented status or egress report.
+bytes. A begun attempt cancelled during zero-length validation has a cancellation report but no
+selected status. Abort, draining, and abandonment before egress have neither.
 
 On the managed native path, default framework routing 404/405 errors use fixed public text.
-Custom renderers retain the original routing errors. Native-managed JSON deserialization
-errors return HTTP 400 with the fixed message `invalid JSON payload`, without serde's value,
-line, or type detail. Custom renderers also receive this fixed native-generated JSON error;
-the serde detail is already discarded. Legacy/unmanaged JSON errors retain their existing
-detail. Application-authored `EdgeError` messages and responses are not globally sanitized,
-and custom renderers remain responsible for their own output. JSON size overflow still uses
-the selected native limit and HTTP 413; it is not a deserialization failure.
+Custom renderers retain the original routing errors. Managed framework path, query, and form
+parse errors use fixed text and keep their HTTP 400 status. Managed `Validated*` request
+extractors use `validation failed` for HTTP 422. This detail is discarded before a custom
+renderer receives the error. Portable and low-level path, query, form, and validation errors
+retain their existing detail.
 
-Loggers and observers run synchronously. They can block body progress or shutdown, so keep
-them short. Unwind-capable targets isolate diagnostic sink panics independently and release
-native accounting, but panic-abort, SIGKILL, and process failure have no completion or log-flush
-promise. There is no retry, durable delivery guarantee, or added shutdown flush budget.
+Framework JSON deserialization errors on bodies carrying the native buffering policy return
+HTTP 400 and `invalid JSON payload`, including in a custom renderer. This applies to the
+low-level Axum converter too. Bodies without that policy retain their serde detail. JSON size
+overflow still uses the selected native limit and HTTP 413. Application-authored `EdgeError`
+messages and responses are not globally sanitized. Custom renderers own their responses.
+
+Loggers and observers run synchronously on the native runner thread. A slow sink can stall all
+connections and the accept loop, not just one request. Forced shutdown drops in-flight work and
+can call the sink for each dropped request, so a slow sink can delay exit beyond the grace
+period. Unwind-capable targets isolate diagnostic sink panics independently and release native
+accounting. Panic-abort, SIGKILL, and process failure have no completion or log-flush promise.
+There is no retry, durable delivery guarantee, or added shutdown flush budget.
 
 Deployment acceptance remains downstream. Parser tests and local socket/TLS fixtures do not
 prove final-image behavior, proxy configuration, client receipt, signal delivery, or bounded
-sink latency. Recheck the accepted prerequisite stack and test the actual image and ingress
-before relying on these deployment claims. Packaging and final-image acceptance are separate
-from this guide's API contract.
+sink latency. Verify the deployed image, proxy configuration, signal handling, and record sink
+in your environment before relying on these properties.

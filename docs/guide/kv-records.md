@@ -23,7 +23,7 @@ complete `session/` partition:
 
 ```rust
 use edgezero_core::key_value_store::KvError;
-use edgezero_core::record_store::{RecordKeyLayout, RecordLayout};
+use edgezero_core::record_store::RecordKeyLayout;
 
 struct FirstSegmentLayout;
 
@@ -60,13 +60,20 @@ impl RecordKeyLayout for FirstSegmentLayout {
 In your existing `Hooks::configure` implementation:
 
 ```rust
-app.require_record_store("sessions", RecordLayout::new(FirstSegmentLayout)?)?;
+app.require_record_store("sessions", FirstSegmentLayout)?;
 ```
 
 Keep the layout's ID/version and placement rules stable. Changing placement needs
 an explicit format/cutover decision, not different rules under the same identity.
 Full keys remain the identity of point operations; grouping does not replace or
 shorten them.
+
+A record-bound store must contain only keys its layout covers. Ordinary
+operations on the binding reject other keys, and listing never skips one that is
+already stored: a partition page containing it fails, and so does an ordinary
+list page on Fastly, redb and DynamoDB, leaving later pages unreachable. Do not
+seed such a store with placeholder keys; for Viceroy, declare it empty with
+`sessions = []` under `[local_server.kv_stores]`.
 
 Declarations are sealed after configure. The initializer may call
 `kv.require_records()?`, but cannot change routing. That acquisition performs no
