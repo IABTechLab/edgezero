@@ -3335,7 +3335,7 @@ mod fastly_impl {
             let slot = resolved(&results.slots()[0]);
 
             assert_eq!(slot.elapsed, Duration::from_millis(9));
-            assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+            assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
         }
 
         #[test]
@@ -3382,7 +3382,7 @@ mod fastly_impl {
                     .slots()
                     .iter()
                     .map(resolved)
-                    .all(|slot| matches!(slot.outcome, Err(EdgeError::BadRequest { .. })))
+                    .all(|slot| matches!(slot.outcome, Err(EdgeError::Internal { .. })))
             );
         }
 
@@ -3504,7 +3504,7 @@ mod fastly_impl {
                     if mixed {
                         assert!(matches!(
                             resolved(&result.slots()[0]).outcome,
-                            Err(EdgeError::BadRequest { .. })
+                            Err(EdgeError::Internal { .. })
                         ));
                         assert!(matches!(
                             result.slots()[2],
@@ -3682,7 +3682,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_identity_ignores_shorter_deadlines_with_equal_timeouts() {
+        fn backend_identity_ignores_shorter_deadlines_with_equal_timeouts() {
             let start = MonotonicInstant::now();
             let mut identities = Vec::new();
             for milliseconds in [511_u64, 513, 640, 655] {
@@ -3707,7 +3707,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_timeout_anchor_is_clamped_and_independent_of_cutoff() {
+        fn backend_timeout_anchor_is_clamped_and_independent_of_cutoff() {
             let start = MonotonicInstant::now();
             for timeout in [
                 Duration::from_nanos(1),
@@ -3748,7 +3748,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_identity_omits_nontransport_policies_and_preserves_owned_parts() {
+        fn backend_identity_omits_nontransport_policies_and_preserves_owned_parts() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_millis(800));
             let first_request = OutboundRequest::get("https://example.com/first?key=one")
@@ -3778,7 +3778,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_deadline_only_boundaries_have_thirty_one_configurations() {
+        fn backend_deadline_only_boundaries_have_thirty_one_configurations() {
             let maximum = Duration::from_hours(168);
             let ceilings = (0_u32..30)
                 .map(|shift| Duration::from_millis(1_u64 << shift))
@@ -3827,7 +3827,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_phase_timers_are_coupled_without_a_rigid_split() {
+        fn backend_phase_timers_are_coupled_without_a_rigid_split() {
             for milliseconds in [1_u64, 2, 4, 128, 1024, 604_800_000] {
                 let timers = backend_timers(milliseconds);
                 let expected = Duration::from_millis(milliseconds);
@@ -3839,7 +3839,7 @@ mod fastly_impl {
 
         #[cfg(target_env = "p1")]
         #[test]
-        fn b31_independent_clients_share_verified_backend() {
+        fn independent_clients_share_verified_backend() {
             let start = MonotonicInstant::now();
             let first = FastlyOutboundClient::with_time(native_time(constant_clock(start)));
             let second = FastlyOutboundClient::with_time(native_time(constant_clock(start)));
@@ -4005,7 +4005,7 @@ mod fastly_impl {
 
         #[cfg(target_env = "p1")]
         #[test]
-        fn b31_registered_transport_preserves_origin_and_wire_authority() {
+        fn backend_registered_transport_preserves_origin_and_wire_authority() {
             let start = MonotonicInstant::now();
             let client = FastlyOutboundClient::with_time(native_time(constant_clock(start)));
             for (target, override_authority, host, authority, port, tls) in [
@@ -4052,7 +4052,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_registry_reuses_matching_identity_and_refuses_a_collision() {
+        fn backend_registry_reuses_matching_identity_and_refuses_a_collision() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_secs(1));
             let clock = constant_clock(start);
@@ -4382,7 +4382,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_registry_does_not_trust_failed_registrations() {
+        fn backend_registry_does_not_trust_failed_registrations() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_secs(1));
             let clock = constant_clock(start);
@@ -4472,7 +4472,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_registry_retains_late_success_and_rechecks_cached_deadlines() {
+        fn backend_registry_retains_late_success_and_rechecks_cached_deadlines() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_secs(1));
             let request = OutboundRequest::get("https://example.com/").expect("request");

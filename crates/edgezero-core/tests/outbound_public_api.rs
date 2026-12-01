@@ -201,7 +201,7 @@ fn public_dispatch_validation_modes_compile_contract() {
     }
     assert!(matches!(
         validate(&request, OutboundSendMode::Batch),
-        Err(EdgeError::BadRequest { .. })
+        Err(EdgeError::Internal { .. })
     ));
     let streamed_upload = OutboundRequest::post("https://example.com/")
         .expect("request")
@@ -211,7 +211,7 @@ fn public_dispatch_validation_modes_compile_contract() {
         .expect("follow accepts non-replayable upload");
     assert!(matches!(
         validate(&streamed_upload, OutboundSendMode::Begin),
-        Err(EdgeError::BadRequest { .. })
+        Err(EdgeError::Internal { .. })
     ));
 }
 
