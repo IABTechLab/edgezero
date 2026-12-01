@@ -68,6 +68,13 @@ an explicit format/cutover decision, not different rules under the same identity
 Full keys remain the identity of point operations; grouping does not replace or
 shorten them.
 
+A record-bound store must contain only keys its layout covers. Ordinary
+operations on the binding reject other keys, and listing never skips one that is
+already stored: a partition page containing it fails, and so does an ordinary
+list page on Fastly, redb and DynamoDB, leaving later pages unreachable. Do not
+seed such a store with placeholder keys; for Viceroy, declare it empty with
+`sessions = []` under `[local_server.kv_stores]`.
+
 Declarations are sealed after configure. The initializer may call
 `kv.require_records()?`, but cannot change routing. That acquisition performs no
 I/O and does not upgrade an ordinary-only provider. Supplied ready/deferred handles
