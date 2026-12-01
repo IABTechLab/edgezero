@@ -120,6 +120,35 @@ fn city_and_country_cli_build_oracle_and_deterministic_inventory() {
 }
 
 #[test]
+fn too_deep_build_does_not_commit_a_receipt_and_can_retry() {
+    let src = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    source(src.path(), true);
+    // Separated IPv6 ranges keep the encoder from coalescing them into fewer leaves.
+    let mut blocks = String::from("network,geoname_id\n");
+    for i in 1..=6000 {
+        use std::fmt::Write as _;
+        writeln!(blocks, "2001:db8::{:x}/128,1", 2 * i).unwrap();
+    }
+    fs::write(src.path().join("GeoLite2-City-Blocks-IPv6.csv"), blocks).unwrap();
+
+    let output = command(&["build", text(src.path()), text(out.path()), "1024"]);
+    assert_eq!(output.status.code(), Some(1));
+    for file in ["receipt.json", "inventory.json", "build-report.json"] {
+        assert!(!out.path().join(file).exists(), "{file} was committed");
+    }
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("increase object-bytes"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let built = success(&["build", text(src.path()), text(out.path()), "16384"]);
+    assert_eq!(built["ipv6_lookup_objects"], 2);
+    success(&["verify", text(src.path()), text(out.path()), "16"]);
+}
+
+#[test]
 fn errors_do_not_echo_reader_addresses_or_raw_input() {
     let source = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();

@@ -434,6 +434,11 @@ impl OutboundBatch {
 
     /// Observes without waiting or advancing the paired clock.
     ///
+    /// The check polls with a no-op waker and never arranges a wake-up. In a hand-written
+    /// `Future::poll`, call it before, not after, polling a [`Self::next`] future in the same
+    /// poll: the no-op waker can replace the waker that `next` registered, so returning `Pending`
+    /// afterwards may never wake. Otherwise poll `next` again before returning `Pending`.
+    ///
     /// # Errors
     /// Returns the exact driver failure or a typed protocol invariant error.
     #[inline]

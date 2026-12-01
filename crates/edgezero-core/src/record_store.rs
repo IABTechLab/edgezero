@@ -74,10 +74,15 @@ pub mod contract {
         records.delete(key).await.unwrap();
         assert_eq!(kv.get_bytes(key).await.unwrap(), None);
         assert!(!records.exists_strong(key).await.unwrap());
-        records
-            .insert(key, write(b"recreated", RecordWriteMode::Add))
-            .await
-            .unwrap();
+        assert_stale(records, key, before_delete).await;
+        assert!(!records.exists_strong(key).await.unwrap());
+        assert_eq!(
+            records
+                .insert(key, write(b"recreated", RecordWriteMode::Add))
+                .await
+                .unwrap(),
+            RecordWriteOutcome::Written
+        );
         assert_stale(records, key, before_delete).await;
         let mut empty_metadata = write(b"\x00\xffrecord\x00", RecordWriteMode::Overwrite);
         empty_metadata.metadata = Some("");
@@ -224,8 +229,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base16ct::lower::encode_string;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::key_value_store::{KvError, KvHandle, KvStore};
 
@@ -472,9 +479,10 @@ pub type RecordStoreRequirements = BTreeMap<String, RecordLayout>;
 /// Prepared record capability for one provider and backing scope.
 ///
 /// `scope` must be stable, non-secret and identify the bound backing namespace.
-/// `format` identifies its explicit stored record format. These identities bind
-/// cursors; they are not permissions or availability guarantees. Providers must
-/// route ordinary operations to the same value rows, invalidate generations on
+/// Cursors carry only [`Self::scope_digest`], never `scope` itself. `format`
+/// identifies its explicit stored record format. These identities bind cursors;
+/// they are not permissions or availability guarantees. Providers must route
+/// ordinary operations to the same value rows, invalidate generations on
 /// every replacement, and retain generation history across deletion and expiry.
 #[derive(Clone)]
 pub struct RecordBinding {
@@ -484,8 +492,17 @@ pub struct RecordBinding {
     pub layout: RecordLayout,
     /// Actual provider limit in UTF-8 bytes, excluding absent/empty metadata.
     pub max_metadata_bytes: usize,
-    /// Stable, non-secret backing namespace identity. Omitted from Debug output.
+    /// Stable, non-secret backing namespace identity. Omitted from Debug output and cursors.
     pub scope: String,
+}
+
+impl RecordBinding {
+    /// Lowercase hex SHA-256 of `scope`, the only form of it a cursor may carry.
+    #[must_use]
+    #[inline]
+    pub fn scope_digest(&self) -> String {
+        encode_string(&Sha256::digest(self.scope.as_bytes()))
+    }
 }
 
 impl fmt::Debug for RecordBinding {
@@ -531,7 +548,7 @@ impl RecordHandle {
     fn decode_cursor(&self, partition: &RecordPartition, encoded: &str) -> Result<String, KvError> {
         let cursor: RecordCursor = serde_json::from_str(encoded)
             .map_err(|_error| KvError::Validation("record cursor is invalid".to_owned()))?;
-        if cursor.scope != self.binding.scope
+        if cursor.scope != self.binding.scope_digest()
             || cursor.format != self.binding.format
             || cursor.layout_id != self.binding.layout.id
             || cursor.layout_version != self.binding.layout.version
@@ -656,7 +673,7 @@ impl RecordHandle {
             .cursor
             .map(|native| {
                 serde_json::to_string(&RecordCursor {
-                    scope: self.binding.scope.clone(),
+                    scope: self.binding.scope_digest(),
                     format: self.binding.format.clone(),
                     layout_id: self.binding.layout.id.clone(),
                     layout_version: self.binding.layout.version,
