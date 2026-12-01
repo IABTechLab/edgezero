@@ -178,6 +178,7 @@ test("native expiry filters lookup but physical existence and conditions hold un
   const before = await record(h, "held");
   t.mock.timers.tick(11);
   assert.equal((await lookup(h, "held")).status, 404);
+  assert.equal((await call(h.env, "/v1/stores/state/value?key=held", { method: "HEAD" })).status, 404);
   assert.equal((await exists(h, "held")).status, 200);
   assert.equal((await write(h, "held", "collision", { mode: "add" })).status, 412);
   assert.deepEqual((await (await page(h)).json()).keys, []);

@@ -38,6 +38,8 @@ pub enum NativeBindingsError {
     OverlayConflict,
     #[error("undeclared binding")]
     Undeclared,
+    #[error("only one implicit environment-backed secret store is supported")]
+    MultipleLocalSecrets,
     #[error("malformed native bindings")]
     Malformed,
     #[error("native bindings size limit")]
@@ -96,6 +98,29 @@ pub struct NativeProviderCapabilities {
     pub dynamodb_records: bool,
     pub celld_kv: bool,
     pub celld_records: bool,
+}
+
+impl NativeProviderCapabilities {
+    pub(crate) fn missing_feature(self, bindings: &NativeStoreBindings) -> Option<&'static str> {
+        if !bindings.config.is_empty() && !self.appconfig_agent {
+            Some("aws-appconfig-agent")
+        } else if !bindings.secrets.is_empty() && !self.secrets_manager {
+            Some("aws-secrets-manager")
+        } else {
+            bindings.kv.values().find_map(|binding| match binding {
+                NativeKvBinding::DynamoDb(_) if !self.dynamodb => Some("aws-dynamodb"),
+                NativeKvBinding::DynamoDbRecords(_) if !self.dynamodb_records => {
+                    Some("aws-dynamodb-records")
+                }
+                NativeKvBinding::Celld(_) if !self.celld_kv => Some("celld-kv"),
+                NativeKvBinding::CelldRecords(_) if !self.celld_records => Some("celld-records"),
+                NativeKvBinding::DynamoDb(_)
+                | NativeKvBinding::DynamoDbRecords(_)
+                | NativeKvBinding::Celld(_)
+                | NativeKvBinding::CelldRecords(_) => None,
+            })
+        }
+    }
 }
 
 /// Strict configuration dispatch. Provider-specific fields are validated by AWS settings.
@@ -336,6 +361,14 @@ impl NativeStoreBindings {
         explicit: NativePreparationPolicySources,
     ) -> Result<NativePreparationPolicies, NativeBindingsError> {
         limits.validate()?;
+        let (file_aws, file_celld) = match &self.limits {
+            Some(LimitsTable {
+                aws: None,
+                celld: None,
+            }) => return Err(NativeBindingsError::Malformed),
+            Some(table) => (table.aws, table.celld),
+            None => (None, None),
+        };
         if self.version != 1 {
             return Err(NativeBindingsError::Invalid);
         }
@@ -349,8 +382,6 @@ impl NativeStoreBindings {
         {
             return Err(NativeBindingsError::SizeLimit);
         }
-        let file_aws = self.limits.as_ref().and_then(|table| table.aws);
-        let file_celld = self.limits.as_ref().and_then(|table| table.celld);
         if (file_aws.is_some() && explicit.aws.is_some())
             || (file_celld.is_some() && explicit.celld.is_some())
         {
@@ -666,18 +697,29 @@ impl<'declarations> NativeSourceSelection<'declarations> {
                 "secrets",
             )?,
         };
-        if (!bindings.config.is_empty() && !capabilities.appconfig_agent)
-            || (!bindings.secrets.is_empty() && !capabilities.secrets_manager)
-            || bindings.kv.values().any(|binding| match binding {
-                NativeKvBinding::DynamoDb(_) => !capabilities.dynamodb,
-                NativeKvBinding::DynamoDbRecords(_) => !capabilities.dynamodb_records,
-                NativeKvBinding::Celld(_) => !capabilities.celld_kv,
-                NativeKvBinding::CelldRecords(_) => !capabilities.celld_records,
-            })
-        {
+        if capabilities.missing_feature(bindings).is_some() {
             return Err(NativeBindingsError::UnsupportedProvider);
         }
         Ok(selection)
+    }
+
+    /// Checks that the strict runner won't alias two logical IDs to its shared
+    /// environment-backed secret namespace.
+    ///
+    /// # Errors
+    /// Returns an error if more than one secret ID uses the implicit local source.
+    #[inline]
+    pub fn validate_local_secret_namespace(&self) -> Result<(), NativeBindingsError> {
+        if self
+            .secrets
+            .values()
+            .filter(|source| **source == NativeBindingSource::Local)
+            .nth(1)
+            .is_some()
+        {
+            return Err(NativeBindingsError::MultipleLocalSecrets);
+        }
+        Ok(())
     }
 }
 
@@ -742,11 +784,11 @@ where
         }
         if kind == "secrets" && source != NativeBindingSource::Supplied {
             let namespace = if source == NativeBindingSource::Local {
-                env.store_setting(kind, id, "name").map_or(id, str::trim)
+                env.store_name(kind, id).len()
             } else {
-                id
+                id.len()
             };
-            if namespace.len() > MAX_NAME_LEN {
+            if namespace > MAX_NAME_LEN {
                 return Err(
                     if source == NativeBindingSource::Local
                         && env.store_setting(kind, id, "name").is_some()
@@ -1038,6 +1080,71 @@ mod tests {
     }
 
     #[test]
+    fn limits_table_requires_a_named_provider() -> Result<(), NativeBindingsError> {
+        let limits = NativeBindingsLimits::default();
+        let aws = AwsPreparationLimits::default();
+        let celld = CelldPreparationLimits::default();
+        let bare = "version=1\n[limits]";
+        for policies in [
+            NativePreparationPolicySources::default(),
+            NativePreparationPolicySources {
+                aws: Some(aws),
+                celld: None,
+            },
+            NativePreparationPolicySources {
+                aws: None,
+                celld: Some(celld),
+            },
+            NativePreparationPolicySources {
+                aws: Some(aws),
+                celld: Some(celld),
+            },
+        ] {
+            assert_eq!(
+                NativeStoreBindings::parse_with_policies(bare, limits, policies).err(),
+                Some(NativeBindingsError::Malformed)
+            );
+        }
+
+        let aws_only = "version=1\n[limits.aws]";
+        let celld_only = "version=1\n[limits.celld]";
+        let aws_explicit = NativePreparationPolicySources {
+            aws: Some(AwsPreparationLimits {
+                max_remote_values: 7,
+                ..aws
+            }),
+            celld: None,
+        };
+        let celld_explicit = NativePreparationPolicySources {
+            aws: None,
+            celld: Some(CelldPreparationLimits {
+                max_remote_values: 9,
+                ..celld
+            }),
+        };
+        let aws_document =
+            NativeStoreBindings::parse_with_policies(aws_only, limits, celld_explicit)?;
+        let aws_file_policy = aws_document.validate_with_policies(limits, celld_explicit)?;
+        assert_eq!(aws_file_policy.aws, aws);
+        assert_eq!(aws_file_policy.celld.max_remote_values, 9);
+        let celld_document =
+            NativeStoreBindings::parse_with_policies(celld_only, limits, aws_explicit)?;
+        let celld_file_policy = celld_document.validate_with_policies(limits, aws_explicit)?;
+        assert_eq!(celld_file_policy.aws.max_remote_values, 7);
+        assert_eq!(
+            celld_file_policy.celld.max_remote_values,
+            celld.max_remote_values
+        );
+        for (input, policy) in [(aws_only, aws_explicit), (celld_only, celld_explicit)] {
+            assert_eq!(
+                NativeStoreBindings::parse_with_policies(input, limits, policy).err(),
+                Some(NativeBindingsError::Duplicate)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn explicit_celld_policy_caps_apply_during_file_parse() -> Result<(), Box<dyn Error>> {
         let input = format!("{CELLD}{}{}", celld_kv("other"), celld_kv("third"));
         let limits = NativeBindingsLimits::default();
@@ -1187,11 +1294,12 @@ mod tests {
             }),
         };
         let bindings = NativeStoreBindings::new(BTreeMap::new(), BTreeMap::new());
-        for (bytes, accepted) in [(512, true), (513, false)] {
-            let env = EnvConfig::from_vars([(
-                "EDGEZERO__STORES__SECRETS__SIGNING__NAME",
-                "x".repeat(bytes),
-            )]);
+        for (name, accepted) in [
+            ("x".repeat(512), true),
+            ("x".repeat(513), false),
+            (format!("{} ", "x".repeat(512)), false),
+        ] {
+            let env = EnvConfig::from_vars([("EDGEZERO__STORES__SECRETS__SIGNING__NAME", name)]);
             let result = NativeSourceSelection::validate(
                 metadata,
                 &bindings,

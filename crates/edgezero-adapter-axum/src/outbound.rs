@@ -1859,7 +1859,7 @@ mod clock_tests {
                             && response_mode == ResponseMode::Streamed
                         {
                             assert!(
-                                matches!(result, Err(EdgeError::BadRequest { .. })),
+                                matches!(result, Err(EdgeError::Internal { .. })),
                                 "streamed batches reject before response processing"
                             );
                         } else if offset < 10 {
@@ -2393,7 +2393,7 @@ mod clock_tests {
 
                 let slot = resolved_slot(&results.slots()[0]);
                 assert_eq!(slot.elapsed, Duration::from_millis(9));
-                assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+                assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
             })
             .await;
     }

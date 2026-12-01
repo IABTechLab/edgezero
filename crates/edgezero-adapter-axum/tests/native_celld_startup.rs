@@ -13,16 +13,42 @@ mod tests {
     use std::fs;
     use std::io::{ErrorKind, Read, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::panic::resume_unwind;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
     use serde_json::json;
+    use tokio::net::TcpSocket;
 
     const WAIT: Duration = Duration::from_secs(12);
+
+    /// macOS marks a new socket close-on-exec only after `socket()` returns, so a host spawned
+    /// by a parallel test in that gap inherits it and keeps the port bound after the test
+    /// releases it. Port reservations and spawns hold this lock so they never overlap.
+    static RESERVE_OR_SPAWN: Mutex<()> = Mutex::new(());
+
+    fn reserve_or_spawn() -> MutexGuard<'static, ()> {
+        RESERVE_OR_SPAWN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reserves a loopback port and keeps it bound, but not listening, until the holder drops.
+    /// No parallel test can listen on the port meanwhile, so a "nothing answers" check cannot
+    /// reach another test's server. While held, the check cannot fail by itself: failed hosts
+    /// also prove they never reached their listener bind. Callers hold `reserve_or_spawn()`.
+    fn reserved_address() -> (SocketAddr, TcpSocket) {
+        let socket = TcpSocket::new_v4().expect("port reservation socket");
+        socket
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("port reservation");
+        let address = socket.local_addr().expect("reserved address");
+        (address, socket)
+    }
 
     struct ScopedFixture {
         address: SocketAddr,
@@ -45,8 +71,7 @@ mod tests {
                 let worker_requests = Arc::clone(&requests);
                 let worker_stop = Arc::clone(&stop);
                 thread::spawn(move || {
-                    let deadline = Instant::now().checked_add(WAIT).expect("fixture deadline");
-                    while !worker_stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    while !worker_stop.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok((mut stream, peer)) => {
                                 assert!(peer.ip().is_loopback());
@@ -112,8 +137,11 @@ mod tests {
     impl Drop for ScopedFixture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
-            if let Some(worker) = self.worker.take() {
-                worker.join().expect("fixture thread");
+            if let Some(worker) = self.worker.take()
+                && let Err(payload) = worker.join()
+                && !thread::panicking()
+            {
+                resume_unwind(payload);
             }
         }
     }
@@ -133,14 +161,14 @@ mod tests {
     struct Host {
         child: Child,
         address: SocketAddr,
+        reservation: Option<TcpSocket>,
         readers: Vec<JoinHandle<Vec<u8>>>,
     }
 
     impl Host {
         fn spawn(root: &Path, bindings: &Path, initializer_gate: bool, supply_state: bool) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("reserve app address");
-            let address = listener.local_addr().expect("app address");
-            drop(listener);
+            let spawning = reserve_or_spawn();
+            let (address, reservation) = reserved_address();
             let mut command = Command::new(env!("CARGO_BIN_EXE_edgezero-native-celld-host"));
             command
                 .env_clear()
@@ -163,6 +191,7 @@ mod tests {
                 command.env("FIXTURE_DEFERRED_MARKER", root.join("deferred-polled"));
             }
             let mut child = command.spawn().expect("public runner child");
+            drop(spawning);
             let streams: [Box<dyn Read + Send>; 2] = [
                 Box::new(child.stdout.take().expect("stdout")),
                 Box::new(child.stderr.take().expect("stderr")),
@@ -180,8 +209,14 @@ mod tests {
             Self {
                 child,
                 address,
+                reservation: Some(reservation),
                 readers,
             }
+        }
+
+        /// Frees the reserved port for the host's own bind after its initializer returns.
+        fn release_address(&mut self) {
+            self.reservation = None;
         }
 
         fn no_listener(&self) {
@@ -236,7 +271,12 @@ mod tests {
                     for reader in self.readers.drain(..) {
                         bytes.extend(reader.join().expect("output reader"));
                     }
-                    return String::from_utf8_lossy(&bytes).into_owned();
+                    let output = String::from_utf8_lossy(&bytes).into_owned();
+                    assert!(
+                        !output.contains("startup bind"),
+                        "host failed at its listener bind, not before it"
+                    );
+                    return output;
                 }
                 assert!(Instant::now() < deadline, "startup failure timeout");
                 thread::sleep(Duration::from_millis(10));
@@ -305,6 +345,7 @@ mode='trusted-network'
         fs::write(&path, "invalid later file contents").expect("replace captured file");
         host.no_listener();
         assert_eq!(fixture.count(), 0, "KV setup performs no remote probe");
+        host.release_address();
         fs::write(root.path().join("initializer-release"), b"ready").expect("release initializer");
         assert_eq!(host.get("/startup"), "first-value");
         assert_eq!(fixture.count(), 1);

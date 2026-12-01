@@ -47,7 +47,9 @@ impl PeerNetworks {
                 normalized.push(network);
             }
         }
-        if covers_family(&normalized, false) || covers_family(&normalized, true) {
+        // IPv6 cannot cover the whole family after `normalize_network` excludes
+        // the mapped IPv4 range. Check aggregate coverage on the IPv4 side.
+        if covers_ipv4(&normalized) {
             return Err(ProxyTrustConfigError);
         }
         Ok(Self(normalized))
@@ -93,32 +95,23 @@ fn normalize_network(network: IpNet) -> Result<IpNet, ProxyTrustConfigError> {
 
 #[expect(
     clippy::arithmetic_side_effects,
-    reason = "the maximum endpoint returns before end + 1; IPv4 endpoints fit u128 and the IPv6 maximum is handled explicitly"
+    reason = "the maximum endpoint returns before end + 1"
 )]
-fn covers_family(networks: &[IpNet], ipv6: bool) -> bool {
-    let mut intervals: Vec<(u128, u128)> = networks
+fn covers_ipv4(networks: &[IpNet]) -> bool {
+    let mut intervals: Vec<(u32, u32)> = networks
         .iter()
         .filter_map(|network| match network {
-            IpNet::V4(v4) if !ipv6 => Some((
-                u128::from(u32::from(v4.network())),
-                u128::from(u32::from(v4.broadcast())),
-            )),
-            IpNet::V6(v6) if ipv6 => Some((u128::from(v6.network()), u128::from(v6.broadcast()))),
-            IpNet::V4(_) | IpNet::V6(_) => None,
+            IpNet::V4(v4) => Some((u32::from(v4.network()), u32::from(v4.broadcast()))),
+            IpNet::V6(_) => None,
         })
         .collect();
     intervals.sort_unstable();
-    let maximum = if ipv6 {
-        u128::MAX
-    } else {
-        u128::from(u32::MAX)
-    };
-    let mut next = 0_u128;
+    let mut next = 0;
     for (start, end) in intervals {
         if start > next {
             return false;
         }
-        if end == maximum {
+        if end == u32::MAX {
             return true;
         }
         next = next.max(end + 1);
@@ -131,13 +124,9 @@ mod tests {
     use super::*;
     #[test]
     fn family_interval_merging_checks_maximum_endpoints() {
-        // Exercise interval merging's maximum endpoint without enumerating addresses.
-        let v6 = ["::/1".parse().unwrap(), "8000::/1".parse().unwrap()];
-        assert!(covers_family(&v6, true));
-        assert!(!covers_family(&["ffff::/16".parse().unwrap()], true));
-        assert!(!covers_family(
-            &["0.0.0.0/1".parse().unwrap(), "192.0.0.0/2".parse().unwrap()],
-            false
-        ));
+        assert!(!covers_ipv4(&[
+            "0.0.0.0/1".parse().unwrap(),
+            "192.0.0.0/2".parse().unwrap()
+        ]));
     }
 }
