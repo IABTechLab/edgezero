@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{AlertDescription, ClientConfig, Error as TlsError, RootCertStore, ServerConfig};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, copy_bidirectional_with_sizes,
 };
@@ -21,6 +21,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use super::tests::reserve_or_spawn;
 
 const MAX_HEAD: usize = 0x8000;
 const RELAY_BUFFER: usize = 0x4000;
@@ -47,7 +49,7 @@ pub(crate) enum Assertions {
 pub(crate) struct LocalProxy {
     addr: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl LocalProxy {
@@ -65,7 +67,10 @@ impl LocalProxy {
         assertions: Assertions,
         tls: bool,
     ) -> Self {
-        let std_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("proxy listener");
+        let std_listener = {
+            let _reserving = reserve_or_spawn();
+            StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("proxy listener")
+        };
         let addr = std_listener.local_addr().expect("proxy address");
         std_listener
             .set_nonblocking(true)
@@ -84,29 +89,40 @@ impl LocalProxy {
                 loop {
                     tokio::select! {
                         () = async { let _closed = (&mut stopped).await; } => break,
-                        _finished = tasks.join_next(), if !tasks.is_empty() => {},
+                        Some(finished) = tasks.join_next(), if !tasks.is_empty() => {
+                            finished.map_err(io::Error::other)??;
+                        },
                         accepted = listener.accept(), if tasks.len() < 64 => {
-                            let (socket, peer) = accepted.expect("proxy accept");
+                            let (socket, peer) = accepted?;
                             let task_acceptor = tls_acceptor.clone();
                             tasks.spawn(async move {
                                 let operation = async {
                                     if let Some(acceptor) = task_acceptor {
-                                        if let Ok(mut client) = acceptor.accept(socket).await {
-                                            let _relayed = relay(&mut client, peer, upstream, source, assertions).await;
+                                        match acceptor.accept(socket).await {
+                                            Ok(mut client) => relay(&mut client, peer, upstream, source, assertions).await,
+                                            // The wrong-name client sends this alert before any HTTP request.
+                                            // Its test checks the exact certificate verification error separately.
+                                            Err(error) if rejected_certificate(&error) => Ok(()),
+                                            Err(error) => Err(error),
                                         }
                                     } else {
                                         let mut client = socket;
-                                        let _relayed = relay(&mut client, peer, upstream, source, assertions).await;
+                                        relay(&mut client, peer, upstream, source, assertions).await
                                     }
                                 };
-                                let _bounded = timeout(Duration::from_secs(5), operation).await;
+                                timeout(Duration::from_secs(5), operation)
+                                    .await
+                                    .map_err(|_error| io::Error::new(ErrorKind::TimedOut, "proxy operation timeout"))?
                             });
                         }
                     }
                 }
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-            });
+                // The test may finish reading the response before the relay task returns.
+                while let Some(finished) = tasks.join_next().await {
+                    finished.map_err(io::Error::other)??;
+                }
+                Ok(())
+            })
         });
         Self {
             addr,
@@ -121,14 +137,36 @@ impl LocalProxy {
     reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
 )]
 impl Drop for LocalProxy {
+    #[expect(
+        clippy::print_stderr,
+        reason = "show relay errors when the client assertion is already unwinding"
+    )]
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _sent = stop.send(());
         }
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("proxy worker");
+            let result = worker.join();
+            if thread::panicking() {
+                if let Ok(Err(error)) = result {
+                    eprintln!("proxy fixture operation failed: {error}");
+                }
+            } else {
+                result
+                    .expect("proxy worker")
+                    .expect("proxy fixture operation");
+            }
         }
     }
+}
+
+fn rejected_certificate(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<TlsError>()),
+        Some(TlsError::AlertReceived(AlertDescription::BadCertificate))
+    )
 }
 
 fn invalid() -> io::Error {
@@ -265,8 +303,12 @@ where
 {
     let (head, body_prefix) = read_head(client).await?;
     let rewritten = rewrite(&head, peer, assertions)?;
-    let socket = TcpSocket::new_v4()?;
-    socket.bind(SocketAddr::new(IpAddr::V4(source), 0))?;
+    let socket = {
+        let _reserving = reserve_or_spawn();
+        let socket = TcpSocket::new_v4()?;
+        socket.bind(SocketAddr::new(IpAddr::V4(source), 0))?;
+        socket
+    };
     let mut origin = socket.connect(upstream).await?;
     origin.write_all(rewritten.as_bytes()).await?;
     origin.write_all(&body_prefix).await?;
@@ -310,6 +352,7 @@ pub(crate) fn verified_tls_request(
             client.write_all(request).await?;
             let mut response = String::new();
             client.read_to_string(&mut response).await?;
+            client.shutdown().await?;
             Ok(response)
         };
         timeout(Duration::from_secs(5), operation)

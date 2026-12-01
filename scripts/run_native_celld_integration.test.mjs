@@ -100,21 +100,40 @@ test("command failure is observable", async () => {
 test("command timeout terminates and reaps its owned descendant", { skip: process.platform === "win32" }, async () => {
   const root = await mkdtemp(join(tmpdir(), "celld-runner-test-"));
   const pidFile = join(root, "child.pid");
+  const exitFile = join(root, "exit.json");
+  let reaped = false;
   try {
-    const source = [
-      "const {spawn}=require('node:child_process');",
-      "const fs=require('node:fs');",
-      "const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});",
-      "fs.writeFileSync(process.argv[1],String(child.pid));",
-      "process.on('SIGTERM',()=>{child.once('exit',()=>process.exit(0));child.kill('SIGTERM');});",
-      "setInterval(()=>{},1000);",
-    ].join("");
-    await assert.rejects(runCommand(process.execPath, ["-e", source, pidFile], {
-      cwd: root, env: {}, timeoutMs: 500,
+    const source = `
+      const { spawn } = require('node:child_process');
+      const { writeFileSync } = require('node:fs');
+      // Stay alive to reap the child. Never forward a signal to it.
+      process.on('SIGTERM', () => {});
+      // Exit on our own if a broken runner only signals the parent.
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], { stdio: 'ignore' });
+      writeFileSync(process.argv[1], String(child.pid));
+      child.on('exit', (code, signal) => {
+        process.on('exit', (parentCode) => {
+          writeFileSync(process.argv[2], JSON.stringify({ code, signal, parentCode }));
+        });
+      });
+    `;
+    await assert.rejects(runCommand(process.execPath, ["-e", source, pidFile, exitFile], {
+      cwd: root, env: {}, timeoutMs: 1_000,
     }), /deadline exceeded/);
+    assert.deepEqual(JSON.parse(await readFile(exitFile, "utf8")), { code: null, signal: "SIGTERM", parentCode: 0 });
     const pid = Number(await readFile(pidFile, "utf8"));
     assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    reaped = true;
   } finally {
-    await rm(root, { recursive: true, force: true });
+    try {
+      if (!reaped) {
+        const pid = Number(await readFile(pidFile, "utf8"));
+        if (pid > 0) process.kill(pid, "SIGKILL");
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });

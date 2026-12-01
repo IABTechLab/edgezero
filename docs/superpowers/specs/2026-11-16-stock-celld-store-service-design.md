@@ -24,7 +24,7 @@ CAS matters for the later record contract: several TS pods can update one EC rec
 | D2 | Remove the v1 record API from #422. It was the client for the fork's `/record` endpoints. |
 | D3 | Plain HTTP on a private network is the documented default. Authenticated mode requires HTTPS through a TLS proxy, ingress or mesh, because celld does not terminate TLS. |
 | D4 | Remove the `celld-config` provider. Trusted Server selects only celld records and KV. |
-| D5 | One Durable Object per namespace. **Raise in review:** every write for a namespace is serialized on one node and waits for durability, that node carries all of the namespace's traffic, a node failure pauses the namespace until takeover (lease default 10 s), and moving to sharding later is a storage format change. |
+| D5 | Keep one Durable Object per namespace for ordinary KV. Its owner handles all namespace traffic, serializes writes and waits for durability. Owner failure pauses the namespace until takeover (lease default 10 s). Sharding would change the storage format. Before production adoption, qualify the target bucket, network isolation, rolling upgrades and takeover under the expected sustained load. |
 
 ## Requirements
 

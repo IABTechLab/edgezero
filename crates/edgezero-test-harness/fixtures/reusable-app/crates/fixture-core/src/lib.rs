@@ -648,7 +648,7 @@ mod tests {
             .body(response.into_body());
         let error =
             block_on(client.send(request)).expect_err("response metadata is not a request payload");
-        assert_eq!(error.status(), 400);
+        assert_eq!(error.status(), 500);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(matches!(scope.check(), Err(EdgeError::Internal { .. })));
     }
@@ -749,7 +749,7 @@ mod tests {
                 assert_eq!(rejected.elapsed, Duration::ZERO);
                 let error = rejected.outcome.expect_err("preflight failure");
                 if sibling == "invalid" {
-                    assert_eq!(error.status(), 400);
+                    assert_eq!(error.status(), 500);
                 } else {
                     assert!(matches!(
                         error,

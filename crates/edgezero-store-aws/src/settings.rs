@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
 
 use percent_encoding::percent_decode_str;
 use serde::de::Error as _;
@@ -152,10 +151,13 @@ impl fmt::Debug for AgentAccessToken {
     }
 }
 
+pub(crate) const DYNAMODB_MAX_VALUE_BYTES: usize = 384 * 1_024;
+
 /// Independent policy for live `DynamoDB` KV operations, not snapshot retention.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DynamoDbKvLimits {
+    /// Maximum payload size for new writes. Reads use the fixed 384 KiB provider cap.
     pub max_value_bytes: usize,
     pub operation_timeout_ms: u64,
     pub connect_timeout_ms: u64,
@@ -166,7 +168,7 @@ impl Default for DynamoDbKvLimits {
     #[inline]
     fn default() -> Self {
         Self {
-            max_value_bytes: 393_216,
+            max_value_bytes: DYNAMODB_MAX_VALUE_BYTES,
             operation_timeout_ms: 5_000,
             connect_timeout_ms: 1_000,
             attempt_timeout_ms: 2_000,
@@ -175,20 +177,17 @@ impl Default for DynamoDbKvLimits {
 }
 
 impl DynamoDbKvLimits {
-    /// Checks payload bounds and representable, ordered operation budgets.
+    /// Checks payload bounds and ordered operation budgets without accessing a clock.
     ///
     /// # Errors
     /// Returns a closed category for invalid policy.
     #[inline]
     pub fn validate(&self) -> Result<(), PreparationError> {
         if self.max_value_bytes == 0
-            || self.max_value_bytes > 393_216
+            || self.max_value_bytes > DYNAMODB_MAX_VALUE_BYTES
             || self.connect_timeout_ms == 0
             || self.connect_timeout_ms > self.attempt_timeout_ms
             || self.attempt_timeout_ms > self.operation_timeout_ms
-            || Instant::now()
-                .checked_add(Duration::from_millis(self.operation_timeout_ms))
-                .is_none()
         {
             return Err(PreparationError::InvalidLimits);
         }
@@ -440,10 +439,10 @@ impl Default for AwsPreparationLimits {
 }
 
 impl AwsPreparationLimits {
-    /// Validates finite representable bounds and consistency, without hardcoding the defaults as maxima.
+    /// Checks sizes and ordered timeout budgets without accessing a clock.
     ///
     /// # Errors
-    /// Rejects zero, unusable timer/counter values and inconsistent limits.
+    /// Rejects zero, unrepresentable sizes and inconsistent limits.
     #[inline]
     pub fn validate(&self) -> Result<(), PreparationError> {
         for value in [
@@ -456,22 +455,9 @@ impl AwsPreparationLimits {
                 return Err(PreparationError::InvalidLimits);
             }
         }
-        for millis in [
-            self.preparation_timeout_ms,
-            self.operation_timeout_ms,
-            self.connect_timeout_ms,
-            self.attempt_timeout_ms,
-        ] {
-            if millis == 0
-                || Instant::now()
-                    .checked_add(Duration::from_millis(millis))
-                    .is_none()
-            {
-                return Err(PreparationError::InvalidLimits);
-            }
-        }
         if self.max_config_document_bytes > self.max_snapshot_bytes
             || self.max_secret_value_bytes > self.max_snapshot_bytes
+            || self.connect_timeout_ms == 0
             || self.connect_timeout_ms > self.attempt_timeout_ms
             || self.attempt_timeout_ms > self.operation_timeout_ms
             || self.operation_timeout_ms > self.preparation_timeout_ms
@@ -604,6 +590,7 @@ fn valid_region(partition: &str, region: &str) -> bool {
             .any(|prefix| family.starts_with(prefix))
                 && !family.starts_with("us-gov-")
                 && !family.starts_with("us-iso")
+                && !family.starts_with("eu-isoe")
         }
         _ => false,
     }
@@ -656,6 +643,49 @@ mod tests {
         SecretTarget, SecretVersion, SecretsManagerSettings,
     };
     use crate::PreparationError;
+
+    #[test]
+    fn isolated_regions_cannot_be_used_as_supported_partition_resources() {
+        for (partition, region) in [
+            ("aws-iso", "us-iso-east-1"),
+            ("aws-iso-b", "us-isob-east-1"),
+            ("aws-iso-e", "eu-isoe-west-1"),
+            ("aws-iso-f", "us-isof-south-1"),
+            ("aws-eusc", "eusc-de-east-1"),
+        ] {
+            let settings = super::DynamoDbKvSettings {
+                region: region.to_owned(),
+                table: "edgezero-kv".to_owned(),
+                namespace: "private".to_owned(),
+                limits: super::DynamoDbKvLimits::default(),
+            };
+            assert_eq!(settings.validate(), Err(PreparationError::InvalidResource));
+            for arn_partition in [partition, "aws"] {
+                let arn = format!(
+                    "arn:{arn_partition}:secretsmanager:{region}:111122223333:secret:example-AbCdEf"
+                );
+                assert_eq!(
+                    SecretTarget::new(arn, SecretVersion::Current).err(),
+                    Some(PreparationError::InvalidResource),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_validate_timeout_order_without_a_platform_clock() {
+        let dynamodb = super::DynamoDbKvLimits {
+            operation_timeout_ms: u64::MAX,
+            ..super::DynamoDbKvLimits::default()
+        };
+        assert_eq!(dynamodb.validate(), Ok(()));
+        let preparation = AwsPreparationLimits {
+            operation_timeout_ms: u64::MAX,
+            preparation_timeout_ms: u64::MAX,
+            ..AwsPreparationLimits::default()
+        };
+        assert_eq!(preparation.validate(), Ok(()));
+    }
 
     fn agent(endpoint: &str) -> AppConfigAgentSettings {
         AppConfigAgentSettings {

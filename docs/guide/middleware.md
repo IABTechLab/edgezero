@@ -142,7 +142,6 @@ impl Middleware for CorsMiddleware {
         next: Next<'_>,
     ) -> Result<Response, EdgeError> {
         let origin = ctx
-            .request()
             .headers()
             .get("origin")
             .and_then(|v| v.to_str().ok())

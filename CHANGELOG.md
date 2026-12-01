@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+### Axum diagnostics and proxy trust
+
+Managed Axum hosting now removes raw `Forwarded` and `X-Forwarded-*` fields before
+admission, even with the default no-trust policy. Use checked metadata in place of those
+headers. Invalid or unresolved assertions from a trusted proxy leave the client unavailable;
+the socket peer is still available separately. Managed framework extractor errors use fixed
+public text. See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration,
+readiness settings, and request records.
+
+### Native AWS stores on Axum
+
+- Opt into AppConfig Agent and Secrets Manager for read-only startup snapshots, or DynamoDB
+  for live KV. Select providers per logical store ID. All are off by default. `aws-stores`
+  enables the two snapshot providers; add `aws-dynamodb` for KV.
+- Generated Axum entrypoints preserve local development without a bindings file. With an
+  explicit `EDGEZERO__STORE_BINDINGS_FILE`, startup checks compiled features and prepares
+  the selected stores before listening. Legacy `run_app` and `run_app_with_preflight` reject
+  the locator. Strict startup and explicit bindings validation reject multiple implicit
+  environment-backed secret IDs, which otherwise share one namespace.
+- `config validate --adapter axum --store-bindings <absolute-path>` checks the manifest and
+  bindings structure without claiming provider availability. The typed CLI can use the same
+  explicit file to guard local `config push` against AWS-bound config IDs. Push never
+  publishes to AWS. See the [native AWS stores guide](docs/guide/native-aws-stores.md).
+
+### Native Geo providers
+
+- Add `RequestContext::geo()`, which returns the request's immutable `GeoOutcome`. It is
+  `NoSelection`, or `Selected` with the provider ID and a `GeoStatus`: `Located`,
+  `Unavailable` (`MissingMetadata` or `UntrustedIngress`), or `Error` (`InvalidAssertion` or
+  `ProviderFailure`). An outcome never sets an HTTP status or grants access, and request
+  extensions cannot replace it. Fastly, Cloudflare, Spin and unmanaged Axum dispatch report
+  `NoSelection`.
+- Add `edgezero_core::geo` with validated `CountryCode`, `SubdivisionCode`, `GeoLocation` and
+  `GeoProviderId` values, and the `GeoProvider` trait for synchronous, local-only providers.
+- Managed Axum hosting selects one provider with `AxumRunOptions::with_geo`. Geo is `Off` by
+  default, including for `from_env` and `from_vars`; there is no environment, CLI or manifest
+  selector. `NativeGeoSelection::CloudFront` reads `CloudFront-Viewer-Country` and
+  `CloudFront-Viewer-Country-Region` and needs the default-off `geo-cloudfront` feature;
+  selecting it without the feature fails at startup. `NativeGeoSelection::Supplied` plugs in an
+  application `GeoProvider` under its own ID, and `cloudfront` is reserved.
+  `AxumRunOptions::geo_capability()` validates the selection before the server listens.
+- Both selections require a `ProtectedCloudFrontAlb` policy: the ALB peer networks and the name
+  of a dedicated origin-credential header. Geo headers are read only when the socket peer
+  matches those networks; trusted-proxy settings do not admit them. EdgeZero stores only the
+  header name, never compares the credential value and does not configure AWS, so the ALB must
+  enforce the credential. See the
+  [native Geo guide](docs/guide/native-geo.md#protect-the-cloudfront-origin) for the required
+  ALB, network and caching controls.
+- Existing applications need no changes, and with Geo `Off` request headers are untouched.
+  Once Geo is selected, the runner removes the credential header and both `CloudFront-Viewer-*`
+  Geo headers before the received-head preparer, admission and middleware run. Read
+  `ctx.geo()` instead of those headers.
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
@@ -32,15 +85,41 @@
 
 ### Axum buffered JSON limits and body API
 
-Axum now defaults framework-managed JSON buffering to 2 MiB, exactly 2,097,152 bytes.
-Set `EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES` for standalone hosting, or use the fallible
-`with_json_body_limit_bytes` builder on `AxumRunOptions` or `AxumDevServer`. Explicit
-application caps may tighten the ceiling. Overflow is typed HTTP 413; malformed JSON remains
-400. Taken streams, forwarding, manual collection, and other providers' defaults are unchanged.
+- **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB
+  (2,097,152 bytes) instead of 8 MiB. Explicit caps above the native ceiling are clamped
+  for JSON helpers and for generic buffered reads on JSON ingress, including form helpers and
+  pre-dispatch reads. To accept larger requests, set `EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES`
+  for standalone hosting or use the fallible `with_json_body_limit_bytes` builder on
+  `AxumRunOptions` or `AxumDevServer`. Overflow returns typed HTTP 413; malformed JSON
+  remains 400. Taken streams, forwarding, manual collection, and other providers' defaults
+  are unchanged.
+- `Body` still exposes the same struct and exhaustive `BodyPayload`. The private policy
+  field changes `Body`'s size and debug output, but there is no source migration for payload
+  consumers. Policy and cache provenance follow the original body through reconstruction,
+  even after header or extension edits. Raw payload handoff drops the policy and preserves
+  exact egress ownership.
 
-The current `Body`/`BodyPayload` representation and exact egress ownership remain unchanged.
-Ingress buffering policy and cache provenance survive context reconstruction independently of
-mutable headers and extensions, and are removed at raw payload transport boundaries.
+### Native celld KV on Axum
+
+- Opt into live KV backed by celld with the default-off `celld-kv` feature. There is no celld
+  config provider. A `celld-kv` binding names an `endpoint` origin, a service `store` alias and an
+  access mode: `trusted-network`, where remote plain HTTP needs `allow_remote_http`, or
+  `authenticated`, which requires HTTPS and reads its token from `token_env`. AWS features and the
+  `aws-stores` alias are unchanged.
+- With `EDGEZERO__STORE_BINDINGS_FILE`, startup checks compiled features, captures tokens once and
+  builds each handle without contacting the service, so startup success does not prove
+  connectivity or grants. Set limits through `[limits.celld]` or `with_celld_preparation_limits`,
+  not both. Defaults: 1 MiB values, 2 MiB pages, 1,024 bindings, and 30 s preparation, 5 s
+  operation and 1 s connect timeouts. Startup fails above 128 distinct clients.
+- Deploy the EdgeZero store service in `services/celld-store` unmodified to an official celld
+  release (tested with v0.6.3). Its policy maps aliases to namespaces and holds grants or token
+  SHA-256 verifiers. Each namespace is one Durable Object that replies once a write is durable and
+  answers a repeated mutation ID with its first outcome. The client sends each mutation once.
+- After a store reset, every call on a handle that saw the old instance fails until the app
+  restarts, and a write that fails this way may already have committed. Offline validation checks
+  structure only:
+  `config validate --adapter axum --store-bindings <path>`. See the
+  [native celld stores guide](docs/guide/native-celld-stores.md).
 
 ### Portable HTTP And Request Lifecycles (PR #275)
 
@@ -1373,6 +1452,10 @@ checkpoints and unverified qualification gates rather than presenting them as ne
   deadline. Excess/late-error tails fail, pending/empty tails stay deadline-bounded, detached finite
   fallbacks retain GET payloads, and HEAD remains bodyless. Registration expiry selects 504 rather
   than a conversion 500.
+- Keep an Axum response's write deadline on its HTTP/1 connection after Hyper takes the final
+  frame, until the queued bytes flush. A client that stops reading is closed at that deadline
+  instead of holding a connection slot; the attempt still reports `HostHandoff`, which can now be
+  followed by the deadline close.
 - Make assembly core-owned and fallible through `App::build::<A>(platform)` and
   `Hooks::configure(&mut App) -> Result<(), EdgeError>`. Install target metadata before configuration,
   propagate hook errors unchanged, and reject successful configuration that changes any platform
@@ -1481,6 +1564,10 @@ errors remain visible on stderr regardless of runtime logging level.
   scaffolds retain finite admission/egress policies with core-owned empty lifecycle tokens.
 - Gate `handlebars` behind the existing `edgezero-cli/cli` feature so runtime-only library consumers
   do not pull scaffolding or implicitly enable its `serde_json/preserve_order` dependency feature.
+- Add `cache_option_enabled` to the generated and demo Worker `compatibility_flags`.
+  `OutboundCachePolicy::Bypass` sets the fetch `cache` option, which workerd rejects before
+  compatibility date `2024-11-11`. **Migration:** existing Workers on an older date must add the
+  flag, or every bypass request fails with 500.
 
 ### Additional Hard Migrations
 
@@ -1498,6 +1585,12 @@ errors remain visible on stderr regardless of runtime logging level.
 | Response-returning Fastly entrypoints and `#[fastly::main]`                                           | An undecorated `main` calling a send-owning adapter runner                                                                                                         |
 | Transport-blind response converters and stream-buffer fallback constants                              | Adapter-owned response-egress coordinators                                                                                                                         |
 | Fastly `runtime_env_config(...) -> EnvConfig`                                                         | Removed. Use `run_app`, `run_app_with_hooks`, or `request::send_request_with_registries_and_hooks` with baked `Hooks::stores()` and `Hooks::logging_for("fastly")` |
+| `RequestContext::request()` and `request_mut()`                                                       | `method()`, `uri()`, `version()`, `headers()`/`headers_mut()`, `extensions()`/`extensions_mut()`, `parts()`/`parts_mut()`; `take_body()` or `into_request()`       |
+| Public Axum `EdgeZeroAxumService` and the `service` / `response` modules (now private)                | `dev_server::run_app` / `run_app_with_preflight`, or `AxumDevServer::with_config` with its store setters and `run()` / `serve(listener, shutdown)`                 |
+| Unknown top-level `edgezero.toml` keys, previously ignored                                            | Rejected at load and when `app!` compiles. Use only `adapters`, `app`, `capabilities`, `environment`, `logging`, `stores` and `triggers`                           |
+| Spin `allowed_outbound_hosts`, previously unchecked                                                   | Spin `build` / `serve` / `deploy` require it to equal the canonical `[capabilities.outbound].hosts` (default `["https://*:*"]`)                                    |
+| `validate_for_dispatch` / `image_optimizer::validate_options` contract violations as 400              | 500 `Internal`, `message()` `internal error: <text>`; match `EdgeError::Internal`. Forwarding a non-portable method or buffered GET/HEAD body answers 500          |
+| Validated extractor 422 messages echoing rejected values from the validator's `Display`               | `` {field}: failed `{rule}` validation ``, naming only the first violating field                                                                                   |
 
 Earlier PR revisions additionally require these migrations:
 
@@ -1512,15 +1605,15 @@ Earlier PR revisions additionally require these migrations:
 
 ### Dependencies And Toolchain
 
-- Hard-cut platform SDKs to Fastly `0.13.1` (SDK/shared/sys/logger), Cloudflare `worker 0.8.5`, and
-  `spin-sdk 7.0.0`, adapting Spin to its WASI HTTP 0.3 response/body/result resource protocol.
-- Pin native outbound dependencies (`reqwest 0.13.4`, `url 2.5.8`) and audited decoder graphs,
+- Hard-cut platform SDKs to Fastly `0.13.3` (SDK/shared/sys/logger), Cloudflare `worker 0.8.5`, and
+  `spin-sdk 8.0.0`, adapting Spin to its WASI HTTP 0.3 response/body/result resource protocol.
+- Pin native outbound dependencies (`reqwest 0.13.4`, `url 2.5.9`) and audited decoder graphs,
   including `async-compression 0.4.43`, `compression-codecs 0.4.38`, `brotli-decompressor 5.0.1`,
   and `flate2 1.1.9`. Decoder charge changes require explicit pin/audit updates, not lockfile-only
   assumptions. Spin's SQLite config writer is reverified against Spin 4.1.0.
-- Update runtime/tool pins to Spin CLI `4.1.0`, Viceroy `0.21.0`, and Wasmtime `48.0.2`; generated
+- Update runtime/tool pins to Spin CLI `4.1.0`, Viceroy `0.22.0`, and Wasmtime `48.0.2`; generated
   projects select corresponding SDK generations and applicable platform CLI/Viceroy pins. Root
-  workspace dependencies use exact SDK pins. Rust `1.98.1`, Node `24.20.0`, and Fastly CLI `16.0.0`
+  workspace dependencies use exact SDK pins. Rust `1.98.1`, Node `24.20.0`, and Fastly CLI `17.2.0`
   remain the workspace toolchain.
 
 ### Tests, Documentation, And Maintenance

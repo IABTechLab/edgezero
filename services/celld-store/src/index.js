@@ -48,7 +48,8 @@ const MAX_RECORD_WIRE_BYTES = 4 * Math.ceil(LIMITS.maxValueBytes / 3) + 4 * Math
 const OPERATIONS = new Set(["read", "write", "delete", "list"]);
 const MAX_U64 = 18_446_744_073_709_551_615n;
 const encoder = new TextEncoder();
-const strictDecoder = new TextDecoder("utf-8", { fatal: true });
+// Query components and cursor fields are data, not documents with a BOM.
+const strictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // ---------------------------------------------------------------------------
 // Errors and responses

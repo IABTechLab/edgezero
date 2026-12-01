@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Required CI proof against independent local services, without an AWS account.
+// Advisory CI proof against independent local services, without an AWS account.
 import { execFile, spawn } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
