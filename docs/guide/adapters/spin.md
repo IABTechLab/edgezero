@@ -347,6 +347,10 @@ async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
 Spin exposes this data through the `spin-client-addr` and `spin-full-url` headers
 rather than a separate runtime object.
 
+The Spin adapter does not trust-check forwarded hosts. `ForwardedHost` returns the raw
+`X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
+choose the value. Only the managed Axum host checks it against trusted proxies.
+
 ## Testing
 
 Run contract tests for the Spin adapter:

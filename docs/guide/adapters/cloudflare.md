@@ -230,6 +230,10 @@ async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
 }
 ```
 
+The Cloudflare adapter does not trust-check forwarded hosts. `ForwardedHost` returns the raw
+`X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
+choose the value. Only the managed Axum host checks it against trusted proxies.
+
 ## Environment Variables
 
 Define non-secret variables in `wrangler.toml`; the adapter reads the

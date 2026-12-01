@@ -222,14 +222,21 @@ impl Host {
     }
 }
 
-/// Extracts the effective host from the request, checking forwarded headers first.
+/// Extracts the effective host from the request, preferring a forwarded host.
 ///
-/// Checks headers in this order:
-/// 1. `X-Forwarded-Host` - set by reverse proxies/load balancers
-/// 2. `Host` - standard HTTP host header
+/// Only the managed Axum host checks this value. It inserts [`CheckedEffectiveHost`], and this
+/// extractor returns its trust-checked authority, or "localhost" when that is unavailable,
+/// without reading raw forwarding headers.
+///
+/// Everywhere else, including Fastly, Cloudflare, Spin and Axum's low-level
+/// `request::into_core_request` converter, it reads raw request headers in this order:
+/// 1. `X-Forwarded-Host`
+/// 2. `Host`
 /// 3. Falls back to "localhost" if neither is present
 ///
-/// Use this extractor when your application is behind a reverse proxy or load balancer.
+/// There any client can set `X-Forwarded-Host`, so the value is client-controlled. Do not use it
+/// for redirects, cache keys or tenant routing unless a proxy you control sets or removes that
+/// header before the request reaches the application.
 ///
 /// # Example
 /// ```ignore
