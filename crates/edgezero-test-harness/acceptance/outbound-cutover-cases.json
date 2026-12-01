@@ -3185,7 +3185,7 @@
         "outbound::fastly_impl::tests::registration_observation_retains_late_success_without_renewing_budget",
         "outbound::fastly_impl::tests::retained_client_records_registration_in_each_invoking_callback",
         "request::synthesis_tests::registration_observation_is_canonical_before_prepare_and_in_handler",
-        "outbound::fastly_impl::tests::b31_registered_transport_preserves_origin_and_wire_authority"
+        "outbound::fastly_impl::tests::backend_registered_transport_preserves_origin_and_wire_authority"
       ],
       "command": "scripts/run_test_nonzero.sh --inventory unit/fastly cargo test --offline --locked -p edgezero-adapter-fastly --no-default-features --features fastly,test-utils --target wasm32-wasip1 --lib",
       "expected": "**EZ-2.13 warning boundary, any host with injected time and a recording logger.** A backend registration lasting just below 50 ms emits no slow-registration warning; durations of exactly 50 ms and above each emit one record at `warn` when that level is enabled. Cover both successful and failed registration. Assert request-local registration/configuration counts and total/longest durations, and unchanged response status/body/public errors. No query, credential or raw header is logged. This is a deterministic log/observation assertion, not a bound on provider registration latency. EdgeZero supplies this result in the EZ-Q1 record.",
