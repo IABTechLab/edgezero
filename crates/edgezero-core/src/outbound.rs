@@ -1897,24 +1897,25 @@ pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU6
 ///
 /// # Errors
 /// Returns [`EdgeError::PayloadTooLarge`] for a buffered upload over its byte cap,
-/// or [`EdgeError::BadRequest`] when a common contract invariant is invalid. Individual
-/// adapters may reject additional target-specific constraints during request preparation.
+/// or [`EdgeError::Internal`] when a common contract invariant is invalid, since the handler
+/// built the request. Individual adapters may reject additional target-specific constraints
+/// during request preparation.
 #[inline]
 pub fn validate_for_dispatch(
     request: &OutboundRequest,
     mode: OutboundSendMode,
 ) -> Result<(), EdgeError> {
     if request.body.has_egress_owner() {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "response-scoped body cannot be used as an outbound request body",
-        ));
+        )));
     }
     if request.image_optimizer_options().is_some()
         && matches!(mode, OutboundSendMode::Begin | OutboundSendMode::Batch)
     {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "image_optimizer is not supported for eager outbound requests",
-        ));
+        )));
     }
     image_optimizer::validate_options(request)?;
     if !matches!(
@@ -1927,7 +1928,7 @@ pub fn validate_for_dispatch(
             | Method::DELETE
             | Method::OPTIONS
     ) {
-        return Err(EdgeError::bad_request(format!(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "method {} is not portable; supported: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
             request.method
         )));
@@ -1937,23 +1938,23 @@ pub fn validate_for_dispatch(
         match request.body.as_bytes() {
             Some([]) => {}
             Some(_) => {
-                return Err(EdgeError::bad_request(
+                return Err(EdgeError::internal(anyhow::anyhow!(
                     "GET/HEAD request must not carry a body",
-                ));
+                )));
             }
             None if mode == OutboundSendMode::Batch => {
-                return Err(EdgeError::bad_request(
+                return Err(EdgeError::internal(anyhow::anyhow!(
                     "outbound batches require buffered request bodies",
-                ));
+                )));
             }
             None => {}
         }
     }
 
     if !(10..=30).contains(&request.max_brotli_window_bits) {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "max_brotli_window_bits must be between 10 and 30 inclusive",
-        ));
+        )));
     }
     if let Some(bytes) = request.body.as_bytes()
         && u64::try_from(bytes.len()).map_or(true, |length| length > request.max_request_body_bytes)
@@ -1966,26 +1967,28 @@ pub fn validate_for_dispatch(
         .connect_timeout
         .is_some_and(|timeout| timeout.is_zero())
     {
-        return Err(EdgeError::bad_request("connect timeout must be positive"));
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "connect timeout must be positive"
+        )));
     }
     if mode == OutboundSendMode::Begin
         && request.is_stream_body()
         && !matches!(request.method, Method::GET | Method::HEAD)
     {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "begin requires a buffered request body; use send for a streamed upload",
-        ));
+        )));
     }
     if mode == OutboundSendMode::Batch {
         if request.is_stream_body() {
-            return Err(EdgeError::bad_request(
+            return Err(EdgeError::internal(anyhow::anyhow!(
                 "outbound batches require buffered request bodies; use send for a streamed upload",
-            ));
+            )));
         }
         if request.is_stream_response() {
-            return Err(EdgeError::bad_request(
+            return Err(EdgeError::internal(anyhow::anyhow!(
                 "outbound batches require buffered responses; use send for a streamed response",
-            ));
+            )));
         }
     }
     Ok(())

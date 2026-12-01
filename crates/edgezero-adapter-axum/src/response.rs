@@ -73,6 +73,8 @@ impl AxumBodyError {
 #[derive(Default)]
 struct EgressConnectionInner {
     changed: Notify,
+    /// Deadline of a handed-off response whose bytes Hyper has queued but not yet flushed.
+    flush_deadline: Cell<Option<TokioInstant>>,
     responses: RefCell<VecDeque<Rc<ConnectionResponseState>>>,
 }
 
@@ -84,6 +86,22 @@ struct ConnectionResponseState {
 }
 
 impl ConnectionResponseState {
+    /// Unregisters a response Hyper has taken in full, keeping its deadline on the connection
+    /// until the transport flushes, since Hyper drops the body before writing its queued bytes.
+    fn hand_off(&self) {
+        if self.active.get()
+            && let Some(connection) = self.connection.upgrade()
+        {
+            let pending = connection.flush_deadline.get();
+            connection
+                .flush_deadline
+                .set(Some(pending.map_or(self.host_deadline, |deadline| {
+                    deadline.min(self.host_deadline)
+                })));
+        }
+        self.unregister();
+    }
+
     fn request_terminal(&self, outcome: ResponseEgressOutcome) {
         if self.active.get() && self.requested_terminal.get().is_none() {
             self.requested_terminal.set(Some(outcome));
@@ -108,7 +126,8 @@ impl ConnectionResponseState {
 /// Per-HTTP/1-connection response registry used by the connection supervisor.
 ///
 /// The registry stores only deadline events. The non-clone response attempt remains owned by the
-/// body coordinator and observes the event when Hyper next polls or drops that body.
+/// body coordinator and observes the event when Hyper next polls or drops that body. A handed-off
+/// response keeps bounding the connection until [`Self::flushed`].
 #[derive(Clone, Default)]
 pub(crate) struct EgressConnection {
     inner: Rc<EgressConnectionInner>,
@@ -148,11 +167,20 @@ impl EgressConnection {
             .iter()
             .filter(|state| state.active.get())
             .map(|state| state.host_deadline)
+            .chain(self.inner.flush_deadline.get())
             .min()
     }
 
+    /// Releases a handed-off response's deadline once the transport has flushed its bytes.
+    pub(crate) fn flushed(&self) {
+        if self.inner.flush_deadline.take().is_some() {
+            self.inner.changed.notify_one();
+        }
+    }
+
     /// Marks the first ordered response at the earliest elapsed deadline as the winner and every
-    /// other unsettled response as HTTP/1 connection collateral.
+    /// other unsettled response as HTTP/1 connection collateral. An elapsed flush deadline of a
+    /// handed-off response also closes the connection.
     pub(crate) fn signal_elapsed_deadline(&self, observed_at: TokioInstant) -> bool {
         let responses = self.inner.responses.borrow();
         let Some(winner) = responses
@@ -161,7 +189,11 @@ impl EgressConnection {
             .min_by_key(|state| state.host_deadline)
             .cloned()
         else {
-            return false;
+            return self
+                .inner
+                .flush_deadline
+                .get()
+                .is_some_and(|deadline| deadline <= observed_at);
         };
         for state in responses.iter().filter(|state| state.active.get()) {
             if Rc::ptr_eq(state, &winner) {
@@ -414,7 +446,7 @@ impl AxumEgressBody {
                     .finish_fallback(ResponseEgressFallbackDisposition::Completed, observed_at);
             }
         }
-        active.state.unregister();
+        active.state.hand_off();
     }
 
     fn requested_failure(&self) -> Option<ResponseEgressOutcome> {

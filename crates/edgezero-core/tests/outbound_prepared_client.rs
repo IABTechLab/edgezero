@@ -431,7 +431,7 @@ mod tests {
             assert_eq!(preflight.index(), 1);
             assert!(matches!(
                 &preflight.result().outcome,
-                Err(EdgeError::BadRequest { .. })
+                Err(EdgeError::Internal { .. })
             ));
             accumulator
                 .insert(preflight)
