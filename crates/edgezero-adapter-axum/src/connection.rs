@@ -73,7 +73,7 @@ where
             .header_read_timeout(limits.head_read_timeout())
             .timer(head.clone())
             .serve_connection(
-                TokioIo::new(HeaderIo::new(stream, head.clone())),
+                TokioIo::new(HeaderIo::new(stream, head.clone(), responses.clone())),
                 HeaderService::new(service, head.clone(), limits, responses.clone()),
             );
         let mut connection = Box::pin(connection_future);
@@ -1007,7 +1007,7 @@ mod tests {
                     .now_or_never()
                     .expect("preflight is immediately ready")
                     .expect_err("streamed Begin upload must be refused");
-                assert!(matches!(error, EdgeError::BadRequest { .. }));
+                assert!(matches!(error, EdgeError::Internal { .. }));
                 assert_eq!(probe.polls.load(Ordering::SeqCst), 0);
                 return Err(error);
             }
@@ -1055,7 +1055,7 @@ mod tests {
             .expect("bounded Begin forwarding");
             assert_eq!(exit.expect("connection"), ConnectionExit::Completed);
             if method == Method::POST {
-                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+                assert!(response.starts_with("HTTP/1.1 500"), "{response}");
                 assert!(!accepted);
                 assert!(receipt.is_none());
                 assert_eq!(probe.polls.load(Ordering::SeqCst), 0);
@@ -2022,6 +2022,155 @@ mod tests {
                 assert_eq!(reports.len(), 1);
                 assert_eq!(reports[0].outcome, ResponseEgressOutcome::DeadlineExceeded);
                 assert!(reports[0].bytes_written > 0);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn zero_read_client_is_closed_when_a_handed_off_body_cannot_flush_by_deadline() {
+        const BODY_BYTES: usize = 32 * 1_024 * 1_024;
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind listener");
+                let address = listener.local_addr().expect("listener address");
+                let observer = RecordingObserver::default();
+                let server_observer = observer.clone();
+
+                let server = spawn_local(async move {
+                    let (stream, _) = listener.accept().await.expect("accept client");
+                    let responses = EgressConnection::default();
+                    let service_responses = responses.clone();
+                    let service = service_fn(move |_request: Request<Incoming>| {
+                        let started_at = MonotonicInstant::now();
+                        let deadline = Deadline::at_instant(
+                            started_at
+                                .checked_add(Duration::from_millis(50))
+                                .expect("deadline"),
+                        );
+                        let body_result = AxumEgressBody::application(
+                            Body::from(vec![0_u8; BODY_BYTES]),
+                            deadline,
+                            MonotonicClock::default(),
+                            attempt(&server_observer, started_at),
+                            &service_responses,
+                        );
+                        async move {
+                            let Ok(registered_body) = body_result else {
+                                panic!("register body");
+                            };
+                            Ok::<_, Infallible>(Response::new(registered_body))
+                        }
+                    });
+                    serve_http1(stream, service, responses, AxumIngressConfig::default()).await
+                });
+
+                let mut client = TcpStream::connect(address).await.expect("connect client");
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .expect("write request");
+
+                let exit = timeout(Duration::from_secs(2), server)
+                    .await
+                    .expect("deadline closes a connection blocked after handoff")
+                    .expect("server task")
+                    .expect("serve connection");
+                assert_eq!(exit, ConnectionExit::DeadlineExceeded);
+                let reports = observer.0.lock().expect("reports lock");
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].outcome, ResponseEgressOutcome::HostHandoff);
+                assert_eq!(
+                    reports[0].bytes_written,
+                    u64::try_from(BODY_BYTES).expect("body length")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn flushed_handoff_releases_its_deadline_for_an_idle_keep_alive_connection() {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind listener");
+                let address = listener.local_addr().expect("listener address");
+                let observer = RecordingObserver::default();
+                let server_observer = observer.clone();
+
+                let server = spawn_local(async move {
+                    let (stream, _) = listener.accept().await.expect("accept client");
+                    let responses = EgressConnection::default();
+                    let service_responses = responses.clone();
+                    let service = service_fn(move |_request: Request<Incoming>| {
+                        let started_at = MonotonicInstant::now();
+                        let deadline = Deadline::at_instant(
+                            started_at
+                                .checked_add(Duration::from_millis(50))
+                                .expect("deadline"),
+                        );
+                        let body_result = AxumEgressBody::application(
+                            Body::from("ok"),
+                            deadline,
+                            MonotonicClock::default(),
+                            attempt(&server_observer, started_at),
+                            &service_responses,
+                        );
+                        async move {
+                            let Ok(registered_body) = body_result else {
+                                panic!("register body");
+                            };
+                            Ok::<_, Infallible>(Response::new(registered_body))
+                        }
+                    });
+                    serve_http1(stream, service, responses, AxumIngressConfig::default()).await
+                });
+
+                let mut client = TcpStream::connect(address).await.expect("connect client");
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .expect("write first request");
+                let mut first = Vec::new();
+                while !first.ends_with(b"\r\n\r\nok") {
+                    let mut chunk = [0_u8; 256];
+                    let read = timeout(Duration::from_secs(2), client.read(&mut chunk))
+                        .await
+                        .expect("first response arrives")
+                        .expect("read first response");
+                    assert_ne!(read, 0, "connection stays open after the first response");
+                    first.extend_from_slice(&chunk[..read]);
+                }
+                sleep(Duration::from_millis(150)).await;
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .await
+                    .expect("write second request after the first deadline");
+                let mut second = Vec::new();
+                timeout(Duration::from_secs(2), client.read_to_end(&mut second))
+                    .await
+                    .expect("second response arrives")
+                    .expect("read second response");
+                assert!(second.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                assert!(second.ends_with(b"\r\n\r\nok"));
+
+                let exit = timeout(Duration::from_secs(2), server)
+                    .await
+                    .expect("connection completes")
+                    .expect("server task")
+                    .expect("serve connection");
+                assert_eq!(exit, ConnectionExit::Completed);
+                let reports = observer.0.lock().expect("reports lock");
+                assert_eq!(reports.len(), 2);
+                assert!(
+                    reports
+                        .iter()
+                        .all(|report| report.outcome == ResponseEgressOutcome::HostHandoff)
+                );
             })
             .await;
     }

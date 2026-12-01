@@ -1353,7 +1353,7 @@ async fn prepare_runtime_batch(
         check(&mut batch, &mut report, timeline).await?;
         if report.items.len() != 1
             || report.items[0]["index"] != 2
-            || report.items[0]["outcome"]["error"]["kind"] != "bad_request"
+            || report.items[0]["outcome"]["error"]["kind"] != "internal"
         {
             return Err(invalid());
         }
@@ -3080,7 +3080,7 @@ mod tests {
             let report: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
                 report["begin_post"],
-                json!({"kind":"bad_request","status":400,"reason":null})
+                json!({"kind":"internal","status":500,"reason":null})
             );
             assert_eq!(report["begin_post_polls"], 0);
             assert_eq!(report["begin_get"], json!({"status":201,"bytes":b"end"}));

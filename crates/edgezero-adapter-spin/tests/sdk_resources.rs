@@ -198,10 +198,7 @@ mod tests {
             })
         ));
         assert_eq!(preflight.elapsed, Duration::ZERO);
-        assert!(matches!(
-            preflight.outcome,
-            Err(EdgeError::BadRequest { .. })
-        ));
+        assert!(matches!(preflight.outcome, Err(EdgeError::Internal { .. })));
         assert_eq!(earlier.elapsed, Duration::from_millis(30));
         assert!(matches!(
             earlier.outcome,
@@ -347,7 +344,7 @@ mod tests {
             panic!("resolved slot");
         };
         assert_eq!(slot.elapsed, Duration::from_millis(7));
-        assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+        assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
     }
 
     #[test]

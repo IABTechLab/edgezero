@@ -17,7 +17,7 @@ use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-#[cfg(test)]
+#[cfg(any(test, target_arch = "wasm32"))]
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -34,6 +34,8 @@ use edgezero_core::response_egress_framing::{
 };
 use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
 use futures_util::StreamExt as _;
+#[cfg(any(test, target_arch = "wasm32"))]
+use futures_util::future::poll_fn;
 use futures_util::future::{FutureExt as _, LocalBoxFuture};
 use futures_util::stream;
 
@@ -191,6 +193,37 @@ where
         }
     }
     operation.as_mut().poll(context).map(EgressRace::Operation)
+}
+
+/// Races one egress operation against `deadline`, re-arming the timer after an early wake.
+#[cfg(any(test, target_arch = "wasm32"))]
+async fn race_egress_operation<Timer, MakeTimer, ResponseResult, Operation, Error>(
+    deadline: Deadline,
+    clock: &MonotonicClock,
+    response_result: &mut Option<Pin<Box<ResponseResult>>>,
+    mut operation: Pin<&mut Operation>,
+    make_timer: MakeTimer,
+) -> EgressRace<Operation::Output>
+where
+    Timer: Future<Output = ()>,
+    MakeTimer: Fn(Duration) -> Timer,
+    ResponseResult: Future<Output = Result<(), Error>>,
+    Operation: Future,
+{
+    loop {
+        let Some(remaining) = deadline.remaining_at(clock.now()) else {
+            return EgressRace::Deadline;
+        };
+        let timer = make_timer(remaining);
+        futures_util::pin_mut!(timer);
+        let race = poll_fn(|context| {
+            poll_egress_operation(context, timer.as_mut(), response_result, operation.as_mut())
+        })
+        .await;
+        if !matches!(race, EgressRace::Deadline) || deadline.is_expired_at(clock.now()) {
+            return race;
+        }
+    }
 }
 
 async fn transmit_committed<Io>(
@@ -383,14 +416,13 @@ mod platform {
         BodyStream, Bytes, Deadline, DeliveryError, EdgeError, EgressKind, EgressRace, HeaderMap,
         IoFailure, IoFailureKind, LocalBoxFuture, MonotonicClock, ResponseEgressFramingMode,
         SpinEgressCommitter, SpinEgressIo, StartOutcome, StatusCode, WriteProgress,
-        ensure_deadline, poll_egress_operation, start_fallback, start_prepared,
+        ensure_deadline, race_egress_operation, start_fallback, start_prepared,
     };
     use std::future::{Future, IntoFuture as _};
     use std::pin::Pin;
 
     use edgezero_core::response_egress::{ResponseEgressAttempt, ResponseEgressEnvelope};
     use futures_util::FutureExt as _;
-    use futures_util::future::poll_fn;
     use spin_sdk::time::sleep;
     use spin_sdk::wasip3::http::types::{ErrorCode, Fields};
     use spin_sdk::wasip3::http_compat::{BodyResult, BodyWriter};
@@ -467,20 +499,12 @@ mod platform {
         deadline: Deadline,
         clock: &MonotonicClock,
         response_result: &mut ResponseObservation,
-        mut operation: Pin<&mut Operation>,
+        operation: Pin<&mut Operation>,
     ) -> EgressRace<Operation::Output>
     where
         Operation: Future,
     {
-        let Some(remaining) = deadline.remaining_at(clock.now()) else {
-            return EgressRace::Deadline;
-        };
-        let timer = sleep(remaining);
-        futures_util::pin_mut!(timer);
-        poll_fn(|context| {
-            poll_egress_operation(context, timer.as_mut(), response_result, operation.as_mut())
-        })
-        .await
+        race_egress_operation(deadline, clock, response_result, operation, sleep).await
     }
 
     impl WasiEgressIo {
@@ -847,11 +871,73 @@ fn fallback_response(cause: ResponseEgressOutcome) -> Response {
 
 #[cfg(test)]
 mod race_tests {
-    use super::{EgressRace, poll_egress_operation};
+    use super::{EgressRace, poll_egress_operation, race_egress_operation};
+    use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
+    use futures::executor::block_on;
     use futures_util::future::poll_fn;
     use std::cell::Cell;
-    use std::future::{pending, ready};
+    use std::future::{Ready, pending, ready};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    #[test]
+    fn early_timer_wake_rearms_instead_of_ending_the_operation() {
+        let timer_calls = Cell::new(0_u8);
+        let mut observer = None::<Pin<Box<Ready<Result<(), u8>>>>>;
+        let mut operation = Box::pin(ready(7_u8));
+        let race = block_on(race_egress_operation(
+            Deadline::after(Duration::from_secs(1)),
+            &MonotonicClock::default(),
+            &mut observer,
+            operation.as_mut(),
+            |_| {
+                let early_wake = timer_calls.get() == 0;
+                timer_calls.set(timer_calls.get() + 1);
+                async move {
+                    if !early_wake {
+                        pending::<()>().await;
+                    }
+                }
+            },
+        ));
+        assert!(matches!(race, EgressRace::Operation(7)));
+        assert_eq!(timer_calls.get(), 2);
+    }
+
+    #[test]
+    fn timer_wake_at_the_deadline_still_ends_the_operation() {
+        let start = MonotonicInstant::now();
+        let deadline_at = start
+            .checked_add(Duration::from_secs(1))
+            .expect("deadline instant");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let clock = MonotonicClock::new(move || {
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                start
+            } else {
+                deadline_at
+            }
+        });
+        let timer_calls = Cell::new(0_u8);
+        let mut observer = None::<Pin<Box<Ready<Result<(), u8>>>>>;
+        let mut operation = Box::pin(pending::<u8>());
+        let race = block_on(race_egress_operation(
+            Deadline::at_instant(deadline_at),
+            &clock,
+            &mut observer,
+            operation.as_mut(),
+            |_| {
+                timer_calls.set(timer_calls.get() + 1);
+                ready(())
+            },
+        ));
+        assert!(matches!(race, EgressRace::Deadline));
+        assert_eq!(timer_calls.get(), 1);
+    }
+
     #[test]
     fn early_host_success_preserves_later_deadline_and_operation_failure() {
         let mut context = Context::from_waker(Waker::noop());
