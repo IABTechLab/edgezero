@@ -1112,7 +1112,7 @@ mod tests {
                 assert_eq!(rejected.elapsed, Duration::ZERO);
                 let error = rejected.outcome.expect_err("preflight failure");
                 if sibling == "invalid" {
-                    assert_eq!(error.status(), 400);
+                    assert_eq!(error.status(), 500);
                 } else {
                     assert!(matches!(
                         error,

@@ -40,6 +40,7 @@ impl Hooks for NativeAwsApp {
     fn routes() -> Result<RouterService, EdgeError> {
         Ok(RouterService::builder()
             .get("/snapshot", snapshot)
+            .get("/remote-secret", remote_secret)
             .get("/local-secret", local_secret)
             .build())
     }
@@ -62,6 +63,14 @@ impl Hooks for NativeAwsApp {
 #[action]
 async fn snapshot(State(snapshot): State<Arc<Snapshot>>) -> Result<String, EdgeError> {
     Ok(format!("{}|{}", snapshot.greeting, snapshot.token))
+}
+
+#[action]
+async fn remote_secret(ctx: RequestContext) -> Result<String, EdgeError> {
+    let vault = ctx
+        .secret_store("vault")
+        .ok_or_else(|| EdgeError::service_unavailable("remote fixture store missing"))?;
+    Ok(vault.require_str("token").await?)
 }
 
 #[action]

@@ -500,11 +500,7 @@ mod platform {
         }
     }
 
-    struct WorkersCommitter {
-        release: Option<ReleaseGuard>,
-        context: Arc<Context>,
-        signal: AbortSignal,
-    }
+    struct WorkersCommitter(CloudflareEgressRuntime);
 
     impl CloudflareEgressCommitter for WorkersCommitter {
         type Io = WorkersEgressIo;
@@ -537,7 +533,7 @@ mod platform {
                 return Ok((
                     builder.empty(),
                     WorkersEgressIo {
-                        signal: self.signal.clone(),
+                        signal: self.0.signal.clone(),
                         writer: None,
                         closed: None,
                     },
@@ -562,7 +558,7 @@ mod platform {
             Ok((
                 builder.stream(readable),
                 WorkersEgressIo {
-                    signal: self.signal.clone(),
+                    signal: self.0.signal.clone(),
                     closed: Some(WriterClosed::Watching(JsFuture::from(writer.closed()))),
                     writer: Some(writer),
                 },
@@ -570,10 +566,18 @@ mod platform {
         }
 
         fn spawn(&mut self, task: LocalBoxFuture<'static, ()>) {
-            let release = self.release.take();
-            self.context.wait_until(async move {
-                let _release = release;
-                task.await;
+            let release = self.0.release.take();
+            let scope = release.as_ref().map(ReleaseGuard::scope);
+            self.0.context.wait_until(async move {
+                let retained = async move {
+                    let _release = release;
+                    task.await;
+                };
+                if let Some(active) = scope {
+                    active.run(retained).await;
+                } else {
+                    retained.await;
+                }
             });
         }
     }
@@ -1014,11 +1018,7 @@ mod platform {
         runtime: CloudflareEgressRuntime,
     ) -> Result<CfResponse, EdgeError> {
         let request_method = egress.request_method().clone();
-        let mut committer = WorkersCommitter {
-            release: runtime.release,
-            context: runtime.context,
-            signal: runtime.signal,
-        };
+        let mut committer = WorkersCommitter(runtime);
         let result = match egress.begin(ResponseEgressFramingMode::ExplicitBufferedLength) {
             Ok((prepared, policy, attempt, clock)) => {
                 match start_prepared(
@@ -1053,6 +1053,8 @@ mod platform {
     #[cfg(test)]
     mod race_tests {
         use crate::after_response;
+        use crate::test_runtime::recording_context;
+        use futures::executor::block_on;
         use std::cell::Cell;
         use std::rc::Rc;
         use std::sync::Mutex;
@@ -1137,34 +1139,26 @@ mod platform {
         }
 
         fn sdk_committer(signal: web_sys::AbortSignal) -> (WorkersCommitter, Array) {
-            let pending = Array::new();
-            let context = Function::new_with_args(
-                "tasks",
-                "return { waitUntil(promise) { tasks.push(promise); } };",
-            )
-            .call1(&JsValue::UNDEFINED, &pending)
-            .expect("guest waitUntil");
+            let (context, pending) = recording_context();
             (
-                WorkersCommitter {
-                    release: None,
-                    context: Arc::new(Context::new(context.unchecked_into())),
-                    signal: signal.into(),
-                },
+                WorkersCommitter(CloudflareEgressRuntime::new(signal, Arc::new(context))),
                 pending,
             )
         }
 
         fn register_after_response(committer: &mut WorkersCommitter) -> Rc<Cell<bool>> {
             let (handle, release) =
-                after_response::arm(Arc::clone(&committer.context), MonotonicClock::default());
+                after_response::arm(Arc::clone(&committer.0.context), MonotonicClock::default());
             let ran = Rc::new(Cell::new(false));
             let observed = Rc::clone(&ran);
-            handle
-                .schedule(Duration::from_secs(1), async move {
-                    observed.set(true);
-                })
-                .expect("register task");
-            committer.release = Some(release);
+            block_on(release.scope().run(async {
+                handle
+                    .schedule(Duration::from_secs(1), async move {
+                        observed.set(true);
+                    })
+                    .expect("register task");
+            }));
+            committer.0.release = Some(release);
             ran
         }
 

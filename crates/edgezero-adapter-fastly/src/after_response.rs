@@ -111,11 +111,15 @@ pub(crate) fn handle_if_armed() -> Option<AfterResponseHandle> {
 }
 
 /// Drives `tasks` to completion or their budgets inside the current callback scope.
+///
+/// Each budget starts when the drain starts, right after the response attempt ended. The deadline
+/// is checked before every poll of a task, and a timer wakes pending tasks at their deadlines.
 #[cfg(feature = "fastly")]
 pub(crate) fn drain(tasks: Vec<Queued>, clock: MonotonicClock) {
+    use edgezero_core::after_response::{BudgetOutcome, run_within_budget};
     use edgezero_core::time::{DEADLINE_FAR_FUTURE, Deadline};
     use futures::executor;
-    use futures_util::future::{Either, join_all, select};
+    use futures_util::future::join_all;
 
     use crate::outbound::{drive_callback, native_time};
 
@@ -131,14 +135,18 @@ pub(crate) fn drain(tasks: Vec<Queued>, clock: MonotonicClock) {
                 .unwrap_or(start),
         );
         let timer = time.wait_until(deadline);
+        let task_clock = clock.clone();
         async move {
-            match select(task, timer).await {
-                Either::Left(((), _timer)) => {}
-                Either::Right((Ok(()), _task)) => log::warn!(
-                    "after-response task exceeded its {budget:?} budget and was cancelled"
-                ),
-                Either::Right((Err(_error), _task)) => {
+            let deadline_passed = || deadline.is_expired_at(task_clock.now());
+            match run_within_budget(task, timer, deadline_passed).await {
+                BudgetOutcome::Completed => {}
+                BudgetOutcome::TimerFired(Err(_error)) => {
                     log::warn!("after-response task timer failed; the task was cancelled");
+                }
+                BudgetOutcome::DeadlinePassed | BudgetOutcome::TimerFired(Ok(())) => {
+                    log::warn!(
+                        "after-response task exceeded its {budget:?} budget and was cancelled"
+                    );
                 }
             }
         }

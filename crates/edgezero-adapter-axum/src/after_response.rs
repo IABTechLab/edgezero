@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use edgezero_core::OutboundScopeOwner;
-use edgezero_core::after_response::{AfterResponseHandle, AfterResponseScheduler};
+use edgezero_core::after_response::{
+    AfterResponseHandle, AfterResponseScheduler, BudgetOutcome, run_within_budget,
+};
 use edgezero_core::error::EdgeError;
 use futures_util::future::LocalBoxFuture;
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until};
 
 use crate::outbound_executor::AxumOutboundExecutorHandle;
 
@@ -67,14 +69,24 @@ impl Drop for TrackedTask {
 
 /// Releases a request's tasks when dropped, which happens when Hyper drops the response body.
 ///
-/// The sender is never used to send; only its drop is observed.
-pub(crate) struct AfterResponseRelease(
-    #[expect(dead_code, reason = "held only to be dropped")] watch::Sender<()>,
-);
+/// The drop publishes the release time, so every budget starts at release rather than when the
+/// executor first reaches the task.
+pub(crate) struct AfterResponseRelease(watch::Sender<Option<Instant>>);
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
+)]
+impl Drop for AfterResponseRelease {
+    fn drop(&mut self) {
+        // `send_replace` stores the time even when no task subscribed.
+        self.0.send_replace(Some(Instant::now()));
+    }
+}
 
 /// Per-request scheduler installed by the Axum service.
 struct AxumAfterResponse {
-    delivered: watch::Receiver<()>,
+    delivered: watch::Receiver<Option<Instant>>,
     executor: AxumOutboundExecutorHandle,
     tracker: AfterResponseTracker,
 }
@@ -96,10 +108,23 @@ impl AfterResponseScheduler for AxumAfterResponse {
         self.executor
             .spawn(Box::pin(async move {
                 let _tracked = tracked;
-                // Only the sender's drop ends this wait; the request never sends a value.
-                let _released = delivered.changed().await;
+                // The release stores its time just before it closes the channel, so the value
+                // is readable whether this wait observed the change or the closure.
+                let observed = delivered
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|released| *released);
+                let released_at = observed
+                    .or_else(|| *delivered.borrow())
+                    .unwrap_or_else(Instant::now);
+                let deadline = released_at.checked_add(budget).unwrap_or(released_at);
                 let scope = OutboundScopeOwner::callback();
-                if timeout(budget, scope.run(task)).await.is_err() {
+                let outcome = run_within_budget(scope.run(task), sleep_until(deadline), || {
+                    Instant::now() >= deadline
+                })
+                .await;
+                if outcome != BudgetOutcome::Completed {
                     log::warn!(
                         "after-response task exceeded its {budget:?} budget and was cancelled"
                     );
@@ -114,7 +139,7 @@ pub(crate) fn request_tasks(
     executor: AxumOutboundExecutorHandle,
     tracker: AfterResponseTracker,
 ) -> (AfterResponseHandle, AfterResponseRelease) {
-    let (release, delivered) = watch::channel(());
+    let (release, delivered) = watch::channel(None);
     let handle = AfterResponseHandle::new(AxumAfterResponse {
         delivered,
         executor,
@@ -132,7 +157,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
     use tokio::task::yield_now;
-    use tokio::time::sleep;
+    use tokio::time::{advance, sleep};
 
     struct DropProbe(Rc<Cell<bool>>);
 
@@ -236,6 +261,57 @@ mod tests {
             })
             .await;
         assert!(ran.get(), "the budget is measured from release");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_task_ready_at_its_deadline_is_cancelled_before_it_writes() {
+        let mut owner = AxumOutboundExecutor::new();
+        let tracker = AfterResponseTracker::default();
+        let (handle, release) = request_tasks(owner.handle(), tracker.clone());
+        let started = Rc::new(Cell::new(false));
+        let wrote = Rc::new(Cell::new(false));
+        let observed_start = Rc::clone(&started);
+        let observed_write = Rc::clone(&wrote);
+        handle
+            .schedule(Duration::from_millis(50), async move {
+                observed_start.set(true);
+                // Wakes on the same tick as the budget's deadline.
+                sleep(Duration::from_millis(50)).await;
+                observed_write.set(true);
+            })
+            .unwrap();
+        drop(release);
+        owner.run_until(tracker.wait_idle()).await;
+        assert!(started.get(), "the task started within its budget");
+        assert!(
+            !wrote.get(),
+            "the task is not polled once its deadline passed"
+        );
+        assert_eq!(tracker.pending(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_budget_that_expires_before_the_first_executor_turn_cancels_unpolled() {
+        let mut owner = AxumOutboundExecutor::new();
+        let tracker = AfterResponseTracker::default();
+        let (handle, release) = request_tasks(owner.handle(), tracker.clone());
+        let polled = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let probe = DropProbe(Rc::clone(&dropped));
+        let observed = Rc::clone(&polled);
+        handle
+            .schedule(Duration::from_millis(50), async move {
+                let _probe = probe;
+                observed.set(true);
+            })
+            .unwrap();
+        drop(release);
+        // The executor is busy elsewhere: time passes before the task's first turn.
+        advance(Duration::from_millis(100)).await;
+        owner.run_until(tracker.wait_idle()).await;
+        assert!(!polled.get(), "the budget is measured from release");
+        assert!(dropped.get(), "the expired task is dropped");
+        assert_eq!(tracker.pending(), 0);
     }
 
     #[test]

@@ -196,27 +196,7 @@ impl AwsPreparation {
     }
 }
 
-#[cfg(test)]
-#[expect(
-    clippy::print_stderr,
-    reason = "test-only closed SDK error kind excludes source details and payloads"
-)]
-fn report_sdk_error_kind<E, R>(error: &SdkError<E, R>) {
-    let kind = match error {
-        SdkError::TimeoutError(_) => "Timeout",
-        SdkError::DispatchFailure(failure) if failure.is_timeout() => "DispatchTimeout",
-        SdkError::DispatchFailure(_) => "DispatchOther",
-        SdkError::ServiceError(_) => "Service",
-        SdkError::ResponseError(_) => "Response",
-        SdkError::ConstructionFailure(_) => "Construction",
-        _ => "Other",
-    };
-    eprintln!("sdk-error-kind={kind}");
-}
-
 fn classify_operation_error(error: &SdkError<GetSecretValueError>) -> PreparationError {
-    #[cfg(test)]
-    report_sdk_error_kind(error);
     if matches!(error, SdkError::TimeoutError(_))
         || matches!(error, SdkError::DispatchFailure(failure) if failure.is_timeout())
     {
@@ -283,10 +263,10 @@ fn classify_sdk_error(
         if decryption {
             return PreparationError::Decryption;
         }
-        if not_found || invalid_request {
+        if not_found {
             return PreparationError::Missing;
         }
-        if invalid_parameter {
+        if invalid_request || invalid_parameter {
             return PreparationError::InvalidResource;
         }
         match code.as_str() {
@@ -361,6 +341,7 @@ mod tests {
         Delay(Duration),
         Denied,
         InternalError,
+        InvalidRequest,
         Json(String),
         Missing,
         Oversize,
@@ -436,6 +417,7 @@ mod tests {
             FixtureResponse::Denied => (400_u16, "Bad Request", r#"{"__type":"AccessDeniedException","message":"ARN_SENTINEL CREDENTIAL_SENTINEL"}"#.to_owned()),
             FixtureResponse::Delay(_) => return (headers, body),
             FixtureResponse::InternalError => (500_u16, "Internal Server Error", r#"{"__type":"InternalServiceError","message":"SDK_ERROR_SENTINEL"}"#.to_owned()),
+            FixtureResponse::InvalidRequest => (400_u16, "Bad Request", r#"{"__type":"InvalidRequestException","message":"ARN_SENTINEL is scheduled for deletion"}"#.to_owned()),
             FixtureResponse::Json(payload) => (200_u16, "OK", payload),
             FixtureResponse::Missing => (400_u16, "Bad Request", r#"{"__type":"ResourceNotFoundException","message":"ARN_SENTINEL"}"#.to_owned()),
             FixtureResponse::Oversize => (200_u16, "OK", format!(r#"{{"ARN":"{TEST_ARN}","Name":"fixture","VersionId":"12345678901234567890123456789012","SecretString":"{}"}}"#, "x".repeat(0x0001_0001))),
@@ -477,6 +459,7 @@ mod tests {
                         Err(error) => panic!("fixture accept failed: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).expect("blocking stream");
                 stream
                     .set_write_timeout(Some(Duration::from_secs(3)))
                     .expect("response write timeout");
@@ -622,6 +605,11 @@ mod tests {
                 FixtureResponse::Missing,
                 "missing",
                 "missing resource or version",
+            ),
+            (
+                FixtureResponse::InvalidRequest,
+                "invalid-request",
+                "invalid resource reference",
             ),
         ] {
             let (endpoint, fixture) = loopback_fixture(vec![response]);
@@ -880,11 +868,12 @@ mod tests {
                     crate::PreparationError::Malformed
                 );
             }
-            "denied" | "decryption" | "missing" | "timeout" | "oversize" => {
+            "denied" | "decryption" | "missing" | "invalid-request" | "timeout" | "oversize" => {
                 let expected = match scenario.as_str() {
                     "denied" => crate::PreparationError::AccessDenied,
                     "decryption" => crate::PreparationError::Decryption,
                     "missing" => crate::PreparationError::Missing,
+                    "invalid-request" => crate::PreparationError::InvalidResource,
                     "timeout" => crate::PreparationError::Deadline,
                     "oversize" => crate::PreparationError::SizeLimit,
                     _ => panic!("unknown failure scenario"),

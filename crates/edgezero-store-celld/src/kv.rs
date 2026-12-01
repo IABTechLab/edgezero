@@ -122,10 +122,10 @@ impl CelldKvStore {
     ) -> Result<(), PreparationError> {
         let deadline = self.client.deadline()?;
         let mut url = self.mutation_url("put", key)?;
-        if u64::try_from(value.len()).map_err(|_error| PreparationError::SizeLimit)?
+        if u64::try_from(value.len()).map_err(|_error| PreparationError::InvalidResource)?
             > self.limits.max_value_bytes
         {
-            return Err(PreparationError::SizeLimit);
+            return Err(PreparationError::InvalidResource);
         }
         if let Some(duration) = ttl {
             url.query_pairs_mut()
@@ -380,10 +380,10 @@ mod tests {
     use url::Url;
 
     use super::{CelldKvStore, ttl_seconds};
-    use crate::CelldPreparation;
     use crate::client::ScopedClient;
     use crate::settings::{CelldAccess, CelldKvSettings, CelldPreparationLimits};
     use crate::test_support::{Fixture, Reply};
+    use crate::{CelldPreparation, PreparationError};
 
     fn store(fixture: &Fixture, alias: &str) -> CelldKvStore {
         let endpoint = Url::parse(fixture.endpoint()).unwrap();
@@ -431,6 +431,51 @@ mod tests {
         kv.delete("k").await.unwrap();
         assert!(!kv.exists("k").await.unwrap());
         assert_eq!(kv.get_bytes("k").await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_put_distinguishes_local_value_validation_from_remote_size_limit() {
+        let fixture = Fixture::new(vec![Reply::response(
+            413,
+            "application/json",
+            br#"{"error":"limit_exceeded"}"#,
+        )])
+        .await;
+        let limits = CelldPreparationLimits {
+            max_value_bytes: 2,
+            ..CelldPreparationLimits::default()
+        };
+        let settings = CelldKvSettings {
+            endpoint: fixture.endpoint().to_owned(),
+            access: CelldAccess::TrustedNetwork {
+                allow_remote_http: false,
+            },
+            store: "state".to_owned(),
+        };
+        let mut preparation = CelldPreparation::new(MonotonicClock::default(), limits).unwrap();
+        let kv = preparation.prepare_kv(&settings, None).await.unwrap();
+        let oversized = Bytes::from_static(b"123");
+        let plain = kv.put_bytes("k", oversized.clone()).await;
+        let with_ttl = kv
+            .put_bytes_with_ttl("k", oversized, Duration::from_mins(1))
+            .await;
+        assert_eq!(fixture.count().await, 0);
+        assert!(
+            matches!((&plain, &with_ttl), (Err(KvError::Validation(plain_message)), Err(KvError::Validation(ttl_message)))
+                if plain_message == "invalid resource" && ttl_message == "invalid resource"),
+            "expected validation errors for both local writes, got {plain:?} and {with_ttl:?}"
+        );
+
+        let at_cap = Bytes::from_static(b"12");
+        assert!(matches!(
+            kv.put_bytes("k", at_cap.clone()).await,
+            Err(KvError::LimitExceeded { message }) if message == "celld size limit"
+        ));
+        assert_eq!(fixture.count().await, 1);
+        kv.put_bytes_with_ttl("k", at_cap, Duration::from_mins(1))
+            .await
+            .unwrap();
+        assert_eq!(fixture.count().await, 2);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -671,9 +716,6 @@ mod tests {
             ScopedClient::new(endpoint.clone(), None, MonotonicClock::default(), limits).unwrap(),
         );
         let kv = CelldKvStore::new(client, endpoint, "state".to_owned(), limits);
-        kv.put_bytes("k", Bytes::from_static(b"123"))
-            .await
-            .expect_err("value above the provider cap must be rejected before transport");
         kv.get_bytes("")
             .await
             .expect_err("empty value key must be rejected before transport");
@@ -685,12 +727,14 @@ mod tests {
             .expect_err("page size above the service maximum must be rejected before transport");
         assert_eq!(fixture.count().await, 0);
         fixture.seed("state", "k", b"123").await;
-        kv.get_bytes("k")
-            .await
-            .expect_err("response value above the provider cap must be rejected");
-        kv.list_keys_page("", None, 1)
-            .await
-            .expect_err("response page above the provider cap must be rejected");
+        assert!(matches!(
+            kv.get_bytes("k").await,
+            Err(KvError::LimitExceeded { .. })
+        ));
+        assert!(matches!(
+            kv.list_keys_page("", None, 1).await,
+            Err(KvError::LimitExceeded { .. })
+        ));
         assert_eq!(fixture.count().await, 2);
     }
 
@@ -827,6 +871,48 @@ mod tests {
                 .await
                 .expect_err("success without exactly one valid instance must be rejected");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_from_a_new_instance_commits_and_later_calls_keep_failing() {
+        let other =
+            "x-edgezero-store-version: 1\r\nx-edgezero-store-instance: BBBBBBBBBBBBBBBBBBBBBB\r\n";
+        let fixture = Fixture::new(vec![
+            Reply::response(204, "application/octet-stream", b""),
+            Reply::custom(204, "application/octet-stream", other, b""),
+            Reply::custom(204, "application/octet-stream", other, b""),
+            Reply::custom(
+                200,
+                "application/json",
+                other,
+                br#"{"keys":["k"],"cursor":null}"#,
+            ),
+        ])
+        .await;
+        let kv = store(&fixture, "state");
+        kv.put("k", Bytes::from_static(b"old"), None).await.unwrap();
+        assert_eq!(
+            kv.put("k", Bytes::from_static(b"new"), None).await,
+            Err(PreparationError::InstanceChanged)
+        );
+        assert_eq!(
+            fixture.value("state", "k").await.as_deref(),
+            Some(&b"new"[..]),
+            "the service committed the write before the client saw the new instance"
+        );
+        assert_eq!(
+            kv.put("k", Bytes::from_static(b"later"), None).await,
+            Err(PreparationError::InstanceChanged),
+            "the handle keeps its first instance"
+        );
+        assert_eq!(
+            fixture.value("state", "k").await.as_deref(),
+            Some(&b"later"[..])
+        );
+        assert!(matches!(
+            kv.page("", None, 10).await,
+            Err(PreparationError::InstanceChanged)
+        ));
     }
 
     #[test]

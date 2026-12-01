@@ -29,18 +29,21 @@ The Wrangler manifest configures your Worker:
 name = "my-app"
 main = "build/worker/shim.mjs"
 compatibility_date = "2023-05-01"
-compatibility_flags = ["enable_request_signal", "enable_weak_ref"]
+compatibility_flags = ["enable_request_signal", "enable_weak_ref", "cache_option_enabled"]
 
 [build]
 command = "worker-build --release"
 ```
 
-Keep both compatibility flags when migrating an existing application. `enable_request_signal`
+Keep all three compatibility flags when migrating an existing application. `enable_request_signal`
 exposes incoming-request cancellation. Bounded config KV reads require `FinalizationRegistry`
 for wasm-bindgen cleanup callbacks and fail before dispatch if it is absent; `enable_weak_ref`
 enables that support even with an older compatibility date. GC timing is nondeterministic and
 does not provide a certified allocation or teardown bound. See
 [Cloudflare's compatibility contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
+`OutboundCachePolicy::Bypass` sends `cache: "no-store"`, which workerd rejects before compatibility
+date `2024-11-11` unless `cache_option_enabled` is set; without it, a bypass request fails with an
+internal error. Drop the flag only when the compatibility date is `2024-11-11` or later.
 
 ### Entrypoint
 
@@ -109,8 +112,11 @@ caller owns a prebuilt app and wants fresh per-request store bindings.
 
 ## Geographic context
 
-Managed dispatch (`run_app`, `dispatch_app`, and `CloudflareService`) automatically exposes
-Cloudflare's request geography through `ctx.geo()`. No geo setting or store is required.
+`run_app` and `dispatch_app` expose Cloudflare's request geography through `ctx.geo()` once the
+manifest declares [direct ingress](#client-info). No geo setting or store is required.
+Without the declaration, including every `CloudflareService` dispatch, the adapter does not read
+`cf`, because a service-binding caller can supply it. `ctx.geo()` then reports provider
+`cloudflare` with `GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress)`.
 For `GeoOutcome::Selected` with `GeoStatus::Located`, read `location.country().as_str()` and
 `location.subdivision().map(|code| code.as_str())` using the types in `edgezero_core::geo`.
 The provider is `cloudflare`, source is `GeoSource::Cloudflare`, and trust basis is
@@ -131,16 +137,18 @@ IP geolocation accuracy or an application's permission policy.
 ## Client info
 
 [`ctx.client_info()`](../handlers.md#client-metadata) reports the visitor address and viewer
-TLS only after the operator declares direct ingress in the baked manifest:
+TLS, and [`ctx.geo()`](#geographic-context) and [`ctx.ja4()`](#context-access) read `cf`, only
+after the operator declares direct ingress in the baked manifest:
 
 ```toml
 [adapters.cloudflare.client_info]
 direct_ingress = true
 ```
 
-The default is off, and every field is then `NotExposed`. The setting is a declaration the Worker
+The default is off. Every `ClientInfo` field is then `NotExposed`, geography is
+`UntrustedIngress` and JA4 is `Unavailable(NotExposed)`. The setting is a declaration the Worker
 cannot check: Cloudflare routes only direct visitor traffic to this entrypoint, and no service
-binding reaches it. Both facts can otherwise come from another Worker:
+binding reaches it. These facts can otherwise come from another Worker:
 
 - In same-zone Worker subrequests, `CF-Connecting-IP` takes the value of `x-real-ip`, which the
   calling Worker can set ([Cloudflare HTTP headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/)).
@@ -160,9 +168,9 @@ address in that mode is not supported.
 | TLS cipher       | `cf.tlsCipher`, for example `AEAD-AES128-GCM-SHA256`     | Same as TLS version                                                                         |
 
 The adapter reads `cf` through `Reflect`, not `worker::Cf::tls_version()`, which panics when the
-value is missing. `ctx.geo()` and `ctx.ja4()` keep reading `cf` in both modes. Manual
-`CloudflareService` dispatch has no manifest, so direct ingress stays off there. Local and test
-Workers carry synthetic or absent `cf` data, which proves adapter wiring, not live provenance.
+value is missing. Manual `CloudflareService` dispatch and the `into_core_request` converter have
+no manifest, so direct ingress stays off there. Local and test Workers carry synthetic or absent
+`cf` data, which proves adapter wiring, not live provenance.
 
 ## Ingress Body Conversion
 
@@ -287,10 +295,16 @@ async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
 }
 ```
 
-`ctx.ja4()` returns the client's JA4 fingerprint only on zones with Enterprise
-Bot Management. Otherwise, and in local development and tests (no `cf`
-object), it reports `Unavailable(Missing)`. See
-[Client TLS fingerprint](./overview#client-tls-fingerprint-ja4).
+The Cloudflare adapter does not trust-check forwarded hosts. `ForwardedHost` returns the raw
+`X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
+choose the value. Only the managed Axum host checks it against trusted proxies.
+
+`ctx.ja4()` returns the client's JA4 fingerprint only with
+[direct ingress](#client-info) declared and on zones with Enterprise Bot
+Management. With the declaration but no fingerprint, including local
+development and tests (no `cf` object), it reports `Unavailable(Missing)`.
+Without the declaration it reports `Unavailable(NotExposed)` and does not read
+`cf`. See [Client TLS fingerprint](./overview#client-tls-fingerprint-ja4).
 
 ## Environment Variables
 
@@ -542,11 +556,6 @@ details. Primary routing still uses the existing SDK URL conversion, including
 Unicode percent encoding and backslash normalization; ingress target metadata is
 captured separately before that conversion.
 
-## Next Steps
-
-- Learn about [Fastly Compute](/guide/adapters/fastly) as an alternative
-- Explore the [Axum adapter](/guide/adapters/axum) for local development
-
 ## After-response tasks
 
 `ctx.after_response(budget, task)` uses Workers `waitUntil` and keeps the task unpolled
@@ -554,12 +563,23 @@ until the adapter's response writer terminates, or a bodyless response is handed
 Errors, cancellation and bounded fallback also release the tasks. This is a terminal
 host handoff, not confirmation that the client received the response.
 
-The effective cooperative budget is `min(budget, 30 seconds)` and starts after release.
+Before the first user-task poll, the adapter yields to a host event turn so synchronous
+work cannot delay the response Promise handoff, including for a 204 response.
+The effective cooperative budget is `min(budget, 30 seconds)`, measured from one
+shared release instant. Host-turn and executor scheduling delays consume that budget;
+a task first polled after expiry is cancelled without polling its user future.
 Construct outbound requests inside the task so they use its fresh callback scope.
-Registration closes at release; retained handles and recursive registrations fail.
+Registration requires the matching active request dispatch and closes at release.
+A handle retained from another request is rejected even while its original response
+is still streaming; late and recursive registrations also fail.
 
 Workers shares up to 30 seconds after response completion or disconnect across all
 `waitUntil` work, independently of these task budgets. CPU/memory limits and platform
 termination can shorten execution. Blocking code cannot be preempted within a poll.
 Tasks are not persistent and have no automatic retries. Use a durable queue for work
 that must survive invocation loss. See the [capability matrix](../capabilities.md#after-response-task-matrix).
+
+## Next Steps
+
+- Learn about [Fastly Compute](/guide/adapters/fastly) as an alternative
+- Explore the [Axum adapter](/guide/adapters/axum) for local development

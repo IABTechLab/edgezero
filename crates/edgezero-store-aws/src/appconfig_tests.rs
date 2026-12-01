@@ -122,6 +122,14 @@ async fn bearer_header_and_identity_encoding_are_explicit() {
     let request = server.await.expect("server").to_ascii_lowercase();
     assert!(request.contains("authorization: bearer dummy-bearer-token\r\n"));
     assert!(request.contains("accept-encoding: identity\r\n"));
+    let url = settings
+        .document_url(&settings.documents["main"])
+        .expect("document URL");
+    let public_metadata_bytes = ["main", url.as_str(), "DUMMY_AGENT_TOKEN"]
+        .iter()
+        .map(|field| u64::try_from(field.len()).expect("metadata field length"))
+        .sum::<u64>();
+    assert_eq!(session.stats().metadata_bytes, public_metadata_bytes);
 }
 
 #[tokio::test]

@@ -139,11 +139,11 @@ The setting gates the client IP and viewer TLS. The default is off. This is an o
 
 Both facts can come from another Worker. Cloudflare documents that in same-zone Worker subrequests `CF-Connecting-IP` takes the value of `x-real-ip`, which the calling Worker can alter. The `cf` object can also be caller-supplied: workerd deep-clones the `cf` passed to `new Request(url, { cf })` and serializes it into the subrequest sent through a service binding, where it becomes the receiving Worker's `request.cf` (`Request` constructor and `serializeCfBlobJson` in `src/workerd/api/http.c++`). Reading `cf` alone does not show that the TLS values describe a viewer connection, so viewer TLS sits behind the same declaration as the client IP.
 
-`ctx.geo()` (#502) and `ctx.ja4()` (#469) read the same `cf` object without an opt-in. This change does not alter them; their exposure to service-binding callers belongs to those features.
+`ctx.geo()` (#502) and `ctx.ja4()` (#469) read the same `cf` object, so the same declaration gates them. With it off, the adapter does not read `cf`: `ctx.geo()` reports the selected `cloudflare` provider as `UntrustedIngress`, and `ctx.ja4()` reports `NotExposed`.
 
 - With the opt-in off, the effective client and both TLS fields are `NotExposed`, whatever `cf` and headers the request carries. Do not attempt to recover original visitor IP across Worker subrequests.
 - With the opt-in on, parse `CF-Connecting-IP` as a single IP literal. Missing is `Missing`; malformed or multiple values are `Rejected`. Do not fall back to another header. Deployments using this feature must leave Pseudo IPv4 **Overwrite Headers** disabled; recovering original IPv6 in that mode is out of scope.
-- With the opt-in on, read `cf.tlsVersion` and `cf.tlsCipher` independently and classify them by [Viewer TLS values](#viewer-tls-values). Local requests or partial metadata must not panic. Do not change `ctx.geo()` or `ctx.ja4()` behavior in either mode.
+- With the opt-in on, read `cf.tlsVersion` and `cf.tlsCipher` independently and classify them by [Viewer TLS values](#viewer-tls-values). Local requests or partial metadata must not panic. With the opt-in on, `ctx.geo()` and `ctx.ja4()` keep their existing `cf` mapping.
 
 See Cloudflare's [HTTP headers and subrequest semantics](https://developers.cloudflare.com/fundamentals/reference/http-headers/) and [Workers request metadata](https://developers.cloudflare.com/workers/runtime-apis/request/#incomingrequestcfproperties).
 
