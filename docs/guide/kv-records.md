@@ -23,7 +23,7 @@ complete `session/` partition:
 
 ```rust
 use edgezero_core::key_value_store::KvError;
-use edgezero_core::record_store::{RecordKeyLayout, RecordLayout};
+use edgezero_core::record_store::RecordKeyLayout;
 
 struct FirstSegmentLayout;
 
@@ -60,7 +60,7 @@ impl RecordKeyLayout for FirstSegmentLayout {
 In your existing `Hooks::configure` implementation:
 
 ```rust
-app.require_record_store("sessions", RecordLayout::new(FirstSegmentLayout)?)?;
+app.require_record_store("sessions", FirstSegmentLayout)?;
 ```
 
 Keep the layout's ID/version and placement rules stable. Changing placement needs
