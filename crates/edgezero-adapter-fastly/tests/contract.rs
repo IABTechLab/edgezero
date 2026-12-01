@@ -1759,7 +1759,7 @@ mod tests {
                 response,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &internal_error_headers(),
-                br#"{"error":{"status":500,"kind":"internal","message":"internal server error"}}"#,
+                br#"{"error":{"kind":"internal","message":"internal server error","status":500}}"#,
             );
             assert_eq!(body_reads.load(Ordering::SeqCst), 1);
             assert_eq!(grant_drops.load(Ordering::SeqCst), 1);
