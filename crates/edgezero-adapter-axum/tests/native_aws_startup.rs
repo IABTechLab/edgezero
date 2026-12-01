@@ -17,7 +17,7 @@ mod tests {
     use crate::blocking_accept::accept_blocking;
     use std::fmt::Write as _;
     use std::fs;
-    use std::io::{ErrorKind, Read, Write as _};
+    use std::io::{self, ErrorKind, Read, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -305,7 +305,7 @@ mod tests {
             }
         }
 
-        fn wait_http(&mut self, path: &str) -> String {
+        fn wait_ready(&mut self, path: &str) -> String {
             let deadline = Instant::now()
                 .checked_add(WAIT)
                 .expect("host readiness deadline fits the monotonic clock");
@@ -315,22 +315,16 @@ mod tests {
                     let output = self.collect_output();
                     panic!("fixture exited before {path} (status {status}): {output}");
                 }
-                if let Ok(mut stream) =
+                if let Ok(stream) =
                     TcpStream::connect_timeout(&self.address, Duration::from_millis(40))
                 {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .expect("bounded app response read");
-                    write!(
-                        stream,
-                        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-                    )
-                    .expect("write app request");
-                    let mut response = String::new();
-                    match stream.read_to_string(&mut response) {
-                        Ok(_) if response.starts_with("HTTP/1.1 200") => return response,
-                        Ok(_) => {}
-                        // A connected socket is not yet an HTTP-ready fixture.
+                    match read_http(stream, path) {
+                        Ok(response) if response.is_empty() => {}
+                        Ok(response) => {
+                            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                            return response;
+                        }
+                        // A reset before a response does not show that the fixture is HTTP-ready.
                         Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
                         Err(error) => panic!("read complete app response: {error}"),
                     }
@@ -338,6 +332,14 @@ mod tests {
                 assert!(Instant::now() < deadline, "host readiness deadline");
                 thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        fn get(&self, path: &str) -> String {
+            let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))
+                .expect("connect to ready host");
+            let response = read_http(stream, path).expect("read complete app response");
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            response
         }
 
         fn wait_failure(&mut self) -> String {
@@ -380,7 +382,7 @@ mod tests {
             let output = String::from_utf8_lossy(&self.output.lock().expect("captured output"))
                 .to_ascii_lowercase();
             assert!(
-                !output.contains("address already in use"),
+                !output.contains("startup bind") && !output.contains("address already in use"),
                 "startup failure must happen before the listener bind: {output}"
             );
             TcpStream::connect_timeout(&self.address, Duration::from_millis(50))
@@ -411,6 +413,18 @@ mod tests {
             .expect("reserve literal loopback port");
         let address = socket.local_addr().expect("reserved address");
         (address, socket)
+    }
+
+    fn read_http(mut stream: TcpStream, path: &str) -> io::Result<String> {
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
     }
 
     fn response_body(response: &str) -> &str {
@@ -543,19 +557,11 @@ secret_id = "{ARN}"
 
         // The app initializer loads the actual serialized BlobEnvelope through core AppConfig,
         // resolves its #[secret] field from the SDK-backed snapshot, and inserts typed state.
-        let first = child.wait_http("/snapshot");
+        let first = child.wait_ready("/snapshot");
         assert_eq!(
             response_body(&first),
             "startup-greeting|native-fixture-secret-value"
         );
-        let second = child.wait_http("/snapshot");
-        assert_eq!(
-            response_body(&second),
-            "startup-greeting|native-fixture-secret-value"
-        );
-        let local = child.wait_http("/local-secret");
-        assert_eq!(response_body(&local), "native-fixture-local-secret");
-
         let agent_request = agent.take_request();
         assert!(agent_request.headers.starts_with(
             "get /applications/native-fixture/environments/test/configurations/startup-proof "
@@ -578,8 +584,13 @@ secret_id = "{ARN}"
             secret_request.body
         );
 
-        // Each fixture accepted exactly one startup GET. Both request-time reads still succeeded
-        // after their fixture listeners closed, so no request-time AWS call occurred.
+        // The handler reads the AWS-backed vault after both fixture listeners have closed.
+        assert_eq!(response_body(&child.get("/remote-secret")), TOKEN_SENTINEL);
+        assert_eq!(
+            response_body(&child.get("/snapshot")),
+            "startup-greeting|native-fixture-secret-value"
+        );
+        assert_eq!(response_body(&child.get("/local-secret")), LOCAL_SENTINEL);
         child.stop();
     }
 
@@ -593,6 +604,7 @@ secret_id = "{ARN}"
         let mut child = ChildHost::spawn_failing(&root, &bindings, secrets.endpoint());
         let output = child.wait_failure();
         assert_safe_error(&output);
+        assert!(output.contains("startup config: app:"), "{output}");
         child.assert_no_listener();
         assert!(agent.finish().is_some(), "Agent request observed");
         assert!(
@@ -612,6 +624,10 @@ secret_id = "{ARN}"
         let mut child = ChildHost::spawn_failing(&root, &bindings, secrets.endpoint());
         let output = child.wait_failure();
         assert_safe_error(&output);
+        assert!(
+            output.contains("startup secrets: vault: access denied"),
+            "{output}"
+        );
         child.assert_no_listener();
         assert!(agent.finish().is_some());
         let request = secrets.finish().expect("real SDK request captured");
@@ -629,6 +645,10 @@ secret_id = "{ARN}"
         let mut child = ChildHost::spawn_failing(&root, &bindings, secrets.endpoint());
         let output = child.wait_failure();
         assert_safe_error(&output);
+        assert!(
+            output.contains("startup initializer: application:"),
+            "{output}"
+        );
         child.assert_no_listener();
         assert!(agent.finish().is_some());
         assert!(secrets.finish().is_some());

@@ -378,7 +378,7 @@ pub(super) fn page(
         .map(|text| {
             let token: Cursor = serde_json::from_str(text)
                 .map_err(|_error| invalid("invalid persistent record cursor"))?;
-            if token.scope != binding.scope
+            if token.scope != binding.scope_digest()
                 || token.layout != binding.layout.id()
                 || token.version != binding.layout.version()
                 || token.prefix != prefix
@@ -447,7 +447,7 @@ pub(super) fn page(
                 layout: binding.layout.id().to_owned(),
                 mode: mode.to_owned(),
                 prefix: prefix.to_owned(),
-                scope: binding.scope.clone(),
+                scope: binding.scope_digest(),
                 version: binding.layout.version(),
             })
             .map_err(|_error| KvError::Unavailable)
@@ -667,6 +667,15 @@ mod tests {
                 .list_keys_page("", None, 1)
                 .await
                 .expect("should list globally");
+            let directory = dir.path().to_string_lossy();
+            assert!(
+                !first
+                    .cursor
+                    .as_deref()
+                    .expect("should continue globally")
+                    .contains(directory.as_ref()),
+                "cursor must not expose the database path"
+            );
             records
                 .list_partition(&partition, first.cursor.as_deref(), 1)
                 .await

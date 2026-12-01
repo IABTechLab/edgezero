@@ -677,6 +677,11 @@ fn direct_ingress_is_declared_and_conflicts_with_authenticated_geo() {
     ));
     let error = SpinClientSource::resolve(direct, Some(authenticated_selection())).unwrap_err();
     assert!(error.to_string().contains("direct_ingress"), "{error}");
+    assert_eq!(
+        error.status(),
+        edgezero_core::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "a deployment conflict must not answer visitors with a 4xx"
+    );
     assert!(
         SpinClientSource::resolve(Manifest::from_baked_json("{"), None).is_err(),
         "a malformed manifest must not silently turn the source off"

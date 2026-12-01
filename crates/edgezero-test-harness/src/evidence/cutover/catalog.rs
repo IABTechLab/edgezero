@@ -266,7 +266,7 @@ fn validate_owner(row: &Value, cases: &HashMap<String, &Value>, id: &str) -> Res
             .unwrap_or(&Value::Null);
         require(row["sentinel"] == "fastly-budget-inventory" && row["command"] == "scripts/test_integration.sh --adapter fastly --suite outbound-lifetimes --output crates/edgezero-test-harness/fixtures/reusable-app/.runs/outbound/lifetimes/viceroy"
             && row["artifact_path"] == "outbound/lifetimes/viceroy/events.jsonl" && row["companion_case"] == "EZ-2/acceptance/22@unit/fastly" && readback["command"] == FASTLY_UNIT
-            && readback["artifact_path"] == "outbound/unit/fastly/raw.log" && readback["additional_sentinels"].as_array().is_some_and(|names| names.iter().any(|name| name == "outbound::fastly_impl::tests::b31_registered_transport_preserves_origin_and_wire_authority")), format!("{id}: baseline configuration coverage requires its native SDK TLS readback"))?;
+            && readback["artifact_path"] == "outbound/unit/fastly/raw.log" && readback["additional_sentinels"].as_array().is_some_and(|names| names.iter().any(|name| name == "outbound::fastly_impl::tests::backend_registered_transport_preserves_origin_and_wire_authority")), format!("{id}: baseline configuration coverage requires its native SDK TLS readback"))?;
     }
     if case == "EZ-6/acceptance/21" && environment == "unit/fastly" {
         require(

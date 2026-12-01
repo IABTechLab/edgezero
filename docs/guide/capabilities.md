@@ -177,14 +177,14 @@ provider limitations described above.
 What each managed adapter supplies through `ctx.client_info()`, `ctx.geo()` and `ctx.ja4()`.
 See [Client metadata](./handlers.md#client-metadata) for the reasons.
 
-| Field            | Axum                                                                           | Cloudflare                                                       | Fastly                                   | Spin                                                                                          |
-| ---------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Direct peer      | Owned socket address                                                           | `NotExposed`                                                     | `NotExposed`                             | Last `spin-client-addr` with `direct_ingress`; otherwise `NotExposed`                         |
-| Effective client | Socket peer or trusted forwarding chain; `PeerFallback` behind a trusted proxy | `CF-Connecting-IP` with `direct_ingress`; otherwise `NotExposed` | Runtime downstream address               | Socket peer with `direct_ingress`, or the authenticated KV Geo header; otherwise `NotExposed` |
-| TLS version      | `NotExposed`                                                                   | `cf.tlsVersion` with `direct_ingress`; otherwise `NotExposed`    | Runtime TLS protocol                     | `NotExposed`                                                                                  |
-| TLS cipher       | `NotExposed`                                                                   | `cf.tlsCipher` with `direct_ingress`; otherwise `NotExposed`     | Runtime cipher, OpenSSL name             | `NotExposed`                                                                                  |
-| Geo              | Off, CloudFront, supplied or KV provider                                       | `cf` country and region                                          | Runtime lookup of the downstream address | Off or authenticated KV lookup                                                                |
-| JA4              | `NotExposed`; generic trusted proxy or protected CloudFront when configured    | Bot Management, otherwise `Missing`                              | Runtime TLS                              | `NotExposed`                                                                                  |
+| Field            | Axum                                                                           | Cloudflare                                                                   | Fastly                                   | Spin                                                                                          |
+| ---------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Direct peer      | Owned socket address                                                           | `NotExposed`                                                                 | `NotExposed`                             | Last `spin-client-addr` with `direct_ingress`; otherwise `NotExposed`                         |
+| Effective client | Socket peer or trusted forwarding chain; `PeerFallback` behind a trusted proxy | `CF-Connecting-IP` with `direct_ingress`; otherwise `NotExposed`             | Runtime downstream address               | Socket peer with `direct_ingress`, or the authenticated KV Geo header; otherwise `NotExposed` |
+| TLS version      | `NotExposed`                                                                   | `cf.tlsVersion` with `direct_ingress`; otherwise `NotExposed`                | Runtime TLS protocol                     | `NotExposed`                                                                                  |
+| TLS cipher       | `NotExposed`                                                                   | `cf.tlsCipher` with `direct_ingress`; otherwise `NotExposed`                 | Runtime cipher, OpenSSL name             | `NotExposed`                                                                                  |
+| Geo              | Off, CloudFront, supplied or KV provider                                       | `cf` country and region with `direct_ingress`; otherwise `UntrustedIngress`  | Runtime lookup of the downstream address | Off or authenticated KV lookup                                                                |
+| JA4              | `NotExposed`; generic trusted proxy or protected CloudFront when configured    | Bot Management with `direct_ingress`, else `Missing`; otherwise `NotExposed` | Runtime TLS                              | `NotExposed`                                                                                  |
 
 Local runtimes serve plain HTTP, so Fastly TLS and JA4 are `Missing` under Viceroy. Tests and
 local Workers carry synthetic or absent `cf` data.
@@ -351,14 +351,17 @@ not included. These limitations block whole-response-lifetime certification.
 | ---------------------- | ------------------ | ------------------ | ------------------ | ----------- |
 | `after-response-tasks` | BoundedCooperative | BoundedCooperative | BoundedCooperative | Unsupported |
 
-`ctx.after_response(budget, task)` registers a task while a request is handled. The adapter starts
-the task once the response attempt ends at its terminal egress boundary, whatever the outcome. That
-boundary is the one the response-egress cells describe, so it does not prove the client received the
-response. The task is dropped, and so cancelled, when its budget elapses. Registration closes when
-the request's tasks are released, so a task cannot register more tasks. Start outbound requests
-inside the task.
+`ctx.after_response(budget, task)` registers a task while a request is handled. The task becomes
+eligible once the response attempt ends at the adapter's terminal egress boundary, whatever the
+outcome, and its budget starts at that point. That boundary is the one the response-egress cells
+describe, so it does not prove the client received the response. Once the budget expires, the
+adapter drops, and so cancels, the task before its next poll. Registration closes when the
+request's tasks are released, so a task cannot register more tasks. A request may register at most
+64 tasks (`MAX_AFTER_RESPONSE_TASKS`), each with a budget of at most 30 s
+(`MAX_AFTER_RESPONSE_BUDGET`); registration beyond either limit returns an internal error. Start
+outbound requests inside the task.
 
-All three supporting adapters are `BoundedCooperative`: the budget cancels a task only when it yields,
+All three supporting adapters are `BoundedCooperative`: the budget cannot interrupt a running poll,
 so CPU-bound or blocking work overruns it.
 
 - Axum spawns each task on the server's executor and releases it when Hyper drops the response body.
@@ -368,9 +371,9 @@ so CPU-bound or blocking work overruns it.
   are cancelled, and the process exits with the existing `grace exhausted` failure; a second signal
   still stops immediately. The prebound `AxumDevServer::serve` embedding cancels them, consistent
   with its cancel-not-drain contract. Blocking work in a task also delays the shared executor.
-- Fastly drives the tasks after the response is sent, before the request callback returns, inside
-  the same outbound scope. The budget is checked whenever a task yields to the adapter's progress
-  driver; a blocked hostcall cannot be preempted. The tasks delay the next request on a reused
+- Fastly drives the tasks after the response attempt ends, before the request callback returns,
+  inside the same outbound scope. The deadline is checked before every poll of a task; a blocked
+  hostcall cannot be preempted. The tasks delay the next request on a reused
   `serve_app` instance, and a caller-sent native replacement after an uncommitted delivery.
 - Cloudflare registers gated tasks with Workers `waitUntil`. Tasks start after the adapter's
   response writer terminates (or bodyless native handoff), including delivery failure and

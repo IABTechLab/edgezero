@@ -16,7 +16,7 @@ cargo build --locked --release --manifest-path "$MANIFEST" --target-dir "$TARGET
 BIN="$PWD/$TARGET/release/geo-kv-prototype"
 
 SOURCE="$HOME/.cache/edgezero/geo/source/GeoLite2-City-CSV_RELEASE"
-OUT="$HOME/.cache/edgezero/geo/artifacts-64k"
+OUT="$HOME/.cache/edgezero/geo/artifacts-16k"
 "$BIN" build "$SOURCE" "$OUT"
 "$BIN" verify "$SOURCE" "$OUT" 2048 4194304
 "$BIN" lookup "$OUT" 1.0.1.1 ::1
@@ -151,7 +151,7 @@ Successful commands print aggregate reports and dataset identity, never reader a
 
 ## Format and measurement limits
 
-Core owns the `EZG1` binary encoding and schema validation. Objects use sorted intervals, embedded six-byte source locations and digest-addressed children; the manifest binds both family roots and source hashes. No full index preload or key listing is required for lookup. Reader limits here are a 384 KiB object ceiling, 32 objects per path, and 4,096 cache entries. Cache payload bytes are configurable for local verification; remote verification disables caching. These are tool limits, not a claim about deployed capacity or final schema defaults.
+Core owns the `EZG1` binary encoding and schema validation. Objects use sorted intervals, embedded six-byte source locations and digest-addressed children; the manifest binds both family roots and source hashes. No full index preload or key listing is required for lookup. Reader limits here are a 384 KiB object ceiling, three objects per path to match managed Axum, and 4,096 cache entries. Increase `object-bytes` if `build` rejects an index for exceeding the path limit. A rejected build leaves no receipt. Cache payload bytes are configurable for local verification; remote verification disables caching. These are tool limits, not a claim about deployed capacity or final schema defaults.
 
 `store.rs` is a local file-backed `KvStore` for artifact IO, not a production async filesystem backend. Local timings include file reads, hashing, validation and search. OS page cache is uncontrolled. Cache-disabled does not mean a cold disk. Linux `VmHWM` includes importer/oracle memory in those commands, so it is not serving RSS. Fresh `lookup` avoids retaining CSV.
 

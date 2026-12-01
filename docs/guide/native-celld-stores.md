@@ -41,9 +41,11 @@ service checks before effects. Ordinary replacements clear metadata and issue
 a fresh generation. No-TTL replacements remove prior expiry.
 
 The namespace allocator survives value deletion and sweeping. Conditional
-writes and physical existence use the retained row, while lookup/list filter
-expired values until physical cleanup. Native celld retries are answered from
-the mutation ledger, including the original precondition rejection; the Rust
+writes and `records.exists_strong` use the retained row until physical cleanup.
+Lookup, listing and ordinary `kv.exists` hide expired rows. On a record
+binding, ordinary `kv.exists` uses the instance-checked value lookup, so it
+fetches the value when present. Native celld retries are answered from the
+mutation ledger, including the original precondition rejection; the Rust
 client never retries automatically. Same-instance snapshot rollback is still
 not detected.
 
@@ -97,7 +99,9 @@ mode = "authenticated"
 token_env = "CHECKOUT_STORE_TOKEN"
 ```
 
-Authenticated bindings require HTTPS. celld does not terminate TLS, so put a TLS proxy, ingress or service mesh in front of its public listener. The client verifies the certificate and disables redirects, ambient proxies, retries and decompression. Tokens are 32 to 512 header-safe ASCII graphic bytes. Generate random tokens and inject them through deployment secret management, never TOML or URLs. The environment runner captures each named token once at startup.
+Authenticated bindings require HTTPS. celld does not terminate TLS, so put a TLS proxy, ingress or service mesh in front of its public listener. The client verifies the certificate and disables redirects, ambient proxies, retries and decompression. HTTPS uses platform trust, such as the Linux system CA bundle or the macOS Keychain. Install a private CA in the platform trust store, or on Linux point `SSL_CERT_FILE` or `SSL_CERT_DIR` at the trusted roots. A trusted-network HTTP binding does not need a CA bundle.
+
+Tokens are 32 to 512 header-safe ASCII graphic bytes. Generate random tokens and inject them through deployment secret management, never TOML or URLs. The environment runner captures each named token once at startup.
 
 ## Deploy the store service
 
@@ -107,7 +111,7 @@ Give the service its own celld fleet and bucket. celld runs one application per 
 2. Write the policy into `vars.EDGEZERO_STORE_POLICY` as a JSON string.
 3. Run `celld deploy <dir> --bucket s3://<fleet-bucket>`. Nodes adopt the new version within `CELLD_DEPLOY_POLL_S` (default 30 seconds) without restarting.
 
-Keep the template's `name`, binding and class name. celld derives each Durable Object's identity from the script and class names, so a rename reaches new, empty storage. The client notices the changed store instance and fails rather than mixing old and new data.
+Keep the template's `name`, binding and class name. celld derives each Durable Object's identity from the script and class names, so a rename reaches new, empty storage. The client notices the changed store instance and fails rather than mixing old and new data; see [store resets](#store-resets).
 
 The policy lists aliases and grants:
 
@@ -197,25 +201,25 @@ Keep celld's internal listener unreachable from application workloads.
 
 KV preparation builds a handle without contacting the service. Startup success does not prove connectivity or grants. Each call has its own deadline.
 
-| Limit                                     | Default or service ceiling                               |
-| ----------------------------------------- | -------------------------------------------------------- |
-| Value                                     | 1 MiB                                                    |
-| Logical bindings                          | 1,024                                                    |
-| Preparation metadata                      | 1 MiB                                                    |
-| Key page JSON                             | 2 MiB                                                    |
-| Page entries                              | At most 1,000                                            |
-| Service cursor / provider cursor          | 2 KiB / 8 KiB                                            |
-| Key                                       | Nonempty UTF-8, at most 512 bytes, no controls           |
-| Store alias                               | At most 64 ASCII letters, digits, underscores or hyphens |
-| Preparation / operation / connect timeout | 30 / 5 / 1 seconds                                       |
+| `[limits.celld]` key     | Default                    |
+| ------------------------ | -------------------------- |
+| `max_value_bytes`        | 1 MiB, the service ceiling |
+| `max_remote_values`      | 1,024 logical bindings     |
+| `max_metadata_bytes`     | 1 MiB                      |
+| `max_page_bytes`         | 2 MiB, the service ceiling |
+| `preparation_timeout_ms` | 30,000                     |
+| `operation_timeout_ms`   | 5,000                      |
+| `connect_timeout_ms`     | 1,000                      |
 
-`[limits.celld]` or `with_celld_preparation_limits` selects one celld policy. File and explicit policies do not merge.
+Set the celld policy either in `[limits.celld]` or with `with_celld_preparation_limits`. Setting both, or calling the method twice, fails startup. AWS limits are independent. Startup also fails if it needs more than 128 distinct clients. Client reuse requires the same endpoint, access settings and credential.
+
+Keys are nonempty UTF-8, at most 512 bytes, with no control characters. Store aliases are at most 64 ASCII letters, digits, underscores or hyphens. Pages contain at most 1,000 keys. Service and provider cursors are capped at 2 KiB and 8 KiB respectively. A write above the configured value limit fails validation without contacting the service.
 
 Binary and empty values stay distinct from missing keys. Missing delete succeeds. TTL is between 60 and 31,536,000 seconds; fractional durations round up and unsupported ones fail. TTL overwrite renews expiry. Plain put removes it. Reads, existence checks and listings hide a key from the moment it expires.
 
 Listing returns one page in byte order, at most the requested size. Keep following the cursor until it is `null`; a short page can still continue. Pages are not a snapshot. Cursors bind the endpoint, alias, prefix and store instance, but never confer authorization.
 
-Every write to a namespace runs on the one node that owns its object. That caps write throughput per namespace. Use separate namespaces for independent write-heavy data.
+Each namespace uses one Durable Object. Its owner handles all traffic for that namespace and serializes writes, which wait for durability. If the owner fails, the namespace pauses until takeover. Use separate namespaces for independent write-heavy data. Splitting an existing namespace across objects would change the storage format.
 
 ### Failed writes
 
@@ -225,19 +229,24 @@ Inside the fleet, celld can deliver one call twice when a peer connection fails 
 
 Provider errors and Debug output redact credentials and omit remote payloads, URLs and source chains.
 
+### Store resets
+
+Each namespace's storage holds a random store instance ID, created when that storage starts empty. A new or wiped bucket, a renamed script or class, or an alias pointed at another namespace all reach a different instance. Each KV handle pins the instance from its first response and fails with `KvError::Unavailable` when a later response comes from another one.
+
+The pin never resets. After a reset, every call on a handle that saw the old instance fails until the application restarts, so restart the application after any reset. Ordinary KV requests carry no expected instance, so the service applies a write on the new instance and the client only learns of the change from the reply: a write that failed this way may already have committed.
+
 ## Validation and proofs
 
 Offline validation is structural:
 
 ```sh
 edgezero config validate --adapter axum \
-  --store-bindings /etc/my-app/native-stores.toml \
-  --target-features celld-kv
+  --store-bindings /etc/my-app/native-stores.toml
 ```
 
 It does not resolve features, read tokens, contact endpoints or check grants.
 
-Normal CI runs deterministic loopback client, public-runner and generated-consumer tests. Three explicit proofs use real services and fail when a prerequisite is missing.
+CI runs deterministic loopback client, public-runner and generated-consumer tests. The Linux CLI suite also verifies the official celld v0.6.3 archive's checksum and release attestation, then runs the generated TLS consumer proof below.
 
 The service unit tests run against real SQLite:
 
@@ -245,7 +254,7 @@ The service unit tests run against real SQLite:
 node --test services/celld-store/test/service.test.mjs
 ```
 
-The generated consumer proof needs an official celld binary, Node.js and OpenSSL. It runs `celld dev` with the service behind a local TLS proxy, covering authentication, binary values, TTL expiry, restart and a rejected token:
+To run the TLS proof locally, use Linux, the official celld v0.6.3 binary, Node.js and OpenSSL. The proof trusts a temporary CA through `SSL_CERT_FILE`. It exercises `celld dev` behind a local TLS proxy, including binary and escaped keys, pagination, TTL expiry, restart and rejection of an invalid token:
 
 ```sh
 CELLD_BIN=/absolute/path/to/official/celld \
@@ -259,4 +268,4 @@ The fleet proof needs the binary, Docker and curl. It starts a disposable bucket
 CELLD_BIN=/absolute/path/to/official/celld node scripts/run_celld_store_fleet_proof.mjs
 ```
 
-These are local proofs. Production bucket behavior, network isolation, upgrades under load and sustained throughput need separate acceptance.
+The local fleet proof does not establish production capacity or uptime. Before production adoption, qualify the target bucket, network isolation, rolling upgrades and takeover under the expected sustained load. If one namespace cannot meet the workload's throughput or recovery needs, revisit the layout before storing production data.
