@@ -42,8 +42,6 @@ use edgezero_core::app::{App, Hooks};
 use edgezero_core::error::EdgeError;
 #[cfg(feature = "fastly")]
 use edgezero_core::http::{Extensions, Response};
-#[cfg(any(feature = "fastly", test))]
-use edgezero_core::key_value_store::KvError;
 use edgezero_core::logging::ManagedLoggerError;
 #[cfg(any(feature = "fastly", test))]
 use edgezero_core::manifest::ResolvedLoggingConfig;
@@ -114,9 +112,9 @@ where
         .keys()
         .any(|id| !metadata.is_some_and(|meta| meta.ids.contains(&id.as_str())))
     {
-        return Err(
-            KvError::Validation("record declaration uses an undeclared ID".to_owned()).into(),
-        );
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "record declaration uses an undeclared ID"
+        )));
     }
     Ok(app)
 }
@@ -399,7 +397,15 @@ mod record_requirement_tests {
     #[test]
     fn record_layouts_must_name_declared_ids_without_opening_a_provider() {
         super::build_target_app::<Required<true>>().unwrap();
-        assert!(super::build_target_app::<Required<false>>().is_err());
+        let Err(error) = super::build_target_app::<Required<false>>() else {
+            panic!("an undeclared record store ID must prevent assembly");
+        };
+        assert_eq!(error.status().as_u16(), 500);
+        assert!(
+            error
+                .message()
+                .contains("record declaration uses an undeclared ID")
+        );
     }
 }
 
