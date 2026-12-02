@@ -11,7 +11,7 @@ mod native_proxy;
     reason = "subprocess fixtures group setup, process ownership and acceptance scenarios"
 )]
 mod tests {
-    use super::native_proxy::{Assertions, LocalProxy, verified_tls_request};
+    use super::native_proxy::{Assertions, Hop, LocalProxy, verified_tls_request};
     use std::collections::HashSet;
     use std::ffi::{OsStr, OsString};
     use std::fs;
@@ -580,13 +580,18 @@ mod tests {
         assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
-    fn assert_peer_ip(value: &Value, expected: Ipv4Addr) {
+    fn assert_peer_ip(value: &Value, expected: Ipv4Addr, listener: SocketAddr) {
         let peer: SocketAddr = value["handler"]["peer"]
             .as_str()
             .expect("owned peer")
             .parse()
             .expect("socket peer");
         assert_eq!(peer.ip(), IpAddr::V4(expected));
+        assert_ne!(
+            peer.port(),
+            listener.port(),
+            "accepted peer must not be the listener"
+        );
     }
 
     fn assert_no_diagnostic_headers(response: &str) {
@@ -712,7 +717,7 @@ mod tests {
         for field in ["client_source", "host_source", "scheme_source"] {
             assert_eq!(value["handler"][field], "direct");
         }
-        assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+        assert_peer_ip(&value, Ipv4Addr::LOCALHOST, server.addr());
         let expected_bytes = request
             .split("\r\n")
             .skip(1)
@@ -740,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn native_source_bound_single_proxy_and_mapped_cidr_match_only_owned_peers() {
+    fn native_single_loopback_proxy_requires_matching_peer_cidr() {
         // The mapped /127 truncates to 127.0.0.0/31, so 127.0.0.0/32 is the sibling of the
         // peer inside that range and the one listed network that does not own it.
         for networks in [
@@ -758,11 +763,7 @@ mod tests {
             server.ready();
             let proxy = LocalProxy::start(
                 server.addr(),
-                Assertions::AppendForwarded {
-                    predecessor: VISITOR,
-                    host: "public.example",
-                    scheme: "https",
-                },
+                Assertions::AppendForwarded(Hop::new(VISITOR, "public.example", "https")),
                 false,
             );
             let response = raw_request(
@@ -788,7 +789,7 @@ mod tests {
                     "untrusted_peer"
                 },
             );
-            assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+            assert_peer_ip(&value, Ipv4Addr::LOCALHOST, server.addr());
             assert_no_diagnostic_headers(&response);
             server.signal("TERM");
             assert!(server.wait().success());
@@ -815,20 +816,12 @@ mod tests {
             server.ready();
             let ingress = LocalProxy::start(
                 server.addr(),
-                Assertions::AppendForwarded {
-                    predecessor: first_proxy,
-                    host: "final.example",
-                    scheme: "https",
-                },
+                Assertions::AppendForwarded(Hop::new(first_proxy, "final.example", "https")),
                 false,
             );
             let first = LocalProxy::start(
                 ingress.addr(),
-                Assertions::AppendForwarded {
-                    predecessor: VISITOR,
-                    host: "earlier.example",
-                    scheme: "http",
-                },
+                Assertions::AppendForwarded(Hop::new(VISITOR, "earlier.example", "http")),
                 false,
             );
             let value = response_json(&raw_request(
@@ -839,7 +832,7 @@ mod tests {
             ));
             assert_metadata(&value, Some(boundary), "final.example", "https", "accepted");
             assert_eq!(value["handler"]["host_source"], "trusted_forwarded");
-            assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+            assert_peer_ip(&value, Ipv4Addr::LOCALHOST, server.addr());
             server.signal("TERM");
             assert!(server.wait().success());
             assert_final_zero(&server);
@@ -889,7 +882,7 @@ mod tests {
             "http",
             "absent",
         );
-        assert_peer_ip(&absent, Ipv4Addr::LOCALHOST);
+        assert_peer_ip(&absent, Ipv4Addr::LOCALHOST, addr);
         assert_eq!(absent["handler"]["client_source"], "direct");
 
         let without_address = if family == "forwarded" {
@@ -916,7 +909,7 @@ mod tests {
                 "partial"
             },
         );
-        assert_peer_ip(&missing_client, Ipv4Addr::LOCALHOST);
+        assert_peer_ip(&missing_client, Ipv4Addr::LOCALHOST, addr);
         for headers in [
             if family == "forwarded" {
                 "Forwarded: for=unknown;host=gap.example;proto=https\r\n"
@@ -932,7 +925,7 @@ mod tests {
         ] {
             let value = response_json(&raw_request(gateway.addr(), &metadata_request(headers)));
             assert_metadata(&value, None, "gap.example", "https", "unresolved_chain");
-            assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+            assert_peer_ip(&value, Ipv4Addr::LOCALHOST, addr);
             let source = if family == "forwarded" {
                 "trusted_forwarded"
             } else {
@@ -955,7 +948,7 @@ mod tests {
             "http",
             "malformed",
         );
-        assert_peer_ip(&malformed_duplicate, Ipv4Addr::LOCALHOST);
+        assert_peer_ip(&malformed_duplicate, Ipv4Addr::LOCALHOST, addr);
     }
 
     #[test]
@@ -968,18 +961,11 @@ mod tests {
                 addr,
             );
             server.ready();
+            let hop = Hop::new(VISITOR, "selected.example", "https");
             let assertions = if family == "forwarded" {
-                Assertions::AppendForwarded {
-                    predecessor: VISITOR,
-                    host: "selected.example",
-                    scheme: "https",
-                }
+                Assertions::AppendForwarded(hop)
             } else {
-                Assertions::AppendXForwarded {
-                    predecessor: VISITOR,
-                    host: "selected.example",
-                    scheme: "https",
-                }
+                Assertions::AppendXForwarded(hop)
             };
             let proxy = LocalProxy::start(server.addr(), assertions, false);
             for (prefix, expected_result, client, host, scheme) in [
@@ -1015,7 +1001,7 @@ mod tests {
             ] {
                 let value = response_json(&raw_request(proxy.addr(), &metadata_request(prefix)));
                 assert_metadata(&value, client, host, scheme, expected_result);
-                assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+                assert_peer_ip(&value, Ipv4Addr::LOCALHOST, server.addr());
             }
             assert_missing_unresolved_and_duplicate_family(server.addr(), family);
             server.signal("TERM");
@@ -1046,11 +1032,7 @@ mod tests {
         server.ready();
         let proxy = LocalProxy::start(
             server.addr(),
-            Assertions::AppendForwarded {
-                predecessor: VISITOR,
-                host: "native-proxy.test",
-                scheme: "https",
-            },
+            Assertions::AppendForwarded(Hop::new(VISITOR, "native-proxy.test", "https")),
             true,
         );
         let request = metadata_request(
@@ -1930,7 +1912,7 @@ mod tests {
                 "https",
                 "accepted",
             );
-            assert_peer_ip(&value, Ipv4Addr::LOCALHOST);
+            assert_peer_ip(&value, Ipv4Addr::LOCALHOST, server.addr());
 
             server.signal(shutdown);
             assert!(server.wait().success(), "{}", server.log());

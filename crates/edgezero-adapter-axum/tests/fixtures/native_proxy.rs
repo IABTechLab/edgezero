@@ -33,19 +33,30 @@ const MAX_HEAD: usize = 0x8000;
 const RELAY_BUFFER: usize = 0x4000;
 
 #[derive(Clone, Copy)]
+pub(crate) struct Hop {
+    predecessor: IpAddr,
+    host: &'static str,
+    scheme: &'static str,
+}
+
+impl Hop {
+    #[must_use]
+    #[inline]
+    pub(crate) const fn new(predecessor: IpAddr, host: &'static str, scheme: &'static str) -> Self {
+        Self {
+            predecessor,
+            host,
+            scheme,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Assertions {
     /// Keep deliberate malformed/gap inputs unchanged while preserving a real owned peer.
     Preserve,
-    AppendForwarded {
-        predecessor: IpAddr,
-        host: &'static str,
-        scheme: &'static str,
-    },
-    AppendXForwarded {
-        predecessor: IpAddr,
-        host: &'static str,
-        scheme: &'static str,
-    },
+    AppendForwarded(Hop),
+    AppendXForwarded(Hop),
     ReplaceForwarded {
         client: IpAddr,
         host: &'static str,
@@ -225,11 +236,11 @@ fn rewrite(head: &str, assertions: Assertions) -> io::Result<String> {
     }
     match assertions {
         Assertions::Preserve => {}
-        Assertions::AppendForwarded {
+        Assertions::AppendForwarded(Hop {
             predecessor,
             host,
             scheme,
-        } => {
+        }) => {
             let previous = headers
                 .iter()
                 .filter(|(name, _)| name.eq_ignore_ascii_case("forwarded"))
@@ -248,11 +259,11 @@ fn rewrite(head: &str, assertions: Assertions) -> io::Result<String> {
                 },
             ));
         }
-        Assertions::AppendXForwarded {
+        Assertions::AppendXForwarded(Hop {
             predecessor,
             host,
             scheme,
-        } => {
+        }) => {
             let previous = headers
                 .iter()
                 .filter(|(name, _)| name.eq_ignore_ascii_case("x-forwarded-for"))

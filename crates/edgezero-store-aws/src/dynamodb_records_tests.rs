@@ -9,8 +9,8 @@
 use super::*;
 use crate::dynamodb_kv::sdk_tests::{active_table, loopback_client, read_request};
 use crate::settings::{AwsPreparationLimits, DynamoDbKvLimits};
-use crate::test_net::accept_blocking;
 use edgezero_core::record_store::{RecordKeyLayout, contract};
+use edgezero_core::test_net::accept_blocking;
 use edgezero_core::time::MonotonicClock;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
