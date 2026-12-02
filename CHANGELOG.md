@@ -121,7 +121,7 @@ readiness settings, and request records.
   `MissingMetadata` for a missing country or Cloudflare's `XX` and `T1`, with no `CF-IPCountry`
   fallback.
 - `EnvConfig::keys_below` lists the keys under a settings prefix without their values.
-- Spin now strips `x-edgezero-geo-ip` and `x-edgezero-geo-token` before admission, middleware
+- Managed Spin dispatch now strips `x-edgezero-geo-ip` and `x-edgezero-geo-token` before admission, middleware
   and handlers, even when geo is off. Rename application headers that use these names. Axum
   rejects `credential_variable` in `[adapters.axum.geo]` and
   `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.

@@ -642,7 +642,7 @@ mod tests {
         use edgezero_adapter_spin::outbound::SpinOutboundClient;
         use edgezero_adapter_spin::outbound::test_support::{
             dispatch_ingress_stream, dispatch_ingress_stream_with_timer, dispatch_ingress_with,
-            dispatch_request, dispatch_request_with_geo_secret,
+            dispatch_request, dispatch_request_with_geo_stores,
         };
         use edgezero_core::http::{HeaderMap, HeaderValue, Method};
         use edgezero_core::ingress::{
@@ -1034,7 +1034,6 @@ mod tests {
             reason = "one real-index fixture traces admission and handler visibility through managed dispatch"
         )]
         fn managed_kv_geo_strips_ip_and_token_before_callbacks() {
-            use edgezero_adapter_spin::geo::SpinKvGeo;
             use edgezero_adapter_spin::outbound::test_support::dispatch_request_with_geo_stores;
             use edgezero_core::app::StoreMetadata;
             use edgezero_core::env_config::EnvConfig;
@@ -1116,18 +1115,7 @@ mod tests {
                     ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
                     ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
                 ]);
-                let selection = SpinKvGeo::from_config(
-                    BakedManifest::Absent,
-                    &env,
-                    Some(StoreMetadata {
-                        default: "geo",
-                        ids: &["geo"],
-                    }),
-                )
-                .unwrap()
-                .unwrap();
                 let mut app = App::new(RouterService::builder().get("/geo", observe).build());
-                app.insert_state(selection);
                 app.set_ingress_admission_policy(|head| {
                     assert!(!head.headers().contains_key("x-edgezero-geo-token"));
                     assert!(!head.headers().contains_key("x-edgezero-geo-ip"));
@@ -1153,6 +1141,15 @@ mod tests {
                     Some(Bytes::from_static(b"0123456789abcdef0123456789abcdef")),
                     None,
                     Some(KvRegistry::single_id("geo".to_owned(), kv)),
+                    Some((
+                        BakedManifest::Absent,
+                        &env,
+                        StoreMetadata {
+                            default: "geo",
+                            ids: &["geo"],
+                        },
+                    )),
+                    |_| pending::<()>(),
                 )
                 .await
                 .unwrap();
@@ -1162,7 +1159,6 @@ mod tests {
 
         #[test]
         fn configured_geo_does_not_read_secrets_before_admission() {
-            use edgezero_adapter_spin::geo::SpinKvGeo;
             use edgezero_core::app::StoreMetadata;
             use edgezero_core::env_config::EnvConfig;
             use edgezero_core::manifest::BakedManifest;
@@ -1177,18 +1173,6 @@ mod tests {
                         ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
                         ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
                     ]);
-                    app.insert_state(
-                        SpinKvGeo::from_config(
-                            BakedManifest::Absent,
-                            &env,
-                            Some(StoreMetadata {
-                                default: "geo",
-                                ids: &["geo"],
-                            }),
-                        )
-                        .unwrap()
-                        .unwrap(),
-                    );
                     app.set_ingress_admission_policy(move |head| {
                         assert!(!head.headers().contains_key("x-edgezero-geo-token"));
                         if abort {
@@ -1215,11 +1199,21 @@ mod tests {
                         SpinRequest::from_request(request.into_request().expect("WASI request"))
                             .expect("incoming request");
                     let reads = Arc::new(AtomicUsize::new(0));
-                    let result = dispatch_request_with_geo_secret(
+                    let result = dispatch_request_with_geo_stores(
                         &app,
                         incoming,
                         Some(secret),
                         Some(Arc::clone(&reads)),
+                        None,
+                        Some((
+                            BakedManifest::Absent,
+                            &env,
+                            StoreMetadata {
+                                default: "geo",
+                                ids: &["geo"],
+                            },
+                        )),
+                        |_| pending::<()>(),
                     )
                     .await;
                     match (abort, result) {

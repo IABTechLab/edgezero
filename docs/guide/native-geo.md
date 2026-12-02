@@ -334,7 +334,10 @@ application code cannot replace the managed outcome. Response finalization never
 
 The unmanaged request converter, legacy dispatch, and unconfigured Spin applications expose
 `NoSelection`. Fastly and Cloudflare managed dispatch select their own platform geography
-automatically; absent platform geography yields `MissingMetadata`. Returning a context to an
+automatically; absent platform geography yields `MissingMetadata`. Unsupported well-formed countries such as `XK` currently yield
+`MissingMetadata` on Fastly/Cloudflare platform geo, `UnsupportedGeography` on KV geo,
+and `InvalidAssertion` on Axum CloudFront assertions. Applications that need a portable
+unsupported-region policy must account for these provider-specific outcomes. Returning a context to an
 ordinary request and constructing a new unmanaged context does not preserve its private Geo result.
 
 ## CloudFront assertion rules

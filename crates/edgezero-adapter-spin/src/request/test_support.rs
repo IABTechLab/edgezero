@@ -4,6 +4,7 @@ use bytes::Bytes;
 use edgezero_core::config_store::BoundedStoreRead;
 use edgezero_core::http::Uri;
 use edgezero_core::http::request_builder;
+use edgezero_core::manifest::BakedManifest;
 use edgezero_core::secret_store::{SecretError, SecretStore, finish_bounded_secret_read};
 use std::future::pending;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -190,38 +191,30 @@ pub async fn dispatch_request(
     app: &App,
     req: SpinRequest,
 ) -> anyhow::Result<ResponseEgressEnvelope> {
-    dispatch_request_with_geo_secret(app, req, None, None).await
+    dispatch_request_with_geo_stores(app, req, None, None, None, None, sleep).await
 }
 
-/// Uses the production converter and managed ingress with an in-memory credential backend.
-/// The actual Spin variable provider is qualified by the Spin runtime fixture.
-///
-/// # Errors
-/// Returns the managed request's admission, dispatch, or delivery error.
-#[doc(hidden)]
-#[inline]
-pub async fn dispatch_request_with_geo_secret(
-    app: &App,
-    req: SpinRequest,
-    secret: Option<Bytes>,
-    reads: Option<Arc<AtomicUsize>>,
-) -> anyhow::Result<ResponseEgressEnvelope> {
-    dispatch_request_with_geo_stores(app, req, secret, reads, None).await
-}
-
-/// Managed ingress with explicit test-only credential and KV registry injection.
+/// Managed ingress with explicit test-only configuration, stores and timer injection.
+/// Synchronous guest tests use an injected timer; SDK timer cancellation is qualified
+/// through Spin's async HTTP export.
 ///
 /// # Errors
 /// Returns the managed admission, dispatch or delivery error.
 #[doc(hidden)]
 #[inline]
-pub async fn dispatch_request_with_geo_stores(
+pub async fn dispatch_request_with_geo_stores<Timer, MakeTimer>(
     app: &App,
     req: SpinRequest,
     secret: Option<Bytes>,
     reads: Option<Arc<AtomicUsize>>,
     kv_registry: Option<KvRegistry>,
-) -> anyhow::Result<ResponseEgressEnvelope> {
+    geo_config: Option<(BakedManifest, &EnvConfig, StoreMetadata)>,
+    make_timer: MakeTimer,
+) -> anyhow::Result<ResponseEgressEnvelope>
+where
+    Timer: Future<Output = ()> + 'static,
+    MakeTimer: Fn(Duration) -> Timer + Clone + 'static,
+{
     let request_start = app.monotonic_now();
     let (parts, native_body) = req.into_parts();
     let core_request = into_core_request_head_for_app(parts, app);
@@ -229,13 +222,16 @@ pub async fn dispatch_request_with_geo_stores(
         app,
         core_request,
         Stores {
-            geo: app.state::<SpinKvGeo>().cloned(),
+            geo: geo_config
+                .map(|(baked, env, metadata)| SpinKvGeo::from_config(baked, env, Some(metadata)))
+                .transpose()?
+                .flatten(),
             kv_registry,
             ..Stores::default()
         },
         request_start,
         move || Ok(native_body.stream()),
-        sleep,
+        make_timer,
         Ok,
         &GeoSecret(secret, reads),
     )
