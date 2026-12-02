@@ -2764,12 +2764,10 @@ source = "target/wasm32-wasip2/release/demo.wasm"
 
     fn assert_runtime_config_validation(error: &str, adapter: &str, explicit: bool) {
         if explicit && !adapter.eq_ignore_ascii_case("spin") {
-            assert_eq!(
-                error,
-                format!(
-                    "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
-                )
+            let expected = format!(
+                "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
             );
+            assert!(error == expected, "unexpected runtime-config diagnostic");
         } else {
             assert!(
                 error.starts_with("failed to load "),
