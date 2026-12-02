@@ -567,13 +567,13 @@ mod platform {
 
         fn spawn(&mut self, task: LocalBoxFuture<'static, ()>) {
             let release = self.0.release.take();
-            let scope = release.as_ref().map(ReleaseGuard::scope);
+            let identity = release.as_ref().map(ReleaseGuard::identity);
             self.0.context.wait_until(async move {
                 let retained = async move {
                     let _release = release;
                     task.await;
                 };
-                if let Some(active) = scope {
+                if let Some(active) = identity {
                     active.run(retained).await;
                 } else {
                     retained.await;
@@ -1151,7 +1151,7 @@ mod platform {
                 after_response::arm(Arc::clone(&committer.0.context), MonotonicClock::default());
             let ran = Rc::new(Cell::new(false));
             let observed = Rc::clone(&ran);
-            block_on(release.scope().run(async {
+            block_on(release.identity().run(async {
                 handle
                     .schedule(Duration::from_secs(1), async move {
                         observed.set(true);

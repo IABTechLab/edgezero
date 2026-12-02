@@ -397,12 +397,17 @@ mod tests {
         })
     }
 
-    fn test_env_ctx() -> (Env, Context, NumericTimeoutGuard) {
+    fn test_env() -> (Env, NumericTimeoutGuard) {
         let timers = NumericTimeoutGuard::install();
         Function::new_no_args(include_str!("worker_runtime.js"))
             .call0(&JsValue::UNDEFINED)
             .expect("install guest-only Workers stream fixture");
         let env = Object::new().unchecked_into::<Env>();
+        (env, timers)
+    }
+
+    fn test_env_ctx() -> (Env, Context, NumericTimeoutGuard) {
+        let (env, timers) = test_env();
         (env, noop_context(), timers)
     }
 
@@ -426,11 +431,7 @@ mod tests {
     }
 
     fn recording_context() -> (Env, Context, Array, NumericTimeoutGuard) {
-        let timers = NumericTimeoutGuard::install();
-        Function::new_no_args(include_str!("worker_runtime.js"))
-            .call0(&JsValue::UNDEFINED)
-            .expect("install guest-only Workers stream fixture");
-        let env = Object::new().unchecked_into::<Env>();
+        let (env, timers) = test_env();
         let (context, promises) = recording_workers_context();
         (env, context, promises, timers)
     }
@@ -519,12 +520,15 @@ mod tests {
                 assert!(local.get(), "non-Send task ran");
                 let handle = task_state.retained.lock().unwrap().clone().unwrap();
                 let late_state = Arc::clone(&task_state);
+                let error = handle
+                    .schedule(Duration::from_secs(1), async move {
+                        late_state.recursive_polled.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .expect_err("recursive registration is rejected");
                 assert!(
-                    handle
-                        .schedule(Duration::from_secs(1), async move {
-                            late_state.recursive_polled.fetch_add(1, Ordering::SeqCst);
-                        })
-                        .is_err()
+                    error.message()
+                        == "internal error: after-response tasks can only be registered by their own request while it is handled",
+                    "recursive registration explains ownership and handling window"
                 );
                 task_state.completed.fetch_add(1, Ordering::SeqCst);
             })?;

@@ -14,7 +14,6 @@ mod platform {
     use crate::outbound::{native_time, yield_to_host};
 
     struct Scheduler {
-        clock: MonotonicClock,
         context: Arc<Context>,
         gate: Arc<Gate>,
     }
@@ -27,7 +26,7 @@ mod platform {
         ) -> Result<(), EdgeError> {
             self.gate.check_current()?;
             let released = self.gate.register()?;
-            let clock = self.clock.clone();
+            let clock = self.gate.clock.clone();
             self.context.wait_until(async move {
                 let Ok(released_at) = released.await else {
                     return;
@@ -48,11 +47,10 @@ mod platform {
         context: Arc<Context>,
         clock: MonotonicClock,
     ) -> (AfterResponseHandle, ReleaseGuard) {
-        let release = ReleaseGuard::new(clock.clone());
+        let release = ReleaseGuard::new(clock);
         let handle = AfterResponseHandle::new(Scheduler {
             context,
             gate: Arc::clone(&release.0),
-            clock,
         });
         (handle, release)
     }
@@ -74,9 +72,11 @@ use futures::channel::oneshot;
 use futures_util::future::{Either, FutureExt as _, LocalBoxFuture, poll_fn, select};
 
 const MAX_BUDGET: Duration = Duration::from_secs(30);
+const REGISTRATION_ERROR: &str =
+    "after-response tasks can only be registered by their own request while it is handled";
 
 std::thread_local! {
-    static CURRENT: RefCell<Option<Weak<Gate>>> = const { RefCell::new(None) };
+    static ACTIVE_DISPATCH: RefCell<Option<Weak<Gate>>> = const { RefCell::new(None) };
 }
 
 struct Gate {
@@ -86,7 +86,7 @@ struct Gate {
 
 impl Gate {
     fn check_current(self: &Arc<Self>) -> Result<(), EdgeError> {
-        if CURRENT.with(|current| {
+        if ACTIVE_DISPATCH.with(|current| {
             current
                 .borrow()
                 .as_ref()
@@ -94,9 +94,7 @@ impl Gate {
         }) {
             Ok(())
         } else {
-            Err(EdgeError::internal(anyhow::anyhow!(
-                "after-response tasks must be registered by their owning request"
-            )))
+            Err(EdgeError::internal(anyhow::anyhow!(REGISTRATION_ERROR)))
         }
     }
 
@@ -114,11 +112,9 @@ impl Gate {
 
     fn register(&self) -> Result<oneshot::Receiver<MonotonicInstant>, EdgeError> {
         let mut state = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-        let waiters = state.as_mut().ok_or_else(|| {
-            EdgeError::internal(anyhow::anyhow!(
-                "after-response tasks can only be registered while the request is handled"
-            ))
-        })?;
+        let waiters = state
+            .as_mut()
+            .ok_or_else(|| EdgeError::internal(anyhow::anyhow!(REGISTRATION_ERROR)))?;
         let (sender, receiver) = oneshot::channel();
         waiters.push(sender);
         Ok(receiver)
@@ -129,15 +125,15 @@ impl Gate {
 pub(crate) struct ReleaseGuard(Arc<Gate>);
 
 impl ReleaseGuard {
+    pub(crate) fn identity(&self) -> DispatchIdentity {
+        DispatchIdentity(Arc::downgrade(&self.0))
+    }
+
     fn new(clock: MonotonicClock) -> Self {
         Self(Arc::new(Gate {
             clock,
             waiters: Mutex::new(Some(Vec::new())),
         }))
-    }
-
-    pub(crate) fn scope(&self) -> RegistrationScope {
-        RegistrationScope(Arc::downgrade(&self.0))
     }
 }
 
@@ -153,29 +149,30 @@ impl Drop for ReleaseGuard {
 
 /// Activates exactly one dispatch during a poll, including its response-body polls.
 #[derive(Clone)]
-pub(crate) struct RegistrationScope(Weak<Gate>);
+pub(crate) struct DispatchIdentity(Weak<Gate>);
 
-impl RegistrationScope {
+impl DispatchIdentity {
     pub(crate) async fn run<F>(&self, future: F) -> F::Output
     where
         F: Future,
     {
         let mut pinned = std::pin::pin!(future);
         poll_fn(|cx| {
-            let _restore =
-                RestoreCurrent(CURRENT.with(|current| current.replace(Some(Weak::clone(&self.0)))));
+            let _restore = RestoreDispatchIdentity(
+                ACTIVE_DISPATCH.with(|current| current.replace(Some(Weak::clone(&self.0)))),
+            );
             pinned.as_mut().poll(cx)
         })
         .await
     }
 }
 
-struct RestoreCurrent(Option<Weak<Gate>>);
+struct RestoreDispatchIdentity(Option<Weak<Gate>>);
 
 #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
-impl Drop for RestoreCurrent {
+impl Drop for RestoreDispatchIdentity {
     fn drop(&mut self) {
-        CURRENT.with(|current| current.replace(self.0.take()));
+        ACTIVE_DISPATCH.with(|current| current.replace(self.0.take()));
     }
 }
 
@@ -223,7 +220,7 @@ mod tests {
     mod guest_tests {
         use super::super::arm;
         use crate::test_runtime::{NumericTimeoutGuard, recording_context};
-        use edgezero_core::time::MonotonicClock;
+        use edgezero_core::time::{MonotonicClock, MonotonicInstant};
         use std::cell::Cell;
         use std::rc::Rc;
         use std::sync::{Arc, Mutex};
@@ -238,6 +235,13 @@ mod tests {
             (Arc::new(context), tasks)
         }
 
+        fn manual_clock() -> (MonotonicClock, Arc<Mutex<MonotonicInstant>>) {
+            let now = Arc::new(Mutex::new(MonotonicClock::default().now()));
+            let observed = Arc::clone(&now);
+            let clock = MonotonicClock::new(move || *observed.lock().unwrap());
+            (clock, now)
+        }
+
         #[wasm_bindgen_test]
         async fn release_yields_to_host_before_first_user_poll() {
             let _timers = NumericTimeoutGuard::install();
@@ -246,7 +250,7 @@ mod tests {
             let polled = Rc::new(Cell::new(false));
             let observed = Rc::clone(&polled);
             release
-                .scope()
+                .identity()
                 .run(async {
                     handle
                         .schedule(Duration::from_secs(1), async move {
@@ -289,7 +293,7 @@ mod tests {
             let polled = Rc::new(Cell::new(false));
             let observed = Rc::clone(&polled);
             release
-                .scope()
+                .identity()
                 .run(async {
                     handle
                         .schedule(Duration::from_secs(1), async move {
@@ -323,15 +327,13 @@ mod tests {
         async fn late_first_poll_does_not_renew_release_budget() {
             let _timers = NumericTimeoutGuard::install();
             let (context, tasks) = context();
-            let start = MonotonicClock::default().now();
-            let now = Arc::new(Mutex::new(start));
-            let clock_observed = Arc::clone(&now);
-            let clock = MonotonicClock::new(move || *clock_observed.lock().unwrap());
+            let (clock, now) = manual_clock();
+            let start = clock.now();
             let (handle, release) = arm(context, clock);
             let polled = Rc::new(Cell::new(false));
             let observed = Rc::clone(&polled);
             release
-                .scope()
+                .identity()
                 .run(async {
                     handle
                         .schedule(Duration::from_millis(5), async move {
@@ -353,15 +355,13 @@ mod tests {
         async fn slow_sibling_cannot_renew_another_tasks_budget() {
             let _timers = NumericTimeoutGuard::install();
             let (context, tasks) = context();
-            let start = MonotonicClock::default().now();
-            let now = Arc::new(Mutex::new(start));
-            let clock_observed = Arc::clone(&now);
-            let clock = MonotonicClock::new(move || *clock_observed.lock().unwrap());
+            let (clock, now) = manual_clock();
+            let start = clock.now();
             let (handle, release) = arm(context, clock);
             let expired_polled = Rc::new(Cell::new(false));
             let valid_polled = Rc::new(Cell::new(false));
             release
-                .scope()
+                .identity()
                 .run(async {
                     let advanced = Arc::clone(&now);
                     handle
@@ -405,7 +405,7 @@ mod tests {
             let polled = Rc::new(Cell::new(false));
             let observed = Rc::clone(&polled);
             let result = second_release
-                .scope()
+                .identity()
                 .run(async {
                     first.schedule(Duration::from_secs(1), async move {
                         observed.set(true);
@@ -441,12 +441,12 @@ mod tests {
         let first = ReleaseGuard::new(MonotonicClock::default());
         let second = ReleaseGuard::new(MonotonicClock::default());
         assert!(first.0.check_current().is_err());
-        block_on(first.scope().run(async {
+        block_on(first.identity().run(async {
             first.0.check_current().unwrap();
             assert!(second.0.check_current().is_err());
             assert!(
                 second
-                    .scope()
+                    .identity()
                     .run(async {
                         second.0.check_current().unwrap();
                         assert!(first.0.check_current().is_err());
@@ -457,13 +457,13 @@ mod tests {
             );
             first.0.check_current().unwrap();
             second
-                .scope()
+                .identity()
                 .run(async {
                     second.0.check_current().unwrap();
                 })
                 .await;
             first.0.check_current().unwrap();
-            let panicked = AssertUnwindSafe(second.scope().run(async {
+            let panicked = AssertUnwindSafe(second.identity().run(async {
                 second.0.check_current().unwrap();
                 panic!("dispatch panic");
             }))
@@ -474,6 +474,38 @@ mod tests {
         }));
         assert!(first.0.check_current().is_err());
         assert!(second.0.check_current().is_err());
+    }
+
+    #[test]
+    fn registration_errors_explain_ownership_and_handling_window() {
+        const EXPECTED: &str = "internal error: after-response tasks can only be registered by their own request while it is handled";
+        let release = ReleaseGuard::new(MonotonicClock::default());
+        let gate = Arc::clone(&release.0);
+        let outside = gate.check_current().expect_err("no active dispatch");
+        assert!(
+            outside.message() == EXPECTED,
+            "explain the owning request and handling window"
+        );
+        let mut waiter = None;
+        block_on(release.identity().run(async {
+            gate.check_current().expect("own dispatch can register");
+            waiter = Some(gate.register().expect("open gate"));
+        }));
+        drop(release);
+        assert!(
+            block_on(waiter.expect("accepted registration")).is_ok(),
+            "accepted registration is released"
+        );
+        let closed = gate.register().expect_err("closed gate");
+        assert!(
+            closed.message() == EXPECTED,
+            "explain the closed handling window"
+        );
+        let late = gate.check_current().expect_err("dispatch ended");
+        assert!(
+            late.message() == EXPECTED,
+            "late registration explains the handling window"
+        );
     }
 
     #[test]
