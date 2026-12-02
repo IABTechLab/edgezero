@@ -1,5 +1,7 @@
 # Blob App Config — Design Spec
 
+> Validator-diagnostic contract update: the [safe diagnostics design](2026-11-13-safe-config-diagnostics-design.md) supersedes this historical spec's validator-failure field-path expectations in §6.3.1 and §12.6. Sanitized validator failures omit public `field_path`; approved locations and explanations are operator-only. Explicit configuration errors and deserialization paths retain their separate contracts.
+
 **Date:** 2026-06-16
 **Status:** v1 — Plan-ready (twenty-three reviewer passes complete; reviewer cleared for plan authoring at round 24)
 **Author:** Aram Grigoryan

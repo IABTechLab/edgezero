@@ -288,7 +288,10 @@ never print validator messages or parameter maps. By default they report a gener
 failure and redact validator field names, since a custom validator may use a
 stored map key as a field name. Even a borrowed (`Cow::Borrowed`) name can
 come from runtime data held in static storage; its lifetime does not establish
-that it belongs to the schema. Numeric list positions can remain visible.
+that it belongs to the schema. Public validator-failure responses omit `field_path`
+entirely, including nesting depth and list positions. Approved operator diagnostics
+can include numeric list positions. The CLI adds a registration hint when no
+matching approved diagnostic is available.
 To restore an operator location such as `service.timeout_ms`, register that exact
 path and its validator code (for example, `range`) with a fixed explanation.
 

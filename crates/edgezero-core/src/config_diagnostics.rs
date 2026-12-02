@@ -88,7 +88,7 @@ impl ValidationReport {
     ///
     /// Invalid/oversized registries and unknown errors retain generic reporting.
     /// Exhausting any limit only stops diagnostic collection; callers must still
-    /// reject the configuration. Names in the fallback path are redacted.
+    /// reject the configuration. No public field path is retained.
     #[must_use]
     #[inline]
     pub fn from_errors(errors: &ValidationErrors, registry: &[ApprovedDiagnostic]) -> Self {
@@ -106,7 +106,8 @@ impl ValidationReport {
         walker.report
     }
 
-    /// First failing public path, with all field names redacted and numeric indices retained.
+    /// Public field path, empty for sanitized validator failures.
+    /// Approved operator locations are available through [`Self::diagnostics`].
     #[must_use]
     #[inline]
     pub fn field_path(&self) -> &str {
@@ -228,9 +229,6 @@ impl Walker<'_> {
             path.push(ActualSegment::Field(key));
             match errors.errors().get(key) {
                 Some(ValidationErrorsKind::Field(items)) => {
-                    if self.report.field_path.is_empty() {
-                        self.report.field_path = render_path(path, None).unwrap_or_default();
-                    }
                     for error in items {
                         if !self.spend(1) || self.report.diagnostics.len() >= MAX_DIAGNOSTICS {
                             break;
@@ -512,7 +510,29 @@ mod tests {
         );
         let fallback = ValidationReport::from_errors(&refusal("unknown"), RULES);
         assert_eq!(fallback.operator_message(), fallback.public_message());
-        assert_eq!(fallback.field_path(), "<redacted>[2].<redacted>");
+        assert!(fallback.field_path().is_empty());
+    }
+
+    #[test]
+    fn public_validation_responses_omit_paths_even_for_approved_list_errors() {
+        use crate::error::EdgeError;
+        use crate::http::StatusCode;
+        use crate::response::IntoResponse as _;
+        for code in ["implementation_unavailable", "unknown"] {
+            let report = ValidationReport::from_errors(&refusal(code), RULES);
+            assert_eq!(report.public_message(), "app config failed validation");
+            let response = EdgeError::config_validation(report)
+                .into_response()
+                .expect("public response");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "60");
+            let body: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("buffered"))
+                    .expect("JSON");
+            assert!(body["error"].get("field_path").is_none(), "{body}");
+            assert_eq!(body["error"]["kind"], "config_out_of_date");
+            assert_eq!(body["error"]["message"], "app config failed validation");
+        }
     }
 
     #[test]

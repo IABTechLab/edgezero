@@ -2669,11 +2669,8 @@ mod tests {
             let payload: serde_json::Value =
                 serde_json::from_slice(response.body().as_bytes().expect("buffered"))
                     .expect("JSON");
-            assert_eq!(payload["error"]["field_path"], "<redacted>");
-            assert_eq!(
-                payload["error"]["message"],
-                "app config failed validation for field `<redacted>`"
-            );
+            assert!(payload["error"].get("field_path").is_none());
+            assert_eq!(payload["error"]["message"], "app config failed validation");
             let body = String::from_utf8_lossy(response.body().as_bytes().expect("buffered"));
             for hidden in [
                 RULES[0].explanation,
@@ -2806,18 +2803,13 @@ mod tests {
                 );
                 assert!(!output.contains("SECRET_MAP_KEY_CANARY"), "{output}");
                 assert!(error.validation_diagnostics().is_empty());
-                let expected_path = if nested {
-                    "<redacted>[2].<redacted>"
-                } else {
-                    "<redacted>"
-                };
                 let response = error.into_response().expect("public error");
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(response.headers()["retry-after"], "60");
                 let body: serde_json::Value =
                     serde_json::from_slice(response.body().as_bytes().expect("buffered"))
                         .expect("JSON");
-                assert_eq!(body["error"]["field_path"], expected_path);
+                assert!(body["error"].get("field_path").is_none());
                 assert!(!body.to_string().contains("SECRET_MAP_KEY_CANARY"));
             }
         }
@@ -2846,8 +2838,8 @@ mod tests {
         );
         if let EdgeError::ConfigOutOfDate { field_path, .. } = &err {
             assert_eq!(
-                field_path, "<redacted>",
-                "unapproved field name is redacted: {err:?}"
+                field_path, "",
+                "unapproved validation path is omitted: {err:?}"
             );
         }
     }
@@ -3307,8 +3299,8 @@ mod tests {
         );
         if let EdgeError::ConfigOutOfDate { field_path, .. } = &err {
             assert_eq!(
-                field_path, "<redacted>",
-                "unapproved secret field name is redacted: {err:?}"
+                field_path, "",
+                "unapproved secret validation path is omitted: {err:?}"
             );
         }
     }
@@ -3316,7 +3308,7 @@ mod tests {
     /// SECURITY (P1): a resolved secret that FAILS a validator must NOT appear in
     /// the error message or the rendered HTTP response — `validator` echoes the
     /// rejected value in its params, and by this point the field holds the
-    /// resolved secret. The field PATH must still be reported.
+    /// resolved secret. Unapproved validator paths are omitted.
     #[test]
     fn runtime_validation_error_does_not_leak_resolved_secret() {
         use crate::config_store::{ConfigStore, ConfigStoreError};
@@ -3352,11 +3344,8 @@ mod tests {
         let err = block_on(AppConfig::<SecretLen>::from_request(&ctx))
             .expect_err("short resolved secret must fail validator");
 
-        // The error message names the field but NOT the secret.
-        assert!(
-            err.message().contains("<redacted>"),
-            "redacts unapproved field names: {err:?}"
-        );
+        // The public message carries neither validator structure nor the secret.
+        assert_eq!(err.message(), "app config failed validation");
         assert!(
             !err.message().contains(SECRET),
             "error message must not leak the resolved secret: {}",

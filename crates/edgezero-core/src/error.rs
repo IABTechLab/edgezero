@@ -323,9 +323,6 @@ impl IntoResponse for EdgeError {
             EdgeError::ConfigOutOfDate { field_path, .. } if !field_path.is_empty() => {
                 Some(field_path.as_str())
             }
-            EdgeError::ConfigValidation { report } if !report.field_path().is_empty() => {
-                Some(report.field_path())
-            }
             EdgeError::BadRequest { .. }
             | EdgeError::ConfigOutOfDate { .. }
             | EdgeError::ConfigValidation { .. }

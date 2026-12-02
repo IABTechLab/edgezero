@@ -265,7 +265,7 @@ where
     app_config::validate_excluding_secrets(&typed).map_err(|err| {
         format!(
             "typed app-config failed validation: {}",
-            ValidationReport::from_errors(&err, C::validation_diagnostics()).operator_message()
+            format_validation_error::<C>(&err)
         )
     })?;
 
@@ -473,7 +473,7 @@ where
     app_config::validate_excluding_secrets(&typed).map_err(|err| {
         format!(
             "typed app-config failed validation: {}",
-            ValidationReport::from_errors(&err, C::validation_diagnostics()).operator_message()
+            format_validation_error::<C>(&err)
         )
     })?;
     typed_secret_checks(&typed, &ctx.validation)?;
@@ -650,7 +650,7 @@ where
     app_config::validate_excluding_secrets(&typed).map_err(|err| {
         format!(
             "local validation failed: {}",
-            ValidationReport::from_errors(&err, C::validation_diagnostics()).operator_message()
+            format_validation_error::<C>(&err)
         )
     })?;
     typed_secret_checks(&typed, &ctx)?;
@@ -2090,6 +2090,20 @@ fn is_rust_ident(segment: &str) -> bool {
 // Error formatting
 // -------------------------------------------------------------------
 
+fn format_validation_error<C>(errors: &validator::ValidationErrors) -> String
+where
+    C: AppConfigMeta,
+{
+    let report = ValidationReport::from_errors(errors, C::validation_diagnostics());
+    let mut message = report.operator_message();
+    if report.diagnostics().is_empty() {
+        message.push_str(
+            "; register matching diagnostics with #[app_config(diagnostics = ...)] to see field locations",
+        );
+    }
+    message
+}
+
 fn format_app_config_error(err: &AppConfigError) -> String {
     err.to_string()
 }
@@ -3047,6 +3061,13 @@ timeout_ms = 1500
             for error in errors {
                 assert!(error.contains("validation"));
                 assert_eq!(
+                    error.contains(
+                        "register matching diagnostics with #[app_config(diagnostics = ...)]"
+                    ),
+                    selection == "unapproved",
+                    "{error}"
+                );
+                assert_eq!(
                     error.contains(RULES[0].explanation),
                     selection == "bidder-x"
                 );
@@ -3103,7 +3124,7 @@ timeout_ms = 50
         let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
             .expect_err("validator rule must error");
         assert!(
-            err.contains("app config failed validation for field `<redacted>.<redacted>`"),
+            err.contains("register matching diagnostics with #[app_config(diagnostics = ...)]"),
             "{err}"
         );
         assert!(
@@ -3118,6 +3139,10 @@ timeout_ms = 50
             "{approved}"
         );
         assert!(!approved.contains("<redacted>"), "{approved}");
+        assert!(
+            !approved.contains("register matching diagnostics"),
+            "{approved}"
+        );
     }
 
     #[test]
