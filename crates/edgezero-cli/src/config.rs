@@ -3065,7 +3065,7 @@ timeout_ms = 1500
                         "register matching diagnostics with #[app_config(diagnostics = ...)]"
                     ),
                     selection == "unapproved",
-                    "{error}"
+                    "matching-registration hint must reflect diagnostic registration"
                 );
                 assert_eq!(
                     error.contains(RULES[0].explanation),
@@ -3075,7 +3075,10 @@ timeout_ms = 1500
                     "UNTRUSTED_CUSTOM_MESSAGE_CANARY",
                     "REJECTED_URL_SECRET_CANARY",
                 ] {
-                    assert!(!error.contains(canary), "unsafe validator output: {error}");
+                    assert!(
+                        !error.contains(canary),
+                        "validator output must omit untrusted messages and rejected values"
+                    );
                 }
             }
             assert!(
@@ -3125,23 +3128,26 @@ timeout_ms = 50
             .expect_err("validator rule must error");
         assert!(
             err.contains("register matching diagnostics with #[app_config(diagnostics = ...)]"),
-            "{err}"
+            "unregistered validator failures must explain diagnostic registration"
         );
         assert!(
             !err.contains("service.timeout_ms"),
-            "unregistered path: {err}"
+            "unregistered validator paths must remain private"
         );
 
         let approved = run_config_validate_typed::<RegisteredConfig>(&args_for(&manifest))
             .expect_err("registered rule still rejects invalid config");
         assert!(
             approved.contains("service.timeout_ms [range]: Set timeout_ms between 100 and 60000."),
-            "{approved}"
+            "registered validator failures must include the approved diagnostic"
         );
-        assert!(!approved.contains("<redacted>"), "{approved}");
+        assert!(
+            !approved.contains("<redacted>"),
+            "approved diagnostics must preserve their registered paths"
+        );
         assert!(
             !approved.contains("register matching diagnostics"),
-            "{approved}"
+            "registered validator failures must omit the registration hint"
         );
     }
 
