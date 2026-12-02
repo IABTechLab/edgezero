@@ -1,7 +1,9 @@
 //! Spin's after-response capability error.
 //!
-//! Spin does not run after-response tasks. Every converted request carries a scheduler that
-//! rejects them with a `501` naming the Spin adapter, instead of core's generic error.
+//! Spin does not run after-response tasks. Every converted request carries a rejecting scheduler.
+//! Core first checks the budget and task limit; zero or over-limit budgets return `500`.
+//! Registrations that pass those checks reach the scheduler and receive a `501` naming Spin,
+//! instead of core's generic error.
 
 use std::time::Duration;
 
@@ -25,7 +27,7 @@ impl AfterResponseScheduler for SpinAfterResponseUnsupported {
     }
 }
 
-/// Handle inserted into every Spin request so registration fails with the Spin capability error.
+/// Installs Spin's capability error after core's budget and task-limit checks pass.
 pub(crate) fn unsupported_handle() -> AfterResponseHandle {
     AfterResponseHandle::new(SpinAfterResponseUnsupported)
 }

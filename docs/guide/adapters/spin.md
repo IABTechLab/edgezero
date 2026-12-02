@@ -612,12 +612,13 @@ and remove the cache to roll back; default generated entry points are unchanged.
 
 ## After-response tasks
 
-Spin does not run after-response tasks. `ctx.after_response(budget, task)` with a positive budget
-returns `EdgeError::NotImplemented` (`501`) with the message
+Spin does not run after-response tasks. Core checks registration limits first: the budget must
+be positive and at most 30 seconds, and the request must have a task slot available. Violating
+those limits returns `500`. Registrations that pass these checks reach Spin's scheduler and
+return `EdgeError::NotImplemented` (`501`) with the message
 `after-response tasks are not supported by the Spin adapter`, exported as
 `edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`. The task is dropped without being polled.
-A zero budget is a programming error and returns `500`, as on every adapter that installs a
-scheduler. Every Spin entry point that converts a native request installs this error, including
+Every Spin entry point that converts a native request installs this scheduler, including
 `run_app`, `dispatch_app` and `request::into_core_request`. Branch on the status or the
 `not_implemented` kind rather than the message (core's constant of the same name does not match
 on Spin), and do the work inline or elsewhere. An application

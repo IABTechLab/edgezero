@@ -137,13 +137,15 @@ readiness settings, and request records.
   eligible after the response attempt ends; its budget starts then, and the adapter cancels it
   before its next poll once the budget expires. A request may register at most 64 tasks, each with
   a budget of at most 30 s (`MAX_AFTER_RESPONSE_TASKS`, `MAX_AFTER_RESPONSE_BUDGET`). Adapters
-  without support return `501 Not Implemented` at registration.
+  without support return `501 Not Implemented` when no handle is installed or after an installed
+  handle's budget and task-limit checks pass.
 - Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
   Cloudflare `BoundedCooperative` (#478), and Spin `Unsupported`.
-- Spin rejects after-response tasks with a `501` that names the adapter
-  (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`) on every converted request, instead of
-  core's generic message (#483). A zero budget on Spin now returns `500`, as on Axum and Fastly,
-  instead of `501`.
+- Spin installs a rejecting after-response scheduler on every converted request. Registrations
+  that pass core's budget and task-limit checks receive a `501` naming the adapter
+  (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`), instead of core's generic message (#483).
+  A zero or over-limit budget on Spin now returns `500` before reaching the scheduler, instead
+  of the generic `501` returned when no handle was installed.
 - Axum production, `run_app` and `AxumDevServer::run` shutdown now waits for registered after-response tasks within the
   existing shutdown grace, after connections drain. Tasks still pending at the grace make the
   process exit non-zero with `grace exhausted`.

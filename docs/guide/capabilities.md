@@ -382,10 +382,11 @@ so CPU-bound or blocking work overruns it.
   30 seconds after response completion or disconnect across all `waitUntil` calls; platform
   CPU/memory limits or earlier termination can shorten execution. Tasks have no persistence or
   automatic retry. See [Workers context limits](https://developers.cloudflare.com/workers/runtime-apis/context/#waituntil).
-- Spin rejects every registration with a positive budget with `501 Not Implemented` and the
-  message `after-response tasks are not supported by the Spin adapter`
+- Spin rejects registrations that pass core's budget and task-limit checks with `501 Not Implemented`
+  and the message `after-response tasks are not supported by the Spin adapter`
   (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`). The task is dropped without being polled.
-  A zero budget returns `500`, as on Axum and Fastly.
+  Core returns `500` for a zero budget, a budget above 30 seconds, or an exhausted task limit before
+  calling the scheduler.
 
 ## Outbound Matrix
 

@@ -3,14 +3,17 @@
 Date: 2026-11-18
 Status: approved for implementation.
 
-Issue: [#483](https://github.com/IABTechLab/edgezero/issues/483). Base: [PR #509](https://github.com/IABTechLab/edgezero/pull/509)
-(`feature/476-after-response-tasks`), which adds `RequestContext::after_response`, the
-`after-response-tasks` capability, and the portable `501` returned when no scheduler is installed.
+Issue: [#483](https://github.com/IABTechLab/edgezero/issues/483). Original design base:
+[PR #509](https://github.com/IABTechLab/edgezero/pull/509) (`feature/476-after-response-tasks`),
+which adds `RequestContext::after_response`, the `after-response-tasks` capability, and the
+portable `501` returned when no scheduler is installed. The current PR base is
+[PR #512](https://github.com/IABTechLab/edgezero/pull/512) (`feature/478-cloudflare-after-response`),
+which already installs Cloudflare's scheduler on managed requests.
 
 ## Goal
 
-A Spin handler that calls `ctx.after_response(budget, task)` gets an explicit capability error
-that names the Spin adapter. The task is never polled and is dropped at registration. Apps that
+A Spin handler that calls `ctx.after_response(budget, task)` within core's registration limits
+gets an explicit capability error that names the Spin adapter. The task is never polled and is dropped at registration. Apps that
 declare `after-response-tasks` as required are refused for Spin before deployment.
 
 ## Why an explicit error, not support
@@ -21,7 +24,7 @@ documented guarantee that work continues once the response is complete, and host
 them silently, which is the outcome #476 forbids. Real support would need its own design and
 platform evidence; it is out of scope.
 
-## Current behavior on the base
+## Behavior on the original #509 design base
 
 Spin installs no `AfterResponseHandle`. Registration falls through to core's generic
 `EdgeError::not_implemented("after-response tasks are not supported by this adapter")`. The
@@ -33,18 +36,21 @@ adapter that forgot to install a scheduler, and it says nothing about which adap
 
 ## Contract
 
-- **Status and kind.** Registration with a positive budget on any Spin request returns
-  `EdgeError::NotImplemented` (HTTP `501`, kind `not_implemented`), unchanged from the base.
+- **Status and kind.** Registration that passes core's budget and task-limit checks on a Spin
+  request returns `EdgeError::NotImplemented` (HTTP `501`, kind `not_implemented`), unchanged
+  from the original design base for those inputs.
 - **Message.** `after-response tasks are not supported by the Spin adapter`. Defined, with no
   cfg gate, as `edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED` in `lib.rs` (beside
   `SPIN_PLATFORM`), so host-side app tests can name it too. Applications should branch on the
   status or kind, not the message.
 - **Task.** Never polled. Dropped before `after_response` returns.
-- **Zero budget.** Changes from `501` to `500`. On the base, Spin installed no handle, so core's
-  `schedule_with` returned `501` before any budget check. With a handle installed, core's
-  `AfterResponseHandle::schedule` rejects a zero budget with `500` before the scheduler is called.
-  That is #509's rule for a programming error, and Axum and Fastly already behave this way.
-  Cloudflare, which still installs no handle, keeps `501` until #478.
+- **Registration limits.** On the original #509 design base, Spin installed no handle, so core's
+  `schedule_with` returned `501` for any budget. With a handle installed,
+  `AfterResponseHandle::schedule` first returns `500` for a zero budget, a budget above 30 seconds,
+  or an exhausted 64-task limit, before calling the scheduler. Refused tasks release their slot.
+  Cloudflare had no handle on that original base and returned `501` for a zero budget. On the
+  current #512 base, managed Cloudflare requests have a handle and return `500` for that input.
+  Bare contexts without a handle continue returning the generic `501` for any budget.
 - **Reach.** The handle is installed where every native Spin request becomes a core request
   (`into_core_request_head`). That covers `run_app`, `run_app_with_platform`, `dispatch_app`,
   `AppExt::dispatch`, `dispatch`, `dispatch_with_kv_label` and the public `into_core_request`.
@@ -126,6 +132,6 @@ generic message.
 ## Out of scope
 
 - Running after-response tasks on Spin.
-- Cloudflare (#478, PR #512). PR #512 edits the same `capabilities.md` bullet and the same
-  `CHANGELOG.md` capability line, and says Spin installs no scheduler; whichever lands second
-  rebases that sentence.
+- Cloudflare support (#478, PR #512) is supplied by the current base. The CHANGELOG and capability
+  guide have already been reconciled to retain Cloudflare's support and Spin's unsupported
+  capability with its installed rejecting scheduler.
