@@ -367,7 +367,7 @@ fn config_commands_reject_non_spin_runtime_config_through_demo_binary() {
             );
             assert_eq!(output.status.code(), Some(2_i32), "{diagnostic}");
             assert!(
-                diagnostic.contains("--runtime-config is only supported with --adapter spin"),
+                diagnostic.contains(&format!("--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)")),
                 "{diagnostic}"
             );
         }

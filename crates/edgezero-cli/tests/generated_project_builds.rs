@@ -75,7 +75,7 @@ mod tests {
                 );
                 assert_eq!(output.status.code(), Some(2_i32), "{diagnostic}");
                 assert!(
-                    diagnostic.contains("--runtime-config is only supported with --adapter spin"),
+                    diagnostic.contains(&format!("--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)")),
                     "{diagnostic}"
                 );
             }

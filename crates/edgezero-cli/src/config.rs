@@ -1355,8 +1355,13 @@ fn validate_runtime_config_adapter(
     adapter: &str,
     runtime_config: Option<&Path>,
 ) -> Result<(), String> {
+    // This is the shared CLI's current supported-option policy: only Spin
+    // consumes an explicit runtime config. Check before file/provider access;
+    // backend-specific loading and writeback still belong to the adapters.
     if runtime_config.is_some() && !adapter.eq_ignore_ascii_case("spin") {
-        return Err("--runtime-config is only supported with --adapter spin".to_owned());
+        return Err(format!(
+            "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
+        ));
     }
     Ok(())
 }
@@ -2724,6 +2729,7 @@ source = "target/wasm32-wasip2/release/demo.wasm"
             "Cloudflare",
             "fastly",
             "FASTLY",
+            "spn",
             "spin",
             "SpIn",
         ] {
@@ -2760,7 +2766,9 @@ source = "target/wasm32-wasip2/release/demo.wasm"
         if explicit && !adapter.eq_ignore_ascii_case("spin") {
             assert_eq!(
                 error,
-                "--runtime-config is only supported with --adapter spin"
+                format!(
+                    "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
+                )
             );
         } else {
             assert!(

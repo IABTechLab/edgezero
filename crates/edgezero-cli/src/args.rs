@@ -710,11 +710,13 @@ mod tests {
     fn runtime_config_help_identifies_spin_only_for_both_commands() {
         use clap::CommandFactory as _;
         for mut command in [PushTestWrapper::command(), DiffTestWrapper::command()] {
-            let help = command.render_long_help().to_string();
-            assert!(
-                help.contains("Spin only"),
-                "must explain runtime-config restriction: {help}"
-            );
+            for rendered in [command.render_help(), command.render_long_help()] {
+                let help = rendered.to_string();
+                assert!(
+                    help.contains("Spin only"),
+                    "must explain runtime-config restriction: {help}"
+                );
+            }
         }
     }
 
