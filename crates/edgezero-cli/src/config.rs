@@ -32,6 +32,7 @@ use edgezero_core::app_config::{
     SecretPathSegment,
 };
 use edgezero_core::blob_envelope::{BlobEnvelope, BlobEnvelopeError, ENVELOPE_VERSION_V1};
+use edgezero_core::config_diagnostics::ValidationReport;
 use edgezero_core::env_config::{EnvConfig, merge_env_defaults};
 use edgezero_core::manifest::{Manifest, ManifestAdapter, ManifestLoader, StoreDeclaration};
 use serde::Serialize;
@@ -261,8 +262,12 @@ where
         &opts,
     )
     .map_err(|err| format_app_config_error(&err))?;
-    app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("typed app-config failed validation: {err}"))?;
+    app_config::validate_excluding_secrets(&typed).map_err(|err| {
+        format!(
+            "typed app-config failed validation: {}",
+            format_validation_error::<C>(&err)
+        )
+    })?;
 
     typed_secret_checks(&typed, &ctx)?;
     run_adapter_typed_checks::<C>(&ctx, AdapterValidationScope::All)?;
@@ -465,8 +470,12 @@ where
         &opts,
     )
     .map_err(|err| format_app_config_error(&err))?;
-    app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("typed app-config failed validation: {err}"))?;
+    app_config::validate_excluding_secrets(&typed).map_err(|err| {
+        format!(
+            "typed app-config failed validation: {}",
+            format_validation_error::<C>(&err)
+        )
+    })?;
     typed_secret_checks(&typed, &ctx.validation)?;
     run_adapter_typed_checks::<C>(&ctx.validation, validation_scope)?;
 
@@ -638,8 +647,12 @@ where
         &opts,
     )
     .map_err(|err| format_app_config_error(&err))?;
-    app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("local validation failed: {err}"))?;
+    app_config::validate_excluding_secrets(&typed).map_err(|err| {
+        format!(
+            "local validation failed: {}",
+            format_validation_error::<C>(&err)
+        )
+    })?;
     typed_secret_checks(&typed, &ctx)?;
     run_adapter_typed_checks::<C>(&ctx, validation_scope)?;
 
@@ -2077,6 +2090,20 @@ fn is_rust_ident(segment: &str) -> bool {
 // Error formatting
 // -------------------------------------------------------------------
 
+fn format_validation_error<C>(errors: &validator::ValidationErrors) -> String
+where
+    C: AppConfigMeta,
+{
+    let report = ValidationReport::from_errors(errors, C::validation_diagnostics());
+    let mut message = report.operator_message();
+    if report.diagnostics().is_empty() {
+        message.push_str(
+            "; register matching diagnostics with #[app_config(diagnostics = ...)] to see field locations",
+        );
+    }
+    message
+}
+
 fn format_app_config_error(err: &AppConfigError) -> String {
     err.to_string()
 }
@@ -2086,6 +2113,10 @@ fn format_app_config_error(err: &AppConfigError) -> String {
     clippy::arbitrary_source_item_ordering,
     clippy::default_numeric_fallback,
     reason = "test module groups items by subject (PathPrepend co-located with its fake-spin consumers, fixtures with their tests) rather than by item kind; `range(min = 100, max = 60_000)` bounds default to the field's int type"
+)]
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "fixtures exercise the default-empty diagnostic metadata contract"
 )]
 mod tests {
     use super::*;
@@ -2976,7 +3007,114 @@ timeout_ms = 1500
     }
 
     #[test]
+    fn typed_commands_share_approved_diagnostics_and_redact_validator_values() {
+        use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        use std::borrow::Cow;
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[ValidationPathSegment::Field("implementation")],
+            code: "implementation_unavailable",
+            explanation: "Enable feature bidder-x and rebuild both CLI and serving guest.",
+        }];
+        #[derive(Deserialize, Serialize, edgezero_core::AppConfig)]
+        #[app_config(diagnostics = RULES)]
+        struct RefusedConfig {
+            implementation: String,
+        }
+        impl Validate for RefusedConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                let code = if self.implementation == "unapproved" {
+                    "unknown"
+                } else {
+                    "implementation_unavailable"
+                };
+                let mut error = validator::ValidationError::new(code);
+                error.message = Some(Cow::Borrowed("UNTRUSTED_CUSTOM_MESSAGE_CANARY"));
+                error.add_param(Cow::Borrowed("value"), &"REJECTED_URL_SECRET_CANARY");
+                let mut errors = validator::ValidationErrors::new();
+                errors.add("implementation", error);
+                Err(errors)
+            }
+        }
+        for selection in ["bidder-x", "unapproved"] {
+            let (dir, manifest, _) =
+                setup_project(PUSH_MANIFEST, &format!("implementation = {selection:?}\n"));
+            let diff = ConfigDiffArgs {
+                adapter: "axum".to_owned(),
+                app_config: None,
+                exit_code: false,
+                format: DiffFormat::Unified,
+                key: None,
+                local: false,
+                manifest: manifest.clone(),
+                no_env: true,
+                runtime_config: None,
+                store: None,
+                staging: false,
+            };
+            let errors = [
+                run_config_validate_typed::<RefusedConfig>(&args_for(&manifest))
+                    .expect_err("refused validate"),
+                run_config_push_typed::<RefusedConfig>(&push_args(&manifest, "axum"))
+                    .expect_err("refused push"),
+                run_config_diff_typed::<RefusedConfig>(&diff).expect_err("refused diff"),
+            ];
+            for error in errors {
+                assert!(error.contains("validation"));
+                assert_eq!(
+                    error.contains(
+                        "register matching diagnostics with #[app_config(diagnostics = ...)]"
+                    ),
+                    selection == "unapproved",
+                    "matching-registration hint must reflect diagnostic registration"
+                );
+                assert_eq!(
+                    error.contains(RULES[0].explanation),
+                    selection == "bidder-x"
+                );
+                for canary in [
+                    "UNTRUSTED_CUSTOM_MESSAGE_CANARY",
+                    "REJECTED_URL_SECRET_CANARY",
+                ] {
+                    assert!(
+                        !error.contains(canary),
+                        "validator output must omit untrusted messages and rejected values"
+                    );
+                }
+            }
+            assert!(
+                !dir.path().join(".edgezero").exists(),
+                "validation must precede remote work"
+            );
+        }
+    }
+
+    #[test]
     fn typed_errors_on_validator_rule_failure() {
+        use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[
+                ValidationPathSegment::Field("service"),
+                ValidationPathSegment::Field("timeout_ms"),
+            ],
+            code: "range",
+            explanation: "Set timeout_ms between 100 and 60000.",
+        }];
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct RegisteredConfig(FixtureConfig);
+        impl Validate for RegisteredConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                self.0.validate()
+            }
+        }
+        impl AppConfigMeta for RegisteredConfig {
+            fn secret_fields() -> Vec<SecretField> {
+                FixtureConfig::secret_fields()
+            }
+            fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+                RULES
+            }
+        }
         let app_config = r#"
 api_token = "x"
 greeting = "hi"
@@ -2989,8 +3127,27 @@ timeout_ms = 50
         let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
             .expect_err("validator rule must error");
         assert!(
-            err.to_lowercase().contains("validation"),
-            "error mentions validation: {err}"
+            err.contains("register matching diagnostics with #[app_config(diagnostics = ...)]"),
+            "unregistered validator failures must explain diagnostic registration"
+        );
+        assert!(
+            !err.contains("service.timeout_ms"),
+            "unregistered validator paths must remain private"
+        );
+
+        let approved = run_config_validate_typed::<RegisteredConfig>(&args_for(&manifest))
+            .expect_err("registered rule still rejects invalid config");
+        assert!(
+            approved.contains("service.timeout_ms [range]: Set timeout_ms between 100 and 60000."),
+            "registered validator failures must include the approved diagnostic"
+        );
+        assert!(
+            !approved.contains("<redacted>"),
+            "approved diagnostics must preserve their registered paths"
+        );
+        assert!(
+            !approved.contains("register matching diagnostics"),
+            "registered validator failures must omit the registration hint"
         );
     }
 
