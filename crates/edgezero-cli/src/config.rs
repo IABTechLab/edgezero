@@ -2771,7 +2771,7 @@ source = "target/wasm32-wasip2/release/demo.wasm"
         } else {
             assert!(
                 error.starts_with("failed to load "),
-                "expected normal manifest loading: {error}"
+                "expected normal manifest loading"
             );
         }
     }
