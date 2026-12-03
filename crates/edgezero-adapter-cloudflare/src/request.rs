@@ -631,8 +631,8 @@ pub(crate) async fn dispatch_with_handles(
     let context = Arc::new(ctx);
     let (after_response, release) =
         after_response::arm(Arc::clone(&context), app.monotonic_clock());
-    let scope = release.scope();
-    scope
+    let identity = release.identity();
+    identity
         .run(async move {
             let runtime = CloudflareEgressRuntime::new(signal, Arc::clone(&context))
                 .with_after_response(release);

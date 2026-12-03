@@ -433,7 +433,7 @@ where
                 let clock = prepared.monotonic_clock();
                 let deadline = prepared.read_deadline();
                 let admission = selection
-                    .authenticate(geo_input, &clock, deadline, geo_secrets, make_timer.clone())
+                    .authenticate(geo_input, &clock, deadline, geo_secrets)
                     .await;
                 let handle = selection.handle(stores.kv_registry.as_ref());
                 let geo = selection

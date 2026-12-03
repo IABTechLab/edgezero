@@ -5,23 +5,79 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
+import urllib.parse
 import urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise OSError("publication redirects are forbidden")
+
+
+def signal_group(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS can report EPERM for a group containing only a killed zombie.
+        # Reap our launcher; a still-running group must remain an error.
+        if process.poll() is None:
+            raise
+
+
+def stop(process, killed=False):
+    if killed:
+        process.wait(timeout=5)
+    signal_group(process, signal.SIGTERM)
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    # The trigger can outlive its launcher, including after a successful wait.
+    signal_group(process, signal.SIGKILL)
+    process.wait(timeout=5)
+
+
+def expected_report(artifact):
+    receipt = json.loads((artifact / "receipt.json").read_bytes())
+    inventory = json.loads((artifact / "inventory.json").read_bytes())
+    match = re.fullmatch(r"geo/v1/([0-9a-f]{64})/manifest", receipt["manifest_key"])
+    digest = receipt["manifest_hash"]
+    if (not match or not isinstance(inventory, list) or not inventory
+            or not isinstance(digest, list) or len(digest) != 32
+            or any(type(value) is not int or not 0 <= value <= 255 for value in digest)):
+        raise ValueError("invalid artifact report identity")
+    return len(inventory), match[1] + "@" + bytes(digest).hex()
+
+
+def bound_address(startup):
+    value = json.loads(startup)
+    address = urllib.parse.urlsplit(value["base_url"])
+    if (address.scheme != "http" or address.hostname != "127.0.0.1"
+            or address.username is not None or address.password is not None
+            or not address.port or address.path not in ("", "/")
+            or address.query or address.fragment or not value.get("routes")):
+        raise ValueError("invalid loader bound address")
+    return f"http://127.0.0.1:{address.port}"
 
 
 def publish(spin, wasm, artifact, runtime_config, store, readiness_timeout=30, publication_timeout=600):
     executable = shutil.which(spin)
     if executable is None:
         raise ValueError("Spin executable not found")
-    spin = str(Path(executable).resolve())
+    # Keep a PATH shim's invoked name and the caller's project/version selection.
+    spin = os.path.abspath(executable)
     wasm, artifact, runtime_config = (Path(value).resolve() for value in (wasm, artifact, runtime_config))
     if not wasm.is_file() or not artifact.is_dir():
         raise ValueError("build the loader and supply an artifact directory")
@@ -33,44 +89,28 @@ def publish(spin, wasm, artifact, runtime_config, store, readiness_timeout=30, p
         raise ValueError("runtime configuration must explicitly define the selected store")
     if binding.get("type") == "spin" and not Path(binding.get("path", "")).is_absolute():
         raise ValueError("local Spin storage requires an absolute database path")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
     token = secrets.token_hex(32)
     with tempfile.TemporaryDirectory(prefix="geo-spin-loader-") as raw:
         root = Path(raw)
-        # Spin only maps files within its application directory. Stage an owned copy.
         shutil.copytree(artifact, root / "artifact")
+        objects, pin = expected_report(root / "artifact")
         manifest = root / "spin.toml"
-        quote = json.dumps
-        manifest.write_text(f'''spin_manifest_version = 2
-[application]
-name = "geo-spin-loader"
-version = "0.0.0"
-[variables]
-loader_token = {{ required = true, secret = true }}
-loader_store = {{ required = true }}
-[[trigger.http]]
-route = "/..."
-component = "loader"
-[component.loader]
-source = {quote(str(wasm))}
-files = [{{ source = "artifact", destination = "/artifact" }}]
-key_value_stores = [{quote(store)}]
-[component.loader.variables]
-loader_token = "{{{{ loader_token }}}}"
-loader_store = "{{{{ loader_store }}}}"
-''')
+        template = Path(__file__).with_name("spin.toml").read_text()
+        replacements = {"WASM": str(wasm), "STORE": store}
+        manifest.write_text(re.sub(r"@LOADER_(WASM|STORE)@",
+                                   lambda match: json.dumps(replacements[match[1]]), template))
         env = dict(os.environ, SPIN_VARIABLE_LOADER_TOKEN=token, SPIN_VARIABLE_LOADER_STORE=store)
         process = None
         timer = None
         expired = threading.Event()
-        with (root / "runtime.log").open("wb") as log:
+        with (root / "runtime.log").open("wb") as log, (root / "startup.json").open("wb") as startup:
             try:
                 process = subprocess.Popen(
-                    [spin, "up", "--from", str(manifest), "--listen", f"127.0.0.1:{port}",
-                     "--runtime-config-file", str(runtime_config)],
-                    cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
+                    [spin, "up", "--from", str(manifest), "--listen", "127.0.0.1:0",
+                     "--format", "json", "--quiet", "--temp", str(root / "spin"),
+                     "--state-dir", str(root / "state"), "--log-dir", str(root / "logs"),
+                     "--disable-cache", "--runtime-config-file", str(runtime_config)],
+                    env=env, stdout=startup, stderr=log, start_new_session=True,
                 )
                 ready_by = time.monotonic() + readiness_timeout
                 while True:
@@ -78,34 +118,46 @@ loader_store = "{{{{ loader_store }}}}"
                         raise OSError("loader runtime exited before readiness")
                     if time.monotonic() >= ready_by:
                         raise TimeoutError("loader readiness deadline exceeded")
+                    with (root / "startup.json").open("rb") as output:
+                        data = output.read(65537)
+                    if len(data) > 65536:
+                        raise OSError("invalid loader startup report")
                     try:
-                        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                            break
-                    except OSError:
+                        address = bound_address(data)
+                        break
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         time.sleep(0.025)
+                if process.poll() is not None:
+                    raise OSError("loader runtime exited before publication")
                 def expire():
                     expired.set()
-                    if process.poll() is None:
-                        try:
-                            process.kill()
-                        except ProcessLookupError:
-                            pass
+                    signal_group(process, signal.SIGKILL)
                 timer = threading.Timer(publication_timeout, expire)
                 timer.daemon = True
                 timer.start()
                 request = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/publish", data=b"", method="POST",
+                    address + "/publish", data=b"", method="POST",
                     headers={"x-edgezero-loader-token": token},
                 )
-                # The secret stays in process memory/environment, never argv or a log.
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
                 with opener.open(request, timeout=publication_timeout) as response:
                     payload = response.read(4097)
                     if len(payload) > 4096:
                         raise OSError("invalid publication report")
                     if expired.is_set():
                         raise TimeoutError("publication deadline exceeded")
-                    return json.loads(payload)
+                    if process.poll() is not None:
+                        raise OSError("loader runtime exited during publication")
+                    report = json.loads(payload)
+                    if (not isinstance(report, dict)
+                            or set(report) != {"objects", "written", "identical", "pin"}
+                            or any(type(report[key]) is not int or report[key] < 0
+                                   for key in ("objects", "written", "identical"))
+                            or report["objects"] != objects
+                            or report["written"] + report["identical"] != objects
+                            or report["pin"] != pin):
+                        raise ValueError("invalid publication report")
+                    return report
             except Exception:
                 if expired.is_set():
                     raise TimeoutError("publication deadline exceeded") from None
@@ -115,15 +167,7 @@ loader_store = "{{{{ loader_store }}}}"
                     timer.cancel()
                     timer.join()
                 if process is not None:
-                    try:
-                        process.terminate()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                    stop(process, expired.is_set())
 
 
 def main():

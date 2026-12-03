@@ -808,6 +808,15 @@ impl ManifestAdapterGeo {
             || self.lookup_timeout_ms.is_some()
             || self.max_in_flight.is_some()
     }
+    /// Whether the selection includes fields unsupported by Spin.
+    #[inline]
+    #[must_use]
+    pub fn has_unsupported_spin_fields(&self) -> bool {
+        self.alb_peer_cidrs.is_some()
+            || self.origin_credential_header_name.is_some()
+            || self.max_in_flight.is_some()
+            || self.provider == Some(ManifestGeoProvider::CloudFront)
+    }
 }
 
 /// Geo provider an Axum or Spin deployment selects.
@@ -1583,7 +1592,7 @@ fn validate_manifest_adapter_geo(geo: &ManifestAdapterGeo) -> Result<(), Validat
     if geo.provider == Some(ManifestGeoProvider::Off) && (assertion || kv) {
         let mut error = ValidationError::new("geo_off_with_policy");
         error.message = Some(
-            "`[adapters.axum.geo]` with `provider = \"off\"` must not set source policy fields"
+            "`[adapters.<name>.geo]` with `provider = \"off\"` must not set source policy fields"
                 .into(),
         );
         return Err(error);
@@ -1606,11 +1615,7 @@ fn validate_manifest_adapter_geo_placement(manifest: &Manifest) -> Result<(), Va
                 return Err(ValidationError::new("geo_spin_field_on_axum"));
             }
         } else if name.eq_ignore_ascii_case("spin") {
-            if geo.alb_peer_cidrs.is_some()
-                || geo.origin_credential_header_name.is_some()
-                || geo.max_in_flight.is_some()
-                || geo.provider == Some(ManifestGeoProvider::CloudFront)
-            {
+            if geo.has_unsupported_spin_fields() {
                 return Err(ValidationError::new("geo_unsupported_spin_fields"));
             }
         } else {
