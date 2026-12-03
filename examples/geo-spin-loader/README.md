@@ -49,15 +49,20 @@ python3 examples/geo-spin-loader/load.py \
 ```
 
 `--spin` accepts a PATH command or an executable path. `--wasm` overrides the built
-component path. The runner creates a loopback-only component manifest with the
+component path. The runner fills the single `spin.toml` template with the
 selected store permission, generates an ephemeral credential, and supplies it through
 Spin's environment-backed variable provider. Its POST sends that credential from
 process memory. No credential appears in arguments, source, reports or logs. The
-listener is not an origin upload endpoint; do not add it to a public Spin manifest.
+runtime binds a port selected by the OS; the runner uses Spin’s reported bound loopback
+address, rejects redirects, and checks the report against the staged artifact’s count and pin.
+The listener is not an origin upload endpoint; do not add it to a public Spin manifest.
 Readiness defaults to 30 seconds, total publication to 600 seconds; finite positive
 `--readiness-timeout` and `--publication-timeout` overrides are supported. A watchdog
 stops the owned runtime when the publication window expires, even if a response keeps
-sending bytes. Success, failure, interruption and timeout stop and reap the child.
+sending bytes. Success, failure, interruption and timeout stop the owned process group, including
+the HTTP trigger, and reap the launcher. Spin’s staging, state and logs stay under
+the runner’s temporary directory. The selected executable’s symlink name and caller
+working directory are preserved for version-manager shims.
 
 The loader authenticates before reading artifacts. It validates inventory closure
 and hashes before opening the remote store, skips byte-identical objects, rejects

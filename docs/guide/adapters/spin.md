@@ -436,8 +436,8 @@ result. Outcomes retain provider `kv`; a location has `GeoSource::Kv` and
 - A valid dataset gap: `NoMatch`; a source country unsupported by core: `UnsupportedGeography`.
 - A country without subdivision remains country-only.
 
-The adapter strips both private headers before admission, middleware and handlers,
-even when geo is off; original bytes still count toward header limits. Public header
+Managed dispatch (`run_app`, `run_app_with_platform`, and `dispatch_app`) strips both
+private headers before admission, middleware and handlers, even when geo is off; original bytes still count toward header limits. Public header
 or extension mutations cannot change the private outcome. Configuration errors fail
 assembly; ordinary geo errors do not themselves choose an HTTP status or grant
 permission. Applications must define unavailable/error policy and geography-sensitive

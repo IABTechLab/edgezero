@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use edgezero_core::key_value_store::{KvError, KvHandle, KvPage, KvStore};
-#[cfg(any(test, feature = "publisher", feature = "celld", feature = "dynamodb"))]
+#[cfg(any(test, feature = "publisher"))]
 use serde::Serialize;
 
 use crate::{
@@ -17,9 +17,10 @@ use crate::{
 };
 
 pub struct Artifact {
-    pub receipt: Receipt,
-    pub inventory: Vec<InventoryEntry>,
-    #[cfg(any(test, feature = "publisher", feature = "celld", feature = "dynamodb"))]
+    receipt: Receipt,
+    inventory: Vec<InventoryEntry>,
+    generation: String,
+    #[cfg(any(test, feature = "publisher"))]
     kv: KvHandle,
 }
 
@@ -65,6 +66,19 @@ fn read_only() -> KvError {
 }
 
 impl Artifact {
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+    pub fn inventory(&self) -> &[InventoryEntry] {
+        &self.inventory
+    }
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+    pub fn manifest_hash(&self) -> &[u8; 32] {
+        &self.receipt.manifest_hash
+    }
+
     pub async fn open(out: &Path) -> Result<Self> {
         let receipt: Receipt = serde_json::from_slice(&fs::read(out.join("receipt.json"))?)?;
         let inventory: Vec<InventoryEntry> =
@@ -133,16 +147,18 @@ impl Artifact {
             resolver.verify_tree().await? == inventory.len(),
             "inventory contains unreachable objects"
         );
+        let generation = resolver.manifest().generation.clone();
         Ok(Self {
+            generation,
             receipt,
             inventory,
-            #[cfg(any(test, feature = "publisher", feature = "celld", feature = "dynamodb"))]
+            #[cfg(any(test, feature = "publisher"))]
             kv,
         })
     }
 }
 
-#[cfg(any(test, feature = "publisher", feature = "celld", feature = "dynamodb"))]
+#[cfg(any(test, feature = "publisher"))]
 #[derive(Debug, Default, Serialize)]
 pub struct PublishReport {
     pub objects: usize,
@@ -150,7 +166,7 @@ pub struct PublishReport {
     pub identical: usize,
 }
 
-#[cfg(any(test, feature = "publisher", feature = "celld", feature = "dynamodb"))]
+#[cfg(any(test, feature = "publisher"))]
 pub async fn publish(artifact: &Artifact, remote: &KvHandle) -> Result<PublishReport> {
     let mut report = PublishReport::default();
     // Inventory ordering is not trusted. Only the manifest is a publication marker.

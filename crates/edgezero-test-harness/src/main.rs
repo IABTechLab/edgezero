@@ -1502,11 +1502,17 @@ mod process_tests {
             return;
         };
         let path = PathBuf::from(std::env::var_os("EDGEZERO_PROCESS_TEST_DIR").unwrap());
-        if mode == "static-check" {
+        if matches!(mode.as_str(), "static-check" | "cargo-cancellation") {
             let arguments =
                 serde_json::from_str(&std::env::var("EDGEZERO_STATIC_CHECK_ARGS").unwrap())
                     .unwrap();
-            exit_result(run(arguments));
+            let result = if mode == "cargo-cancellation" {
+                // Supervisor fixtures exercise fake Cargo, not source/compiler fingerprinting.
+                startup::with_fixture_build_id(TEST_BUILD_ID, || run(arguments))
+            } else {
+                run(arguments)
+            };
+            exit_result(result);
         }
         if mode == "acceptance-blocked-git" {
             let ready = path.join("git-started");
@@ -1894,16 +1900,24 @@ case "$1" in
 esac
 "#).unwrap();
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+        let compiler = fixture.0.join("rustc");
+        fs::write(
+            &compiler,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'rustc process-fixture\\n' ;;\n  *) exit 64 ;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
         let output = fixture.0.join("evidence");
         let mut command = static_check_command(&fixture, "--help");
         command
+            .env("EDGEZERO_PROCESS_TEST_MODE", "cargo-cancellation")
             .env(
                 "EDGEZERO_STATIC_CHECK_ARGS",
                 json!(["--adapter", adapter, "--suite", suite, "--output", output,]).to_string(),
             )
             .env("EDGEZERO_TEST_HELPER", std::env::current_exe().unwrap())
             .env("CARGO", &cargo)
-            .env("RUSTC", executable("RUSTC", "rustc").unwrap())
+            .env("RUSTC", &compiler)
             .env("WRANGLER_BIN", &cargo)
             .env("WORKER_BUILD_BIN", &cargo);
         let mut controller =
@@ -1963,6 +1977,9 @@ esac
             descendant_closed,
             "{adapter}: Cargo descendant retained its socket"
         );
+        let events = fs::read_to_string(output.join("events.jsonl")).unwrap();
+        let run: serde_json::Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+        assert_eq!(run["fixture_build_id"], TEST_BUILD_ID);
     }
 
     #[test]
