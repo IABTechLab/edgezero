@@ -642,7 +642,7 @@ mod tests {
         use edgezero_adapter_spin::outbound::SpinOutboundClient;
         use edgezero_adapter_spin::outbound::test_support::{
             dispatch_ingress_stream, dispatch_ingress_stream_with_timer, dispatch_ingress_with,
-            dispatch_request, dispatch_request_with_geo_secret,
+            dispatch_request, dispatch_request_with_geo_stores,
         };
         use edgezero_core::http::{HeaderMap, HeaderValue, Method};
         use edgezero_core::ingress::{
@@ -1034,7 +1034,6 @@ mod tests {
             reason = "one real-index fixture traces admission, ClientInfo and Geo through managed dispatch"
         )]
         fn managed_kv_geo_strips_ip_and_token_before_callbacks() {
-            use edgezero_adapter_spin::geo::{SpinClientSource, SpinKvGeo};
             use edgezero_adapter_spin::outbound::test_support::dispatch_request_with_geo_stores;
             use edgezero_core::app::StoreMetadata;
             use edgezero_core::client_info::{
@@ -1143,18 +1142,7 @@ mod tests {
                     ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
                     ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
                 ]);
-                let selection = SpinKvGeo::from_config(
-                    BakedManifest::Absent,
-                    &env,
-                    Some(StoreMetadata {
-                        default: "geo",
-                        ids: &["geo"],
-                    }),
-                )
-                .unwrap()
-                .unwrap();
                 let mut app = App::new(RouterService::builder().get("/geo", observe).build());
-                app.insert_state(SpinClientSource::AuthenticatedGeo(selection));
                 app.set_ingress_admission_policy(|head| {
                     assert!(!head.headers().contains_key("x-edgezero-geo-token"));
                     assert!(!head.headers().contains_key("x-edgezero-geo-ip"));
@@ -1189,6 +1177,15 @@ mod tests {
                         Some(Bytes::from_static(b"0123456789abcdef0123456789abcdef")),
                         None,
                         registry,
+                        Some((
+                            BakedManifest::Absent,
+                            &env,
+                            StoreMetadata {
+                                default: "geo",
+                                ids: &["geo"],
+                            },
+                        )),
+                        |_| pending::<()>(),
                     )
                     .await
                     .unwrap();
@@ -1199,11 +1196,13 @@ mod tests {
 
         #[test]
         fn managed_client_info_reads_spin_client_addr_only_for_direct_ingress() {
-            use edgezero_adapter_spin::geo::SpinClientSource;
             use edgezero_adapter_spin::outbound::test_support::dispatch_request_with_geo_stores;
+            use edgezero_core::app::StoreMetadata;
             use edgezero_core::client_info::{
                 Capture, ClientAddress, ClientInfo, ClientIpSource, PeerAddress, UnavailableReason,
             };
+            use edgezero_core::env_config::EnvConfig;
+            use edgezero_core::manifest::{BakedManifest, Manifest};
             let not_exposed = Capture::Unavailable(UnavailableReason::NotExposed);
             // Spin appends its own field last; the first is a client forgery.
             let socket = "198.51.100.4:5555".parse().unwrap();
@@ -1214,14 +1213,23 @@ mod tests {
                 not_exposed.clone(),
             );
             sdk_block_on(async {
-                for (source, expected) in [
-                    (None, ClientInfo::not_exposed()),
-                    (Some(SpinClientSource::Off), ClientInfo::not_exposed()),
-                    (Some(SpinClientSource::DirectIngress), direct.clone()),
+                let env = EnvConfig::default();
+                // The helper resolves the client source from the manifest as managed dispatch does.
+                let direct_ingress = Manifest::from_baked_json(
+                    r#"{"adapters":{"spin":{"client_info":{"direct_ingress":true}}}}"#,
+                );
+                for (label, manifest, expected) in [
+                    ("no source", None, ClientInfo::not_exposed()),
+                    (
+                        "absent manifest",
+                        Some(BakedManifest::Absent),
+                        ClientInfo::not_exposed(),
+                    ),
+                    ("direct ingress", Some(direct_ingress), direct.clone()),
                 ] {
                     let seen = Arc::new(Mutex::new(None));
                     let recorder = Arc::clone(&seen);
-                    let mut app = App::new(
+                    let app = App::new(
                         RouterService::builder()
                             .get("/client", move |ctx: RequestContext| {
                                 let slot = Arc::clone(&recorder);
@@ -1234,10 +1242,6 @@ mod tests {
                             })
                             .build(),
                     );
-                    let label = format!("{source:?}");
-                    if let Some(client_source) = source {
-                        app.insert_state(client_source);
-                    }
                     let request = SpinRequest::builder()
                         .method("GET")
                         .uri("http://example.test/client")
@@ -1256,6 +1260,17 @@ mod tests {
                         Some(Bytes::from_static(b"0123456789abcdef0123456789abcdef")),
                         None,
                         None,
+                        manifest.map(|baked| {
+                            (
+                                baked,
+                                &env,
+                                StoreMetadata {
+                                    default: "geo",
+                                    ids: &["geo"],
+                                },
+                            )
+                        }),
+                        |_| pending::<()>(),
                     )
                     .await
                     .unwrap();
@@ -1267,7 +1282,6 @@ mod tests {
 
         #[test]
         fn configured_geo_does_not_read_secrets_before_admission() {
-            use edgezero_adapter_spin::geo::{SpinClientSource, SpinKvGeo};
             use edgezero_core::app::StoreMetadata;
             use edgezero_core::env_config::EnvConfig;
             use edgezero_core::manifest::BakedManifest;
@@ -1282,18 +1296,6 @@ mod tests {
                         ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
                         ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
                     ]);
-                    app.insert_state(SpinClientSource::AuthenticatedGeo(
-                        SpinKvGeo::from_config(
-                            BakedManifest::Absent,
-                            &env,
-                            Some(StoreMetadata {
-                                default: "geo",
-                                ids: &["geo"],
-                            }),
-                        )
-                        .unwrap()
-                        .unwrap(),
-                    ));
                     app.set_ingress_admission_policy(move |head| {
                         assert!(!head.headers().contains_key("x-edgezero-geo-token"));
                         if abort {
@@ -1320,11 +1322,21 @@ mod tests {
                         SpinRequest::from_request(request.into_request().expect("WASI request"))
                             .expect("incoming request");
                     let reads = Arc::new(AtomicUsize::new(0));
-                    let result = dispatch_request_with_geo_secret(
+                    let result = dispatch_request_with_geo_stores(
                         &app,
                         incoming,
                         Some(secret),
                         Some(Arc::clone(&reads)),
+                        None,
+                        Some((
+                            BakedManifest::Absent,
+                            &env,
+                            StoreMetadata {
+                                default: "geo",
+                                ids: &["geo"],
+                            },
+                        )),
+                        |_| pending::<()>(),
                     )
                     .await;
                     match (abort, result) {

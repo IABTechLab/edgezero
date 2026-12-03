@@ -22,13 +22,8 @@
 
 #[cfg(test)]
 #[cfg(unix)]
-#[path = "support/blocking_accept.rs"]
-mod blocking_accept;
-
-#[cfg(test)]
-#[cfg(unix)]
 mod tests {
-    use crate::blocking_accept::accept_blocking;
+    use edgezero_core::test_net::accept_blocking;
     use std::env::var_os;
     use std::fs;
     use std::io::{ErrorKind, Read as _, Write as _};

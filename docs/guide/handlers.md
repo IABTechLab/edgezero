@@ -355,7 +355,9 @@ async fn page(ctx: RequestContext) -> Result<&'static str, EdgeError> {
 }
 ```
 
-Registration returns `501 Not Implemented` on adapters without support; see the
+Without an installed handle, registration returns `501 Not Implemented` for any budget. An
+installed handle checks the budget and task limit first, returning `500` for invalid limits;
+unsupported schedulers return `501` after those checks pass. See the
 [after-response task matrix](./capabilities.md#after-response-task-matrix). Declare
 `after-response-tasks` as a required capability when the work is not optional. Tasks return `()`, so
 handle and log their own failures. A task cannot register further tasks. Cloudflare caps the

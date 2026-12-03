@@ -336,7 +336,10 @@ The unmanaged request converter, legacy dispatch, and unconfigured Spin applicat
 `NoSelection`. Fastly and Cloudflare managed dispatch select their own platform geography
 automatically; absent platform geography yields `MissingMetadata`. Cloudflare reads it only with
 [direct ingress](./adapters/cloudflare.md#client-info) declared and otherwise reports
-`UntrustedIngress`. Returning a context to an
+`UntrustedIngress`. Unsupported well-formed countries such as `XK` currently yield
+`MissingMetadata` on Fastly/Cloudflare platform geo, `UnsupportedGeography` on KV geo,
+and `InvalidAssertion` on Axum CloudFront assertions. Applications that need a portable
+unsupported-region policy must account for these provider-specific outcomes. Returning a context to an
 ordinary request and constructing a new unmanaged context does not preserve its private Geo result.
 
 For application-owned response headers, use middleware on `Ok(Response)` and install

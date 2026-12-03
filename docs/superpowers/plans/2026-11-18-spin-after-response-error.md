@@ -1,7 +1,8 @@
 # Spin after-response capability error — plan
 
 Design: [`2026-11-18-spin-after-response-error-design.md`](../specs/2026-11-18-spin-after-response-error-design.md).
-Issue: #483. Base branch: `feature/476-after-response-tasks` (PR #509).
+Issue: #483. Original design base: `feature/476-after-response-tasks` (PR #509).
+Current PR base: `feature/478-cloudflare-after-response` (PR #512).
 
 ## Tasks
 

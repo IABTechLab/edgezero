@@ -8,7 +8,8 @@ pub mod cli;
 #[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 pub mod config_store;
 pub mod context;
-pub mod geo;
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+mod geo;
 #[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 mod ingress;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
@@ -81,8 +82,8 @@ pub const AKAMAI_FUNCTIONS_PLATFORM: edgezero_core::PlatformMetadata =
         ),
     );
 
-/// Message of the `501 Not Implemented` error that `RequestContext::after_response` returns on
-/// Spin, which does not run after-response tasks.
+/// Message of Spin's rejecting after-response scheduler's `501 Not Implemented` error.
+/// Core checks the budget and task limit before calling that scheduler.
 pub const AFTER_RESPONSE_UNSUPPORTED: &str =
     "after-response tasks are not supported by the Spin adapter";
 

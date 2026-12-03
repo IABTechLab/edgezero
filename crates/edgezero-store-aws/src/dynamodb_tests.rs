@@ -12,7 +12,7 @@
 use super::*;
 use crate::preparation::AwsPreparation;
 use crate::settings::{AwsPreparationLimits, DynamoDbKvLimits, DynamoDbKvSettings};
-use crate::test_net::accept_blocking;
+use edgezero_core::test_net::accept_blocking;
 use edgezero_core::time::MonotonicClock;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{ErrorKind, Read as _, Write as _};

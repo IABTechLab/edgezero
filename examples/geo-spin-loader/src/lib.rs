@@ -10,10 +10,13 @@ fn authenticated(headers: &HeaderMap, expected: &[u8]) -> bool {
         |value: &[u8]| (32..=128).contains(&value.len()) && value.iter().all(u8::is_ascii_graphic);
     let mut values = headers.get_all("x-edgezero-loader-token").iter();
     values.next().is_some_and(|value| {
-        values.next().is_none()
-            && valid(value.as_bytes())
-            && valid(expected)
-            && bool::from(value.as_bytes().ct_eq(expected))
+        values.next().is_none() && valid(value.as_bytes()) && valid(expected) && {
+            let mut supplied = [0_u8; 128];
+            let mut configured = [0_u8; 128];
+            supplied[..value.as_bytes().len()].copy_from_slice(value.as_bytes());
+            configured[..expected.len()].copy_from_slice(expected);
+            bool::from(supplied.ct_eq(&configured) & value.as_bytes().len().ct_eq(&expected.len()))
+        }
     })
 }
 
@@ -53,7 +56,7 @@ mod component {
         {
             return response(
                 StatusCode::UNAUTHORIZED,
-                "{\"error\":\"unauthorized\"}".into(),
+                serde_json::json!({"error": "unauthorized"}).to_string(),
             );
         }
         let result = async {
@@ -65,14 +68,14 @@ mod component {
             verify(&artifact, kv).await?;
             Ok::<_, anyhow::Error>(serde_json::json!({
                 "objects": report.objects, "written": report.written, "identical": report.identical,
-                "pin": format!("{}@{}", artifact.receipt.manifest_key.split('/').nth(2).unwrap_or(""), geo_kv_prototype::index::hex(&artifact.receipt.manifest_hash)),
+                "pin": format!("{}@{}", artifact.generation(), geo_kv_prototype::index::hex(artifact.manifest_hash())),
             }))
         }.await;
         match result {
             Ok(report) => response(StatusCode::OK, report.to_string()),
             Err(_) => response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "{\"error\":\"publication failed\"}".into(),
+                serde_json::json!({"error": "publication failed"}).to_string(),
             ),
         }
     }

@@ -26,6 +26,8 @@ const UNATTESTED_FAULT_PATHS: &[&str] = &[
 static LAUNCHES: Mutex<Vec<Arc<Mutex<Launch>>>> = Mutex::new(Vec::new());
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Mutex<Launch>>>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static FIXTURE_BUILD_ID: RefCell<Option<&'static str>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone)]
@@ -61,7 +63,23 @@ pub struct Launch {
 }
 
 pub fn build_id() -> Result<String> {
+    #[cfg(test)]
+    if let Some(identity) = FIXTURE_BUILD_ID.with_borrow(|identity| *identity) {
+        return Ok(identity.to_owned());
+    }
     build_identity::current()
+}
+
+#[cfg(test)]
+pub(crate) fn with_fixture_build_id<T>(identity: &'static str, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<&'static str>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXTURE_BUILD_ID.with_borrow_mut(|identity| *identity = self.0);
+        }
+    }
+    let _restore = Restore(FIXTURE_BUILD_ID.with_borrow_mut(|id| id.replace(identity)));
+    run()
 }
 
 pub fn owned_process_group(port: u16) -> Result<u32> {
@@ -317,6 +335,23 @@ pub fn remaining(port: u16, budget: Duration) -> Result<Duration> {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn fixture_identity_restores_real_capture_after_nested_unwind() {
+        let real = build_id().unwrap();
+        with_fixture_build_id("outer-fixture", || {
+            assert_eq!(build_id().unwrap(), "outer-fixture");
+            let failed = std::panic::catch_unwind(|| {
+                with_fixture_build_id("inner-fixture", || {
+                    assert_eq!(build_id().unwrap(), "inner-fixture");
+                    panic!("controlled fixture unwind");
+                });
+            });
+            assert!(failed.is_err());
+            assert_eq!(build_id().unwrap(), "outer-fixture");
+        });
+        assert_eq!(build_id().unwrap(), real);
+    }
 
     #[test]
     fn unchanged_build_identity_keeps_each_launch_nonce_fresh() {

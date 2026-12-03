@@ -4,8 +4,10 @@
 //! The task becomes eligible once the request's response attempt ends at the adapter's terminal
 //! egress boundary, and its budget starts at that point. Once the budget expires, the adapter
 //! cancels the task before its next poll; it cannot interrupt a running poll. Adapters without
-//! support install either no handle or one that rejects every task, so registration fails with
-//! [`EdgeError::NotImplemented`].
+//! support install either no handle or one that rejects every task. Without a handle,
+//! registration returns [`EdgeError::NotImplemented`] for any budget. An installed handle first
+//! checks the budget and task limit, returning an internal error if either is invalid. A
+//! rejecting scheduler returns [`EdgeError::NotImplemented`] after those checks pass.
 
 use std::fmt;
 use std::future::poll_fn;
