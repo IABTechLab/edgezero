@@ -29,6 +29,7 @@ const SEPARATOR: &str = "__";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvConfig {
     entries: BTreeMap<Vec<String>, String>,
+    malformed_keys: Vec<Vec<String>>,
 }
 
 impl EnvConfig {
@@ -67,6 +68,7 @@ impl EnvConfig {
         V: Into<String>,
     {
         let mut entries = BTreeMap::new();
+        let mut malformed_keys = Vec::new();
         for (key, value) in vars {
             let Some(rest) = strip_config_prefix(key.as_ref(), cfg!(windows)) else {
                 continue;
@@ -74,11 +76,15 @@ impl EnvConfig {
             let segments: Vec<String> =
                 rest.split(SEPARATOR).map(str::to_ascii_lowercase).collect();
             if segments.is_empty() || segments.iter().any(String::is_empty) {
+                malformed_keys.push(segments);
                 continue;
             }
             entries.insert(segments, value.into());
         }
-        Self { entries }
+        Self {
+            entries,
+            malformed_keys,
+        }
     }
 
     /// Generic lookup by segment path. Segments are matched case-insensitively
@@ -94,17 +100,20 @@ impl EnvConfig {
         self.entries.get(&path).map(String::as_str)
     }
 
-    /// Enumerate relative key paths in a configuration namespace, without values.
+    /// Enumerate relative key paths, including malformed paths, without values.
     #[inline]
     pub fn keys_below(&self, prefix: &[&str]) -> impl Iterator<Item = Vec<&str>> {
         let folded_prefix: Vec<_> = prefix
             .iter()
             .map(|part| part.to_ascii_lowercase())
             .collect();
-        self.entries.keys().filter_map(move |key| {
-            key.strip_prefix(folded_prefix.as_slice())
-                .map(|suffix| suffix.iter().map(String::as_str).collect())
-        })
+        self.entries
+            .keys()
+            .chain(&self.malformed_keys)
+            .filter_map(move |key| {
+                key.strip_prefix(folded_prefix.as_slice())
+                    .map(|suffix| suffix.iter().map(String::as_str).collect())
+            })
     }
 
     /// `EDGEZERO__LOGGING__ENDPOINT`. Adapters that wire a platform-specific
@@ -591,7 +600,7 @@ mod tests {
     #[test]
     fn malformed_variables_are_skipped() {
         // `EDGEZERO__` alone, a trailing `__`, and an interior empty segment
-        // must all be skipped without panicking.
+        // must all stay absent from generic lookup without panicking.
         let cfg = EnvConfig::from_vars([
             ("EDGEZERO__", "empty"),
             ("EDGEZERO__ADAPTER__", "trailing"),
@@ -612,9 +621,11 @@ mod prefix_tests {
         let env = EnvConfig::from_vars([
             ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
             ("EDGEZERO__ADAPTER__GEO__TYPO", "private"),
+            ("EDGEZERO__ADAPTER__GEO__PIN__", "private"),
             ("EDGEZERO__STORES__KV__GEO__NAME", "binding"),
         ]);
         let keys: Vec<_> = env.keys_below(&["ADAPTER", "geo"]).collect();
-        assert_eq!(keys, vec![vec!["provider"], vec!["typo"]]);
+        assert_eq!(keys, vec![vec!["provider"], vec!["typo"], vec!["pin", ""]]);
+        assert_eq!(env.get(&["adapter", "geo", "pin", ""]), None);
     }
 }
