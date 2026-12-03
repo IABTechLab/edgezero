@@ -9,12 +9,8 @@
 )]
 
 #[cfg(test)]
-#[path = "fixtures/blocking_accept.rs"]
-mod blocking_accept;
-
-#[cfg(test)]
 mod tests {
-    use crate::blocking_accept::accept_blocking;
+    use edgezero_core::test_net::accept_blocking;
     use std::fs;
     use std::io::{ErrorKind, Read, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
