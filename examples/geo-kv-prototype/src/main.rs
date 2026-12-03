@@ -81,8 +81,8 @@ async fn build(source: &Path, out: &Path, object_bytes: usize) -> Result<()> {
         PATH_LIMIT
     );
     let artifact = publication::Artifact::validate(store.clone(), receipt, inventory).await?;
-    let receipt = &artifact.receipt;
-    let inventory = &artifact.inventory;
+    let receipt = artifact.receipt();
+    let inventory = artifact.inventory();
     let report = json!({
         "format": "geo/v1 production candidate",
         "transport": "local artifact files through KvHandle; no remote KV measurements",
@@ -106,7 +106,7 @@ async fn build(source: &Path, out: &Path, object_bytes: usize) -> Result<()> {
         "process_peak_rss_bytes": peak_rss_bytes(),
         "store": store.stats(),
     });
-    write_json(&out.join("inventory.json"), inventory)?;
+    write_json(&out.join("inventory.json"), &inventory)?;
     write_json(&out.join("build-report.json"), &report)?;
     // Lookup and publication can only discover the generation after validation and metadata installation.
     write_json(&out.join("receipt.json"), receipt)?;
@@ -260,7 +260,7 @@ async fn remote_command(args: &[String], verify: bool) -> Result<()> {
     // All local bytes are checked before preparing a backend or making remote writes.
     let artifact = publication::Artifact::open(Path::new(&args[1])).await?;
     let required_bytes = artifact
-        .inventory
+        .inventory()
         .iter()
         .map(|item| item.bytes)
         .max()
@@ -295,8 +295,8 @@ async fn remote_command(args: &[String], verify: bool) -> Result<()> {
         }
         println!(
             "{}",
-            json!({"status": "verified", "objects": artifact.inventory.len(), "oracle_samples": checked,
-            "manifest_key": artifact.receipt.manifest_key, "manifest_sha256": hex(&artifact.receipt.manifest_hash)})
+            json!({"status": "verified", "objects": artifact.inventory().len(), "oracle_samples": checked,
+            "manifest_key": artifact.receipt().manifest_key, "manifest_sha256": hex(&artifact.receipt().manifest_hash)})
         );
     } else {
         let kv = backend::prepare(Path::new(&args[2]), required_bytes).await?;

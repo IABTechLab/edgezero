@@ -10,8 +10,8 @@ publish = false
 [features]
 default = []
 publisher = []
-celld = ["dep:edgezero-store-celld", "dep:tokio"]
-dynamodb = ["dep:edgezero-store-aws", "dep:tokio"]
+celld = ["dep:edgezero-store-celld", "dep:tokio", "publisher"]
+dynamodb = ["dep:edgezero-store-aws", "dep:tokio", "publisher"]
 
 [dependencies]
 anyhow = "1"
