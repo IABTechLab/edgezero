@@ -1250,39 +1250,10 @@ mod fastly_impl {
             OutboundCachePolicy::Bypass => request.set_pass(true),
             OutboundCachePolicy::PlatformDefault => {}
             OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) => {
-                request.set_surrogate_key(filter_surrogate_keys(value));
+                request.set_surrogate_key(value);
             }
         }
         request
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "space-separated printable ASCII keys always form a valid HeaderValue"
-    )]
-    fn filter_surrogate_keys(value: HeaderValue) -> HeaderValue {
-        let bytes = value.as_bytes();
-        if bytes
-            .iter()
-            .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
-        {
-            return value;
-        }
-        // SDK 0.13.3 converts the entire value to text, so one opaque token would
-        // otherwise discard valid neighboring keys as well.
-        let mut filtered = Vec::with_capacity(bytes.len());
-        for key in bytes.split(|byte| *byte == b' ') {
-            if key.is_empty() || !key.iter().all(u8::is_ascii_graphic) {
-                continue;
-            }
-            if !filtered.is_empty() {
-                filtered.push(b' ');
-            }
-            filtered.extend_from_slice(key);
-        }
-        let mut normalized = HeaderValue::from_bytes(&filtered).expect("printable ASCII keys");
-        normalized.set_sensitive(value.is_sensitive());
-        normalized
     }
 
     fn ceil_millis(duration: Duration) -> u64 {
@@ -2339,6 +2310,7 @@ mod fastly_impl {
         #[test]
         fn tagged_cache_metadata_reaches_sdk_from_send_begin_and_batch_without_ttl() {
             let trace = NativeSdkTrace::new(Duration::ZERO);
+            let keys = "  !   ~ duplicate duplicate  ";
             for mode in [
                 OutboundSendMode::Send,
                 OutboundSendMode::Begin,
@@ -2350,7 +2322,7 @@ mod fastly_impl {
                         .header("authorization", "fixture-signature")
                         .expect("signature")
                         .cache_policy(OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
-                            HeaderValue::from_static("example-all example-reader-0123"),
+                            HeaderValue::from_static(keys),
                         ));
                 let dispatch = match mode {
                     OutboundSendMode::Send => testing::dispatch(request, trace.time()),
@@ -2381,7 +2353,7 @@ mod fastly_impl {
                 let rendered = format!("{native:?}");
                 assert!(rendered.contains("cache_override: Override"), "{rendered}");
                 assert!(
-                    rendered.contains("example-all example-reader-0123"),
+                    rendered.contains(&format!("surrogate_key: Some({keys:?})")),
                     "{rendered}"
                 );
                 assert!(rendered.contains("ttl: None"), "{rendered}");
@@ -2403,62 +2375,6 @@ mod fastly_impl {
                     policy,
                 );
                 assert!(format!("{native:?}").contains(expected));
-                assert!(native.get_header("surrogate-key").is_none());
-            }
-        }
-
-        #[test]
-        fn surrogate_key_filter_preserves_text_and_sensitivity() {
-            for (keys, expected) in [
-                (b"first bad-\xff last".as_slice(), "first last"),
-                (b"  first last  ".as_slice(), "  first last  "),
-                (b"bad-\xff".as_slice(), ""),
-            ] {
-                for sensitive in [false, true] {
-                    let mut value = HeaderValue::from_bytes(keys).expect("header bytes");
-                    value.set_sensitive(sensitive);
-                    let filtered = filter_surrogate_keys(value);
-                    assert_eq!(filtered.to_str().expect("SDK text conversion"), expected);
-                    assert_eq!(filtered.is_sensitive(), sensitive);
-                }
-            }
-        }
-
-        #[test]
-        fn tagged_cache_metadata_filters_invalid_keys_without_losing_valid_neighbors() {
-            for (keys, expected) in [
-                (b"first bad-\xff last".as_slice(), "first last"),
-                ("first caf\u{e9} last".as_bytes(), "first last"),
-                (b"first bad\tkey last".as_slice(), "first last"),
-                (b"bad-\xff".as_slice(), ""),
-                (b"".as_slice(), ""),
-                (b"   ".as_slice(), "   "),
-                (
-                    b"  !   ~ duplicate duplicate  ".as_slice(),
-                    "  !   ~ duplicate duplicate  ",
-                ),
-            ] {
-                let native = build_fastly_request(
-                    &Method::GET,
-                    &"https://origin.example.com/resource".parse().expect("URI"),
-                    &HeaderMap::new(),
-                    OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
-                        HeaderValue::from_bytes(keys).expect("valid header bytes"),
-                    ),
-                );
-                let rendered = format!("{native:?}");
-                assert!(
-                    rendered.contains(&format!("surrogate_key: Some({expected:?})")),
-                    "{rendered}"
-                );
-                assert!(rendered.contains("cache_override: Override"), "{rendered}");
-                assert!(rendered.contains("ttl: None"), "{rendered}");
-                assert!(
-                    rendered.contains("stale_while_revalidate: None"),
-                    "{rendered}"
-                );
-                assert!(rendered.contains("stale_if_error: None"), "{rendered}");
-                assert!(!rendered.contains("cache_override: Pass"), "{rendered}");
                 assert!(native.get_header("surrogate-key").is_none());
             }
         }
@@ -3510,7 +3426,7 @@ mod fastly_impl {
             let slot = resolved(&results.slots()[0]);
 
             assert_eq!(slot.elapsed, Duration::from_millis(9));
-            assert!(matches!(slot.outcome, Err(EdgeError::BadRequest { .. })));
+            assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
         }
 
         #[test]
@@ -3557,7 +3473,7 @@ mod fastly_impl {
                     .slots()
                     .iter()
                     .map(resolved)
-                    .all(|slot| matches!(slot.outcome, Err(EdgeError::BadRequest { .. })))
+                    .all(|slot| matches!(slot.outcome, Err(EdgeError::Internal { .. })))
             );
         }
 
@@ -3679,7 +3595,7 @@ mod fastly_impl {
                     if mixed {
                         assert!(matches!(
                             resolved(&result.slots()[0]).outcome,
-                            Err(EdgeError::BadRequest { .. })
+                            Err(EdgeError::Internal { .. })
                         ));
                         assert!(matches!(
                             result.slots()[2],
@@ -3857,7 +3773,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_identity_ignores_shorter_deadlines_with_equal_timeouts() {
+        fn backend_identity_ignores_shorter_deadlines_with_equal_timeouts() {
             let start = MonotonicInstant::now();
             let mut identities = Vec::new();
             for milliseconds in [511_u64, 513, 640, 655] {
@@ -3882,7 +3798,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_timeout_anchor_is_clamped_and_independent_of_cutoff() {
+        fn backend_timeout_anchor_is_clamped_and_independent_of_cutoff() {
             let start = MonotonicInstant::now();
             for timeout in [
                 Duration::from_nanos(1),
@@ -3923,7 +3839,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_identity_omits_nontransport_policies_and_preserves_owned_parts() {
+        fn backend_identity_omits_nontransport_policies_and_preserves_owned_parts() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_millis(800));
             let first_request = OutboundRequest::get("https://example.com/first?key=one")
@@ -3953,7 +3869,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_deadline_only_boundaries_have_thirty_one_configurations() {
+        fn backend_deadline_only_boundaries_have_thirty_one_configurations() {
             let maximum = Duration::from_hours(168);
             let ceilings = (0_u32..30)
                 .map(|shift| Duration::from_millis(1_u64 << shift))
@@ -4002,7 +3918,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_phase_timers_are_coupled_without_a_rigid_split() {
+        fn backend_phase_timers_are_coupled_without_a_rigid_split() {
             for milliseconds in [1_u64, 2, 4, 128, 1024, 604_800_000] {
                 let timers = backend_timers(milliseconds);
                 let expected = Duration::from_millis(milliseconds);
@@ -4014,7 +3930,7 @@ mod fastly_impl {
 
         #[cfg(target_env = "p1")]
         #[test]
-        fn b31_independent_clients_share_verified_backend() {
+        fn independent_clients_share_verified_backend() {
             let start = MonotonicInstant::now();
             let first = FastlyOutboundClient::with_time(native_time(constant_clock(start)));
             let second = FastlyOutboundClient::with_time(native_time(constant_clock(start)));
@@ -4180,7 +4096,7 @@ mod fastly_impl {
 
         #[cfg(target_env = "p1")]
         #[test]
-        fn b31_registered_transport_preserves_origin_and_wire_authority() {
+        fn backend_registered_transport_preserves_origin_and_wire_authority() {
             let start = MonotonicInstant::now();
             let client = FastlyOutboundClient::with_time(native_time(constant_clock(start)));
             for (target, override_authority, host, authority, port, tls) in [
@@ -4227,7 +4143,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_registry_reuses_matching_identity_and_refuses_a_collision() {
+        fn backend_registry_reuses_matching_identity_and_refuses_a_collision() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_secs(1));
             let clock = constant_clock(start);
@@ -4557,7 +4473,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_registry_does_not_trust_failed_registrations() {
+        fn backend_registry_does_not_trust_failed_registrations() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_secs(1));
             let clock = constant_clock(start);
@@ -4647,7 +4563,7 @@ mod fastly_impl {
         }
 
         #[test]
-        fn b31_registry_retains_late_success_and_rechecks_cached_deadlines() {
+        fn backend_registry_retains_late_success_and_rechecks_cached_deadlines() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_secs(1));
             let request = OutboundRequest::get("https://example.com/").expect("request");

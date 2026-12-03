@@ -13,6 +13,7 @@ use tokio::time::timeout;
 
 use super::NativeGeoConfigError;
 use crate::diagnostics::NativeIngressMetadata;
+use crate::trusted_proxy::TrustedProxyPolicy;
 
 // The 16 KiB production-size prototype needed up to three nodes; the 64 KiB
 // index needed two. The cache payload budget is the measured prototype budget.
@@ -112,6 +113,16 @@ impl KvGeoSelection {
 
     pub(super) const fn trust_basis(&self) -> GeoTrustBasis {
         self.reader_ip.trust_basis()
+    }
+
+    pub(super) fn validate_proxy_policy(
+        &self,
+        policy: &TrustedProxyPolicy,
+    ) -> Result<(), NativeGeoConfigError> {
+        if self.reader_ip == KvGeoReaderIp::ForwardedRequired && !policy.has_trusted_peers() {
+            return Err(NativeGeoConfigError::InvalidSelection);
+        }
+        Ok(())
     }
 
     pub(super) fn store_id(&self) -> &str {

@@ -895,8 +895,8 @@ mod tests {
         let Err(error) = block_on(client.begin(rejected)) else {
             panic!("streamed begin must be refused");
         };
-        assert!(matches!(error, EdgeError::BadRequest { .. }));
-        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(matches!(error, EdgeError::Internal { .. }));
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(rejected_polls.load(Ordering::SeqCst), 0);
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
         assert!(fake.uploads.lock().expect("uploads").is_empty());

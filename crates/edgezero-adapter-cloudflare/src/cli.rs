@@ -1515,6 +1515,13 @@ mod tests {
                 date < "2025-05-05",
                 "weak references are enabled by default from 2025-05-05"
             );
+            assert_eq!(
+                flags
+                    .iter()
+                    .any(|value| value.as_str() == Some("cache_option_enabled")),
+                date < "2024-11-11",
+                "OutboundCachePolicy::Bypass sets the fetch cache option, enabled by default from 2024-11-11"
+            );
         }
     }
 

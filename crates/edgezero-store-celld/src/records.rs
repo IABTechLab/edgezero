@@ -243,7 +243,7 @@ impl CelldRecordKvStore {
         }
     }
 
-    async fn exists_value(&self, key: &str) -> Result<bool, KvError> {
+    async fn physical_exists(&self, key: &str) -> Result<bool, KvError> {
         self.client
             .execute(
                 Method::HEAD,
@@ -379,7 +379,7 @@ impl KvStore for CelldRecordKvStore {
         self.delete_value(key).await
     }
     async fn exists(&self, key: &str) -> Result<bool, KvError> {
-        self.exists_value(key).await
+        Ok(self.get_bytes(key).await?.is_some())
     }
     async fn get_bytes(&self, key: &str) -> Result<Option<Bytes>, KvError> {
         self.lookup(key)
@@ -456,7 +456,7 @@ impl KvStore for CelldRecordKvStore {
         partition: &RecordPartition,
     ) -> Result<bool, KvError> {
         self.check_partition(key, partition)?;
-        self.exists_value(key).await
+        self.physical_exists(key).await
     }
     async fn record_delete(&self, key: &str, partition: &RecordPartition) -> Result<(), KvError> {
         self.check_partition(key, partition)?;

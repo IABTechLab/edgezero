@@ -154,19 +154,19 @@ let policy = request.cache_policy_setting();
 
 Fastly extends origin response surrogate keys without a TTL/stale override. Origin
 `private`/`no-store` remains origin policy; tags are not permission to cache a private response.
-The Fastly adapter discards individual space-delimited keys outside printable ASCII
-`0x21..=0x7e` before calling the SDK, preserving valid neighboring keys. SDK 0.13.3 would
-otherwise discard the whole list when its text conversion fails. This API adds no
-key-size/count or extra ASCII policy. Parse application strings into `HeaderValue` at their
-boundary. A caller whose purge contract requires a tag must fail closed, such as selecting
-`Bypass`, if that conversion fails rather than silently sending an untagged default request.
+A tag list must contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e`
+and are separated by ASCII spaces. A malformed or empty list returns `BadRequest` before
+body polling or provider I/O. No keys are filtered or deduplicated, and EdgeZero adds no size
+or count limit. Parse application strings into `HeaderValue` at their boundary, but note that
+a successful conversion does not validate the tag list. If the application requires purge
+tags, do not silently fall back to untagged default caching.
 
 The enum cannot combine a tag with `Bypass`, because Fastly's tag setter clears pass mode.
 Replacing a cache policy replaces that whole selection. The enum is `Clone`, not `Copy`;
 `cache_policy_setting()` borrows it and parts/redirect replay retain it explicitly.
-Axum and Spin ignore the tag without changing their transport. Cloudflare retains default
-Fetch caching and does not emulate Fastly purge; its `Bypass` mapping remains `NoStore`.
-Existing capability declarations are unchanged.
+Axum and Spin accept valid tags without changing their transport. Cloudflare rejects tagged
+requests before Fetch because it cannot apply the tags. Untagged `PlatformDefault` still
+leaves Fetch caching unchanged, and `Bypass` still maps to `NoStore`.
 
 Image Optimizer still requires exactly `PlatformDefault`. SDK 0.13.3 overrides custom cache
 metadata on that path, so tagged-default plus optimizer is rejected before upload polling or

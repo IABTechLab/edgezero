@@ -57,6 +57,40 @@ test("CLI-only compilation is isolated from adapter feature unification", () => 
   assert.ok(readFileSync(join(root, "scripts/run_tests.sh"), "utf8").includes(check));
 });
 
+test("native store dependency contract fails closed on an AWS-only graph error", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "edgezero-native-store-graph-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, "cargo"), `#!/bin/sh
+case " $* " in
+  *' --format '*' --features aws-stores,aws-dynamodb '*)
+    if [ "\${FAIL_AWS_GRAPH:-}" = 1 ]; then
+      echo 'injected AWS-only graph failure' >&2
+      exit 42
+    fi ;;
+  *' --format '*' -p edgezero-store-aws '*) ;;
+  *' -p edgezero-store-aws '*' --features dynamodb-kv '*) echo 'aws-sdk-dynamodb v1.0.0' ;;
+  *' -p edgezero-store-aws '*' --features dynamodb-records '*) echo 'aws-sdk-dynamodb v1.0.0' ;;
+  *' -p edgezero-store-aws '*' --features secrets-manager '*) echo 'aws-sdk-secretsmanager v1.0.0' ;;
+  *' --format '*' -p edgezero-store-celld '*' --features kv '*) echo 'edgezero-store-celld v0.1.0|kv' ;;
+  *' --format '*' -p edgezero-store-celld '*' --features records '*) echo 'edgezero-store-celld v0.1.0|records' ;;
+  *' --format '*' --features aws-dynamodb '*) echo 'edgezero-store-aws v0.1.0|dynamodb-kv' ;;
+  *' --format '*' --features aws-dynamodb-records '*) echo 'edgezero-store-aws v0.1.0|dynamodb-kv,dynamodb-records' ;;
+  *' --format '*' --features celld-kv '*) echo 'edgezero-store-celld v0.1.0|kv' ;;
+  *' --format '*' --features celld-records '*) echo 'edgezero-store-celld v0.1.0|kv,records' ;;
+esac
+`, { mode: 0o755 });
+  const args = [join(root, "scripts/check_native_store_dependency_contract.sh")];
+  const env = { ...process.env, PATH: `${directory}:${process.env.PATH}`, FAIL_AWS_GRAPH: "0" };
+  const success = spawnSync("bash", args, { encoding: "utf8", env, timeout: 10_000 });
+  assert.equal(success.status, 0, success.stderr || success.error?.message);
+  const failure = spawnSync("bash", args, {
+    encoding: "utf8", env: { ...env, FAIL_AWS_GRAPH: "1" }, timeout: 10_000,
+  });
+  assert.match(failure.stderr, /injected AWS-only graph failure/);
+  assert.equal(failure.status, 1);
+  assert.doesNotMatch(failure.stdout, /isolation graphs passed/);
+});
+
 test(yamlContractName, () => {
   assert.deepEqual(tests.on, {
     push: { branches: ["main"] },
@@ -447,7 +481,7 @@ test("Viceroy caches are isolated, exact-keyed, and never gate readiness executi
   );
   assert.equal(
     adapters.env.VICEROY_PATCH_SHA256,
-    "0e134da0736c3598f1c5c8b761d66b4f5fbb8e5384082c90fb08b0d1996aede4",
+    "0888cc004c6e63023671128109020ae35a12ce6773813ee175c4dc4edd715dd1",
   );
   assert.equal(
     adapters.env.VICEROY_PATCH_SHA256,
@@ -561,14 +595,14 @@ if (args[0] === "install") {
   fs.mkdirSync(path.join(root, "bin"), { recursive: true });
   fs.writeFileSync(path.join(root, "bin/viceroy"), "#!/usr/bin/env bash\\necho 'viceroy " + (env.INSTALLED_VERSION || "0.22.0") + "'\\n", { mode: 0o755 });
 } else if (args[0] === "test") {
-  const names = ["body::tests::readiness_preserves_bytes_without_polling_the_source_again", "body::tests::readiness_preserves_between_bytes_timeout_without_repolling_source", "config::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow", "object_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner"];
+  const names = ["body::tests::readiness_preserves_bytes_without_polling_the_source_again", "body::tests::readiness_preserves_between_bytes_timeout_without_repolling_source", "config::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow", "object_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner", "object_store::tests::test_kv_store_generation_match_requires_live_item"];
   if (!env.ZERO_TESTS) {
     for (const name of names) console.log(name + (args.includes("--list") ? ": test" : ""));
     if (!args.includes("--list") && !env.MISSING_PASS) {
       for (const name of names) if (name !== env.MISSING_NAME) console.log("test " + name + " ... ok");
     }
   }
-  if (!args.includes("--list")) console.log("test result: ok. " + (env.ZERO_TESTS ? 0 : 4) + " passed; 0 failed; 0 ignored;");
+  if (!args.includes("--list")) console.log("test result: ok. " + (env.ZERO_TESTS ? 0 : 5) + " passed; 0 failed; 0 ignored;");
 } else if (args[0] === "build") {
   fs.mkdirSync(path.join(env.CARGO_TARGET_DIR, "debug"), { recursive: true });
   fs.writeFileSync(path.join(env.CARGO_TARGET_DIR, "debug/viceroy"), "repaired executable", { mode: 0o755 });

@@ -6,15 +6,19 @@ Worktree: `/home/pav/worktrees/feat-kv-record-contract`, branch `feat/kv-record-
 
 This file owns EdgeZero task-level progress and checks. The Obsidian plan at `Projects/Trusted Server/plans/Implement the Record Contract and Reconcile Provider Adoption.md` owns celld source/artifact coordination, TS #1536/#1537 reconciliation, publication and stack disposition. The spec owns behavior. Keep those responsibilities separate rather than maintain competing copies of this checklist.
 
-Current acceptance gap: actual WASM/Viceroy 0.21.0 execution passed the shared
-contract and Add race, but both independent CAS writers reported success. The
-one-winner assertion remains unchanged and fails. Viceroy's KV implementation
-checks the existing generation and replaces the row under separate lock
-acquisitions. The SDK backend and record fixture are unchanged from the earlier
-record tag. The user deferred this emulator issue so SDK and TS integration can continue.
-Keep the failed check as a disclosed validation gap in final acceptance and
-publication review. Do not repair the runtime in this effort, weaken assertions
-or treat an earlier favorable race receipt as clearing this defect.
+Fastly acceptance update, 2026-11-26: under Viceroy 0.21.0, both independent
+CAS writers could succeed because the generation check and write used separate
+locks. The [atomic-insert repair from #275](https://github.com/IABTechLab/edgezero/commit/41cdf0358a7ef32d1a13197804a4a1a8744de55a)
+now comes through #439, and the [Fastly CI run](https://github.com/IABTechLab/edgezero/actions/runs/45768690919/job/139735789488)
+passed the unchanged one-winner checks on patched Viceroy 0.22.0.
+
+A separate emulator defect remains: a CAS using a pre-delete generation can
+recreate an absent key. Stock Viceroy 0.22.0 reproduced this with the PR's WASM
+fixture, and the inherited patch still only compares generations when a row
+exists. The shared contract now checks that stale CAS returns
+`PreconditionFailed` and leaves the key absent before `Add` recreates it. Keep
+this check required; the emulator fix belongs upstream of this PR. Emulator
+results do not establish a hosted Fastly defect.
 
 ## Stock-service reconciliation checks
 

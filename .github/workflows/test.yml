@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+
 permissions:
   contents: read
 
@@ -148,6 +149,20 @@ jobs:
           # Only hosted target/collector safety remains in Node; evidence validation runs above in Rust.
           node --test scripts/qualify_response_egress.test.mjs
 
+      - name: Run production hosting subprocess tests
+        if: matrix.suite == 'workspace'
+        run: >-
+          scripts/run_test_nonzero.sh both_signals_stop_idle_processes
+          cargo test --offline --locked -p edgezero-adapter-axum
+          --no-default-features --features axum,test-utils --test production_hosting
+
+      - name: Check portable production handlers on WASM
+        if: matrix.suite == 'workspace'
+        run: |
+          for target in wasm32-wasip1 wasm32-wasip2 wasm32-unknown-unknown; do
+            cargo check --offline --locked -p edgezero-core --test production_handlers --target "$target"
+          done
+
       - name: Shared outbound policy contracts
         if: matrix.suite == 'workspace'
         run: >-
@@ -189,33 +204,48 @@ jobs:
         run: bash scripts/check_native_store_dependency_contract.sh
 
       - name: Geo dependency isolation
+        if: matrix.suite == 'workspace'
         run: bash scripts/check_geo_dependency_contract.sh
 
       - name: Immutable core Geo outcome
+        if: matrix.suite == 'workspace'
         run: scripts/run_test_nonzero.sh geo_owned_outcome_survives_public_request_mutation cargo test --offline --locked -p edgezero-core --lib geo_
 
       - name: Native Geo disabled implementation and policy unit contracts
+        if: matrix.suite == 'workspace'
         run: |
           scripts/run_test_nonzero.sh geo_protected_policy_reuses_network_bounds cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum --lib geo::
           scripts/run_test_nonzero.sh geo_unavailable_selection_fails_before_runner_resources cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum --lib geo_
 
       - name: Native Geo supplied-provider unit contract without built-in
+        if: matrix.suite == 'workspace'
         run: scripts/run_test_nonzero.sh source_admission_precedes_header_inspection_and_provider_calls cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum --lib source_admission_precedes_header_inspection_and_provider_calls
 
       - name: Native Geo enabled implementation and managed dispatch unit contracts
+        if: matrix.suite == 'workspace'
         run: |
           scripts/run_test_nonzero.sh geo_cloudfront_parsing_matches_spec cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features geo-cloudfront --lib geo::
           scripts/run_test_nonzero.sh geo_managed_resolution_runs_once_from_owned_ingress cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features geo-cloudfront --lib geo_
           cargo test --offline --locked -p edgezero-adapter-axum --features geo-cloudfront --lib service::tests
 
       - name: Native Geo disabled built-in hosting (loopback only)
+        if: matrix.suite == 'workspace'
         run: scripts/run_test_nonzero.sh geo_hosting_rejects_unavailable_cloudfront cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum,test-utils --test production_hosting geo_hosting_rejects_unavailable_cloudfront
 
       - name: Native Geo supplied provider without built-in (loopback only)
-        run: scripts/run_test_nonzero.sh geo_hosting_supplied_provider_without_builtin cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum,test-utils --test production_hosting geo_hosting_supplied_provider_without_builtin
+        if: matrix.suite == 'workspace'
+        run: |
+          for sentinel in geo_hosting_supplied_provider_without_builtin geo_hosting_default_off_untrusted_supplied_and_failure_stay_outcomes geo_hosting_reserved_identity_never_initializes_or_listens; do
+            scripts/run_test_nonzero.sh "$sentinel" cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum,test-utils --test production_hosting "$sentinel"
+          done
 
       - name: Native Geo real-peer hosting (loopback only)
-        run: scripts/run_test_nonzero.sh geo_hosting_proves_real_peer_and_shared_outcome cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features geo-cloudfront,test-utils --test production_hosting geo_hosting_proves_real_peer_and_shared_outcome
+        if: matrix.suite == 'workspace'
+        run: |
+          sentinels=$(printf '%s\n' geo_hosting_proves_real_peer_and_shared_outcome geo_hosting_default_off_untrusted_supplied_and_failure_stay_outcomes geo_hosting_reserved_identity_never_initializes_or_listens)
+          scripts/run_test_nonzero.sh "$sentinels" cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features geo-cloudfront,test-utils --test production_hosting geo_hosting
+          json_sentinels=$(printf '%s\n' native_default_errors_json_cap_and_logs_keep_sentinels_private native_custom_renderer_keeps_ownership_but_framework_json_parse_text_stays_fixed)
+          scripts/run_test_nonzero.sh "$json_sentinels" cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features geo-cloudfront,test-utils --test production_hosting json
 
       - name: Portable KV Geo and managed listener (loopback only)
         if: matrix.suite == 'workspace'
@@ -225,7 +255,8 @@ jobs:
           cargo test --offline --locked --manifest-path examples/geo-kv-prototype/Cargo.toml
           cargo test --offline --locked --manifest-path examples/geo-kv-prototype/Cargo.toml --all-features
           node --test scripts/run_geo_kv_integration.test.mjs
-          cargo test --offline --locked -p edgezero-core --features geo-kv-build --lib geo::kv
+          scripts/run_test_nonzero.sh conflicting_rebuild_keeps_the_existing_pin_readable cargo test --offline --locked -p edgezero-core --features geo-kv-build --lib geo::kv
+          scripts/run_test_nonzero.sh geo_kv_manifest_defaults_and_overrides_require_usable_forwarding cargo test --offline --locked -p edgezero-adapter-axum --features geo-kv --lib geo_kv_manifest_defaults_and_overrides_require_usable_forwarding
           cargo check --offline --locked -p edgezero-core --no-default-features --features geo-kv --target wasm32-unknown-unknown
           scripts/run_test_nonzero.sh kv_geo_listener_checks_reader_provenance_and_pinned_objects cargo test --offline --locked -p edgezero-adapter-axum --features geo-kv,geo-cloudfront,test-utils --test production_hosting kv_geo
 
@@ -239,6 +270,7 @@ jobs:
           python3 -m unittest discover -s examples/geo-spin-loader -p test_load.py
 
       - name: Native Geo public examples
+        if: matrix.suite == 'workspace'
         run: cargo test --offline --locked -p edgezero-adapter-axum --features geo-cloudfront --doc
 
       - name: Native AWS provider and startup contracts (loopback only)
@@ -250,15 +282,27 @@ jobs:
           cargo test --offline --locked -p edgezero-store-aws --all-features --lib
           scripts/run_test_nonzero.sh production_runner_loads_envelope_and_real_sdk_secret_before_serving_mixed_stores cargo test --offline --locked -p edgezero-adapter-axum --features aws-stores,test-utils --test native_aws_startup
 
+      - name: Axum native AWS store unit tests (loopback only)
+        if: matrix.suite == 'workspace'
+        run: |
+          scripts/run_test_nonzero.sh 'dynamodb_local_ready_and_non_send_deferred_sources_validate_without_polling
+          dynamodb_only_needs_no_local_root_and_checks_actual_feature
+          development_capture_refuses_binding_locator_without_consulting_its_value
+          strict_secret_selection_rejects_aliases_but_accepts_a_supplied_id
+          real_env_entrypoint_captures_named_tokens_and_rejects_non_unicode_inputs
+          secret_namespace_limits_are_checked_before_preparation' \
+            cargo test --offline --locked -p edgezero-adapter-axum --features aws-stores,aws-dynamodb --lib
+
       - name: Native celld independent provider and startup contracts (loopback only)
         if: matrix.suite == 'workspace'
         run: |
-          cargo test --offline --locked -p edgezero-store-celld --no-default-features --lib
-          cargo test --offline --locked -p edgezero-store-celld --no-default-features --features kv --lib
-          cargo test --offline --locked -p edgezero-store-celld --all-features --lib
-          cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features native-bindings --lib
-          cargo test --offline --locked -p edgezero-adapter-axum --features celld-kv,test-utils --test native_celld_startup
-          cargo test --offline --locked -p edgezero-adapter-axum --features aws-stores,aws-dynamodb,celld-kv,test-utils --lib --test native_aws_startup --test native_celld_startup
+          scripts/run_test_nonzero.sh settings_and_limits_reject_unknown_or_mixed_fields cargo test --offline --locked -p edgezero-store-celld --no-default-features --lib
+          scripts/run_test_nonzero.sh public_setup_is_probe_free_and_runtime_deadlines_are_fresh cargo test --offline --locked -p edgezero-store-celld --no-default-features --features kv --lib
+          scripts/run_test_nonzero.sh public_setup_is_probe_free_and_runtime_deadlines_are_fresh cargo test --offline --locked -p edgezero-store-celld --all-features --lib
+          scripts/run_test_nonzero.sh provider_policy_sources_and_mapping_counters_are_independent cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features native-bindings --lib
+          scripts/run_test_nonzero.sh public_runner_prepares_without_probe_and_initializer_reads_live_kv cargo test --offline --locked -p edgezero-adapter-axum --features celld-kv,test-utils --test native_celld_startup
+          mixed_sentinels=$'sessions_select_actual_aws_celld_and_mixed_variants\nproduction_runner_loads_envelope_and_real_sdk_secret_before_serving_mixed_stores\npublic_runner_prepares_without_probe_and_initializer_reads_live_kv'
+          scripts/run_test_nonzero.sh "$mixed_sentinels" cargo test --offline --locked -p edgezero-adapter-axum --features aws-stores,aws-dynamodb,celld-kv,test-utils --lib --test native_aws_startup --test native_celld_startup
 
       - name: Bundled demo logging and fallback TCP contracts
         if: matrix.suite == 'cli'
@@ -289,6 +333,11 @@ jobs:
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-cloudflare --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-fastly --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
           scripts/run_test_nonzero.sh adapter_capability_matrix_matches_contracts cargo test --offline --locked -p edgezero-adapter-spin --no-default-features --features cli --lib adapter_capability_matrix_matches_contracts
+
+      - name: Cloudflare native bounded secret tests
+        if: matrix.suite == 'workspace'
+        run: >-
+          scripts/run_test_nonzero.sh bounded_secret_read_uses_injected_clock cargo test --offline --locked -p edgezero-adapter-cloudflare --features cloudflare --test secret_store_bounded
 
       - name: Check feature compilation
         if: matrix.suite == 'workspace'
@@ -323,11 +372,29 @@ jobs:
         if: matrix.suite == 'cli'
         run: node --test scripts/native_aws_test_admin.test.mjs scripts/run_native_aws_integration.test.mjs scripts/run_native_celld_integration.test.mjs scripts/run_celld_store_fleet_proof.test.mjs services/celld-store/test/*.test.mjs
 
-      - name: Generated native AWS independent service contracts
+      - name: Verify the pinned official celld release
+        if: matrix.suite == 'cli'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=v0.6.3
+          asset=celld-x86_64-unknown-linux-gnu.gz
+          archive="$RUNNER_TEMP/$asset"
+          curl --fail --silent --show-error --location \
+            "https://github.com/denoland/celld/releases/download/$version/$asset" \
+            --output "$archive"
+          printf '5084a083472cf036551a7eac63fa24d22bb9a56323c517f63205724c12783047  %s\n' "$archive" | sha256sum --check
+          gh attestation verify "$archive" --repo denoland/celld \
+            --signer-workflow denoland/celld/.github/workflows/release.yml --deny-self-hosted-runners
+          gzip -dc "$archive" > "$RUNNER_TEMP/celld"
+          chmod +x "$RUNNER_TEMP/celld"
+          echo "CELLD_BIN=$RUNNER_TEMP/celld" >> "$GITHUB_ENV"
+
+      - name: Generated native celld KV on the official release (TLS)
         if: matrix.suite == 'cli'
         env:
           EDGEZERO_GENERATED_TEST_TARGET_DIR: ${{ github.workspace }}/target
-        run: node scripts/run_native_aws_integration.mjs
+        run: node scripts/run_native_celld_integration.mjs
 
       - name: Verify generated project builds and fallback TCP policy
         if: matrix.suite == 'cli'
@@ -356,13 +423,62 @@ jobs:
           HOST_TESTS_RESULT: ${{ needs.host-tests.result }}
         run: test "$HOST_TESTS_RESULT" = success
 
+  native-aws-emulator:
+    # Image pulls depend on external registries. Report failures separately from cargo-test.
+    name: Native AWS emulator contracts (advisory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-native-aws-emulator-${{ hashFiles('Cargo.lock', '.tool-versions') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-native-aws-emulator-
+
+      - name: Retrieve Rust version
+        id: rust-version
+        run: echo "rust-version=$(grep '^rust ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Set up Rust tool chain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: "false"
+          toolchain: ${{ steps.rust-version.outputs.rust-version }}
+
+      - name: Retrieve Node version
+        id: node-version
+        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node for the emulator runner
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.node-version.outputs.node-version }}
+
+      - name: Fetch dependencies (locked)
+        run: cargo fetch --locked
+
+      - name: Generated native AWS independent service contracts
+        env:
+          EDGEZERO_GENERATED_TEST_TARGET_DIR: ${{ github.workspace }}/target
+        run: node scripts/run_native_aws_integration.mjs
+
   adapter-wasm-tests:
     name: ${{ matrix.adapter }} wasm tests
     runs-on: ubuntu-latest
     env:
       VICEROY_REVISION: cbc9c97813769f44a7e12fff7745fbb33287adcf
       VICEROY_LOCK_SHA256: 665efc3a2c9f2d221869fbb2cbefbedf422b9957405ef05302d90f4888a10af2
-      VICEROY_PATCH_SHA256: 0e134da0736c3598f1c5c8b761d66b4f5fbb8e5384082c90fb08b0d1996aede4
+      VICEROY_PATCH_SHA256: 0888cc004c6e63023671128109020ae35a12ce6773813ee175c4dc4edd715dd1
     strategy:
       fail-fast: false
       matrix:

@@ -538,6 +538,34 @@ mod tests {
     }
 
     #[test]
+    fn partition_cursor_carries_only_a_scope_digest_and_rejects_other_scopes() {
+        let provider = Scripted::new();
+        provider.pages.lock().unwrap().push_back(RecordPage {
+            keys: vec![],
+            cursor: Some("native".to_owned()),
+        });
+        let (_, kv) = provider.handle();
+        let records = kv.require_records().unwrap();
+        let partition = records.partition("a/").unwrap();
+        let cursor = block_on(records.list_partition(&partition, None, 1))
+            .unwrap()
+            .cursor
+            .unwrap();
+        assert!(!cursor.contains("test-resource-sensitive"));
+        assert!(cursor.contains(&records.binding().scope_digest()));
+
+        let mut foreign = Scripted::new();
+        foreign.binding.scope = "another-resource".to_owned();
+        let (foreign_store, foreign_kv) = foreign.handle();
+        let foreign_records = foreign_kv.require_records().unwrap();
+        assert!(matches!(
+            block_on(foreign_records.list_partition(&partition, Some(&cursor), 1)),
+            Err(KvError::Validation(_))
+        ));
+        assert_eq!(foreign_store.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn invalid_provider_pages_and_nonadvancing_continuation_are_errors() {
         for keys in [
             vec!["b/foreign".to_owned()],

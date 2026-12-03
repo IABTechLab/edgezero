@@ -327,7 +327,7 @@ impl KvStore for FastlyKvStore {
                 body: Bytes::from(response.take_body_bytes()),
             })),
             Err(KVStoreError::ItemNotFound) => Ok(None),
-            Err(_) => Err(KvError::Unavailable),
+            Err(error) => Err(read_error(&error)),
         })
     }
 }
@@ -399,23 +399,33 @@ fn insert_outcome(
     }
 }
 
-fn mutation_error(error: &KVStoreError) -> KvError {
+/// Classify definitive Fastly rejections shared by record reads and mutations.
+/// `None` means the outcome is unknown and the caller picks the fallback.
+fn rejection_error(error: &KVStoreError, operation: &str) -> Option<KvError> {
     match error {
         KVStoreError::InvalidKey
         | KVStoreError::InvalidStoreOptions
         | KVStoreError::ItemBadRequest
-        | KVStoreError::ItemPayloadTooLarge => {
-            KvError::Validation("Fastly rejected record mutation".to_owned())
-        }
-        KVStoreError::ItemPreconditionFailed | KVStoreError::ItemNotFound => {
-            KvError::Internal(anyhow::anyhow!("unexpected record mutation rejection"))
-        }
-        KVStoreError::TooManyRequests => KvError::Unavailable,
+        | KVStoreError::ItemPayloadTooLarge => Some(KvError::Validation(format!(
+            "Fastly rejected record {operation}"
+        ))),
+        KVStoreError::ItemPreconditionFailed | KVStoreError::ItemNotFound => Some(
+            KvError::Internal(anyhow::anyhow!("unexpected record {operation} rejection")),
+        ),
+        KVStoreError::TooManyRequests => Some(KvError::Unavailable),
         KVStoreError::InvalidStoreHandle
         | KVStoreError::StoreNotFound(_)
         | KVStoreError::Unexpected(_)
-        | _ => KvError::MutationUncertain,
+        | _ => None,
     }
+}
+
+fn mutation_error(error: &KVStoreError) -> KvError {
+    rejection_error(error, "mutation").unwrap_or(KvError::MutationUncertain)
+}
+
+fn read_error(error: &KVStoreError) -> KvError {
+    rejection_error(error, "read").unwrap_or(KvError::Unavailable)
 }
 
 fn delete_record(store: &KVStore, key: &str) -> Result<(), KvError> {
@@ -441,10 +451,10 @@ fn strong_list_page(
             Some(limit_u32),
             Some(prefix.to_owned()),
         )
-        .map_err(|_error| KvError::Unavailable)?;
+        .map_err(|error| read_error(&error))?;
     let page = store
         .pending_list_wait(pending)
-        .map_err(|_error| KvError::Unavailable)?;
+        .map_err(|error| read_error(&error))?;
     if !matches!(page.mode(), ListMode::Strong)
         || page.keys().iter().any(|key| !key.starts_with(prefix))
     {
@@ -497,7 +507,7 @@ fn decode_ordinary_cursor(
     };
     let parsed: OrdinaryCursor = serde_json::from_str(token)
         .map_err(|_error| KvError::Validation("invalid ordinary list cursor".to_owned()))?;
-    if parsed.scope != binding.scope
+    if parsed.scope != binding.scope_digest()
         || parsed.format != binding.format
         || parsed.layout != binding.layout.id()
         || parsed.version != binding.layout.version()
@@ -519,7 +529,7 @@ fn encode_ordinary_cursor(
     cursor
         .map(|native| {
             serde_json::to_string(&OrdinaryCursor {
-                scope: binding.scope.clone(),
+                scope: binding.scope_digest(),
                 format: binding.format.clone(),
                 layout: binding.layout.id().to_owned(),
                 version: binding.layout.version(),
@@ -691,6 +701,33 @@ mod tests {
     }
 
     #[test]
+    fn read_rejections_match_mutations_and_unknown_read_failures_stay_retryable() {
+        for rejected in [
+            KVStoreError::InvalidKey,
+            KVStoreError::InvalidStoreOptions,
+            KVStoreError::ItemBadRequest,
+            KVStoreError::ItemPayloadTooLarge,
+        ] {
+            assert!(matches!(read_error(&rejected), KvError::Validation(_)));
+            assert!(matches!(mutation_error(&rejected), KvError::Validation(_)));
+        }
+        assert!(matches!(
+            read_error(&KVStoreError::ItemPreconditionFailed),
+            KvError::Internal(_)
+        ));
+        for unknown in [
+            KVStoreError::TooManyRequests,
+            KVStoreError::InvalidStoreHandle,
+            KVStoreError::StoreNotFound("secret-provider-payload".to_owned()),
+            KVStoreError::Unexpected(FastlyStatus::ERROR),
+        ] {
+            let error = read_error(&unknown);
+            assert!(matches!(error, KvError::Unavailable));
+            assert!(!format!("{error:?} {error}").contains("secret-provider-payload"));
+        }
+    }
+
+    #[test]
     fn exact_existence_follows_empty_and_neighbour_pages_until_exact_match() {
         let mut calls = 0_usize;
         assert!(
@@ -760,6 +797,7 @@ mod tests {
         let cursor = encode_ordinary_cursor(&binding, "", Some("native-position".to_owned()))
             .unwrap()
             .unwrap();
+        assert!(!cursor.contains("first"));
         assert_eq!(
             decode_ordinary_cursor(&binding, "", Some(&cursor))
                 .unwrap()

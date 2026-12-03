@@ -447,7 +447,7 @@ impl EdgeError {
         let kind = self.kind();
         // `ConfigOutOfDate { field_path: String::new(), .. }` (the missing-blob
         // path) must OMIT the `field_path` JSON key entirely, not emit
-        // `"field_path": ""`. Per spec 6.3.1.
+        // `"field_path": ""`: there is no field path to report for an absent blob.
         let field_path_opt: Option<&str> = match &self {
             EdgeError::ConfigOutOfDate { field_path, .. } if !field_path.is_empty() => {
                 Some(field_path.as_str())
