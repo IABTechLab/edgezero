@@ -68,6 +68,17 @@ an explicit format/cutover decision, not different rules under the same identity
 Full keys remain the identity of point operations; grouping does not replace or
 shorten them.
 
+A changed layout ID or version migrates nothing, and providers react differently:
+
+| Provider              | Existing records after a layout ID or version change                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Axum redb             | The store fails to open, so startup fails.                                                                                                                         |
+| DynamoDB records      | Preparation succeeds on an empty keyspace. Old rows and allocators stay in the table unseen: lookups miss and `Add` succeeds for keys stored under the old layout. |
+| celld records, Fastly | Old rows stay visible under the new rules, and a key the new layout does not cover breaks listing as described below. Old cursors are rejected.                    |
+
+For a cutover, start the new layout on a new logical store or DynamoDB namespace and
+move records explicitly.
+
 A record-bound store must contain only keys its layout covers. Ordinary
 operations on the binding reject other keys, and listing never skips one that is
 already stored: a partition page containing it fails, and so does an ordinary
