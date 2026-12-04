@@ -956,6 +956,7 @@ mod fastly_impl {
                 }
             };
             let time = context.time().clone();
+            let slots = requests.len();
             let exchanges = known_first(requests)
                 .into_iter()
                 .map(|(index, plan)| {
@@ -1002,6 +1003,7 @@ mod fastly_impl {
                 &progress,
                 context.time(),
                 context.started_at(),
+                slots,
             );
             OutboundBatch::from_driver(context, receiver, OutboundExchangeOwner::new(|| {}))
         }
