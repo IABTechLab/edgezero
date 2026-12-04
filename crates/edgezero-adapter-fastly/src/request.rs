@@ -424,7 +424,13 @@ fn dispatch_core_request(
                 registry.validate_record_requirements(app.record_store_requirements())
             });
         if let Err(error) = validation {
-            return DispatchOutcome::Detached(app.admitted_error_egress(prepared, error.into()));
+            // A missing or mismatched record binding is a deployment fault, not a client error.
+            let response_error = if matches!(error, KvError::Unsupported { .. }) {
+                EdgeError::from(error)
+            } else {
+                EdgeError::internal(error)
+            };
+            return DispatchOutcome::Detached(app.admitted_error_egress(prepared, response_error));
         }
     }
     if let Some(registry) = config_registry {
@@ -1300,6 +1306,64 @@ mod synthesis_tests {
         assert!(registry.named("unlinked_f8_fixture").is_some());
         assert!(registry.default().is_some());
         assert!(build_kv_registry(None).is_none());
+    }
+
+    #[test]
+    fn unbound_record_requirements_answer_server_errors_on_every_route() {
+        struct Layout;
+        impl edgezero_core::RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "fastly.record-dispatch"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        // A missing registry or an unregistered ID is a deployment fault, while an
+        // ordinary-only binding keeps the unsupported-records answer.
+        for (id, kv, status) in [
+            ("identity", None, 500),
+            ("identity", Some(kv_handle()), 500),
+            ("default", Some(kv_handle()), 501),
+        ] {
+            let mut app = App::new(
+                RouterService::builder()
+                    .get("/plain", |_ctx: RequestContext| async {
+                        Ok::<_, EdgeError>("plain")
+                    })
+                    .build(),
+            );
+            app.require_record_store(id, Layout).unwrap();
+            let outcome = dispatch_with_handles(
+                &app,
+                FastlyRequest::get("https://example.com/plain"),
+                Stores {
+                    kv,
+                    ..Default::default()
+                },
+                app.monotonic_now(),
+                |_, _| {},
+            )
+            .expect("dispatch");
+            let DispatchOutcome::Detached(mut envelope) = outcome else {
+                panic!("a record requirement failure must answer before routing");
+            };
+            assert_eq!(envelope.response_mut().status().as_u16(), status, "{id}");
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
