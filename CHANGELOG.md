@@ -116,10 +116,11 @@ readiness settings, and request records.
   timeouts, Axum-only fields and settings left beside `provider = "off"`.
 - Publish datasets with the operator-only loader in `examples/geo-spin-loader`. Serving performs
   exact-key reads and never writes to KV.
-- The Cloudflare guide now documents platform geography through `run_app`, `dispatch_app` and
-  `CloudflareService`: country from `cf.country`, subdivision from `cf.regionCode`, and
-  `MissingMetadata` for a missing country or Cloudflare's `XX` and `T1`, with no `CF-IPCountry`
-  fallback.
+- The Cloudflare guide now documents platform geography through `run_app` and `dispatch_app`
+  with `[adapters.cloudflare.client_info] direct_ingress = true`: country from `cf.country`,
+  subdivision from `cf.regionCode`, and `MissingMetadata` for a missing country or Cloudflare's
+  `XX` and `T1`, with no `CF-IPCountry` fallback. Without the declaration, and always through
+  `CloudflareService`, `ctx.geo()` reports `UntrustedIngress`; see Portable client info below.
 - `EnvConfig::keys_below` lists the keys under a settings prefix without their values.
 - Managed Spin dispatch now strips `x-edgezero-geo-ip` and `x-edgezero-geo-token` before admission, middleware
   and handlers, even when geo is off. Rename application headers that use these names. Axum
