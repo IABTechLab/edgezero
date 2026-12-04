@@ -1725,6 +1725,8 @@ After delivery, require the unchanged complete canonical response. Before delive
 peer close establishes absence of a response head, but an HTTP 500 alone cannot establish its
 origin. Such responses are labelled `UnverifiedHttp500` with
 `no_replacement_response_proven: false`, not accepted as proof that the wrapper sent no replacement.
+A 500 that carries a content type, the fixture launch header or a JSON `error` body is an
+application rendering, not Viceroy's plain-text guest-exit response, and fails the case.
 Reader timeouts and malformed replies fail. All eight cases remain local guest-cleanup
 characterization, with SDK ownership evidence now required by their executable binding; this does
 not qualify hosted teardown or prove the provenance of an otherwise unverified HTTP 500.

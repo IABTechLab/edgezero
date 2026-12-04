@@ -327,15 +327,15 @@ impl OutboundRedirectLimit {
     /// Validates a maximum of 1 through 20 redirects (at most limit plus one sends).
     ///
     /// # Errors
-    /// Returns a client error outside the supported range.
+    /// Returns an internal error outside the supported range, since the handler chose the limit.
     #[inline]
     pub fn new(limit: usize) -> Result<Self, EdgeError> {
         if (1..=20).contains(&limit) {
             Ok(Self(limit))
         } else {
-            Err(EdgeError::bad_request(
+            Err(EdgeError::internal(anyhow::anyhow!(
                 "redirect limit must be between 1 and 20",
-            ))
+            )))
         }
     }
 }
