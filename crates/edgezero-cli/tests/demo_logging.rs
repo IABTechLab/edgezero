@@ -8,20 +8,27 @@ mod fallback_tcp;
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     fn demo_startup(level: &str, host: &str) -> (String, String) {
         let directory = tempfile::tempdir().expect("isolated demo state");
+        let spawning = super::fallback_tcp::reserve_or_spawn();
         let listener = TcpListener::bind("127.0.0.1:0").expect("reserve demo port");
         let port = listener.local_addr().expect("reserved address").port();
-        let output = Command::new(env!("CARGO_BIN_EXE_edgezero"))
+        let child = Command::new(env!("CARGO_BIN_EXE_edgezero"))
             .arg("demo")
             .current_dir(directory.path())
             .env("EDGEZERO__LOGGING__LEVEL", level)
             .env("EDGEZERO__ADAPTER__HOST", host)
             .env("EDGEZERO__ADAPTER__PORT", port.to_string())
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .expect("demo subprocess");
+        drop(spawning);
+        let output = child.wait_with_output().expect("demo output");
+        drop(listener);
         assert!(
             !output.status.success(),
             "reserved port must prevent serving"
