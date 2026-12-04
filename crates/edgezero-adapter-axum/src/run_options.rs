@@ -200,9 +200,12 @@ impl AxumRunOptions {
         options.non_unicode_overrides = non_unicode;
         // Only this env-loading boundary may resolve named token variables.
         // Explicit constructors and selection methods never call var_os.
-        // A compiled-out Agent provider must fail source validation, not token lookup.
-        options
-            .capture_selected_tokens(cfg!(feature = "aws-appconfig-agent"), |name| var_os(name))?;
+        // A compiled-out provider must fail source validation, not token lookup.
+        options.capture_selected_tokens(
+            cfg!(feature = "aws-appconfig-agent"),
+            cfg!(feature = "celld-kv"),
+            |name| var_os(name),
+        )?;
         Ok(options)
     }
 
@@ -211,12 +214,13 @@ impl AxumRunOptions {
     where
         Lookup: FnMut(&str) -> Option<OsString>,
     {
-        self.capture_selected_tokens(true, lookup)
+        self.capture_selected_tokens(true, true, lookup)
     }
 
     fn capture_selected_tokens<Lookup>(
         &mut self,
         agent: bool,
+        celld_kv: bool,
         mut lookup: Lookup,
     ) -> anyhow::Result<()>
     where
@@ -233,11 +237,13 @@ impl AxumRunOptions {
                     }
                 }
             }
-            for binding in document.kv().values() {
-                if let NativeKvBinding::Celld(settings) = binding
-                    && let Some(name) = settings.access.token_env()
-                {
-                    names.entry(name.to_owned()).or_default().1 = true;
+            if celld_kv {
+                for binding in document.kv().values() {
+                    if let NativeKvBinding::Celld(settings) = binding
+                        && let Some(name) = settings.access.token_env()
+                    {
+                        names.entry(name.to_owned()).or_default().1 = true;
+                    }
                 }
             }
         }
@@ -1349,6 +1355,21 @@ mod tests {
                     .expect("provider is compiled out");
             assert!(error.to_string().contains("provider not compiled"));
             assert!(error.to_string().contains("aws-appconfig-agent"));
+        } else if expected == "celld-unsupported" {
+            let options = AxumRunOptions::from_env().expect("compiled-out celld needs no token");
+            let metadata = StoresMetadata {
+                kv: Some(StoreMetadata {
+                    ids: &["remote", "state"],
+                    default: "state",
+                }),
+                ..Default::default()
+            };
+            let error =
+                NativeSourcePlan::validate(metadata, &options, NativeStoreOverrides::default())
+                    .err()
+                    .expect("celld provider is compiled out");
+            assert!(error.to_string().contains("provider not compiled"));
+            assert!(error.to_string().contains("celld-kv"));
         } else if expected == "valid" {
             let options = AxumRunOptions::from_env().expect("env token capture");
             assert_eq!(
@@ -1469,7 +1490,13 @@ mod tests {
                 .arg("run_options::tests::env_bootstrap_child")
                 .env(
                     "EDGEZERO_NATIVE_BOOTSTRAP_TEST",
-                    if valid { "celld" } else { "invalid" },
+                    if !cfg!(feature = "celld-kv") {
+                        "celld-unsupported"
+                    } else if valid {
+                        "celld"
+                    } else {
+                        "invalid"
+                    },
                 )
                 .env("EDGEZERO__STORE_BINDINGS_FILE", &path);
             if let Some(value) = token {
