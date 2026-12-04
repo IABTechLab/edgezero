@@ -206,9 +206,10 @@ Header and extension edits do not change policy, and rebuilding a request with t
 `Body` preserves it. Extracting the raw payload and constructing a new body does not carry it
 over. See [buffered body limits](../handlers.md#buffered-body-limits) for middleware options.
 
-Native-managed JSON deserialization failures return HTTP 400 with the fixed text
-`invalid JSON payload`. Custom renderers receive that same fixed error, not serde detail.
-Legacy/unmanaged JSON errors and application-authored `EdgeError` messages retain their
+Axum JSON deserialization failures on bodies carrying the native buffering policy return HTTP 400
+with the fixed text `invalid JSON payload`. This includes the managed host and the low-level
+`into_core_request` converter. Custom renderers receive that same fixed error, not serde detail.
+Bodies without that policy, and application-authored `EdgeError` messages, retain their
 existing behavior. See [privacy limits](/guide/axum-diagnostics#timing-failures-and-privacy-limits).
 
 Taken streams and proxy forwarding receive no new aggregate size cap. Manual body collection
