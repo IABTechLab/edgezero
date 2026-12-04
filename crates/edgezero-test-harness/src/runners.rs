@@ -365,9 +365,8 @@ pub fn fastly(args: &Args, run: &Path, records: &mut Records) -> Result<()> {
     let Some(exe) = executable("VICEROY_BIN", "viceroy") else {
         return records.push(json!({"status":"unsupported","reason":"Viceroy unavailable"}));
     };
-    let version = Command::new(&exe).arg("--version").output()?;
-    require(version.status.success(), "Viceroy version command failed")?;
-    let version = String::from_utf8(version.stdout)?.trim().to_owned();
+    let version = capture_command(Command::new(&exe).arg("--version"), run, "viceroy-version")?;
+    let version = String::from_utf8(version)?.trim().to_owned();
     let pins = fs::read_to_string(repository_root().join(".tool-versions"))?;
     let pin = pins
         .lines()
@@ -1583,10 +1582,19 @@ fn provider_build(
         )?;
         return Ok(None);
     };
-    records.push(json!({"event":"runtime","adapter":name,"executable":exe,"version":String::from_utf8_lossy(&Command::new(&exe).arg("--version").output()?.stdout).trim()}))?;
+    let version = capture_command(
+        Command::new(&exe).arg("--version"),
+        run,
+        &format!("{name}-version"),
+    )?;
+    records.push(json!({"event":"runtime","adapter":name,"executable":exe,"version":String::from_utf8_lossy(&version).trim()}))?;
     let (staged, wasm) = if name == "spin" {
-        let help = Command::new(&exe).args(["up", "--help"]).output()?;
-        fs::write(run.join("spin-up-help.txt"), &help.stdout)?;
+        let help = capture_command(
+            Command::new(&exe).args(["up", "--help"]),
+            run,
+            "spin-up-help",
+        )?;
+        fs::write(run.join("spin-up-help.txt"), &help)?;
         records.push(json!({"event":"runtime_controls","adapter":"spin","selected":"host defaults","source":"spin-up-help.txt"}))?;
         checked(cargo_build()?.args([
             "build",
@@ -2112,6 +2120,11 @@ mod tests {
         .unwrap();
         let run = tempfile::tempdir().unwrap();
         assert!(stage(&build.path().join("app.wasm"), run.path()).is_err());
+    }
+
+    #[test]
+    fn runtime_probes_run_under_process_supervision() {
+        assert!(!include_str!("runners.rs").contains(&[".output", "()"].concat()));
     }
 
     #[cfg(unix)]
