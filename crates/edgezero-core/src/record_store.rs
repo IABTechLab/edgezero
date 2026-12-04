@@ -1211,6 +1211,40 @@ mod tests {
     }
 
     #[test]
+    fn update_returns_the_planner_reason_when_the_replan_declines() {
+        let store = Scripted::new(
+            [Ok(Some(record(1))), Ok(Some(record(2)))],
+            [Ok(RecordWriteOutcome::PreconditionFailed)],
+        );
+        let records = handle(&store);
+
+        let result = block_on(records.update(
+            "group/key",
+            NonZeroU8::new(2).unwrap(),
+            |current: Option<&Record>| {
+                if current.is_some_and(|record| record.generation == RecordGeneration::from_u64(1))
+                {
+                    Ok(replacement(current))
+                } else {
+                    Err("withdrawn")
+                }
+            },
+        ));
+
+        assert_eq!(
+            result.result.unwrap(),
+            RecordUpdateOutcome::Skipped("withdrawn"),
+            "should return the reason the re-plan gave"
+        );
+        assert_eq!(result.conflicts, 1, "should keep the conflict count");
+        assert_eq!(
+            store.modes(),
+            [if_match(1)],
+            "should not write after the re-plan declines"
+        );
+    }
+
+    #[test]
     fn update_stops_when_the_reread_returns_the_rejected_generation() {
         let store = Scripted::new(
             [Ok(Some(record(1))), Ok(Some(record(1)))],
@@ -1262,6 +1296,44 @@ mod tests {
             "should treat a miss after a lost Add as stale"
         );
         assert_eq!(store.modes(), [RecordWriteMode::Add]);
+    }
+
+    #[test]
+    fn update_replans_with_cas_after_a_lost_add_finds_the_winner() {
+        let store = Scripted::new(
+            [Ok(None), Ok(Some(record(7)))],
+            [
+                Ok(RecordWriteOutcome::PreconditionFailed),
+                Ok(RecordWriteOutcome::Written),
+            ],
+        );
+
+        let (result, planned) = update(&store, 2);
+
+        assert_eq!(
+            result.result.unwrap(),
+            RecordUpdateOutcome::Written,
+            "should land the re-planned write on the winner's record"
+        );
+        assert_eq!(result.conflicts, 1, "should count the lost Add");
+        assert_eq!(
+            planned,
+            [None, Some(RecordGeneration::from_u64(7))],
+            "should plan again against the winner's record"
+        );
+        assert_eq!(
+            store.modes(),
+            [RecordWriteMode::Add, if_match(7)],
+            "should CAS on the winner's generation"
+        );
+        assert_eq!(
+            store.bodies(),
+            [
+                Bytes::from_static(b"next-new"),
+                Bytes::from_static(b"next-7")
+            ],
+            "should write the re-plan's body"
+        );
     }
 
     #[test]
