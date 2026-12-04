@@ -303,6 +303,6 @@ fn public_follow_and_option_readback_compile_contract() {
     assert_eq!(OutboundRedirectLimit::new(4).expect("limit").get(), 4);
     for invalid in [0, 21] {
         let error = OutboundRedirectLimit::new(invalid).expect_err("invalid limit");
-        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

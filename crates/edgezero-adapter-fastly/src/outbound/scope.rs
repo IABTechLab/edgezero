@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::progress::{Progress, SourceWake, Transport};
+use async_stream::stream;
 use edgezero_core::{
     EdgeError, MonotonicInstant, OutboundBatchDriverEvent, OutboundExchangeOwner, OutboundFuture,
     OutboundPending, OutboundProgressRuntime, OutboundResponse, OutboundScope, OutboundTime,
 };
 use futures_util::StreamExt as _;
-use futures_util::stream::{LocalBoxStream, Stream, iter, once, poll_fn};
+use futures_util::future::LocalBoxFuture;
+use futures_util::stream::{FuturesUnordered, LocalBoxStream, Stream, iter, once, poll_fn};
 
 const TURN_LIMIT: usize = 64;
 
@@ -287,6 +289,30 @@ pub(super) fn runtime() -> Rc<dyn OutboundProgressRuntime> {
     }
 }
 
+/// Yields batch completions in arrival order; a readiness failure ends the stream as `Failed`.
+pub(super) fn drive_completions<T>(
+    driver: Progress<T>,
+    mut active: FuturesUnordered<LocalBoxFuture<'static, (OutboundBatchDriverEvent, bool)>>,
+) -> impl Stream<Item = OutboundBatchDriverEvent> + 'static
+where
+    T: Transport + 'static,
+{
+    stream! {
+        let mut cutoff_reached = false;
+        while !active.is_empty() {
+            match driver.drive(active.next()).await {
+                Ok(Some((event, beyond_cutoff))) => { cutoff_reached |= beyond_cutoff; yield event; },
+                Ok(None) => break,
+                Err(error) => {
+                    yield OutboundBatchDriverEvent::Failed(error);
+                    return;
+                }
+            }
+        }
+        if cutoff_reached { yield OutboundBatchDriverEvent::Cutoff; }
+    }
+}
+
 pub(super) fn schedule_batch<S, T>(
     scope: &OutboundScope,
     source: S,
@@ -313,7 +339,7 @@ where
         let source_waker = SourceWake::waker(cx.waker(), &requested);
         let mut source_cx = Context::from_waker(&source_waker);
         driver.with_current(|| {
-            let mut turns = 0;
+            let mut idle_turns = 0;
             loop {
                 requested.store(false, Ordering::Relaxed);
                 if let Poll::Ready(result) =
@@ -324,13 +350,6 @@ where
                         Err(error) => Some(OutboundBatchDriverEvent::Failed(error)),
                     });
                 }
-                if turns == limit.get() {
-                    // The last source poll finalizes any just-serviced provider event.
-                    // Preserve cooperative work for the next poll instead of spinning.
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                turns = turns.saturating_add(1);
                 let progressed = match captured.with(|| driver.observe_ready()).and_then(identity) {
                     Ok(progressed) => progressed,
                     Err(error) => {
@@ -338,9 +357,20 @@ where
                     }
                 };
                 // Finalize this turn before another provider call can advance the clock.
-                if !progressed && !requested.load(Ordering::Relaxed) {
+                // Provider progress is finite (one head, one bounded read or one expiry per
+                // turn), so only self-woken turns without progress count against the limit.
+                if progressed {
+                    continue;
+                }
+                if !requested.load(Ordering::Relaxed) {
                     return Poll::Pending;
                 }
+                if idle_turns == limit.get() {
+                    // Preserve cooperative work for the next poll instead of spinning.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                idle_turns = idle_turns.saturating_add(1);
             }
         })
     });

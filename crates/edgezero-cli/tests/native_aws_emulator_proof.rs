@@ -339,7 +339,7 @@ mod tests {
             .env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
             .env("APPCONFIG_AGENT_TOKEN", token)
             .env("EDGEZERO__STORE_BINDINGS_FILE", bindings)
-            .env("EDGEZERO__DATA_DIR", project.join("must-not-create-data"))
+            // DATA_DIR stays unset: opening any local KV store fails strict startup.
             .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
             .env("EDGEZERO__ADAPTER__PORT", address.port().to_string())
             .env("EDGEZERO__LOGGING__LEVEL", "off")
@@ -1178,10 +1178,6 @@ fn main() -> anyhow::Result<()> {
         reopened.ready("records-ready");
         assert_eq!(reopened.call(&json!({})), json!({"records": true}));
         drop(reopened);
-        assert!(
-            !project.join("must-not-create-data").exists(),
-            "record binding must not fall back to local files"
-        );
         record_table_admin(&services, "DeleteTable", &json!({"TableName": table}));
         phase("AWS records proof: generated record consumer passed");
     }
@@ -1309,10 +1305,6 @@ fn main() -> anyhow::Result<()> {
         snapshot(&mut second, "message-B", RAW_B, "secret-B");
         drop(second);
         App::spawn(&project, &binary, &bindings, &services, &services.token).rejects();
-        assert!(
-            !project.join("must-not-create-data").exists(),
-            "explicit AWS stores must not create local DATA_DIR"
-        );
         phase("AWS emulator proof: all independent local-service contracts passed");
     }
 }

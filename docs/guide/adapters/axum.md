@@ -110,8 +110,10 @@ The binary is placed in `target/release/my-app-adapter-axum`.
 
 ## Choose an entrypoint
 
-- **Development.** `run_app` is the default in generated Axum apps and keeps local
-  bind and store defaults. After binding, it logs the listening URL. Ctrl-C closes
+- **Development.** Generated Axum apps call `run_generated_app`. Without
+  `EDGEZERO__STORE_BINDINGS_FILE` it runs the `run_app` development runner, which keeps
+  local bind and store defaults; with the locator it uses strict production startup.
+  After binding, `run_app` logs the listening URL. Ctrl-C closes
   owned connections, including in-flight requests, and returns success. The
   lower-level `AxumDevServer::run` and `serve` do the same on Ctrl-C when
   `enable_ctrl_c` is true. With `serve`, a caller can also cancel using its shutdown
@@ -206,9 +208,10 @@ Header and extension edits do not change policy, and rebuilding a request with t
 `Body` preserves it. Extracting the raw payload and constructing a new body does not carry it
 over. See [buffered body limits](../handlers.md#buffered-body-limits) for middleware options.
 
-Native-managed JSON deserialization failures return HTTP 400 with the fixed text
-`invalid JSON payload`. Custom renderers receive that same fixed error, not serde detail.
-Legacy/unmanaged JSON errors and application-authored `EdgeError` messages retain their
+Axum JSON deserialization failures on bodies carrying the native buffering policy return HTTP 400
+with the fixed text `invalid JSON payload`. This includes the managed host and the low-level
+`into_core_request` converter. Custom renderers receive that same fixed error, not serde detail.
+Bodies without that policy, and application-authored `EdgeError` messages, retain their
 existing behavior. See [privacy limits](/guide/axum-diagnostics#timing-failures-and-privacy-limits).
 
 Taken streams and proxy forwarding receive no new aggregate size cap. Manual body collection

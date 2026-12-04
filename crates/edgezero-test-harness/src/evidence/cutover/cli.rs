@@ -211,15 +211,30 @@ mod tests {
         let (exit, output) = execute(&args(&["--help"]), missing).unwrap();
         assert_eq!(exit, 0);
         assert!(output.contains("qualified remains false"));
-        for values in [
-            vec![],
-            vec!["--unknown"],
-            vec!["--manifest", "--candidate", "a"],
-            vec!["--coverage", "--inventory"],
-            vec!["--coverage", "--inventory", "x", "--inventory", "y"],
-            vec!["--assemble", "--record", "x"],
-        ] {
+        for values in [vec![], vec!["--unknown"]] {
             assert!(execute(&args(&values), missing).is_err(), "{values:?}");
+        }
+        let root = crate::repository_root();
+        for (values, message) in [
+            (
+                vec!["--manifest", "--candidate", "a"],
+                "arguments do not match selected mode",
+            ),
+            (
+                vec!["--coverage", "--inventory"],
+                "unknown, duplicate or incomplete argument",
+            ),
+            (
+                vec!["--coverage", "--inventory", "x", "--inventory", "y"],
+                "unknown, duplicate or incomplete argument",
+            ),
+            (
+                vec!["--assemble", "--record", "x"],
+                "arguments do not match selected mode",
+            ),
+        ] {
+            let error = execute(&args(&values), &root).unwrap_err().to_string();
+            assert!(error.contains(message), "{values:?}: {error}");
         }
     }
 }

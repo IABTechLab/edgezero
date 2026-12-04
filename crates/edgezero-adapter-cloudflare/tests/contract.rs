@@ -1817,6 +1817,8 @@ mod native_tests {
                 .body(Body::from_stream(stream::pending()))
                 .timeout(Duration::ZERO);
             let error = validate_batch_request_for_test(&request).expect_err("unsupported option");
+            assert!(matches!(error, EdgeError::Internal { .. }));
+            assert_eq!(error.status().as_u16(), 500);
             assert!(error.message().contains("image_optimizer"));
             assert!(error.message().contains("cloudflare"));
         }
