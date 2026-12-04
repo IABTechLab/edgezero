@@ -852,7 +852,9 @@ EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.0.2.7
 
 Both variables must be set together. Entries are CIDRs or bare IPs; startup
 fails on an invalid entry, an empty list or a `/0` network. IPv4-mapped IPv6
-peers match their IPv4 networks.
+peers and entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as
+`192.0.2.7`; an IPv6 entry covering every mapped address, such as
+`::ffff:0:0/96` or `::/64`, is rejected like `/0`.
 
 | Request                                          | `ctx.ja4()`                                      |
 | ------------------------------------------------ | ------------------------------------------------ |
