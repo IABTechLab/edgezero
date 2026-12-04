@@ -1362,6 +1362,11 @@ checkpoints and unverified qualification gates rather than presenting them as ne
   integrity failure, deserialization, validation, overflow, deadline, and provider-read failures
   through `StoreExtractionReason` and typed store errors rather than the previous coarse extraction
   classifications.
+- Classify a secret key name that its store rejects (for example Axum's environment-variable
+  charset or Spin's `InvalidName`) as `StoreExtractionReason::InvalidSecretKey`: 503
+  `config_out_of_date` with `Retry-After: 60` and the secret's `field_path`, as before. The name
+  comes from the pushed config blob, so `InvalidKey` (400 `bad_request`) covers only the root
+  config-store key.
 - Require provider implementations of `ConfigStore::get_bounded` and
   `SecretStore::get_bytes_bounded`; there is no default unbounded-read-then-check implementation.
   Return `BoundedStoreRead` with explicit backend bytes and an optional value.
