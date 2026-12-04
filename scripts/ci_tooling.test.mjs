@@ -391,6 +391,17 @@ test("adapter Clippy caches cover both isolated fixture build roots", () => {
   }
 });
 
+test("Fastly fixture Clippy lints every feature-gated binary and module", () => {
+  const step = format.jobs["adapter-clippy"].steps.find(
+    (candidate) => candidate.name === "Clippy ${{ matrix.adapter }} lifecycle fixture",
+  );
+  assert.match(
+    step.run,
+    /if \[\[ "\$\{ADAPTER\}" == fastly \]\]; then\n\s+feature_args=\(--all-features\)\n\s*fi/,
+  );
+  assert.match(step.run, /"\$\{feature_args\[@\]\}" --all-targets -- -D warnings/);
+});
+
 test("required host/check names stay intact and the aggregate fails closed", () => {
   assert.deepEqual(host.strategy.matrix.suite, [
     "workspace",

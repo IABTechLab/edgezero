@@ -211,7 +211,7 @@ jobs:
             target_args=(--target "${TARGET}")
           fi
           if [[ "${ADAPTER}" == fastly ]]; then
-            feature_args=(--features assembly-attestation)
+            feature_args=(--all-features)
           fi
           cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml \
             -p "fixture-${ADAPTER}" "${target_args[@]}" "${feature_args[@]}" --all-targets -- -D warnings
