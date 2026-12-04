@@ -332,6 +332,7 @@ pub enum RecordUpdateOutcome<Reason> {
 
 /// The result of a [`RecordHandle::update`] and the conflicts it met.
 #[derive(Debug)]
+#[must_use = "an update can fail or end without writing; inspect `result`"]
 pub struct RecordUpdate<Reason> {
     /// Add/CAS precondition rejections, counted even when the update fails.
     pub conflicts: u8,
