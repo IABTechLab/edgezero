@@ -220,7 +220,8 @@ X-Forwarded-Proto: https
 Select `x-forwarded` and explicitly trust the actual load-balancer addresses and relevant
 Cloudflare ranges for your deployment. The walk can then stop at `203.0.113.7`. If only the
 load balancer is trusted, it stops at the Cloudflare address. If every represented address is
-trusted, it falls back to the direct peer as unresolved.
+trusted, the chain is unresolved and the effective client is unavailable; `direct_peer()` still
+reports the load balancer.
 
 Restrict origin access to the intended Cloudflare producers, including verification appropriate
 to your zone and route. Restrict EdgeZero access to the final load balancer. Provider defaults,
