@@ -290,19 +290,19 @@ fn configured_selection(
     };
     match provider {
         Some(ManifestGeoProvider::CloudFront) => {
-            let networks: Vec<&str> = match env_networks {
-                Some(raw) => raw.split(',').map(str::trim).collect(),
-                None => manifest
-                    .and_then(|geo| geo.alb_peer_cidrs.as_deref())
-                    .unwrap_or_default()
-                    .iter()
-                    .map(String::as_str)
-                    .collect(),
-            };
             let header = env_header
                 .or_else(|| manifest?.origin_credential_header_name.as_deref())
                 .ok_or(NativeGeoConfigError::InvalidCredentialHeader)?;
-            let policy = ProtectedCloudFrontAlb::new(networks, header)?;
+            // Raw entries: the policy validator owns trimming and the byte and entry bounds.
+            let policy = match env_networks {
+                Some(raw) => ProtectedCloudFrontAlb::new(raw.split(','), header),
+                None => ProtectedCloudFrontAlb::new(
+                    manifest
+                        .and_then(|geo| geo.alb_peer_cidrs.as_deref())
+                        .unwrap_or_default(),
+                    header,
+                ),
+            }?;
             Ok(NativeGeoSelection::CloudFront { policy })
         }
         // Policy without a selected provider is a misconfiguration, not a silent
@@ -562,6 +562,36 @@ mod tests {
             );
             #[cfg(not(feature = "geo-cloudfront"))]
             assert_eq!(result, Err(NativeGeoConfigError::UnavailableCloudFront));
+        }
+    }
+
+    #[test]
+    fn geo_settings_networks_keep_the_policy_input_bounds() {
+        // The setting reaches the policy validator unmodified, so its control-character
+        // and 16,384-byte input checks apply exactly as they do to direct construction.
+        let oversized = format!("127.0.0.1/32{}", " ".repeat(0x4000));
+        for networks in ["127.0.0.1/32\n", oversized.as_str()] {
+            assert_eq!(
+                ProtectedCloudFrontAlb::new([networks], "x-origin-verify").err(),
+                Some(NativeGeoConfigError::InvalidProtectedPolicy)
+            );
+            assert_eq!(
+                resolved(
+                    None,
+                    &[
+                        ("EDGEZERO__ADAPTER__GEO__PROVIDER", "cloudfront"),
+                        ("EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS", networks),
+                        (
+                            "EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME",
+                            "x-origin-verify"
+                        ),
+                    ],
+                    &BakedManifest::Absent
+                ),
+                Err(NativeGeoConfigError::InvalidProtectedPolicy),
+                "{} input bytes",
+                networks.len()
+            );
         }
     }
 
