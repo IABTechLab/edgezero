@@ -177,7 +177,10 @@ page.
 
 ## Select the native format
 
-Fastly uses its native KV record operations. Its `exists_strong` lists the keys
+Fastly uses its native KV record operations. A CAS whose generation was read
+before the key was deleted or expired returns `PreconditionFailed` on the locally
+patched Viceroy that CI uses; hosted Fastly behavior for an absent key is not yet
+verified. Its `exists_strong` lists the keys
 that start with the full key, at most 8,000 of them. When more remain and none of
 those matched, it returns `KvError::Unavailable` instead of an answer.
 `run_app` binds every declared ID. The manual `FastlyService::with_kv` binds a
