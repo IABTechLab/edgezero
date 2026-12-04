@@ -1014,16 +1014,17 @@ mod tests {
                     "selected.example",
                     "https",
                 ),
+                // A malformed visitor-written prefix left of the boundary is never read.
                 (
                     if family == "forwarded" {
                         "Forwarded: for=bad-address;host=good.example;proto=https\r\n"
                     } else {
                         "X-Forwarded-For: bad-address\r\n"
                     },
-                    "malformed",
-                    None,
-                    "direct.example:8080",
-                    "http",
+                    "accepted",
+                    Some("127.0.0.1"),
+                    "selected.example",
+                    "https",
                 ),
                 (
                     if family == "forwarded" {
