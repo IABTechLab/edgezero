@@ -84,18 +84,20 @@ impl SpinKvGeo {
             Some(_) => return Err(invalid_selection()),
             None => defaults.and_then(|geo| geo.provider),
         };
-        let configured_store = get("store_id", defaults.and_then(|geo| geo.store_id.as_deref()));
-        let pin = get("pin", defaults.and_then(|geo| geo.pin.as_deref()));
+        // As on Axum, settings that switch providers carry over none of the manifest's fields.
+        let manifest = defaults.filter(|geo| geo.provider.is_none() || geo.provider == provider);
+        let configured_store = get("store_id", manifest.and_then(|geo| geo.store_id.as_deref()));
+        let pin = get("pin", manifest.and_then(|geo| geo.pin.as_deref()));
         let reader = get(
             "reader_ip",
-            defaults.and_then(|geo| geo.reader_ip.as_deref()),
+            manifest.and_then(|geo| geo.reader_ip.as_deref()),
         );
         let variable = get(
             "credential_variable",
-            defaults.and_then(|geo| geo.credential_variable.as_deref()),
+            manifest.and_then(|geo| geo.credential_variable.as_deref()),
         );
         let configured_timeout = get("lookup_timeout_ms", None);
-        let default_timeout = defaults.and_then(|geo| geo.lookup_timeout_ms);
+        let default_timeout = manifest.and_then(|geo| geo.lookup_timeout_ms);
         if matches!(provider, None | Some(ManifestGeoProvider::Off)) {
             if configured_store.is_some()
                 || pin.is_some()
@@ -207,10 +209,11 @@ use {
         client_info::{Capture, ClientAddress, ClientInfo, ClientIpSource, UnavailableReason},
         geo::{GeoOutcome, GeoStatus},
         key_value_store::{KvError, KvHandle, KvPage, KvStore},
-        secret_store::SecretStore,
+        logging::BOOT_LOG_TARGET,
+        secret_store::{SecretError, SecretStore},
         time::{Deadline, MonotonicClock},
     },
-    std::{future::Future, net::IpAddr, sync::Arc},
+    std::{cell::Cell, future::Future, net::IpAddr, sync::Arc},
 };
 
 /// The ingress credential as captured, before any secret comparison.
@@ -262,6 +265,44 @@ impl SpinIpAdmission {
             Capture::Unavailable(UnavailableReason::NotExposed),
             Capture::Unavailable(UnavailableReason::NotExposed),
         )
+    }
+}
+
+/// Why a lookup failed for a deployment reason, logged as a fixed `reason=` value.
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+#[derive(Clone, Copy)]
+enum LookupFailure {
+    /// The credential variable is missing, unreadable or not a valid token.
+    Credential,
+    /// No KV handle for the selected store reached the request.
+    Binding,
+    /// The secret read or the lookup reached its deadline.
+    Timeout,
+    /// A store read failed, or a pinned object was missing or invalid.
+    Store,
+}
+
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+thread_local! {
+    // A Spin component instance runs on one thread, so this guard is per instance, like the
+    // declared KV store open warning. Native tests get one guard per test thread.
+    static REPORTED: Cell<u8> = const { Cell::new(0) };
+}
+
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+impl LookupFailure {
+    /// Warn once per reason per component instance. The line carries only the fixed reason,
+    /// never the visitor IP, the token, a store key or error text.
+    fn report(self) {
+        let (reason, bit) = match self {
+            Self::Credential => ("credential", 1_u8),
+            Self::Binding => ("binding", 2),
+            Self::Timeout => ("timeout", 4),
+            Self::Store => ("store", 8),
+        };
+        if REPORTED.with(|reported| reported.replace(reported.get() | bit)) & bit == 0 {
+            log::warn!(target: BOOT_LOG_TARGET, "event=geo_lookup_failed reason={reason}");
+        }
     }
 }
 
@@ -326,9 +367,10 @@ impl SpinKvGeo {
             TokenCapture::Valid(token) => token,
         };
         if admitted_deadline.is_expired_at(clock.now()) {
+            LookupFailure::Timeout.report();
             return SpinIpAdmission::SecretFailure;
         }
-        let Ok(read) = secrets
+        let read = match secrets
             .get_bytes_bounded(
                 "",
                 &self.credential_variable,
@@ -338,10 +380,19 @@ impl SpinKvGeo {
                 128,
             )
             .await
-        else {
-            return SpinIpAdmission::SecretFailure;
+        {
+            Ok(read) => read,
+            Err(SecretError::DeadlineExceeded) => {
+                LookupFailure::Timeout.report();
+                return SpinIpAdmission::SecretFailure;
+            }
+            Err(_) => {
+                LookupFailure::Credential.report();
+                return SpinIpAdmission::SecretFailure;
+            }
         };
         let Some(expected) = read.value.filter(|value| ingress::valid_token(value)) else {
+            LookupFailure::Credential.report();
             return SpinIpAdmission::SecretFailure;
         };
         if !same_credential(&token, &expected) {
@@ -370,10 +421,16 @@ impl SpinKvGeo {
     {
         use edgezero_core::geo::kv::{IndexLimits, Resolver};
         use edgezero_core::geo::{GeoError, GeoSource, GeoTrustBasis, GeoUnavailableReason};
-        let failure = || self.outcome(GeoStatus::Error(GeoError::ProviderFailure));
+        let failure = |reason: LookupFailure| {
+            reason.report();
+            self.outcome(GeoStatus::Error(GeoError::ProviderFailure))
+        };
         let ip = match admission {
             SpinIpAdmission::Admitted(ip) => ip,
-            SpinIpAdmission::SecretFailure => return failure(),
+            // authenticate already reported the credential or timeout reason.
+            SpinIpAdmission::SecretFailure => {
+                return self.outcome(GeoStatus::Error(GeoError::ProviderFailure));
+            }
             SpinIpAdmission::MissingIp => {
                 return self.outcome(GeoStatus::Unavailable(
                     GeoUnavailableReason::MissingReaderIp,
@@ -388,14 +445,16 @@ impl SpinKvGeo {
                 ));
             }
         };
-        let Some(kv) = handle else { return failure() };
+        let Some(kv) = handle else {
+            return failure(LookupFailure::Binding);
+        };
         let deadline = Deadline::at_instant(
             admitted_deadline
                 .instant()
                 .min(clock.deadline_after(self.lookup_timeout).instant()),
         );
         if deadline.is_expired_at(clock.now()) {
-            return failure();
+            return failure(LookupFailure::Timeout);
         }
         let bounded_kv = KvHandle::new(Arc::new(DeadlineKv {
             inner: kv,
@@ -429,7 +488,8 @@ impl SpinKvGeo {
                     None => GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography),
                 },
             }),
-            Some(Err(_)) | None => failure(),
+            Some(Err(_)) => failure(LookupFailure::Store),
+            None => failure(LookupFailure::Timeout),
         }
     }
 
@@ -598,6 +658,30 @@ mod kv_tests {
                 .unwrap()
                 .lookup_timeout,
             Duration::from_millis(17)
+        );
+        // A settings `off` turns the baked selection off; settings beside it stay rejected.
+        let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__GEO__PROVIDER", "off")]);
+        assert!(
+            SpinKvGeo::from_config(baked, &env, metadata())
+                .unwrap()
+                .is_none()
+        );
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "off"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+        ]);
+        assert_deployment_error(
+            SpinKvGeo::from_config(baked, &env, metadata()),
+            "settings beside a settings off",
+        );
+        let baked_off: &'static str = Box::leak(format!(r#"{{"stores":{{"kv":{{"ids":["geo"]}}}},"adapters":{{"spin":{{"geo":{{"provider":"off","store_id":"geo","pin":"{PIN}"}}}}}}}}"#).into_boxed_str());
+        assert_deployment_error(
+            SpinKvGeo::from_config(
+                Manifest::from_baked_json(baked_off),
+                &EnvConfig::default(),
+                metadata(),
+            ),
+            "manifest settings beside a manifest off",
         );
         for (key, value) in [
             ("PROVIDER", "cloudfront"),
@@ -1546,5 +1630,172 @@ mod kv_tests {
                 "the KV lookup is not restarted"
             );
         });
+    }
+
+    thread_local! {
+        static BOOT_RECORDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Records boot-target lines per test thread, so tests running in parallel stay apart.
+    struct BootCapture;
+    impl log::Log for BootCapture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == edgezero_core::logging::BOOT_LOG_TARGET
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                BOOT_RECORDS.with(|records| {
+                    records
+                        .borrow_mut()
+                        .push(format!("{} {}", record.level(), record.args()));
+                });
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    #[derive(Debug)]
+    enum BrokenSecret {
+        Missing,
+        TrailingNewline,
+        Unreadable,
+        Late,
+    }
+    #[async_trait::async_trait(?Send)]
+    impl SecretStore for BrokenSecret {
+        async fn get_bytes(&self, _: &str, _: &str) -> Result<Option<Bytes>, SecretError> {
+            match self {
+                Self::Missing => Ok(None),
+                Self::TrailingNewline => Ok(Some(Bytes::from_static(
+                    b"0123456789abcdef0123456789abcdef\n",
+                ))),
+                Self::Unreadable => Err(SecretError::Unavailable),
+                Self::Late => Err(SecretError::DeadlineExceeded),
+            }
+        }
+        async fn get_bytes_bounded(
+            &self,
+            store_name: &str,
+            key: &str,
+            clock: &MonotonicClock,
+            deadline: edgezero_core::time::Deadline,
+            max_backend_bytes: u64,
+            max_value_bytes: u64,
+        ) -> Result<edgezero_core::config_store::BoundedStoreRead<Bytes>, SecretError> {
+            edgezero_core::secret_store::finish_bounded_secret_read(
+                self.get_bytes(store_name, key).await,
+                clock,
+                deadline,
+                max_backend_bytes,
+                max_value_bytes,
+            )
+        }
+    }
+
+    /// Resolves the same request twice under a fresh guard and returns the boot lines logged.
+    fn boot_lines(
+        selection: &SpinKvGeo,
+        input: impl Fn() -> CapturedGeo,
+        secrets: &dyn SecretStore,
+        handle: impl Fn() -> Option<KvHandle>,
+        admitted: Duration,
+    ) -> Vec<String> {
+        REPORTED.with(|reported| reported.set(0));
+        BOOT_RECORDS.with(|records| records.borrow_mut().clear());
+        // The clock advances only when a timer fires, by exactly the time it was armed for.
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let observed = elapsed.clone();
+        let started = MonotonicClock::default().now();
+        let clock = MonotonicClock::new(move || {
+            started
+                .checked_add(Duration::from_nanos(observed.load(Ordering::SeqCst)))
+                .unwrap()
+        });
+        for _ in 0..2 {
+            let outcome = block_on(selection.resolve(
+                input(),
+                &clock,
+                clock.deadline_after(admitted),
+                secrets,
+                handle(),
+                |remaining: Duration| {
+                    let advance = elapsed.clone();
+                    async move {
+                        yield_once().await;
+                        let nanos = u64::try_from(remaining.as_nanos()).unwrap();
+                        advance.fetch_add(nanos, Ordering::SeqCst);
+                    }
+                },
+            ));
+            assert!(matches!(outcome, GeoOutcome::Selected { .. }));
+        }
+        BOOT_RECORDS.with(|records| records.borrow().clone())
+    }
+
+    #[test]
+    fn deployment_failures_log_a_fixed_reason_once() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&BootCapture).unwrap();
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+            ("EDGEZERO__ADAPTER__GEO__PIN", PIN),
+            ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+            ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+        ]);
+        let selection = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
+            .unwrap()
+            .unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        let request = || inputs(Some("192.0.2.1"), token);
+        let empty = || Some(KvHandle::new(Arc::new(Memory::default())));
+        let budget = Duration::from_secs(1);
+        // Exact lines: one per reason despite two failures, and never the token or the IP.
+        let warned = |reason: &str| vec![format!("WARN event=geo_lookup_failed reason={reason}")];
+        for (secret, reason) in [
+            (BrokenSecret::Missing, "credential"),
+            (BrokenSecret::TrailingNewline, "credential"),
+            (BrokenSecret::Unreadable, "credential"),
+            (BrokenSecret::Late, "timeout"),
+        ] {
+            assert_eq!(
+                boot_lines(&selection, request, &secret, empty, budget),
+                warned(reason),
+                "{secret:?}"
+            );
+        }
+        assert_eq!(
+            boot_lines(&selection, request, &Secret, || None, budget),
+            warned("binding")
+        );
+        assert_eq!(
+            boot_lines(&selection, request, &Secret, empty, budget),
+            warned("store"),
+            "a missing pinned manifest"
+        );
+        assert_eq!(
+            boot_lines(
+                &selection,
+                request,
+                &Secret,
+                || Some(KvHandle::new(Arc::new(PendingKv(Arc::default())))),
+                budget
+            ),
+            warned("timeout"),
+            "a stalled lookup"
+        );
+        assert_eq!(
+            boot_lines(&selection, request, &Secret, empty, Duration::ZERO),
+            warned("timeout"),
+            "an expired admitted deadline"
+        );
+        // Visitor input problems are not deployment faults.
+        let wrong_token = || inputs(Some("192.0.2.1"), "ffffffffffffffffffffffffffffffff");
+        assert!(boot_lines(&selection, wrong_token, &Secret, empty, budget).is_empty());
+        let missing_ip = || inputs(None, token);
+        assert!(boot_lines(&selection, missing_ip, &Secret, empty, budget).is_empty());
     }
 }

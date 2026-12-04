@@ -5,6 +5,7 @@ use crate::peer_networks::MAX_NETWORKS;
 use crate::peer_networks::{PeerNetworks, canonical_ip};
 use std::error::Error;
 use std::fmt;
+use std::iter::from_fn;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::from_utf8;
 
@@ -308,8 +309,32 @@ impl CheckedProxyMetadata {
 #[derive(Default)]
 struct ParsedAssertion {
     host: Option<Authority>,
+    /// Rightmost first, ending at the first node that is not a trusted address.
     nodes: Vec<Option<IpAddr>>,
     scheme: Option<Scheme>,
+}
+
+/// Bounds count only the list members a trust walk reads, plus their separators.
+struct WalkBudget {
+    bytes: usize,
+    members: usize,
+}
+
+impl WalkBudget {
+    fn take(&mut self, member: &[u8]) -> Result<(), ()> {
+        self.bytes = self
+            .bytes
+            .checked_add(member.len())
+            .and_then(|size| size.checked_add(usize::from(self.members != 0)))
+            .filter(|size| *size <= MAX_BYTES)
+            .ok_or(())?;
+        self.members = self
+            .members
+            .checked_add(1)
+            .filter(|count| *count <= MAX_CHAIN_SLOTS)
+            .ok_or(())?;
+        Ok(())
+    }
 }
 
 pub(crate) fn normalize(
@@ -361,11 +386,11 @@ pub(crate) fn normalize(
     }
     let (parse_result, source) = match policy.family {
         Some(ForwardingHeaderFamily::Forwarded) => (
-            parse_forwarded(&parts.headers),
+            parse_forwarded(&parts.headers, policy),
             CheckedHostSource::TrustedForwarded,
         ),
         Some(ForwardingHeaderFamily::XForwarded) => (
-            parse_x_forwarded(&parts.headers),
+            parse_x_forwarded(&parts.headers, policy),
             CheckedHostSource::TrustedXForwarded,
         ),
         None => return metadata,
@@ -384,7 +409,7 @@ pub(crate) fn normalize(
         metadata.effective_client = None;
         metadata.client_source = CheckedHostSource::Unavailable;
         unresolved = true;
-        for predecessor in parsed.nodes.iter().rev() {
+        for predecessor in &parsed.nodes {
             let Some(address) = predecessor else {
                 break;
             };
@@ -434,8 +459,8 @@ pub(crate) fn strip_forwarding_headers(headers: &mut HeaderMap) {
     }
 }
 
-// Input is preflighted before any parsing scratch or retained nodes are allocated.
-fn preflight(headers: &HeaderMap, names: &[&str]) -> Result<(), ()> {
+// Input is preflighted before any parsing scratch is allocated.
+fn preflight(headers: &HeaderMap, names: &[&str]) -> Result<usize, ()> {
     let mut bytes = 0_usize;
     for name in names {
         for (index, value) in headers.get_all(*name).iter().enumerate() {
@@ -446,7 +471,56 @@ fn preflight(headers: &HeaderMap, names: &[&str]) -> Result<(), ()> {
                 .ok_or(())?;
         }
     }
-    Ok(())
+    Ok(bytes)
+}
+
+/// Yields list members right to left without reading anything left of the last one taken.
+///
+/// A field line ends at a member boundary. With quoting, a comma inside a quoted string is not
+/// a delimiter; read backward, a quote inside a string preceded by an odd run of backslashes
+/// is escaped. A visitor-written prefix beyond the walk's boundary is therefore never parsed
+/// and cannot invalidate, or exhaust the bounds of, what trusted proxies appended.
+fn members_from_right<'headers>(
+    headers: &'headers HeaderMap,
+    name: &str,
+    quoting: bool,
+) -> impl Iterator<Item = &'headers [u8]> {
+    headers.get_all(name).iter().rev().flat_map(move |field| {
+        let mut rest = Some(field.as_bytes());
+        from_fn(move || {
+            let value = rest.take()?;
+            let (member, remainder) = split_last_member(value, quoting);
+            rest = remainder;
+            Some(member)
+        })
+    })
+}
+
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "index comes from enumerating this slice, so index + 1 is at most its length"
+)]
+fn split_last_member(value: &[u8], quoting: bool) -> (&[u8], Option<&[u8]>) {
+    let mut quoted = false;
+    for (index, byte) in value.iter().copied().enumerate().rev() {
+        if quoting && byte == b'"' {
+            let escapes = value[..index]
+                .iter()
+                .rev()
+                .take_while(|previous| **previous == b'\\')
+                .count();
+            if !quoted || escapes.is_multiple_of(2) {
+                quoted = !quoted;
+            }
+        } else if !quoted && byte == b',' {
+            return (&value[index + 1..], Some(&value[..index]));
+        } else {
+            // Other bytes do not change delimiter or quoting state.
+        }
+    }
+    // An unbalanced quote leaves the whole remainder as one member, which then fails validation.
+    (value, None)
 }
 
 #[expect(
@@ -463,11 +537,11 @@ fn trim_ows(value: &[u8]) -> &[u8] {
     &value[start..=end]
 }
 
-// Slots include empty members; repeated-line boundaries join rather than add slots.
+// Slots include empty members.
 #[expect(
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
-    reason = "private callers cap slots at 64 or 16; delimiter indices come from the same preflighted slice and start advances at most to its length"
+    reason = "the private caller caps slots at 16; delimiter indices come from the same budgeted slice and start advances at most to its length"
 )]
 fn split_slots<'input>(
     value: &'input [u8],
@@ -581,66 +655,75 @@ fn decode_value(value: &[u8], quoted: bool) -> Vec<u8> {
     clippy::indexing_slicing,
     reason = "equals is a position found within the same nonempty parameter slice, so both name/value ranges and equals + 1 are bounded"
 )]
-fn parse_forwarded(headers: &HeaderMap) -> Result<ParsedAssertion, ()> {
-    preflight(headers, &["forwarded"])?;
+fn parse_forwarded(
+    headers: &HeaderMap,
+    policy: &TrustedProxyPolicy,
+) -> Result<ParsedAssertion, ()> {
     let mut parsed = ParsedAssertion::default();
-    let mut slots = 0;
-    for field in headers.get_all("forwarded") {
-        for raw_element in split_slots(field.as_bytes(), b',', &mut slots, MAX_CHAIN_SLOTS, true)? {
-            let element = trim_ows(raw_element);
-            if element.is_empty() {
+    let mut budget = WalkBudget {
+        bytes: 0,
+        members: 0,
+    };
+    for raw_element in members_from_right(headers, "forwarded", true) {
+        budget.take(raw_element)?;
+        let element = trim_ows(raw_element);
+        if element.is_empty() {
+            continue;
+        }
+        let mut parameter_slots = 0;
+        let mut names: Vec<&[u8]> = Vec::new();
+        let mut node = None;
+        let mut host = None;
+        let mut scheme = None;
+        for raw_parameter in split_slots(
+            element,
+            b';',
+            &mut parameter_slots,
+            MAX_PARAMETER_SLOTS,
+            true,
+        )? {
+            let parameter = trim_ows(raw_parameter);
+            if parameter.is_empty() {
                 continue;
             }
-            let mut parameter_slots = 0;
-            let mut names: Vec<&[u8]> = Vec::new();
-            let mut node = None;
-            let mut host = None;
-            let mut scheme = None;
-            for raw_parameter in split_slots(
-                element,
-                b';',
-                &mut parameter_slots,
-                MAX_PARAMETER_SLOTS,
-                true,
-            )? {
-                let parameter = trim_ows(raw_parameter);
-                if parameter.is_empty() {
-                    continue;
-                }
-                let equals = parameter.iter().position(|byte| *byte == b'=').ok_or(())?;
-                let name = &parameter[..equals];
-                if name.is_empty()
-                    || !name.iter().copied().all(token_byte)
-                    || names
-                        .iter()
-                        .any(|previous| previous.eq_ignore_ascii_case(name))
-                {
-                    return Err(());
-                }
-                names.push(name);
-                let value = &parameter[equals + 1..];
-                let quoted = validate_value(value)?;
-                if name.eq_ignore_ascii_case(b"for") || name.eq_ignore_ascii_case(b"by") {
-                    let decoded = decode_value(value, quoted);
-                    let address = parse_node(&decoded, false)?;
-                    if name.eq_ignore_ascii_case(b"for") {
-                        node = address;
-                    }
-                } else if name.eq_ignore_ascii_case(b"host") {
-                    host = Some(parse_authority(&decode_value(value, quoted))?);
-                } else if name.eq_ignore_ascii_case(b"proto") {
-                    scheme = Some(parse_scheme(&decode_value(value, quoted))?);
-                } else {
-                    // Unknown payloads are syntactically checked, never retained.
-                }
+            let equals = parameter.iter().position(|byte| *byte == b'=').ok_or(())?;
+            let name = &parameter[..equals];
+            if name.is_empty()
+                || !name.iter().copied().all(token_byte)
+                || names
+                    .iter()
+                    .any(|previous| previous.eq_ignore_ascii_case(name))
+            {
+                return Err(());
             }
-            if names.is_empty() {
-                continue;
+            names.push(name);
+            let value = &parameter[equals + 1..];
+            let quoted = validate_value(value)?;
+            if name.eq_ignore_ascii_case(b"for") || name.eq_ignore_ascii_case(b"by") {
+                let decoded = decode_value(value, quoted);
+                let address = parse_node(&decoded, false)?;
+                if name.eq_ignore_ascii_case(b"for") {
+                    node = address;
+                }
+            } else if name.eq_ignore_ascii_case(b"host") {
+                host = Some(parse_authority(&decode_value(value, quoted))?);
+            } else if name.eq_ignore_ascii_case(b"proto") {
+                scheme = Some(parse_scheme(&decode_value(value, quoted))?);
+            } else {
+                // Unknown payloads are syntactically checked, never retained.
             }
-            parsed.nodes.push(node);
-            // A new substantive element replaces, rather than borrows, final-hop facts.
+        }
+        if names.is_empty() {
+            continue;
+        }
+        if parsed.nodes.is_empty() {
+            // Only the final substantive element supplies host/proto, never an earlier one.
             parsed.host = host;
             parsed.scheme = scheme;
+        }
+        parsed.nodes.push(node);
+        if !node.is_some_and(|address| policy.trusts(address)) {
+            break;
         }
     }
     Ok(parsed)
@@ -658,14 +741,22 @@ fn singleton<'headers>(
     Ok(value)
 }
 
-fn parse_x_forwarded(headers: &HeaderMap) -> Result<ParsedAssertion, ()> {
-    preflight(headers, &X_HEADERS)?;
+fn parse_x_forwarded(
+    headers: &HeaderMap,
+    policy: &TrustedProxyPolicy,
+) -> Result<ParsedAssertion, ()> {
+    let mut budget = WalkBudget {
+        bytes: preflight(headers, &["x-forwarded-host", "x-forwarded-proto"])?,
+        members: 0,
+    };
     let mut parsed = ParsedAssertion::default();
-    let mut slots = 0;
-    for value in headers.get_all("x-forwarded-for") {
-        for node in split_slots(value.as_bytes(), b',', &mut slots, MAX_CHAIN_SLOTS, false)? {
-            // XFF has no RFC empty-list tolerance: never skip a predecessor slot.
-            parsed.nodes.push(parse_node(trim_ows(node), true)?);
+    for raw_node in members_from_right(headers, "x-forwarded-for", false) {
+        budget.take(raw_node)?;
+        // XFF has no RFC empty-list tolerance: never skip a predecessor slot.
+        let node = parse_node(trim_ows(raw_node), true)?;
+        parsed.nodes.push(node);
+        if !node.is_some_and(|address| policy.trusts(address)) {
+            break;
         }
     }
     parsed.host = singleton(headers, "x-forwarded-host")?
@@ -1342,15 +1433,16 @@ mod tests {
     }
 
     #[test]
-    fn whole_family_validation_includes_unselected_prefix_and_by_nodes() {
+    fn walk_validates_every_member_it_reads_including_by_nodes() {
         for value in [
-            "for=garbage,for=198.51.100.7;host=public.example;proto=https",
+            "for=garbage,for=10.0.0.1;host=public.example;proto=https",
             "for=198.51.100.7;by=garbage;host=public.example;proto=https",
             "for=198.51.100.7;FOR=198.51.100.8;host=public.example;proto=https",
             "for=198.51.100.7;ext=a;EXT=b;host=public.example;proto=https",
-            "for=203.0.113.9;proto=ftp,for=198.51.100.7;host=public.example;proto=https",
-            "for=203.0.113.9;host=\"bad.example:65536\",for=198.51.100.7;host=public.example;proto=https",
+            "for=203.0.113.9;proto=ftp,for=10.0.0.1;host=public.example;proto=https",
+            "for=203.0.113.9;host=\"bad.example:65536\",for=10.0.0.1;host=public.example;proto=https",
             "for=\"198.51.100.7:65536\";host=public.example;proto=https",
+            "for=\"unbalanced, for=10.0.0.1;host=public.example;proto=https",
         ] {
             direct_fallback(
                 &checked(ForwardingHeaderFamily::Forwarded, &[("forwarded", value)]),
@@ -1361,7 +1453,7 @@ mod tests {
             &checked(
                 ForwardingHeaderFamily::XForwarded,
                 &[
-                    ("x-forwarded-for", "garbage,198.51.100.7"),
+                    ("x-forwarded-for", "198.51.100.7, garbage, 10.0.0.1"),
                     ("x-forwarded-host", "public.example"),
                     ("x-forwarded-proto", "https"),
                 ],
@@ -1373,15 +1465,25 @@ mod tests {
             &[("forwarded", "for=198.51.100.7;by=\"[2001:db8::1]:_port\"")],
         );
         assert_client(&valid, CLIENT);
+        // Quoted commas and escaped quotes stay inside the member the walk reads.
+        let quoted = checked(
+            ForwardingHeaderFamily::Forwarded,
+            &[(
+                "forwarded",
+                "for=203.0.113.1, for=198.51.100.7;a=\"x\\\\\";b=\"y\\\",z\", for=10.0.0.1;host=public.example;proto=https",
+            )],
+        );
+        assert_eq!(quoted.forwarding_result(), ForwardingResult::Accepted);
+        assert_client(&quoted, CLIENT);
     }
 
     #[test]
-    fn xff_empty_members_invalidate_even_good_host_and_proto() {
+    fn reached_xff_empty_members_invalidate_even_good_host_and_proto() {
         for value in [
             "",
             " ",
             ",",
-            ",198.51.100.7",
+            ",10.0.0.1",
             "198.51.100.7,",
             "198.51.100.7,,10.0.0.1",
             "198.51.100.7, \t,10.0.0.1",
@@ -1421,6 +1523,60 @@ mod tests {
         assert_eq!(no_xff.effective_host().authority(), Some("public.example"));
         assert_eq!(no_xff.effective_scheme(), Scheme::Https);
         assert_client(&no_xff, "10.0.0.2");
+    }
+
+    #[test]
+    fn a_prefix_beyond_the_boundary_never_invalidates_trusted_assertions() {
+        let empties = ",".repeat(MAX_CHAIN_SLOTS);
+        let oversized = "x".repeat(MAX_BYTES);
+        let assert_accepted = |metadata: &CheckedProxyMetadata, source, context: &str| {
+            assert_eq!(
+                metadata.forwarding_result(),
+                ForwardingResult::Accepted,
+                "{context}"
+            );
+            assert_client(metadata, CLIENT);
+            assert_eq!(metadata.client_source(), source);
+            assert_eq!(
+                metadata.effective_host().authority(),
+                Some("public.example")
+            );
+            assert_eq!(metadata.effective_scheme(), Scheme::Https);
+        };
+        for prefix in ["junk", "", " , ", "10.0.0.1,", &empties, &oversized] {
+            for suffix in [CLIENT, "198.51.100.7, 10.0.0.1"] {
+                let chain = format!("{prefix}, {suffix}");
+                let metadata = checked(
+                    ForwardingHeaderFamily::XForwarded,
+                    &[
+                        ("x-forwarded-for", &chain),
+                        ("x-forwarded-host", "public.example"),
+                        ("x-forwarded-proto", "https"),
+                    ],
+                );
+                assert_accepted(&metadata, CheckedHostSource::TrustedXForwarded, &chain);
+            }
+        }
+        let suffix = "for=198.51.100.7, for=10.0.0.1;host=public.example;proto=https";
+        for prefix in [
+            "for=garbage",
+            "for=203.0.113.9;proto=ftp",
+            "for=203.0.113.9;host=\"bad.example:65536\"",
+            "for=1;FOR=2;e1;e2",
+            "for=\"unbalanced",
+            "for=\"a\\\"",
+            &empties,
+            &oversized,
+        ] {
+            let same_line = format!("{prefix},{suffix}");
+            for headers in [
+                vec![("forwarded", same_line.as_str())],
+                vec![("forwarded", prefix), ("forwarded", suffix)],
+            ] {
+                let metadata = checked(ForwardingHeaderFamily::Forwarded, &headers);
+                assert_accepted(&metadata, CheckedHostSource::TrustedForwarded, prefix);
+            }
+        }
     }
 
     #[test]
@@ -1613,10 +1769,10 @@ mod tests {
 
     #[test]
     fn forwarded_list_slot_bounds_are_exact_across_repeated_fields_and_empty_members() {
-        let for_node = "for=198.51.100.7";
-        let exact = repeat_n(for_node, MAX_CHAIN_SLOTS)
-            .collect::<Vec<_>>()
-            .join(",");
+        let client_node = "for=198.51.100.7";
+        let trusted_node = "for=10.0.0.1";
+        let trusted = |count| repeat_n(trusted_node, count).collect::<Vec<_>>().join(",");
+        let exact = format!("{client_node},{}", trusted(MAX_CHAIN_SLOTS - 1));
         assert_eq!(
             checked(ForwardingHeaderFamily::Forwarded, &[("forwarded", &exact)])
                 .forwarding_result(),
@@ -1625,16 +1781,18 @@ mod tests {
         direct_fallback(
             &checked(
                 ForwardingHeaderFamily::Forwarded,
-                &[("forwarded", &format!("{exact},{for_node}"))],
+                &[(
+                    "forwarded",
+                    &format!("{client_node},{}", trusted(MAX_CHAIN_SLOTS)),
+                )],
             ),
             ForwardingResult::Malformed,
         );
-        let two_nodes = format!("{for_node},{for_node}");
-        let mut repeated = parts(&[]);
-        for _ in 0_usize..32 {
+        let mut repeated = parts(&[("forwarded", &format!("{client_node},{trusted_node}"))]);
+        for _ in 1_usize..32 {
             repeated
                 .headers
-                .append("forwarded", HeaderValue::from_str(&two_nodes).unwrap());
+                .append("forwarded", HeaderValue::from_str(&trusted(2)).unwrap());
         }
         assert_eq!(
             normalize(
@@ -1656,11 +1814,11 @@ mod tests {
             ),
             ForwardingResult::Malformed,
         );
-        let exact_empty_slots = format!("{}{for_node}", ",".repeat(63));
+        let empty_slots = |count| format!("{client_node}{}{trusted_node}", ",".repeat(count));
         assert_eq!(
             checked(
                 ForwardingHeaderFamily::Forwarded,
-                &[("forwarded", &exact_empty_slots)]
+                &[("forwarded", &empty_slots(MAX_CHAIN_SLOTS - 1))]
             )
             .forwarding_result(),
             ForwardingResult::Partial
@@ -1668,7 +1826,7 @@ mod tests {
         direct_fallback(
             &checked(
                 ForwardingHeaderFamily::Forwarded,
-                &[("forwarded", &format!(",{exact_empty_slots}"))],
+                &[("forwarded", &empty_slots(MAX_CHAIN_SLOTS))],
             ),
             ForwardingResult::Malformed,
         );
@@ -1676,9 +1834,8 @@ mod tests {
 
     #[test]
     fn xff_list_slot_bounds_are_exact_across_repeated_fields() {
-        let exact = repeat_n(CLIENT, MAX_CHAIN_SLOTS)
-            .collect::<Vec<_>>()
-            .join(",");
+        let trusted = |count| repeat_n("10.0.0.1", count).collect::<Vec<_>>().join(",");
+        let exact = format!("{CLIENT},{}", trusted(MAX_CHAIN_SLOTS - 1));
         assert_eq!(
             checked(
                 ForwardingHeaderFamily::XForwarded,
@@ -1690,15 +1847,18 @@ mod tests {
         direct_fallback(
             &checked(
                 ForwardingHeaderFamily::XForwarded,
-                &[("x-forwarded-for", &format!("{exact},{CLIENT}"))],
+                &[(
+                    "x-forwarded-for",
+                    &format!("{CLIENT},{}", trusted(MAX_CHAIN_SLOTS)),
+                )],
             ),
             ForwardingResult::Malformed,
         );
-        let mut repeated = parts(&[]);
-        for _ in 0_usize..32 {
+        let mut repeated = parts(&[("x-forwarded-for", &format!("{CLIENT},10.0.0.1"))]);
+        for _ in 1_usize..32 {
             repeated.headers.append(
                 "x-forwarded-for",
-                HeaderValue::from_str(&format!("{CLIENT},{CLIENT}")).unwrap(),
+                HeaderValue::from_str(&trusted(2)).unwrap(),
             );
         }
         assert_eq!(
@@ -1712,7 +1872,7 @@ mod tests {
         );
         repeated
             .headers
-            .append("x-forwarded-for", HeaderValue::from_str(CLIENT).unwrap());
+            .append("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
         direct_fallback(
             &normalize(
                 &policy(ForwardingHeaderFamily::XForwarded),
@@ -1770,8 +1930,13 @@ mod tests {
             &checked(ForwardingHeaderFamily::Forwarded, &[("forwarded", &over)]),
             ForwardingResult::Malformed,
         );
-        let second = "for=198.51.100.7;host=public.example;proto=https";
-        let first = format!("ext=\"{}\"", "a".repeat(MAX_BYTES - second.len() - 1 - 6));
+        // The final element is a trusted hop, so the walk also reads the earlier field line.
+        let second = "for=10.0.0.1;host=public.example;proto=https";
+        let first_prefix = "for=198.51.100.7;ext=\"";
+        let first = format!(
+            "{first_prefix}{}\"",
+            "a".repeat(MAX_BYTES - second.len() - 1 - first_prefix.len() - 1)
+        );
         assert_eq!(first.len() + second.len() + 1, MAX_BYTES);
         assert_eq!(
             checked(
@@ -1907,7 +2072,7 @@ mod tests {
     fn client_info_projects_every_fallback_row() {
         let client: IpAddr = CLIENT.parse().unwrap();
         let fallback = |reason| Some(ClientIpSource::PeerFallback(reason));
-        let cases: [ProjectionCase<'_>; 9] = [
+        let cases: [ProjectionCase<'_>; 10] = [
             (
                 ForwardingHeaderFamily::XForwarded,
                 &[("x-forwarded-for", CLIENT)],
@@ -1960,6 +2125,13 @@ mod tests {
                 &[("x-forwarded-for", "not-an-ip")],
                 None,
                 fallback(UnavailableReason::Rejected),
+            ),
+            // A malformed member left of the client is never read.
+            (
+                ForwardingHeaderFamily::XForwarded,
+                &[("x-forwarded-for", "junk, 198.51.100.7")],
+                Some(client),
+                Some(ClientIpSource::TrustedXForwardedFor),
             ),
             // A duplicate X-Forwarded-Host rejects the whole assertion, including a valid client.
             (

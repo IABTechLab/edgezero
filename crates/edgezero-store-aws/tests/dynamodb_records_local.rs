@@ -325,6 +325,15 @@ mod tests {
                         .count(),
                     1
                 );
+                let never_allocated =
+                    RecordWriteMode::IfGenerationMatch(RecordGeneration::from_u64(7));
+                assert_eq!(
+                    first
+                        .insert("a/never-written", write(b"first", never_allocated))
+                        .await
+                        .unwrap(),
+                    RecordWriteOutcome::PreconditionFailed
+                );
                 let listing = prepared(&table, "listing").await;
                 let records = listing.require_records().unwrap();
                 let expected: BTreeSet<_> = ["a/one", "a/two", "b/one", "b/two"]
@@ -383,6 +392,12 @@ mod tests {
                 );
                 assert!(global_keys(&listing, "nonmatching").await.0.is_empty());
                 let items = all_items(&client, &table).await;
+                assert!(
+                    !items
+                        .iter()
+                        .any(|item| text(item, "sk").ends_with("#a/never-written")),
+                    "a CAS on a never-allocated generation leaves no allocator or value"
+                );
                 let values: BTreeMap<_, _> = items
                     .iter()
                     .filter(|item| {

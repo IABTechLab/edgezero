@@ -178,13 +178,28 @@ fn respond(state: &mut State, operation: &str, body: &Value) -> (u16, Value) {
         ),
         "UpdateItem" => {
             let key = wire_key(&body["Key"]);
-            let current = state
+            let allocated = state
                 .rows
                 .get(&key)
                 .and_then(|item| item["generation"]["N"].as_str())
-                .map_or(0, |number| number.parse::<u64>().unwrap());
-            let Some(next) = current.checked_add(1) else {
-                return conditional_failure();
+                .map(|number| number.parse::<u64>().unwrap());
+            let expected = body["ExpressionAttributeValues"][":expected"]["N"]
+                .as_str()
+                .map(|number| number.parse::<u64>().unwrap());
+            let unallocated = expected
+                .is_some_and(|generation| allocated.is_none_or(|current| current < generation));
+            let Some(next) = allocated
+                .unwrap_or(0)
+                .checked_add(1)
+                .filter(|_| !unallocated)
+            else {
+                let mut failure = conditional_failure();
+                if body["ReturnValuesOnConditionCheckFailure"] == "ALL_OLD"
+                    && let Some(item) = state.rows.get(&key)
+                {
+                    failure.1["Item"] = item.clone();
+                }
+                return failure;
             };
             let mut item = body["Key"].clone();
             item["generation"] = json!({"N": next.to_string()});
@@ -787,7 +802,14 @@ fn lost_delete_acknowledgement_is_uncertain_without_deleting_allocator() {
 
 #[test]
 fn allocator_failure_or_exhaustion_never_dispatches_a_value_mutation() {
-    for exhausted in [false, true] {
+    for (exhausted, mode) in [
+        (false, RecordWriteMode::Add),
+        (true, RecordWriteMode::Add),
+        (
+            true,
+            RecordWriteMode::IfGenerationMatch(RecordGeneration::from_u64(u64::MAX)),
+        ),
+    ] {
         let runtime = runtime();
         let fixture = Fixture::start();
         let provider = store(&runtime, &fixture, &settings());
@@ -800,17 +822,79 @@ fn allocator_failure_or_exhaustion_never_dispatches_a_value_mutation() {
         }
         assert!(matches!(
             runtime
-                .block_on(provider.insert(
-                    "a/exhausted",
-                    &partition,
-                    write(b"body", RecordWriteMode::Add)
-                ))
+                .block_on(provider.insert("a/exhausted", &partition, write(b"body", mode)))
                 .unwrap_err(),
             KvError::Unavailable
         ));
         assert_eq!(fixture.requests().len(), 1);
         assert_eq!(fixture.requests()[0].0, "UpdateItem");
     }
+}
+
+#[test]
+fn cas_on_a_never_allocated_generation_writes_no_allocator_or_value() {
+    let runtime = runtime();
+    let fixture = Fixture::start();
+    let provider = store(&runtime, &fixture, &settings());
+    let partition = provider.binding.layout.resolve("a/fresh").unwrap();
+    let cas = |generation| {
+        write(
+            b"body",
+            RecordWriteMode::IfGenerationMatch(RecordGeneration::from_u64(generation)),
+        )
+    };
+    assert_eq!(
+        runtime
+            .block_on(provider.insert("a/fresh", &partition, cas(7)))
+            .unwrap(),
+        RecordWriteOutcome::PreconditionFailed
+    );
+    let requests = fixture.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|(target, _)| target.as_str())
+            .collect::<Vec<_>>(),
+        ["UpdateItem"]
+    );
+    assert_eq!(
+        requests[0].1["ConditionExpression"],
+        "attribute_exists(#generation) AND #generation >= :expected AND #generation < :ceiling"
+    );
+    assert_eq!(
+        requests[0].1["ExpressionAttributeValues"][":expected"]["N"],
+        "7"
+    );
+    assert_eq!(
+        requests[0].1["ReturnValuesOnConditionCheckFailure"],
+        "ALL_OLD"
+    );
+    assert!(fixture.state.lock().unwrap().rows.is_empty());
+
+    // A generation beyond the key's allocator is rejected the same way.
+    runtime.block_on(async {
+        provider
+            .insert("a/fresh", &partition, write(b"body", RecordWriteMode::Add))
+            .await
+            .unwrap();
+        fixture.state.lock().unwrap().requests.clear();
+        assert_eq!(
+            provider
+                .insert("a/fresh", &partition, cas(2))
+                .await
+                .unwrap(),
+            RecordWriteOutcome::PreconditionFailed
+        );
+    });
+    assert_eq!(fixture.requests().len(), 1);
+    let allocator = (
+        provider.partition_key(&partition).unwrap(),
+        "g#a/fresh".to_owned(),
+    );
+    assert_eq!(
+        fixture.state.lock().unwrap().rows[&allocator]["generation"]["N"],
+        "1"
+    );
 }
 
 #[test]

@@ -969,7 +969,13 @@ where
                 registry.validate_record_requirements(app.record_store_requirements())
             });
         if let Err(error) = validation {
-            return deliver(app.admitted_error_egress(prepared, error.into()))
+            // A missing or mismatched record binding is a deployment fault, not a client error.
+            let response_error = if matches!(error, KvError::Unsupported { .. }) {
+                EdgeError::from(error)
+            } else {
+                EdgeError::internal(error)
+            };
+            return deliver(app.admitted_error_egress(prepared, response_error))
                 .map_err(|delivery_error| edge_error_to_worker(&delivery_error));
         }
     }
@@ -2171,6 +2177,71 @@ mod tests {
             Ok,
         )
         .await
+    }
+
+    #[wasm_bindgen_test]
+    async fn unbound_record_requirements_answer_server_errors_on_every_route() {
+        struct Layout;
+        impl edgezero_core::RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "cloudflare.record-dispatch"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        use edgezero_core::key_value_store::NoopKvStore;
+
+        let ordinary = || KvHandle::new(Arc::new(NoopKvStore));
+        // A missing registry or an unregistered ID is a deployment fault, while an
+        // ordinary-only binding keeps the unsupported-records answer.
+        for (id, kv, status) in [
+            ("identity", None, 500),
+            ("identity", Some(ordinary()), 500),
+            ("default", Some(ordinary()), 501),
+        ] {
+            let mut app = App::new(
+                RouterService::builder()
+                    .get("/plain", |_ctx: RequestContext| async {
+                        Ok::<_, EdgeError>("plain")
+                    })
+                    .build(),
+            );
+            app.require_record_store(id, Layout).unwrap();
+            let head = request_builder()
+                .uri("https://example.com/plain")
+                .body(Body::empty())
+                .expect("head");
+            let mut envelope = dispatch_ingress_stream_and(
+                &app,
+                head,
+                Stores {
+                    kv,
+                    ..Default::default()
+                },
+                app.monotonic_now(),
+                (GeoOutcome::NoSelection, ClientInfo::not_exposed()),
+                || Ok(Some(once(async { Ok::<_, anyhow::Error>(Bytes::new()) }))),
+                Ok,
+            )
+            .await
+            .expect("response");
+            assert_eq!(envelope.response_mut().status().as_u16(), status, "{id}");
+        }
     }
 
     #[wasm_bindgen_test]

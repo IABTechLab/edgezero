@@ -208,7 +208,11 @@ logical id under both is a collision that `config validate` rejects.
 | Fastly     | none               | none           | Yes       | Yes               |
 | Cloudflare | `secrets`          | `kv`, `config` | No        | No                |
 | Spin       | `secrets`          | `kv`, `config` | No        | No                |
-| Axum       | `secrets`          | none           | No        | No                |
+| Axum       | none               | none           | No        | No                |
+
+Axum accepts multiple secrets IDs. Implicit local secret IDs share the `EDGEZERO__SECRETS__`
+namespace, so strict startup and explicit bindings validation allow at most one of them; see
+the [Axum secret store](/guide/adapters/axum#secret-store).
 
 Fastly is the only adapter implementing `gc_config_entries` and the staging lifecycle
 actions (`DeployStaging`, `EmitVersion`, `Healthcheck`, `Rollback`); the others return

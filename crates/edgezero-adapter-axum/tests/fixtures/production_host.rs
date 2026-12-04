@@ -1236,6 +1236,8 @@ fn run_geo_fixture(selected: &str) -> anyhow::Result<()> {
 fn run_kv_geo_fixture() -> anyhow::Result<()> {
     use edgezero_adapter_axum::dev_server::run_app_with_native_stores;
     use edgezero_adapter_axum::native_stores::NativeStoreOverrides;
+    // The app owns logging in this mode; install one so operator events reach the output.
+    SimpleLogger::new().with_level(LevelFilter::Info).init()?;
     let options = AxumRunOptions::from_env()?;
     let mut overrides = NativeStoreOverrides::default();
     if let Some(root) = env::var_os("FIXTURE_GEO_ARTIFACT") {

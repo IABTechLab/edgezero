@@ -4,6 +4,10 @@ use super::*;
 use std::sync::{Arc, Barrier};
 
 const BIN: &str = "fixture-fastly-record-contract";
+/// Independent writer pairs per conditional mode. Each round races on its own key.
+const RACE_ROUNDS: usize = 50;
+/// Lead time for both writers to arrive before their shared insert start.
+const RACE_START_DELAY: Duration = Duration::from_millis(50);
 
 fn validate_receipt(receipt: &Value) -> Result<()> {
     require(
@@ -50,12 +54,17 @@ pub(super) fn validate_events(events: &[Value]) -> Result<()> {
             .iter()
             .filter(|event| event["event"] == "fastly-record-race" && event["mode"] == mode)
             .collect::<Vec<_>>();
+        let rounds = races.first().and_then(|race| race["rounds"].as_u64());
         require(
             races.len() == 1
                 && races[0]["status"] == "pass"
                 && races[0]["independent_writers"] == 2
-                && races[0]["written"] == 1
-                && races[0]["precondition_failed"] == 1,
+                && rounds.is_some_and(|rounds| rounds >= RACE_ROUNDS as u64)
+                && races[0]["written"].as_u64() == rounds
+                && races[0]["precondition_failed"].as_u64() == rounds
+                && races[0]["overlapping_rounds"]
+                    .as_u64()
+                    .is_some_and(|overlapping| overlapping >= 1 && Some(overlapping) <= rounds),
             "missing native record race evidence",
         )?;
     }
@@ -112,54 +121,101 @@ fn race_clients(port: u16, paths: [String; 2]) -> Result<Vec<Value>> {
     })
 }
 
+/// Wall-clock instant, in nanoseconds, at which both writers of one round start inserting.
+fn race_start_ns() -> Result<u64> {
+    let start = SystemTime::now().duration_since(UNIX_EPOCH)? + RACE_START_DELAY;
+    Ok(u64::try_from(start.as_nanos())?)
+}
+
+/// Whether the two writers' insert intervals, measured by the guests, overlap in time.
+fn inserts_overlap(replies: &[Value]) -> Result<bool> {
+    let instant = |reply: &Value, field: &str| {
+        reply[field]
+            .as_u64()
+            .ok_or_else(|| format!("missing native race {field}"))
+    };
+    let [first, second] = replies else {
+        return Err("native record race needs two writers".into());
+    };
+    let latest_start = instant(first, "before_ns")?.max(instant(second, "before_ns")?);
+    let earliest_end = instant(first, "after_ns")?.min(instant(second, "after_ns")?);
+    Ok(latest_start < earliest_end)
+}
+
 fn run_native_cases(port: u16, records: &mut Records) -> Result<()> {
-    let prepared = guest(&req(port, "/record-race/prepare")?)?;
+    let prepared = guest(&req(port, &format!("/record-race/prepare/{RACE_ROUNDS}"))?)?;
     require(
         prepared["record_race"] == "prepared",
         "native race preparation failed",
     )?;
-    let generation = prepared["generation"]
-        .as_u64()
-        .ok_or("missing native race generation")?;
+    let generations = prepared["generations"]
+        .as_array()
+        .map(|values| values.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
+        .filter(|generations| generations.len() == RACE_ROUNDS)
+        .ok_or("missing native race generations")?;
     for mode in ["add", "cas"] {
-        let path = |writer| {
-            if mode == "add" {
-                format!("/record-race/add/{writer}")
-            } else {
-                format!("/record-race/cas/{writer}/{generation}")
-            }
-        };
-        let replies = race_clients(port, [path("a"), path("b")])?;
-        require(
-            replies.iter().all(|reply| reply["record_race"] == mode)
-                && replies
+        let mut clients = Vec::new();
+        let mut winners = Vec::new();
+        let mut overlapping_rounds = 0_u64;
+        for (round, generation) in generations.iter().enumerate() {
+            let start = race_start_ns()?;
+            let path = |writer| {
+                if mode == "add" {
+                    format!("/record-race/add/{writer}/{round}/{start}")
+                } else {
+                    format!("/record-race/cas/{writer}/{round}/{start}/{generation}")
+                }
+            };
+            let replies = race_clients(port, [path("a"), path("b")])?;
+            let outcomes = |outcome| {
+                replies
                     .iter()
-                    .filter(|reply| reply["outcome"] == "written")
+                    .filter(|reply| reply["outcome"] == outcome)
                     .count()
-                    == 1
-                && replies
+            };
+            require(
+                replies
                     .iter()
-                    .filter(|reply| reply["outcome"] == "precondition-failed")
-                    .count()
-                    == 1,
-            "native record race did not have exactly one winner",
-        )?;
-        let winner = replies
-            .iter()
-            .find(|reply| reply["outcome"] == "written")
-            .unwrap();
-        let stored = guest(&req(port, &format!("/record-race/result/{mode}"))?)?;
+                    .all(|reply| reply["record_race"] == mode && reply["round"] == round)
+                    && outcomes("written") == 1
+                    && outcomes("precondition-failed") == 1,
+                "native record race did not have exactly one winner",
+            )?;
+            let winner = replies
+                .iter()
+                .find(|reply| reply["outcome"] == "written")
+                .unwrap();
+            winners.push(winner["writer"].clone());
+            overlapping_rounds += u64::from(inserts_overlap(&replies)?);
+            clients.extend(replies);
+        }
+        let stored = guest(&req(
+            port,
+            &format!("/record-race/result/{mode}/{RACE_ROUNDS}"),
+        )?)?;
         require(
-            stored["body"] == winner["writer"],
+            stored["bodies"].as_array() == Some(&winners),
             "native race stored the losing value",
         )?;
+        require(
+            overlapping_rounds >= 1,
+            "native record race inserts never overlapped",
+        )?;
+        let outcomes = |outcome| {
+            clients
+                .iter()
+                .filter(|reply| reply["outcome"] == outcome)
+                .count()
+        };
         records.push(
             json!({"event":"fastly-record-race","status":"pass","mode":mode,
-            "independent_writers":2,"written":1,"precondition_failed":1,
-            "winner":winner["writer"],"clients":replies,"stored":stored,"qualification":false}),
+            "independent_writers":2,"rounds":winners.len(),
+            "overlapping_rounds":overlapping_rounds,"written":outcomes("written"),
+            "precondition_failed":outcomes("precondition-failed"),"clients":clients,
+            "stored":stored,"qualification":false}),
         )?;
     }
-    let cleaned = guest(&req(port, "/record-race/cleanup")?)?;
+    let cleaned = guest(&req(port, &format!("/record-race/cleanup/{RACE_ROUNDS}"))?)?;
     require(
         cleaned["record_race"] == "cleaned",
         "native race cleanup failed",
@@ -327,7 +383,8 @@ mod tests {
         for mode in ["add", "cas"] {
             events.push(
                 json!({"event":"fastly-record-race","status":"pass","mode":mode,
-                "independent_writers":2,"written":1,"precondition_failed":1}),
+                "independent_writers":2,"rounds":RACE_ROUNDS,"overlapping_rounds":3,
+                "written":RACE_ROUNDS,"precondition_failed":RACE_ROUNDS}),
             );
         }
         events.push(
@@ -352,9 +409,39 @@ mod tests {
         let mut failed = events.clone();
         failed.push(json!({"status":"fail"}));
         assert!(validate_events(&failed).is_err());
-        let mut wrong = events;
+        let mut wrong = events.clone();
         wrong[0]["receipt"]["executed_suites"] = json!(0);
         assert!(validate_events(&wrong).is_err());
+        // A single sequential pair, or rounds that never overlapped, prove no race.
+        for (field, value) in [
+            ("rounds", json!(1)),
+            ("overlapping_rounds", json!(0)),
+            ("overlapping_rounds", json!(RACE_ROUNDS + 1)),
+            ("written", json!(1)),
+            ("precondition_failed", json!(RACE_ROUNDS - 1)),
+        ] {
+            let mut weak = events.clone();
+            weak[1][field] = value;
+            assert!(validate_events(&weak).is_err(), "{field}");
+        }
+        let mut single = events;
+        single[1]["rounds"] = json!(1);
+        single[1]["overlapping_rounds"] = json!(0);
+        single[1]["written"] = json!(1);
+        single[1]["precondition_failed"] = json!(1);
+        assert!(validate_events(&single).is_err());
+    }
+
+    #[test]
+    fn race_overlap_requires_both_insert_intervals_to_intersect() {
+        let reply = |before: u64, after: u64| json!({"before_ns":before,"after_ns":after});
+        assert!(inserts_overlap(&[reply(10, 20), reply(15, 25)]).unwrap());
+        assert!(inserts_overlap(&[reply(15, 25), reply(10, 20)]).unwrap());
+        assert!(inserts_overlap(&[reply(10, 30), reply(15, 20)]).unwrap());
+        assert!(!inserts_overlap(&[reply(10, 20), reply(20, 30)]).unwrap());
+        assert!(!inserts_overlap(&[reply(20, 30), reply(10, 15)]).unwrap());
+        assert!(inserts_overlap(&[reply(10, 20), json!({"before_ns":15})]).is_err());
+        assert!(inserts_overlap(&[reply(10, 20)]).is_err());
     }
 
     #[test]
