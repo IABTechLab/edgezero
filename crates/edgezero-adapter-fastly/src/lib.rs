@@ -121,6 +121,22 @@ where
     Ok(app)
 }
 
+/// Builds an app for an entrypoint that wires no KV store, where a declared record store
+/// could never be served.
+#[cfg(any(feature = "fastly", test))]
+fn build_app_without_kv<A>() -> Result<App, EdgeError>
+where
+    A: Hooks,
+{
+    let app = build_target_app::<A>()?;
+    if !app.record_store_requirements().is_empty() {
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "run_app_with_config does not wire KV; use run_app for record stores"
+        )));
+    }
+    Ok(app)
+}
+
 #[cfg(feature = "fastly")]
 fn init_fastly_abi() {
     FASTLY_ABI_INIT.call_once(fastly::init);
@@ -271,6 +287,7 @@ where
 /// Dispatch with an explicitly wired config store. Its name comes from the caller,
 /// and its default key is `"default"`, not a manifest logical ID. KV is not
 /// automatically injected; use [`request::FastlyService`] for explicit bindings.
+/// An app that declares a record store fails assembly here; use [`run_app`].
 ///
 /// # Errors
 /// Returns logger setup, required-store, admission-abort or terminal-delivery errors.
@@ -289,7 +306,7 @@ where
     let req = fastly::Request::from_client();
     let clock = MonotonicClock::default();
     let request_start = clock.now();
-    let app = match build_target_app::<A>() {
+    let app = match build_app_without_kv::<A>() {
         Ok(app) => app,
         Err(error) => {
             return request::send_assembly_error(req, error, request_start, clock)
@@ -408,6 +425,15 @@ mod record_requirement_tests {
                 .message()
                 .contains("record declaration uses an undeclared ID")
         );
+    }
+
+    #[test]
+    fn entrypoints_without_kv_reject_record_declarations_at_assembly() {
+        let Err(error) = super::build_app_without_kv::<Required<true>>() else {
+            panic!("an entrypoint without KV must not assemble a record app");
+        };
+        assert_eq!(error.status().as_u16(), 500);
+        assert!(error.message().contains("use run_app for record stores"));
     }
 }
 

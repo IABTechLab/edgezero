@@ -669,6 +669,42 @@ fn empty_expired_query_page_with_last_evaluated_key_is_not_filled() {
 }
 
 #[test]
+fn get_and_query_request_strong_consistency_and_key_prefix_on_the_wire() {
+    let store = RuntimeStore::new();
+    store.runtime.block_on(async {
+        store.store.put_bytes("p/a", Bytes::new()).await.unwrap();
+        store.store.get_bytes("p/a").await.unwrap();
+        store.store.list_keys_page("p/", None, 10).await.unwrap();
+        store.store.list_keys_page("", None, 10).await.unwrap();
+    });
+    let requests = store.fixture.requests();
+    let get = requests
+        .iter()
+        .find(|(target, _)| target.ends_with("GetItem"))
+        .map(|(_, body)| body)
+        .unwrap();
+    assert_eq!(get["ConsistentRead"], true);
+    let queries: Vec<_> = requests
+        .iter()
+        .filter(|(target, _)| target.ends_with("Query"))
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(queries.len(), 2);
+    for (query, condition) in queries
+        .iter()
+        .zip(["#pk = :pk AND begins_with(#sk, :prefix)", "#pk = :pk"])
+    {
+        assert_eq!(query["ConsistentRead"], true);
+        assert_eq!(query["KeyConditionExpression"], condition);
+        assert!(query.get("FilterExpression").is_none());
+    }
+    assert_eq!(
+        queries[0]["ExpressionAttributeValues"][":prefix"]["S"],
+        "p/"
+    );
+}
+
+#[test]
 fn query_at_exact_limit_can_require_one_final_empty_page() {
     let store = RuntimeStore::new();
     store.runtime.block_on(async {

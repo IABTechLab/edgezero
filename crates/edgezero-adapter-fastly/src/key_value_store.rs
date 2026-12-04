@@ -22,6 +22,9 @@ use std::str::from_utf8;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+/// Strong list pages an exact-existence check walks before it reports `Unavailable`.
+const MAX_EXISTENCE_PAGES: usize = 8;
+
 /// KV store backed by Fastly's KV Store API.
 ///
 /// Opens compiled declarations lazily per request, or wraps an explicitly opened handle.
@@ -480,7 +483,7 @@ fn exact_exists(
 ) -> Result<bool, KvError> {
     let mut cursor = None;
     let mut seen = HashSet::new();
-    loop {
+    for _ in 0..MAX_EXISTENCE_PAGES {
         let page = list(cursor.as_deref())?;
         if page.keys.iter().any(|candidate| candidate == key) {
             return Ok(true);
@@ -495,6 +498,8 @@ fn exact_exists(
         }
         cursor = Some(next);
     }
+    // Strong lists have no documented order, so stop rather than walk every descendant.
+    Err(KvError::Unavailable)
 }
 
 fn decode_ordinary_cursor(
@@ -788,6 +793,24 @@ mod tests {
             })
         })
         .unwrap_err();
+    }
+
+    #[test]
+    fn exact_existence_fails_after_its_page_bound_instead_of_walking_on() {
+        let mut calls = 0_usize;
+        let result = exact_exists("group.key", |_| {
+            calls += 1;
+            assert!(
+                calls <= MAX_EXISTENCE_PAGES,
+                "existence walked past its bound"
+            );
+            Ok(KvPage {
+                keys: vec!["group.key.child".to_owned()],
+                cursor: Some(format!("next-{calls}")),
+            })
+        });
+        assert!(matches!(result, Err(KvError::Unavailable)));
+        assert_eq!(calls, MAX_EXISTENCE_PAGES);
     }
 
     #[test]

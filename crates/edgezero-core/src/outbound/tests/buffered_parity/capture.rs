@@ -19,8 +19,8 @@ pub fn error_value(error: &EdgeError) -> Value {
     let rejection = match (error.kind(), error.message().as_str()) {
         ("internal", "internal error: GET/HEAD request must not carry a body") => Some("get_body"),
         (
-            "bad_request",
-            "Spin cannot separate the outbound Host authority from the connection target",
+            "internal",
+            "internal error: Spin cannot separate the outbound Host authority from the connection target",
         ) => Some("unsupported_authority"),
         _ => None,
     };

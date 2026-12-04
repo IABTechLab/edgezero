@@ -7,8 +7,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::primitives::Blob;
-use aws_sdk_dynamodb::types::{AttributeValue, ReturnValue, TableDescription};
+use aws_sdk_dynamodb::types::{
+    AttributeValue, ReturnValue, ReturnValuesOnConditionCheckFailure, TableDescription,
+};
 use bytes::Bytes;
 use edgezero_core::key_value_store::{KvError, KvHandle, KvPage, KvStore};
 use edgezero_core::time::Deadline;
@@ -153,26 +156,26 @@ impl DynamoDbRecordStore {
         ))
     }
 
+    /// Returns `None` when `expected` was never allocated for this key, so a CAS on it
+    /// cannot match. That case creates no allocator and sends no value write.
     async fn allocate(
         &self,
         key: &str,
         partition: &RecordPartition,
+        expected: Option<RecordGeneration>,
         deadline: Deadline,
-    ) -> Result<RecordGeneration, KvError> {
+    ) -> Result<Option<RecordGeneration>, KvError> {
         // Failure here cannot have changed a value row. An unobserved allocation
         // is merely a gap, and is never represented as a successful value write.
         self.inner
             .bounded(deadline, async {
-                let output = self
+                let mut request = self
                     .inner
                     .client
                     .update_item()
                     .table_name(&self.inner.table)
                     .set_key(Some(self.key(key, partition, "g")?))
                     .update_expression("SET #generation = if_not_exists(#generation, :zero) + :one")
-                    .condition_expression(
-                        "attribute_not_exists(#generation) OR #generation < :ceiling",
-                    )
                     .expression_attribute_names("#generation", "generation")
                     .expression_attribute_values(":zero", AttributeValue::N("0".to_owned()))
                     .expression_attribute_values(":one", AttributeValue::N("1".to_owned()))
@@ -180,12 +183,41 @@ impl DynamoDbRecordStore {
                         ":ceiling",
                         AttributeValue::N(u64::MAX.to_string()),
                     )
-                    .return_values(ReturnValue::UpdatedNew)
+                    .return_values(ReturnValue::UpdatedNew);
+                request = match expected {
+                    None => request.condition_expression(
+                        "attribute_not_exists(#generation) OR #generation < :ceiling",
+                    ),
+                    Some(generation) => request
+                        .condition_expression(
+                            "attribute_exists(#generation) AND #generation >= :expected AND #generation < :ceiling",
+                        )
+                        .expression_attribute_values(
+                            ":expected",
+                            AttributeValue::N(generation.as_u64().to_string()),
+                        )
+                        .return_values_on_condition_check_failure(
+                            ReturnValuesOnConditionCheckFailure::AllOld,
+                        ),
+                };
+                let output = match request
                     .customize()
                     .config_override(self.inner.operation_policy(deadline)?)
                     .send()
                     .await
-                    .map_err(|_error| KvError::Unavailable)?;
+                {
+                    Ok(output) => output,
+                    Err(error) => {
+                        return match error.as_service_error() {
+                            Some(UpdateItemError::ConditionalCheckFailedException(failure))
+                                if expected.is_some() && !allocator_exhausted(failure.item()) =>
+                            {
+                                Ok(None)
+                            }
+                            _ => Err(KvError::Unavailable),
+                        };
+                    }
+                };
                 let generation = output
                     .attributes
                     .as_ref()
@@ -196,7 +228,7 @@ impl DynamoDbRecordStore {
                 if generation == 0 {
                     return Err(KvError::Unavailable);
                 }
-                Ok(RecordGeneration::from_u64(generation))
+                Ok(Some(RecordGeneration::from_u64(generation)))
             })
             .await
     }
@@ -265,7 +297,16 @@ impl DynamoDbRecordStore {
             AttributeValue::N(u64::MAX.to_string()),
         );
         validate_record_size(&item)?;
-        let generation = self.allocate(key, partition, deadline).await?;
+        let cas_generation = match write.mode {
+            RecordWriteMode::IfGenerationMatch(generation) => Some(generation),
+            RecordWriteMode::Add | RecordWriteMode::Overwrite => None,
+        };
+        let Some(generation) = self
+            .allocate(key, partition, cas_generation, deadline)
+            .await?
+        else {
+            return Ok(RecordWriteOutcome::PreconditionFailed);
+        };
         item.insert(
             "generation".to_owned(),
             AttributeValue::N(generation.as_u64().to_string()),
@@ -733,6 +774,19 @@ pub(super) fn prepared_identity(
         table_arn: table.table_arn.clone(),
         table_id: table.table_id.clone(),
     })
+}
+
+/// Tells a CAS allocation that failed at the ceiling from one whose generation was never
+/// allocated. Only the latter leaves no allocator, or one below `u64::MAX`.
+fn allocator_exhausted(old: Option<&HashMap<String, AttributeValue>>) -> bool {
+    old.and_then(|item| item.get("generation"))
+        .is_some_and(|value| {
+            value
+                .as_n()
+                .ok()
+                .and_then(|number| read_unsigned(number).ok())
+                .is_none_or(|generation| generation == u64::MAX)
+        })
 }
 
 fn mutation_error<E>(error: &SdkError<E>) -> KvError

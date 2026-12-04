@@ -102,6 +102,7 @@ fn validate_wire(events: &[Value], adapter: &str) -> Result<()> {
     if adapter != "axum" {
         super::super::wire::validate_forwarding_artifact(events, adapter)?;
     }
+    super::super::wire::validate_transport_artifact(events, adapter)?;
     Ok(())
 }
 
@@ -532,6 +533,7 @@ mod tests {
         if adapter != "axum" {
             cases.extend(super::super::super::wire::forwarding_artifact(adapter));
         }
+        cases.extend(super::super::super::wire::transport_artifact(adapter));
         cases
     }
 
@@ -593,6 +595,16 @@ mod tests {
                 .cloned()
                 .collect();
             assert!(validate_wire(&without_encoding, adapter).is_err());
+            let without_transport = events
+                .iter()
+                .filter(|event| {
+                    !event["event"].as_str().is_some_and(|name| {
+                        name.starts_with("native-transport-") || name.starts_with("native-parity-")
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(validate_wire(&without_transport, adapter).is_err());
             if adapter != "axum" {
                 let without_forwarding = events
                     .iter()

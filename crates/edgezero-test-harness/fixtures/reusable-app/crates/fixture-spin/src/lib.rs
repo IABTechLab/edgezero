@@ -36,6 +36,12 @@ async fn dispatch_selected<A: Hooks>(
     if !retained {
         return edgezero_adapter_spin::run_app::<A>(req).await;
     }
+    // `dispatch_app` leaves logging to the caller; mirror `run_app`'s managed install.
+    if !A::owns_logging() {
+        edgezero_adapter_spin::init_logger(edgezero_core::resolve_logging_level(
+            &edgezero_core::env_config::EnvConfig::from_env(),
+        ))?;
+    }
     let clock = MonotonicClock::default();
     let start = clock.now();
     match retained_app::<A>(cell, edgezero_adapter_spin::SPIN_PLATFORM) {

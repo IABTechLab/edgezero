@@ -68,6 +68,17 @@ an explicit format/cutover decision, not different rules under the same identity
 Full keys remain the identity of point operations; grouping does not replace or
 shorten them.
 
+A changed layout ID or version migrates nothing, and providers react differently:
+
+| Provider              | Existing records after a layout ID or version change                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Axum redb             | The store fails to open, so startup fails.                                                                                                                         |
+| DynamoDB records      | Preparation succeeds on an empty keyspace. Old rows and allocators stay in the table unseen: lookups miss and `Add` succeeds for keys stored under the old layout. |
+| celld records, Fastly | Old rows stay visible under the new rules, and a key the new layout does not cover breaks listing as described below. Old cursors are rejected.                    |
+
+For a cutover, start the new layout on a new logical store or DynamoDB namespace and
+move records explicitly.
+
 A record-bound store must contain only keys its layout covers. Ordinary
 operations on the binding reject other keys, and listing never skips one that is
 already stored: a partition page containing it fails, and so does an ordinary
@@ -177,9 +188,18 @@ page.
 
 ## Select the native format
 
-Fastly uses its native KV record operations. Axum's local provider selects an
-explicit redb record table when the configured ID requires records. Old ordinary
-tables are not converted or silently read as records.
+Fastly uses its native KV record operations. A CAS whose generation was read
+before the key was deleted or expired returns `PreconditionFailed` on the locally
+patched Viceroy that CI uses; hosted Fastly behavior for an absent key is not yet
+verified. Its `exists_strong` lists the keys
+that start with the full key, at most 8,000 of them. When more remain and none of
+those matched, it returns `KvError::Unavailable` instead of an answer.
+`run_app` binds every declared ID. The manual `FastlyService::with_kv` binds a
+record layout only under the ID `default` and answers 500 for any other record ID;
+`run_app_with_config` wires no KV and rejects a record declaration at assembly.
+
+Axum's local provider selects an explicit redb record table when the configured ID
+requires records. Old ordinary tables are not converted or silently read as records.
 
 For DynamoDB, opt in to the generated Axum feature and matching bindings tag:
 
@@ -208,9 +228,11 @@ items have no TTL and must not be removed with values.
 
 Record PKs encode format, namespace, layout identity and declared partition. Value
 and retained allocator SKs contain the unchanged full key under separate `r#` and
-`g#` kinds. Every attempted insert allocates a per-key u64 marker with UpdateItem,
-then uses conditional or unconditional PutItem. Gaps and out-of-allocation-order
-commits are valid. No namespace-wide item is updated by every insert.
+`g#` kinds. An insert allocates a per-key u64 marker with UpdateItem, then uses
+conditional or unconditional PutItem. A CAS on a generation the key never allocated
+stops at that UpdateItem with `PreconditionFailed`; it creates no allocator and
+sends no PutItem. Gaps and out-of-allocation-order commits are valid. No
+namespace-wide item is updated by every insert.
 
 The runtime needs DescribeTable, GetItem, UpdateItem, PutItem, DeleteItem, Query
 and Scan on the reviewed table. Scan's broad read access differs from a

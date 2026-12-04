@@ -94,8 +94,9 @@ manifest declaration.
 `edgezero build`, `serve` and `deploy` for Spin require the selected component's
 `allowed_outbound_hosts` to equal `[capabilities.outbound].hosts` from `edgezero.toml` once both are
 canonicalized (order, case, duplicates and default ports are ignored). A missing field, or a list
-wider or narrower than the manifest, fails before the Spin CLI runs. With no `hosts` declaration,
-the expected field is:
+wider or narrower than the manifest, fails before the Spin CLI runs. The checked file is the one
+`[adapters.spin.adapter].manifest` names, or `spin.toml` in the application root when that key is
+unset; with neither, these commands fail. With no `hosts` declaration, the expected field is:
 
 ```toml
 # spin.toml
@@ -104,6 +105,9 @@ allowed_outbound_hosts = ["https://*:*"]
 ```
 
 With `hosts = ["api.example.com"]`, declare `allowed_outbound_hosts = ["https://api.example.com"]`.
+Entries with another literal scheme, such as `redis://cache:6379` or `postgres://db:5432`, serve
+Spin's non-HTTP outbound APIs and are never consulted for outbound HTTP, so the check ignores them. Wildcard-scheme (`*://`), templated (`{{ ... }}`), CIDR and
+port-range entries fail, because EdgeZero cannot verify them against `[capabilities.outbound].hosts`.
 
 Spin exposes raw header bytes and drives isolated batch slots in completion order. Cache bypass
 adds no synthetic origin header because the adapter owns no intermediary cache. A wire-authority
@@ -363,8 +367,11 @@ The provider defaults to off. `EDGEZERO__ADAPTER__GEO__PROVIDER`, `__STORE_ID`,
 `__PIN`, `__READER_IP`, `__CREDENTIAL_VARIABLE` and `__LOOKUP_TIMEOUT_MS` override
 matching manifest defaults. A timeout must be 1–30000 milliseconds. Invalid pins,
 undeclared logical bindings, unknown geo override keys and mixed provider settings
-are configuration errors; `provider = "off"` must not retain source settings.
-Spin rejects Axum's peer/CloudFront policy and `max_in_flight` fields.
+are configuration errors. `EDGEZERO__ADAPTER__GEO__PROVIDER=off` turns a baked
+selection off for one deployment and ignores the manifest's other geo keys. Any other
+`EDGEZERO__ADAPTER__GEO__*` setting beside it, or a source key beside a manifest
+`provider = "off"`, is still an error. Spin rejects Axum's peer/CloudFront policy and
+`max_in_flight` fields.
 
 Declare the physical store and credential variable in the consuming component's
 `spin.toml` (replace `my-app` with its component id):
@@ -436,11 +443,24 @@ result. Outcomes retain provider `kv`; a location has `GeoSource::Kv` and
 - A valid dataset gap: `NoMatch`; a source country unsupported by core: `UnsupportedGeography`.
 - A country without subdivision remains country-only.
 
+A `ProviderFailure` also logs a warning on the `edgezero::boot` target, which the managed
+logger keeps at Warn whatever the runtime level: `event=geo_lookup_failed reason=credential`
+when the credential variable is missing, unreadable or not a valid token, `reason=binding`
+when no KV handle for `store_id` reached the request, `reason=timeout` when the secret read
+or lookup ran out of time, and `reason=store` for a failed read or a missing or corrupt
+pinned object. A wrong store label or missing `key_value_stores` grant also logs the
+`declared Spin KV store` open warning. These lines never include the visitor IP, the token,
+a store key or error text; untrusted or incomplete visitor input logs nothing. Each reason
+is logged once per component instance, so a host that creates an instance per request logs
+one line per failing request. No state outlives the instance, so unlike Axum there is no
+`event=geo_lookup_recovered`: the warnings stop when lookups recover.
+
 Managed dispatch (`run_app`, `run_app_with_platform`, and `dispatch_app`) strips both
 private headers before admission, middleware and handlers, even when geo is off; original bytes still count toward header limits. Public header
-or extension mutations cannot change the private outcome. Configuration errors fail
-assembly; ordinary geo errors do not themselves choose an HTTP status or grant
-permission. Applications must define unavailable/error policy and geography-sensitive
+or extension mutations cannot change the private outcome. Selection errors fail
+assembly. A missing or invalid credential variable, store binding or pinned dataset is
+found only per request, as `ProviderFailure` with the warning above. Geo errors do not
+themselves choose an HTTP status or grant permission. Applications must define unavailable/error policy and geography-sensitive
 cache behavior, including error responses. Local runtime verification does not certify
 hosted proxy protection, data accuracy, licensed-data permissions or production load.
 

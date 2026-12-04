@@ -4,18 +4,29 @@
 
 ### Axum diagnostics and proxy trust
 
-Managed Axum hosting now removes raw `Forwarded` and `X-Forwarded-*` fields before
-admission, even with the default no-trust policy. Use checked metadata in place of those
-headers. Invalid or unresolved assertions from a trusted proxy leave the client unavailable;
-the socket peer is still available separately. Managed framework extractor errors use fixed
-public text. See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration,
-readiness settings, and request records.
+- **Breaking:** Managed Axum hosting now removes raw `Forwarded` and every `X-Forwarded-*`
+  field before admission, under every proxy policy, including the default no-trust policy.
+  Use checked metadata in place of those headers. Invalid or unresolved assertions from a
+  trusted proxy leave the client unavailable; the socket peer is still available separately.
+- **Breaking:** On managed Axum, `edgezero_core::ForwardedHost` returns the trust-checked
+  public host and never reads raw `X-Forwarded-Host`. Without trusted proxy configuration
+  that is the direct `Host`, or `localhost` when there is none. Fastly, Cloudflare, Spin, and
+  the low-level `request::into_core_request` converter still return the raw,
+  client-controlled header.
+- **Breaking:** Managed framework path, query, and form parse errors return fixed text with
+  HTTP 400, and managed `Validated*` extractors return `validation failed` with HTTP 422. JSON
+  parse errors on bodies carrying the native buffering policy, including those from the
+  low-level converter, return `invalid JSON payload` without serde detail.
+
+See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration, readiness
+settings, and request records.
 
 ### Native AWS stores on Axum
 
 - Opt into AppConfig Agent and Secrets Manager for read-only startup snapshots, or DynamoDB
   for live KV. Select providers per logical store ID. All are off by default. `aws-stores`
-  enables the two snapshot providers; add `aws-dynamodb` for KV.
+  enables the two snapshot providers; add `aws-dynamodb` for KV. The managed Axum logger caps
+  AWS SDK log targets at `INFO`, so `trace` logging does not emit SDK request or response bodies.
 - Generated Axum entrypoints preserve local development without a bindings file. With an
   explicit `EDGEZERO__STORE_BINDINGS_FILE`, startup checks compiled features and prepares
   the selected stores before listening. Legacy `run_app` and `run_app_with_preflight` reject
@@ -87,13 +98,15 @@ readiness settings, and request records.
 
 - Axum can opt into lookup from a pinned KV dataset with the `geo-kv` feature. Off is still
   the default. See the [native Geo guide](docs/guide/native-geo.md#serve-a-csv-backed-kv-index)
-  for setup and request budgets.
+  for setup and request budgets. Request-time lookup failures log
+  `event=geo_lookup_failed reason=saturated|timeout|store` once per reason, then
+  `event=geo_lookup_recovered`, without reader IPs or keys.
 - `GeoUnavailableReason` adds `MissingReaderIp`, `NoMatch`, and `UnsupportedGeography` and is
   now non-exhaustive. Handle the new reasons where relevant and keep a wildcard that treats
   unknown reasons as unavailable. Add wildcard arms to exhaustive matches on `GeoSource` and
-  `GeoTrustBasis` when upgrading from the earlier CloudFront-only API. Axum callers that
-  match `NativeGeoSelection` or `NativeGeoConfigError` must also account for the new KV
-  variants.
+  `GeoTrustBasis` when upgrading from the earlier CloudFront-only API. `NativeGeoSelection`
+  and `NativeGeoConfigError` are now non-exhaustive, so Axum callers that match either need
+  a wildcard arm. `NativeGeoSelection::Kv` exists only with the `geo-kv` feature.
 - `kv` is reserved for the built-in provider. If an application uses `kv` as a supplied
   provider label, rename it to an application-specific value, such as `example.kv`.
 
@@ -102,7 +115,8 @@ readiness settings, and request records.
 - Spin can resolve `ctx.geo()` from a pinned KV dataset. Select it in `[adapters.spin.geo]`
   with `provider = "kv"`, `store_id`, `pin`, `reader_ip = "authenticated-header"` and
   `credential_variable`. `lookup_timeout_ms` defaults to 250 and accepts 1–30000. Off is still
-  the default, and each `EDGEZERO__ADAPTER__GEO__*` variable overrides its key. See
+  the default, and each `EDGEZERO__ADAPTER__GEO__*` variable overrides its key;
+  `EDGEZERO__ADAPTER__GEO__PROVIDER=off` turns a baked selection off without a rebuild. See
   [Geographic context from a pinned KV dataset](docs/guide/adapters/spin.md#geographic-context-from-a-pinned-kv-dataset).
 - The visitor IP is trusted only from an operator proxy that replaces `x-edgezero-geo-ip` and
   sends `x-edgezero-geo-token`. The adapter compares the token in constant time with the Spin
@@ -114,6 +128,10 @@ readiness settings, and request records.
 - An invalid selection fails assembly, so every request gets a redacted 500. This covers
   unknown `EDGEZERO__ADAPTER__GEO__*` keys, undeclared stores, malformed pins, out-of-range
   timeouts, Axum-only fields and settings left beside `provider = "off"`.
+- A Spin KV lookup that fails for a deployment reason logs
+  `event=geo_lookup_failed reason=credential|binding|timeout|store` on the `edgezero::boot`
+  target, once per reason per component instance, without the visitor IP, token, keys or
+  error text. Spin keeps no state between instances, so it logs no `event=geo_lookup_recovered`.
 - Publish datasets with the operator-only loader in `examples/geo-spin-loader`. Serving performs
   exact-key reads and never writes to KV.
 - The Cloudflare guide now documents platform geography through `run_app` and `dispatch_app`
@@ -251,7 +269,10 @@ readiness settings, and request records.
 - Deploy the EdgeZero store service in `services/celld-store` unmodified to an official celld
   release (tested with v0.6.3). Its policy maps aliases to namespaces and holds grants or token
   SHA-256 verifiers. Each namespace is one Durable Object that replies once a write is durable and
-  answers a repeated mutation ID with its first outcome. The client sends each mutation once.
+  answers a repeated mutation ID with its first outcome. The client sends each mutation once, with
+  its remaining time budget. The service rejects a mutation that reaches its object after that
+  budget, counted from the service's receipt and capped at 10 s. A failed write can still land
+  after the error, and after a later write to the same key.
 - After a store reset, every call on a handle that saw the old instance fails until the app
   restarts, and a write that fails this way may already have committed. Offline validation checks
   structure only:
@@ -1618,6 +1639,11 @@ checkpoints and unverified qualification gates rather than presenting them as ne
   integrity failure, deserialization, validation, overflow, deadline, and provider-read failures
   through `StoreExtractionReason` and typed store errors rather than the previous coarse extraction
   classifications.
+- Classify a secret key name that its store rejects (for example Axum's environment-variable
+  charset or Spin's `InvalidName`) as `StoreExtractionReason::InvalidSecretKey`: 503
+  `config_out_of_date` with `Retry-After: 60` and the secret's `field_path`, as before. The name
+  comes from the pushed config blob, so `InvalidKey` (400 `bad_request`) covers only the root
+  config-store key.
 - Require provider implementations of `ConfigStore::get_bounded` and
   `SecretStore::get_bytes_bounded`; there is no default unbounded-read-then-check implementation.
   Return `BoundedStoreRead` with explicit backend bytes and an optional value.
@@ -1665,7 +1691,9 @@ constructor row is historical and superseded by the six-argument outbound migrat
 `owns_logging = true` now explicitly owns backend installation, backend filters, and the facade
 maximum before entering an adapter runner. `resolve_logging_level(&EnvConfig)` shares runtime
 level resolution. Managed Axum/Fastly loggers retain `edgezero::boot` warnings and errors at
-`Warn` even when ordinary logging is `Error` or `Off`. Cloudflare/Spin initializers remain no-ops.
+`Warn` even when ordinary logging is `Error` or `Off`. Cloudflare and Spin managed runners install
+their console/stderr backends, with the same boot filter, through fallible `init_logger(level)`;
+a preinstalled foreign logger fails the request unless the app sets `owns_logging = true`.
 
 Fastly `runtime_env_config`, `FastlyRuntimeConfig`, and `emit_boot_diagnostics()` are removed.
 Custom entrypoints use baked `Hooks::logging_for("fastly")` and logical store aliases through
@@ -1721,12 +1749,18 @@ errors remain visible on stderr regardless of runtime logging level.
 | Decoder helpers without a memory policy                                                               | Codec helpers accepting decoder budgets and Brotli window policy                                                                                                   |
 | Response-returning Fastly entrypoints and `#[fastly::main]`                                           | An undecorated `main` calling a send-owning adapter runner                                                                                                         |
 | Transport-blind response converters and stream-buffer fallback constants                              | Adapter-owned response-egress coordinators                                                                                                                         |
+| Spin `SpinFullResponse` from `run_app`, `dispatch_app`, `AppExt::dispatch` and `request::dispatch*`   | `SpinResponse`, the raw WASIp3 response whose body the adapter's egress coordinator writes. Return it unchanged; change responses in middleware or handlers        |
 | Fastly `runtime_env_config(...) -> EnvConfig`                                                         | Removed. Use `run_app`, `run_app_with_hooks`, or `request::send_request_with_registries_and_hooks` with baked `Hooks::stores()` and `Hooks::logging_for("fastly")` |
+| Fastly `request::into_core_request_with_registries` (convert, then drive `oneshot`)                   | `request::send_request_with_registries_and_hooks` with `prepare` / `finalize` hooks, or `run_app_with_hooks`; `request::into_core_request` without registries      |
+| Fastly `run_app_with_request_extensions` / `serve_app_with_request_extensions`                        | `run_app_with_hooks` / `serve_app_with_hooks`. `prepare` receives `&mut fastly::Request` and the extensions; `finalize` borrows routed responses                   |
+| Fastly logging `endpoint` `stdout` / `stderr`, or containing `:` or a line feed, previously accepted  | Rejected at load and when `app!` compiles. Name a provisioned Fastly log endpoint (for example `app_log`); use `echo_stdout = true` for stdout output              |
 | `RequestContext::request()` and `request_mut()`                                                       | `method()`, `uri()`, `version()`, `headers()`/`headers_mut()`, `extensions()`/`extensions_mut()`, `parts()`/`parts_mut()`; `take_body()` or `into_request()`       |
+| `PreDispatchHook::handle(&mut Request)` and hook body replacement through `body_mut()`                | `handle(&mut PreDispatchRequest)` with bounded `body_bytes(max)`, `transform_body(max_in, max_out, f)`, `map_body(max_out, f)`. Changed heads are revalidated      |
 | Public Axum `EdgeZeroAxumService` and the `service` / `response` modules (now private)                | `dev_server::run_app` / `run_app_with_preflight`, or `AxumDevServer::with_config` with its store setters and `run()` / `serve(listener, shutdown)`                 |
 | Unknown top-level `edgezero.toml` keys, previously ignored                                            | Rejected at load and when `app!` compiles. Use only `adapters`, `app`, `capabilities`, `environment`, `logging`, `stores` and `triggers`                           |
-| Spin `allowed_outbound_hosts`, previously unchecked                                                   | Spin `build` / `serve` / `deploy` require it to equal the canonical `[capabilities.outbound].hosts` (default `["https://*:*"]`)                                    |
+| Spin `allowed_outbound_hosts`, previously unchecked                                                   | HTTP entries of the configured, else app-root, `spin.toml` must equal `[capabilities.outbound].hosts` (default `["https://*:*"]`) for `build`/`serve`/`deploy`     |
 | `validate_for_dispatch` / `image_optimizer::validate_options` contract violations as 400              | 500 `Internal`, `message()` `internal error: <text>`; match `EdgeError::Internal`. Forwarding a non-portable method or buffered GET/HEAD body answers 500          |
+| Adapter unsupported-option, Spin host-denial and `OutboundRedirectLimit::new` rejections as 400       | 500 `Internal`: Image Optimizer on Axum, Cloudflare, Spin or Fastly begin/batch; Spin Host override or host denial; non-UTF-8 Cloudflare header value              |
 | Validated extractor 422 messages echoing rejected values from the validator's `Display`               | `` {field}: failed `{rule}` validation ``, naming only the first violating field                                                                                   |
 
 Earlier PR revisions additionally require these migrations:

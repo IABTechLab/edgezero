@@ -118,7 +118,7 @@ failed or wrong-phase Spin proof. No extra runtime suite or CI job is introduced
 
 Unsupported Image Optimizer precedence shares one `test-utils` conformance helper across the
 adapter-owned test phases. Real adapter validation and empty native batches are retained; expired
-requests produce attributed 504s without options and named 400s with unsupported options. Counted
+requests produce attributed 504s without options and named 500s with unsupported options. Counted
 pending bodies, transport boundaries and timers prove zero activity, with a finite test poll budget.
 Fastly tests Begin/Batch only; its successful native optimizer Send/Follow qualification stays open.
 
