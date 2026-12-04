@@ -313,7 +313,7 @@ where
         let source_waker = SourceWake::waker(cx.waker(), &requested);
         let mut source_cx = Context::from_waker(&source_waker);
         driver.with_current(|| {
-            let mut turns = 0;
+            let mut idle_turns = 0;
             loop {
                 requested.store(false, Ordering::Relaxed);
                 if let Poll::Ready(result) =
@@ -324,13 +324,6 @@ where
                         Err(error) => Some(OutboundBatchDriverEvent::Failed(error)),
                     });
                 }
-                if turns == limit.get() {
-                    // The last source poll finalizes any just-serviced provider event.
-                    // Preserve cooperative work for the next poll instead of spinning.
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                turns = turns.saturating_add(1);
                 let progressed = match captured.with(|| driver.observe_ready()).and_then(identity) {
                     Ok(progressed) => progressed,
                     Err(error) => {
@@ -338,9 +331,20 @@ where
                     }
                 };
                 // Finalize this turn before another provider call can advance the clock.
-                if !progressed && !requested.load(Ordering::Relaxed) {
+                // Provider progress is finite (one head, one bounded read or one expiry per
+                // turn), so only self-woken turns without progress count against the limit.
+                if progressed {
+                    continue;
+                }
+                if !requested.load(Ordering::Relaxed) {
                     return Poll::Pending;
                 }
+                if idle_turns == limit.get() {
+                    // Preserve cooperative work for the next poll instead of spinning.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                idle_turns = idle_turns.saturating_add(1);
             }
         })
     });

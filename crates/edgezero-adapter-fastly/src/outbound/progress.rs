@@ -2052,7 +2052,7 @@ mod tests {
             OutboundBatch, OutboundBatchCheck, OutboundBatchDriverEvent, OutboundRequest,
             OutboundScopeOwner, OutboundTime,
         };
-        for length in [0, 100, READ_BYTES * 2] {
+        for length in [0, 100, READ_BYTES * 2, READ_BYTES * 64] {
             let callback = OutboundScopeOwner::callback();
             let (progress, observed, now) = fixture();
             observed.borrow_mut().spurious_heads = usize::MAX;
@@ -2119,7 +2119,7 @@ mod tests {
     fn begun_readiness_caches_a_complete_buffered_body_before_late_collection() {
         use super::super::scope::begin;
         use edgezero_core::{OutboundScopeOwner, OutboundTime};
-        for length in [0, 100, READ_BYTES * 2] {
+        for length in [0, 100, READ_BYTES * 2, READ_BYTES * 64] {
             let callback = OutboundScopeOwner::callback();
             let (progress, observed, now) = fixture();
             observed.borrow_mut().spurious_heads = usize::MAX;
@@ -2161,6 +2161,64 @@ mod tests {
             assert!(observed.borrow().waits.is_empty());
             assert_eq!(released.get(), 2);
         }
+    }
+
+    #[test]
+    fn batch_check_records_the_first_of_four_quarter_mebibyte_bodies() {
+        use super::super::{scope::schedule_batch, testing};
+        use edgezero_core::{
+            OutboundBatch, OutboundBatchCheck, OutboundBatchDriverEvent, OutboundRequest,
+            OutboundScopeOwner, OutboundTime,
+        };
+        use futures_util::stream::FuturesUnordered;
+        let length = READ_BYTES * 16;
+        let callback = OutboundScopeOwner::callback();
+        let (progress, observed, now) = fixture();
+        observed.borrow_mut().spurious_heads = usize::MAX;
+        let released = Rc::new(Cell::new(0));
+        let entered = *now.lock().unwrap();
+        let time = OutboundTime::new(progress.clock(), super::wait_current);
+        let mut pipelines = FuturesUnordered::new();
+        for index in 0_usize..4 {
+            let future =
+                callback.with(|| buffered_readiness_pipeline(&progress, &now, &released, length));
+            let clock = progress.clock();
+            pipelines.push(async move {
+                let outcome = future.await;
+                OutboundBatchDriverEvent::Item {
+                    index,
+                    completed_at: clock.now(),
+                    outcome,
+                }
+            });
+        }
+        let source = stream! { while let Some(item) = pipelines.next().await { yield item; } };
+        let receiver = callback
+            .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered, 4));
+        let context = testing::batch_context_for_requests(
+            repeat_with(|| {
+                OutboundRequest::get("https://fixture.invalid/")
+                    .unwrap()
+                    .timeout(Duration::from_millis(100))
+            })
+            .take(4)
+            .collect(),
+            time,
+            budget(&now, 200, BudgetSource::BatchCutoff).deadline,
+        );
+        let mut batch = OutboundBatch::from_driver(context, receiver, testing::owner());
+        observed.borrow_mut().spurious_heads = 0;
+        *now.lock().unwrap() = entered + Duration::from_millis(7);
+        let OutboundBatchCheck::Item(item) = batch.check().unwrap() else {
+            panic!("one observation must finalize the first arrived buffered body");
+        };
+        let (_, result) = item.into_parts();
+        assert_eq!(result.elapsed, Duration::from_millis(7));
+        assert_eq!(
+            result.outcome.unwrap().body().as_bytes().unwrap().len(),
+            length
+        );
+        assert!(observed.borrow().waits.is_empty());
     }
 
     fn buffered_readiness_pipeline(
