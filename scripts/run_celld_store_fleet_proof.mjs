@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { EdgeZeroStore } from "../services/celld-store/src/index.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const DEFAULT_IMAGE = "rustfs/rustfs:1.0.1";
@@ -47,15 +48,38 @@ export function serviceConfig(policy = trustedPolicy) {
   };
 }
 
-function run(command, args, options = {}) {
+function killGroup(child) {
+  if (!child.pid) return;
+  try { process.kill(-child.pid, "SIGKILL"); } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+}
+
+function runCommand(command, args, { signal, timeoutMs = 600_000, ...options } = {}) {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], ...options });
+    const child = spawn(command, args, { ...options, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.once("error", reject);
-    child.once("close", (code) => (code === 0 ? resolve(stdout) : reject(new Error(`${command} ${args.join(" ")} failed (${code}): ${stderr}`))));
+    let failure;
+    const stop = (reason) => {
+      failure ??= reason;
+      try { killGroup(child); } catch (error) { failure = error; }
+    };
+    const abort = () => stop(signal.reason);
+    const timer = setTimeout(() => stop(new Error(`${command} deadline exceeded`)), timeoutMs);
+    signal?.addEventListener("abort", abort, { once: true });
+    const clean = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
+    child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).slice(-65_536); });
+    child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-65_536); });
+    child.once("error", (error) => { clean(); reject(error); });
+    child.once("close", (code) => {
+      clean();
+      try { killGroup(child); } catch (error) { failure ??= error; }
+      if (failure) reject(failure);
+      else if (code === 0) resolve(stdout);
+      else reject(new Error(`${command} ${args.join(" ")} failed (${code}): ${stderr}`));
+    });
   });
 }
 
@@ -69,28 +93,34 @@ async function freePort() {
   });
 }
 
-async function waitFor(check, label, timeoutMs = 60_000) {
+async function waitForReady(check, label, timeoutMs = 60_000, signal) {
   const end = Date.now() + timeoutMs;
   for (;;) {
+    signal.throwIfAborted();
     try {
       if (await check()) return;
     } catch {
+      signal.throwIfAborted();
       // Not ready yet.
     }
     if (Date.now() > end) throw new Error(`timeout waiting for ${label}`);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await delay(250, undefined, { signal });
   }
 }
 
 /** Forwards to the real internal listener; can drop one reply after forwarding a matching request. */
 export function faultProxy(listenPort, targetPort) {
   const state = { dropNext: null, forwarded: new Map(), holdUntil: new Map(), server: null };
+  const sockets = new Set();
   state.server = createServer((client) => {
     const upstream = connect(targetPort, "127.0.0.1");
+    sockets.add(client);
+    sockets.add(upstream);
     let dropping = false;
     let pending = [];
     let releaseAt = 0;
     let release;
+    let dropTimer;
     client.on("data", (chunk) => {
       const text = chunk.toString("latin1");
       for (const [marker, count] of state.forwarded) {
@@ -111,17 +141,29 @@ export function faultProxy(listenPort, targetPort) {
         state.dropNext = null;
         dropping = true;
         upstream.write(chunk);
-        setTimeout(() => client.destroy(), 300);
+        dropTimer = setTimeout(() => client.destroy(), 300);
         return;
       }
       upstream.write(chunk);
     });
     upstream.on("data", (chunk) => { if (!dropping) client.write(chunk); });
-    const close = () => { clearTimeout(release); client.destroy(); upstream.destroy(); };
+    const close = () => {
+      clearTimeout(release);
+      clearTimeout(dropTimer);
+      pending = [];
+      sockets.delete(client);
+      sockets.delete(upstream);
+      client.destroy();
+      upstream.destroy();
+    };
     client.on("close", close);
     upstream.on("close", close);
     client.on("error", close);
     upstream.on("error", close);
+  });
+  state.close = () => new Promise((resolve) => {
+    for (const socket of sockets) socket.destroy();
+    state.server.close(resolve);
   });
   state.server.listen(listenPort, "127.0.0.1");
   return state;
@@ -131,21 +173,22 @@ function mutationId() {
   return randomBytes(16).toString("base64url");
 }
 
-async function put(base, key, value, id = mutationId()) {
+async function putValue(base, key, value, id = mutationId(), signal) {
   const response = await fetch(`${base}/v1/stores/state/put?key=${encodeURIComponent(key)}`, {
     method: "POST",
     headers: { "x-edgezero-mutation-id": id },
     body: value,
+    signal,
   });
   return { status: response.status, id };
 }
 
-async function read(base, key) {
-  const response = await fetch(`${base}/v1/stores/state/value?key=${encodeURIComponent(key)}`);
+async function readValue(base, key, signal) {
+  const response = await fetch(`${base}/v1/stores/state/value?key=${encodeURIComponent(key)}`, { signal });
   return response.status === 200 ? response.text() : null;
 }
 
-async function recordRequest(base, instance, operation, key, payload, id = mutationId()) {
+async function recordRequest(base, instance, operation, key, payload, id = mutationId(), signal) {
   const response = await fetch(`${base}/v1/stores/state/${operation}?key=${encodeURIComponent(key)}`, {
     method: operation === "record" ? "GET" : "POST",
     headers: {
@@ -155,6 +198,7 @@ async function recordRequest(base, instance, operation, key, payload, id = mutat
       "content-type": "application/json",
     },
     ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+    signal,
   });
   const reply = response.status === 204 ? null : await response.json();
   return { status: response.status, row: response.status === 200 ? reply : null, error: reply?.error ?? null,
@@ -173,33 +217,55 @@ function sha256(path) {
 export async function runFleetProof({ env = process.env, log = console.log } = {}) {
   const celld = env.CELLD_BIN;
   if (!celld || !isAbsolute(celld)) throw new Error("CELLD_BIN must select an absolute official celld executable; no passing skip");
-  const version = (await run(celld, ["--version"])).trim();
-  if (version !== "celld 0.6.3") throw new Error(`expected official celld 0.6.3, got ${version}`);
-  const binaryDigest = sha256(celld);
-  log(`celld version: ${version}; executable SHA-256 ${binaryDigest}`);
-  log(`service src/index.js SHA-256 ${sha256(join(root, "services/celld-store/src/index.js"))}`);
-  const help = await run(celld, ["--help"]);
-  if (help.includes("--store-api-config")) throw new Error("CELLD_BIN is a modified celld; this proof requires an official release");
-  const image = env.CELLD_PROOF_BUCKET_IMAGE ?? DEFAULT_IMAGE;
-  const work = mkdtempSync(join(tmpdir(), "edgezero-fleet-proof-"));
+  const controller = new AbortController();
+  const { signal } = controller;
+  const interrupt = () => controller.abort(new Error("fleet proof interrupted"));
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+  const run = (command, args, options) => runCommand(command, args, { ...options, signal });
+  const waitFor = (check, label, timeout) => waitForReady(check, label, timeout, signal);
+  const put = (base, key, value, id) => putValue(base, key, value, id, signal);
+  const read = (base, key) => readValue(base, key, signal);
+  let work;
   const container = `edgezero-fleet-proof-${process.pid}`;
   const children = [];
   let proxy;
-  const cleanup = async () => {
-    for (const child of children) {
-      try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+  let cleaning;
+  const cleanup = () => cleaning ??= (async () => {
+    try {
+      await Promise.all(children.map(async (child) => {
+        const closed = child.exitCode !== null || child.signalCode !== null
+          ? Promise.resolve() : new Promise((resolve) => child.once("close", resolve));
+        killGroup(child);
+        await closed;
+      }));
+    } finally {
+      try { await proxy?.close(); } finally {
+        try {
+          if (work) await runCommand("docker", ["rm", "-f", container], { env, timeoutMs: 5_000 }).catch(() => {});
+        } finally {
+          if (work) rmSync(work, { recursive: true, force: true });
+        }
+      }
     }
-    proxy?.server.close();
-    await run("docker", ["rm", "-f", container]).catch(() => {});
-    rmSync(work, { recursive: true, force: true });
-  };
+  })();
   try {
+    const version = (await run(celld, ["--version"], { env })).trim();
+    if (version !== "celld 0.6.3") throw new Error(`expected official celld 0.6.3, got ${version}`);
+    const binaryDigest = sha256(celld);
+    log(`celld version: ${version}; executable SHA-256 ${binaryDigest}`);
+    log(`service src/index.js SHA-256 ${sha256(join(root, "services/celld-store/src/index.js"))}`);
+    const help = await run(celld, ["--help"], { env });
+    if (help.includes("--store-api-config")) throw new Error("CELLD_BIN is a modified celld; this proof requires an official release");
+    const image = env.CELLD_PROOF_BUCKET_IMAGE ?? DEFAULT_IMAGE;
+    signal.throwIfAborted();
+    work = mkdtempSync(join(tmpdir(), "edgezero-fleet-proof-"));
     const bucketPort = await freePort();
     await run("docker", ["run", "-d", "--name", container, "-p", `127.0.0.1:${bucketPort}:9000`,
-      "-e", `RUSTFS_ACCESS_KEY=${ACCESS_KEY}`, "-e", `RUSTFS_SECRET_KEY=${SECRET_KEY}`, image]);
+      "-e", `RUSTFS_ACCESS_KEY=${ACCESS_KEY}`, "-e", `RUSTFS_SECRET_KEY=${SECRET_KEY}`, image], { env });
     const endpoint = `http://127.0.0.1:${bucketPort}`;
     await waitFor(async () => {
-      await run("curl", ["--silent", "--fail", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", `${ACCESS_KEY}:${SECRET_KEY}`, "-X", "PUT", `${endpoint}/${BUCKET}`]);
+      await run("curl", ["--silent", "--fail", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", `${ACCESS_KEY}:${SECRET_KEY}`, "-X", "PUT", `${endpoint}/${BUCKET}`], { env });
       return true;
     }, "bucket creation");
     const cellEnv = { PATH: env.PATH, HOME: join(work, "home"), AWS_ACCESS_KEY_ID: ACCESS_KEY, AWS_SECRET_ACCESS_KEY: SECRET_KEY, AWS_REGION: "us-east-1", NO_COLOR: "1" };
@@ -211,17 +277,20 @@ export async function runFleetProof({ env = process.env, log = console.log } = {
     await run(celld, ["deploy", service, ...bucketArgs], { env: cellEnv });
 
     const ports = { a: await freePort(), aInternal: await freePort(), b: await freePort(), bInternal: await freePort(), bAdvertised: await freePort() };
+    signal.throwIfAborted();
     proxy = faultProxy(ports.bAdvertised, ports.bInternal);
     const startNode = (name, listen, internal, advertise) => {
+      signal.throwIfAborted();
       const child = spawn(celld, [...bucketArgs, "--listen", `127.0.0.1:${listen}`, "--internal-listen", `127.0.0.1:${internal}`, "--advertise", `127.0.0.1:${advertise}`], {
         env: { ...cellEnv, CELLD_NODE: `fleet-proof-${name}`, CELLD_WATCH: join(work, name) },
         detached: true,
         stdio: "ignore",
       });
       children.push(child);
+      child.once("error", (error) => controller.abort(error));
       return child;
     };
-    const healthy = (port) => async () => (await fetch(`http://127.0.0.1:${port}/.well-known/celld/health`)).ok;
+    const healthy = (port) => async () => (await fetch(`http://127.0.0.1:${port}/.well-known/celld/health`, { signal })).ok;
     startNode("a", ports.a, ports.aInternal, ports.aInternal);
     const nodeB = startNode("b", ports.b, ports.bInternal, ports.bAdvertised);
     await waitFor(healthy(ports.a), "node A");
@@ -235,7 +304,7 @@ export async function runFleetProof({ env = process.env, log = console.log } = {
     // celld returns a peer tunnel to its idle pool once a reply body has been
     // streamed, so a read through A leaves a pooled tunnel for the next call.
     if (await read(viaA, "forwarded") !== "a") throw new Error("forwarded read failed");
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await delay(300, undefined, { signal });
 
     // 1 and 2: lose the reply after B ran the mutation.
     const id = mutationId();
@@ -250,11 +319,11 @@ export async function runFleetProof({ env = process.env, log = console.log } = {
 
     // Record Add and CAS must also answer their first success after an actual
     // internal resend. Without the ledger, each resend would reject its own write.
-    const capability = await fetch(`${viaA}/v1/stores/state/capabilities`);
+    const capability = await fetch(`${viaA}/v1/stores/state/capabilities`, { signal });
     if (!capability.ok) throw new Error("record preparation failed");
     const instance = capability.headers.get("x-edgezero-store-instance");
     if (!instance) throw new Error("missing prepared instance");
-    const recordCall = (operation, key, payload, id) => recordRequest(viaA, instance, operation, key, payload, id);
+    const recordCall = (operation, key, payload, id) => recordRequest(viaA, instance, operation, key, payload, id, signal);
     const baseline = (await put(viaA, "record-baseline", "baseline"));
     if (baseline.status !== 204) throw new Error("record baseline failed");
     const baselineRow = (await recordCall("record", "record-baseline")).row;
@@ -273,7 +342,7 @@ export async function runFleetProof({ env = process.env, log = console.log } = {
         throw new Error(`record ${mode} did not apply exactly once`);
       }
       log(`record ${mode}: ${count} internal deliveries, one generation allocation, original success`);
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await delay(300, undefined, { signal });
     }
     // Hold delivery after Worker admission but before the object transaction.
     // Every retry with this ID is held beyond the same original apply window.
@@ -324,7 +393,11 @@ export async function runFleetProof({ env = process.env, log = console.log } = {
     if (sha256(celld) !== binaryDigest) throw new Error("tested executable changed");
     log("Fleet proof passed: ordinary KV and record resend neutralized; records, metadata, allocator and rejection ledger survived owner loss.");
   } finally {
-    await cleanup();
+    try { await cleanup(); } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", interrupt);
+    }
+    signal.throwIfAborted();
   }
 }
 
