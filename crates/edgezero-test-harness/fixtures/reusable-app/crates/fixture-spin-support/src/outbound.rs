@@ -10,7 +10,7 @@
 mod scopes;
 pub use scopes::canonical_entrypoints_release_retained_handles;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
@@ -154,6 +154,7 @@ pub fn bodyless_request_resources_hold() -> bool {
 
 std::thread_local! {
     pub(crate) static FIXTURE_RESPONSE: RefCell<Option<Response>> = const { RefCell::new(None) };
+    static FIXTURE_DISPATCHED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct FixtureClient(OutboundTime);
@@ -178,6 +179,7 @@ impl OutboundHttpClient for FixtureClient {
     fn dispatch_head(&self, request: OutboundDispatchRequest) -> OutboundFuture<OutboundHead> {
         let optional_response = FIXTURE_RESPONSE.with(|slot| slot.borrow_mut().take());
         Box::pin(async move {
+            FIXTURE_DISPATCHED.with(|dispatched| dispatched.set(true));
             let response = optional_response.ok_or_else(|| {
                 EdgeError::internal(anyhow::anyhow!("missing Spin fixture response"))
             })?;
@@ -186,32 +188,11 @@ impl OutboundHttpClient for FixtureClient {
     }
 
     fn begin(&self, request: OutboundDispatchRequest) -> Result<OutboundPending, EdgeError> {
-        let head = self.dispatch_head(request);
-        test_support::schedule_exchange(async move { head.await?.finish().await }.boxed_local())
+        test_support::begin_with(request, |request| self.dispatch_head(request))
     }
 
     fn start_batch_until(&self, batch: OutboundPreparedBatch) -> OutboundBatch {
-        let (context, requests) = batch.into_slots();
-        if requests.is_empty()
-            || context
-                .observation_cutoff()
-                .is_expired_at(context.clock().now())
-        {
-            return OutboundBatch::cutoff(context);
-        }
-        let slots = requests
-            .into_iter()
-            .map(|(index, request)| {
-                let budget = request.budget();
-                let head = self.dispatch_head(request);
-                (
-                    index,
-                    budget,
-                    async move { head.await?.finish().await }.boxed_local(),
-                )
-            })
-            .collect();
-        test_support::schedule_prepared_batch(context, slots)
+        test_support::start_batch_with(batch, |request| self.dispatch_head(request))
     }
 }
 
@@ -286,11 +267,13 @@ async fn check_eager_begin() -> Result<(), EdgeError> {
     let (native, response_done) = Response::new(Fields::new(), Some(contents), trailers);
     FIXTURE_RESPONSE.with(|slot| *slot.borrow_mut() = Some(native));
     let client = HttpClient::with_client(FixtureClient(native_time(MonotonicClock::default())));
+    FIXTURE_DISPATCHED.with(|dispatched| dispatched.set(false));
     let mut pending = client
         .begin(OutboundRequest::get("https://example.com/")?.stream_response())
         .await?;
     sleep(Duration::from_millis(1)).await;
-    if !pending.is_ready() {
+    // `is_ready` polls the completion itself, so only the dispatch flag proves eager scheduling.
+    if !FIXTURE_DISPATCHED.with(Cell::get) || !pending.is_ready() {
         return Err(EdgeError::internal(anyhow::anyhow!(
             "SDK begin did not progress during an unrelated wait"
         )));
