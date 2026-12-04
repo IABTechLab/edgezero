@@ -68,7 +68,10 @@ settings, and request records.
 - Deploy the EdgeZero store service in `services/celld-store` unmodified to an official celld
   release (tested with v0.6.3). Its policy maps aliases to namespaces and holds grants or token
   SHA-256 verifiers. Each namespace is one Durable Object that replies once a write is durable and
-  answers a repeated mutation ID with its first outcome. The client sends each mutation once.
+  answers a repeated mutation ID with its first outcome. The client sends each mutation once, with
+  its remaining time budget. The service rejects a mutation that reaches its object after that
+  budget, counted from the service's receipt and capped at 10 s. A failed write can still land
+  after the error, and after a later write to the same key.
 - After a store reset, every call on a handle that saw the old instance fails until the app
   restarts, and a write that fails this way may already have committed. Offline validation checks
   structure only:
