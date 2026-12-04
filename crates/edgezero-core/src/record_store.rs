@@ -323,8 +323,9 @@ pub enum RecordUpdateOutcome<Reason> {
     Conflict,
     /// The planner declined the record as read, with its reason.
     Skipped(Reason),
-    /// A re-read after a lost precondition was older than the rejection, or
-    /// hid an expired row that still blocks Add/CAS. Nothing was written.
+    /// After a lost precondition, the re-read returned the rejected generation
+    /// or missed, so the planner did not run again. The miss can be current or
+    /// stale. Nothing was written.
     StaleRead,
     /// One replacement won its precondition and was acknowledged.
     Written,
@@ -772,16 +773,15 @@ impl RecordHandle {
     /// again; the update stops at the first acknowledged write, so at most one
     /// replacement lands.
     ///
-    /// A lost precondition proves the record exists under another generation,
-    /// or, on a provider whose lookup hides expired rows that still block
-    /// Add/CAS (celld until its sweep), that an expired row remains. A re-read
-    /// that returns the rejected generation or misses is older than that
-    /// rejection, as an eventually consistent lookup can be, or sees past such
-    /// an expired row, and ends the update with
-    /// [`RecordUpdateOutcome::StaleRead`]. A record deleted after the rejection
-    /// reads the same way. Generations are not ordered, so an older
-    /// distinct generation cannot be detected; a replacement planned on it loses
-    /// its precondition.
+    /// After a lost precondition, a re-read that returns the rejected
+    /// generation or misses ends the update with
+    /// [`RecordUpdateOutcome::StaleRead`] without running `plan` again. A miss
+    /// can be current if the record was deleted or expired before or after the
+    /// rejection. It can also come from an eventually consistent lookup. On a
+    /// provider whose lookup hides expired rows that still block Add/CAS
+    /// (celld until its sweep), `StaleRead` can repeat until that row is swept.
+    /// Generations are not ordered, so an older distinct generation cannot be
+    /// detected; a replacement planned on it loses its precondition.
     ///
     /// Read and write errors end the update without a retry. A
     /// [`KvError::MutationUncertain`] write is never replayed. A binding whose
