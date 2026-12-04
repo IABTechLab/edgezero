@@ -349,7 +349,7 @@ in an `Arc` once per runtime instance, without runtime TOML parsing.
 Cloudflare isolates and reused Spin P3 instances share this cached JSON. Axum's `run_app` and Fastly's `serve_app` build the application once, so
 `routes()` already runs once there. Classic Fastly Compute starts a fresh
 instance per request and pays the initialization cost each time. EdgeZero's
-spin-sdk 7 `#[http_service]` entry points export WASI P3 HTTP components.
+spin-sdk 8 `#[http_service]` entry points export WASI P3 HTTP components.
 [Spin 4.1 defaults](https://github.com/spinframework/spin/blob/v4.1.0/crates/trigger-http/src/lib.rs)
 allow up to 128 requests per instance and 16 concurrent requests, controlled by
 `--max-instance-reuse-count` and `--max-instance-concurrent-reuse-count`.

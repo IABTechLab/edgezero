@@ -223,9 +223,11 @@ Each namespace uses one Durable Object. Its owner handles all traffic for that n
 
 ### Failed writes
 
-The client sends each mutation once with a fresh `x-edgezero-mutation-id`. It never resends. A failed or timed-out mutation may have applied, and the error says only that.
+The client sends each mutation once with a fresh `x-edgezero-mutation-id` and its remaining time budget, in milliseconds, in `x-edgezero-apply-before`. It never resends. A failed or timed-out mutation may have applied, and the error says only that.
 
-Inside the fleet, celld can deliver one call twice when a peer connection fails after the owner ran it. Proxies can retry too. The service records each mutation ID in the same transaction as the write and answers a repeat with the first outcome, so a repeat never applies again. A mutation that reaches its object more than 10 seconds after the Worker received it is rejected without applying. The ordinary KV provider still does not promise exactly-once operations from the caller's point of view, CAS or transactions.
+Inside the fleet, celld can deliver one call twice when a peer connection fails after the owner ran it. Proxies can retry too. The service records each mutation ID in the same transaction as the write and answers a repeat with the first outcome, so a repeat never applies again. A mutation that reaches its object after the client's budget has passed, counted from when the Worker received it, is rejected without applying. The Worker never allows more than 10 seconds, which is also the limit for a request without a budget. Both times come from celld node clocks, so keep them synchronized well within `operation_timeout_ms`: if the node that owns a namespace runs ahead of the node that received a write by more than the budget, the write fails with a deadline error.
+
+A failed write can therefore still land after the client reported the error, and after a later write to the same key. The budget runs from the Worker's receipt, so delays before that point, such as a slow network or a proxy that retries the request, let it land later, as do clock differences between celld nodes. After a failed write, wait at least the operation timeout and read the key back before writing a different value to it. The ordinary KV provider still does not promise exactly-once operations from the caller's point of view, CAS or transactions.
 
 Provider errors and Debug output redact credentials and omit remote payloads, URLs and source chains.
 
@@ -262,7 +264,7 @@ EDGEZERO_GENERATED_TEST_TARGET_DIR=/absolute/path/to/disposable-build-cache \
 node scripts/run_native_celld_integration.mjs
 ```
 
-The fleet proof needs the binary, Docker and curl. It starts a disposable bucket container and two nodes, drops one reply between them, and checks that celld's resend applies nothing twice. It then kills the owning node and checks that every acknowledged write survives takeover:
+The fleet proof needs the binary, Docker and curl. It starts a disposable bucket container and two nodes, and drops one reply between them after the owning node has run the write. It holds celld's resend of that call until a later write to the same key commits, then checks that the client gets the first outcome and that the resend does not overwrite the later write. It then kills the owning node and checks that every acknowledged write survives takeover:
 
 ```sh
 CELLD_BIN=/absolute/path/to/official/celld node scripts/run_celld_store_fleet_proof.mjs

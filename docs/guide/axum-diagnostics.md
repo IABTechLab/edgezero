@@ -110,10 +110,13 @@ field lines and quoted IPv6 nodes. `x-forwarded` reads an ordered X-Forwarded-Fo
 singleton X-Forwarded-Host and X-Forwarded-Proto values. Repeated or comma-listed host/proto
 values are ambiguous and invalidate that family. The unselected family never fills a gap.
 
-All recognized assertions are validated before choosing a client boundary, including entries
-that the eventual trust walk will ignore. The service walks predecessors right to left while
-the current hop is trusted. The first untrusted numeric predecessor is the effective client
-boundary. It never selects the leftmost value unconditionally or skips an unknown hop.
+The service walks predecessors right to left while the current hop is trusted. The first
+untrusted numeric predecessor is the effective client boundary. It never selects the leftmost
+value unconditionally or skips an unknown hop. Every list member the walk reads is validated,
+including its `by` and extension parameters, and so are X-Forwarded-Host and
+X-Forwarded-Proto. Members left of the boundary come from the client or an untrusted hop. The
+walk never parses them, so they cannot invalidate or use up the bounds of what trusted proxies
+appended.
 
 | `ForwardingResult` | Meaning                                                                                                                       |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -122,7 +125,7 @@ boundary. It never selects the leftmost value unconditionally or skips an unknow
 | `Accepted`         | Client, host, and scheme assertions were accepted                                                                             |
 | `Partial`          | Some fields were accepted; missing fields use direct facts                                                                    |
 | `UnresolvedChain`  | A valid chain has a missing, unknown, or obfuscated predecessor or exhausts only trusted addresses; the client is unavailable |
-| `Malformed`        | Invalid syntax, recognized values, ambiguity, or bounds invalidate the whole selected assertion                               |
+| `Malformed`        | Invalid syntax, recognized values, ambiguity, or bounds in what the walk reads invalidate the whole selected assertion        |
 
 An unresolved client chain can still supply valid final-proxy host and scheme assertions.
 Malformed input invalidates the entire selected assertion. An otherwise valid request continues
@@ -130,12 +133,14 @@ with direct host and scheme and no effective client. In both cases the socket pe
 available from `direct_peer()`. Existing HTTP head and framing violations still follow their
 normal rejection or abort path.
 
-The selected assertion has a 16,384-byte budget, counting conceptual separators between
-repeated field values, and at most 64 chain/list slots. Forwarded allows at most 16 parameter
-slots per element. Empty slots count against bounds. RFC Forwarded tolerates empty list
+The walk reads at most 64 chain/list slots. Those members, with X-Forwarded-Host and
+X-Forwarded-Proto, share a 16,384-byte budget that counts one separator between members,
+including between repeated field values. Forwarded allows at most 16 parameter slots per
+element. Empty slots the walk reads count against bounds. RFC Forwarded tolerates empty list
 members and empty semicolon slots. X-Forwarded-For does not: a present-empty value or empty
-member invalidates the complete selected family, including otherwise-valid host/proto.
-Absent X-Forwarded-For still permits individual host/proto acceptance.
+member that the walk reaches invalidates the complete selected family, including
+otherwise-valid host/proto. Absent X-Forwarded-For still permits individual host/proto
+acceptance.
 
 These bounds cover additional forwarding parsing and retained metadata. They do not cap
 Hyper's initial receive allocation, total process memory, or concurrent work. The original
@@ -220,7 +225,8 @@ X-Forwarded-Proto: https
 Select `x-forwarded` and explicitly trust the actual load-balancer addresses and relevant
 Cloudflare ranges for your deployment. The walk can then stop at `203.0.113.7`. If only the
 load balancer is trusted, it stops at the Cloudflare address. If every represented address is
-trusted, it falls back to the direct peer as unresolved.
+trusted, the chain is unresolved and the effective client is unavailable; `direct_peer()` still
+reports the load balancer.
 
 Restrict origin access to the intended Cloudflare producers, including verification appropriate
 to your zone and route. Restrict EdgeZero access to the final load balancer. Provider defaults,

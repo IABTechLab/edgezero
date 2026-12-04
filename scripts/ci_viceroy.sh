@@ -63,7 +63,10 @@ case "${1:-}" in
     source="$RUNNER_TEMP/viceroy-readiness-source"
     evidence="$GITHUB_WORKSPACE/crates/edgezero-test-harness/fixtures/reusable-app/.runs/viceroy-repair"
     # Only Cargo inputs/artifacts are cached. Revalidate a fresh checkout and patch.
-    test ! -e "$source" && test ! -L "$source"
+    if [[ -e "$source" || -L "$source" ]]; then
+      echo "refusing to replace existing Viceroy source at $source" >&2
+      exit 1
+    fi
     trap 'rm -rf "$source"' EXIT
     git clone --depth 1 --branch "v$version" https://github.com/fastly/Viceroy.git "$source"
     test "$(git -C "$source" rev-parse --verify HEAD)" = "$VICEROY_REVISION"

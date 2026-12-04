@@ -14,6 +14,7 @@ mod tests {
     };
 
     const CAPABILITY_GUIDE: &str = include_str!("../../../docs/guide/capabilities.md");
+    const CONFIGURATION_GUIDE: &str = include_str!("../../../docs/guide/configuration.md");
 
     fn normalized_row(row: &str) -> String {
         row.trim()
@@ -190,6 +191,42 @@ mod tests {
         }
         let row = cells.join("|");
         assert!(guide_contains_row(&row), "missing diagnostic row: {row}");
+    }
+
+    fn first_toml_block_after<'guide>(guide: &'guide str, heading: &str) -> &'guide str {
+        let (_, section) = guide.split_once(heading).expect("guide heading");
+        let (_, block) = section.split_once("```toml\n").expect("TOML example");
+        block.split_once("```").expect("closed TOML example").0
+    }
+
+    #[test]
+    fn capability_declaration_examples_pass_the_required_gate_on_every_adapter() {
+        use edgezero_adapter::registry::get_adapter;
+        use edgezero_core::CapabilitySupport;
+        use edgezero_core::manifest::ManifestLoader;
+
+        for (guide, heading) in [
+            (CAPABILITY_GUIDE, "## Declaration"),
+            (CONFIGURATION_GUIDE, "## Capabilities Section"),
+        ] {
+            let loader = ManifestLoader::try_load_from_str(first_toml_block_after(guide, heading))
+                .expect("example manifest loads");
+            let required = &loader.manifest().capabilities.required;
+            assert!(!required.is_empty(), "{heading}: no required capability");
+            for name in ["axum", "cloudflare", "fastly", "spin"] {
+                let adapter = get_adapter(name).expect("registered adapter");
+                for capability in required.iter().copied() {
+                    assert!(
+                        matches!(
+                            adapter.capability(capability),
+                            CapabilitySupport::Native | CapabilitySupport::BoundedCooperative
+                        ),
+                        "{heading}: {name} rejects required `{}`",
+                        capability.as_str()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
