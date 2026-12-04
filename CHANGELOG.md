@@ -32,17 +32,19 @@ readiness settings, and request records.
   `NoSelection`, or `Selected` with the provider ID and a `GeoStatus`: `Located`,
   `Unavailable` (`MissingMetadata` or `UntrustedIngress`), or `Error` (`InvalidAssertion` or
   `ProviderFailure`). An outcome never sets an HTTP status or grants access, and request
-  extensions cannot replace it. Fastly, Cloudflare, Spin and unmanaged Axum dispatch report
-  `NoSelection`.
+  extensions cannot replace it. Spin and unmanaged Axum dispatch report `NoSelection`; Fastly
+  and Cloudflare managed dispatch report platform geography (see Platform Geo and Axum Geo
+  settings below).
 - Add `edgezero_core::geo` with validated `CountryCode`, `SubdivisionCode`, `GeoLocation` and
   `GeoProviderId` values, and the `GeoProvider` trait for synchronous, local-only providers.
-- Managed Axum hosting selects one provider with `AxumRunOptions::with_geo`. Geo is `Off` by
-  default, including for `from_env` and `from_vars`; there is no environment, CLI or manifest
-  selector. `NativeGeoSelection::CloudFront` reads `CloudFront-Viewer-Country` and
+- Managed Axum hosting selects one provider with `AxumRunOptions::with_geo`,
+  `EDGEZERO__ADAPTER__GEO__*` settings or `[adapters.axum.geo]`. Geo is `Off` by default, and
+  there is no CLI selector. `NativeGeoSelection::CloudFront` reads `CloudFront-Viewer-Country` and
   `CloudFront-Viewer-Country-Region` and needs the default-off `geo-cloudfront` feature;
   selecting it without the feature fails at startup. `NativeGeoSelection::Supplied` plugs in an
   application `GeoProvider` under its own ID, and `cloudfront` is reserved.
-  `AxumRunOptions::geo_capability()` validates the selection before the server listens.
+  `AxumRunOptions::geo_capability_for::<A>()` validates the selection the runner will use
+  before the server listens; `geo_capability()` validates only an explicit `with_geo` selection.
 - Both selections require a `ProtectedCloudFrontAlb` policy: the ALB peer networks and the name
   of a dedicated origin-credential header. Geo headers are read only when the socket peer
   matches those networks; trusted-proxy settings do not admit them. EdgeZero stores only the
