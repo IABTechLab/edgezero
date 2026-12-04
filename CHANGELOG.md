@@ -87,7 +87,9 @@ readiness settings, and request records.
 
 - Axum can opt into lookup from a pinned KV dataset with the `geo-kv` feature. Off is still
   the default. See the [native Geo guide](docs/guide/native-geo.md#serve-a-csv-backed-kv-index)
-  for setup and request budgets.
+  for setup and request budgets. Request-time lookup failures log
+  `event=geo_lookup_failed reason=saturated|timeout|store` once per reason, then
+  `event=geo_lookup_recovered`, without reader IPs or keys.
 - `GeoUnavailableReason` adds `MissingReaderIp`, `NoMatch`, and `UnsupportedGeography` and is
   now non-exhaustive. Handle the new reasons where relevant and keep a wildcard that treats
   unknown reasons as unavailable. Add wildcard arms to exhaustive matches on `GeoSource` and
