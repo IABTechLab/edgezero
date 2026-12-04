@@ -84,18 +84,20 @@ impl SpinKvGeo {
             Some(_) => return Err(invalid_selection()),
             None => defaults.and_then(|geo| geo.provider),
         };
-        let configured_store = get("store_id", defaults.and_then(|geo| geo.store_id.as_deref()));
-        let pin = get("pin", defaults.and_then(|geo| geo.pin.as_deref()));
+        // As on Axum, settings that switch providers carry over none of the manifest's fields.
+        let manifest = defaults.filter(|geo| geo.provider.is_none() || geo.provider == provider);
+        let configured_store = get("store_id", manifest.and_then(|geo| geo.store_id.as_deref()));
+        let pin = get("pin", manifest.and_then(|geo| geo.pin.as_deref()));
         let reader = get(
             "reader_ip",
-            defaults.and_then(|geo| geo.reader_ip.as_deref()),
+            manifest.and_then(|geo| geo.reader_ip.as_deref()),
         );
         let variable = get(
             "credential_variable",
-            defaults.and_then(|geo| geo.credential_variable.as_deref()),
+            manifest.and_then(|geo| geo.credential_variable.as_deref()),
         );
         let configured_timeout = get("lookup_timeout_ms", None);
-        let default_timeout = defaults.and_then(|geo| geo.lookup_timeout_ms);
+        let default_timeout = manifest.and_then(|geo| geo.lookup_timeout_ms);
         if matches!(provider, None | Some(ManifestGeoProvider::Off)) {
             if configured_store.is_some()
                 || pin.is_some()
@@ -459,6 +461,30 @@ mod kv_tests {
                 .unwrap()
                 .lookup_timeout,
             Duration::from_millis(17)
+        );
+        // A settings `off` turns the baked selection off; settings beside it stay rejected.
+        let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__GEO__PROVIDER", "off")]);
+        assert!(
+            SpinKvGeo::from_config(baked, &env, metadata())
+                .unwrap()
+                .is_none()
+        );
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "off"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+        ]);
+        assert_deployment_error(
+            SpinKvGeo::from_config(baked, &env, metadata()),
+            "settings beside a settings off",
+        );
+        let baked_off: &'static str = Box::leak(format!(r#"{{"stores":{{"kv":{{"ids":["geo"]}}}},"adapters":{{"spin":{{"geo":{{"provider":"off","store_id":"geo","pin":"{PIN}"}}}}}}}}"#).into_boxed_str());
+        assert_deployment_error(
+            SpinKvGeo::from_config(
+                Manifest::from_baked_json(baked_off),
+                &EnvConfig::default(),
+                metadata(),
+            ),
+            "manifest settings beside a manifest off",
         );
         for (key, value) in [
             ("PROVIDER", "cloudfront"),

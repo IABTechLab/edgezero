@@ -104,7 +104,8 @@ readiness settings, and request records.
 - Spin can resolve `ctx.geo()` from a pinned KV dataset. Select it in `[adapters.spin.geo]`
   with `provider = "kv"`, `store_id`, `pin`, `reader_ip = "authenticated-header"` and
   `credential_variable`. `lookup_timeout_ms` defaults to 250 and accepts 1–30000. Off is still
-  the default, and each `EDGEZERO__ADAPTER__GEO__*` variable overrides its key. See
+  the default, and each `EDGEZERO__ADAPTER__GEO__*` variable overrides its key;
+  `EDGEZERO__ADAPTER__GEO__PROVIDER=off` turns a baked selection off without a rebuild. See
   [Geographic context from a pinned KV dataset](docs/guide/adapters/spin.md#geographic-context-from-a-pinned-kv-dataset).
 - The visitor IP is trusted only from an operator proxy that replaces `x-edgezero-geo-ip` and
   sends `x-edgezero-geo-token`. The adapter compares the token in constant time with the Spin

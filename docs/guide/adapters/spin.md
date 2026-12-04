@@ -363,8 +363,11 @@ The provider defaults to off. `EDGEZERO__ADAPTER__GEO__PROVIDER`, `__STORE_ID`,
 `__PIN`, `__READER_IP`, `__CREDENTIAL_VARIABLE` and `__LOOKUP_TIMEOUT_MS` override
 matching manifest defaults. A timeout must be 1–30000 milliseconds. Invalid pins,
 undeclared logical bindings, unknown geo override keys and mixed provider settings
-are configuration errors; `provider = "off"` must not retain source settings.
-Spin rejects Axum's peer/CloudFront policy and `max_in_flight` fields.
+are configuration errors. `EDGEZERO__ADAPTER__GEO__PROVIDER=off` turns a baked
+selection off for one deployment and ignores the manifest's other geo keys. Any other
+`EDGEZERO__ADAPTER__GEO__*` setting beside it, or a source key beside a manifest
+`provider = "off"`, is still an error. Spin rejects Axum's peer/CloudFront policy and
+`max_in_flight` fields.
 
 Declare the physical store and credential variable in the consuming component's
 `spin.toml` (replace `my-app` with its component id):
