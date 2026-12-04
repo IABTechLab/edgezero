@@ -25,7 +25,8 @@ settings, and request records.
 
 - Opt into AppConfig Agent and Secrets Manager for read-only startup snapshots, or DynamoDB
   for live KV. Select providers per logical store ID. All are off by default. `aws-stores`
-  enables the two snapshot providers; add `aws-dynamodb` for KV.
+  enables the two snapshot providers; add `aws-dynamodb` for KV. The managed Axum logger caps
+  AWS SDK log targets at `INFO`, so `trace` logging does not emit SDK request or response bodies.
 - Generated Axum entrypoints preserve local development without a bindings file. With an
   explicit `EDGEZERO__STORE_BINDINGS_FILE`, startup checks compiled features and prepares
   the selected stores before listening. Legacy `run_app` and `run_app_with_preflight` reject

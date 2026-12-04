@@ -1080,9 +1080,26 @@ where
 }
 
 fn app_logger(env: &EnvConfig) -> SimpleLogger {
-    SimpleLogger::new()
-        .with_level(resolve_logging_level(env))
-        .with_module_level(BOOT_LOG_TARGET, BOOT_LOG_LEVEL)
+    managed_logger(resolve_logging_level(env))
+}
+
+fn managed_logger(level: LevelFilter) -> SimpleLogger {
+    // AWS SDK DEBUG/TRACE records can include request and response bodies, such as
+    // `DynamoDB` keys and values, so AWS targets never log below INFO.
+    [
+        "aws_config",
+        "aws_runtime",
+        "aws_sdk",
+        "aws_sigv4",
+        "aws_smithy",
+    ]
+    .into_iter()
+    .fold(
+        SimpleLogger::new()
+            .with_level(level)
+            .with_module_level(BOOT_LOG_TARGET, BOOT_LOG_LEVEL),
+        |logger, target| logger.with_module_level(target, level.min(LevelFilter::Info)),
+    )
 }
 
 /// Generated application entrypoint: retain the development runner unless an
@@ -1216,9 +1233,7 @@ where
     A: Hooks,
 {
     if !A::owns_logging() {
-        SimpleLogger::new()
-            .with_level(level)
-            .with_module_level(BOOT_LOG_TARGET, BOOT_LOG_LEVEL)
+        managed_logger(level)
             .init()
             .map_err(|_error| failure("logging", "application", "initialization failed"))?;
         // The runtime's first Starting record ran before this logger was installed.
@@ -1778,6 +1793,7 @@ mod tests {
             log::info!(target: edgezero_core::BOOT_LOG_TARGET, "boot-info-probe");
             log::warn!("runtime-warning-probe");
             log::debug!("runtime-debug-probe");
+            aws_sdk_log_probes();
             Err(EdgeError::service_unavailable("stop before listening"))
         }
 
@@ -2229,6 +2245,7 @@ mod tests {
                 level == "trace",
                 "{output}"
             );
+            assert_aws_targets_capped_at_info(&output, level);
         }
     }
 
@@ -2248,7 +2265,30 @@ mod tests {
                 level == "trace",
                 "{output}"
             );
+            assert_aws_targets_capped_at_info(&output, level);
         }
+    }
+
+    /// SDK `tracing` events reach the `log` facade with their crate targets.
+    fn aws_sdk_log_probes() {
+        tracing::info!(target: "aws_config::probe", "aws-sdk-info-probe");
+        tracing::debug!(target: "aws_sdk_dynamodb::probe", "aws-sdk-debug-probe");
+        tracing::trace!(
+            target: "aws_smithy_runtime::client::orchestrator",
+            "aws-sdk-trace-probe"
+        );
+    }
+
+    /// SDK DEBUG/TRACE records can carry request and response bodies, so the managed
+    /// logger keeps AWS targets at INFO even when the application runs at TRACE.
+    fn assert_aws_targets_capped_at_info(output: &str, level: &str) {
+        assert_eq!(
+            output.contains("aws-sdk-info-probe"),
+            level == "trace",
+            "{output}"
+        );
+        assert!(!output.contains("aws-sdk-debug-probe"), "{output}");
+        assert!(!output.contains("aws-sdk-trace-probe"), "{output}");
     }
 
     #[test]
@@ -2261,6 +2301,7 @@ mod tests {
     fn strict_owned_logging_preserves_backend_and_facade_filter() {
         let output = logging_probe("strict-owned", "off");
         assert!(output.contains("runtime-debug-probe"), "{output}");
+        assert!(output.contains("aws-sdk-debug-probe"), "{output}");
         assert!(output.contains("boot-info-probe"), "{output}");
     }
 
@@ -2274,6 +2315,7 @@ mod tests {
     fn owned_logging_preserves_backend_and_facade_filter() {
         let output = logging_probe("owned", "off");
         assert!(output.contains("runtime-debug-probe"), "{output}");
+        assert!(output.contains("aws-sdk-debug-probe"), "{output}");
         assert!(
             output.contains("boot-info-probe"),
             "application owns boot filtering: {output}"
