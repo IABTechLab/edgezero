@@ -213,6 +213,21 @@ On every adapter that supports identities:
 - Identity responses always bypass the provider's response cache. An identity combined with
   `PlatformDefaultWithSurrogateKey` or with Image Optimizer options is unsupported.
 
+`App` gives the manifest's identity policy to the adapter's request client and to an `HttpClient`
+registered with `RouterBuilder::with_state` or with `App::insert_state` during `configure`, unless
+that client already carries a policy. A client the application keeps anywhere else, such as a
+field of its own state type, has no policy, so every identity it sends fails as `Undeclared`.
+Give it the policy in `configure`:
+
+```rust
+fn configure(app: &mut App) -> Result<(), EdgeError> {
+    let client = HttpClient::with_client(FastlyOutboundClient::new())
+        .with_client_identity_policy(Arc::clone(app.client_identity_policy()));
+    app.insert_state(Arc::new(AuctionState { client }));
+    Ok(())
+}
+```
+
 Whether a request without an identity presents a certificate, and whether two identities can
 target the same host, depend on the adapter. Spin attaches certificates by component and
 destination host, so neither holds there once Spin support lands.

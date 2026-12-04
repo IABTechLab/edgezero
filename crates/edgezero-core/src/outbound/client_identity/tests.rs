@@ -82,6 +82,9 @@ struct IdentityClient {
 
 struct IdentityHooks;
 
+/// Registers a router-state client, with an explicit empty policy when `EXPLICIT`.
+struct StateClientHooks<const EXPLICIT: bool>;
+
 impl IdentityClient {
     fn respond(&self, request: OutboundDispatchRequest) -> Result<OutboundHead, EdgeError> {
         if let Some(identity) = request.client_identity() {
@@ -180,19 +183,44 @@ impl Hooks for IdentityHooks {
     }
 
     fn routes() -> Result<RouterService, EdgeError> {
-        async fn probe(ctx: RequestContext) -> Result<String, EdgeError> {
-            let observed =
-                ctx.http_client()
-                    .map_or(Observed::NoClient, |client| Observed::Policy {
-                        declares_identities: client
-                            .client_identity_policy()
-                            .is_some_and(|attached| !attached.is_empty()),
-                    });
-            OBSERVED_POLICY.with(|slot| *slot.borrow_mut() = Some(observed));
-            Ok("ok".to_owned())
-        }
         Ok(RouterService::builder().get("/probe", probe).build())
     }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the probe app needs only a manifest and one route"
+)]
+impl<const EXPLICIT: bool> Hooks for StateClientHooks<EXPLICIT> {
+    fn manifest() -> BakedManifest {
+        BakedManifest::Present(MANIFEST.manifest())
+    }
+
+    fn routes() -> Result<RouterService, EdgeError> {
+        let mut client = HttpClient::with_client(IdentityClient {
+            hosts: HOSTS,
+            sent: Arc::new(Mutex::new(Vec::new())),
+        });
+        if EXPLICIT {
+            client = client.with_client_identity_policy(Arc::new(ClientIdentityPolicy::default()));
+        }
+        Ok(RouterService::builder()
+            .with_state(client)
+            .get("/probe", probe)
+            .build())
+    }
+}
+
+async fn probe(ctx: RequestContext) -> Result<String, EdgeError> {
+    let observed = ctx
+        .http_client()
+        .map_or(Observed::NoClient, |client| Observed::Policy {
+            declares_identities: client
+                .client_identity_policy()
+                .is_some_and(|attached| !attached.is_empty()),
+        });
+    OBSERVED_POLICY.with(|slot| *slot.borrow_mut() = Some(observed));
+    Ok("ok".to_owned())
 }
 
 fn policy() -> Arc<ClientIdentityPolicy> {
@@ -775,5 +803,36 @@ fn dispatch_attaches_the_app_policy_to_the_request_client() {
     assert_eq!(
         app.client_identity_policy().as_ref(),
         &ClientIdentityPolicy::from_manifest(MANIFEST.manifest())
+    );
+}
+
+#[test]
+fn router_state_clients_receive_the_app_policy() {
+    let app = App::build::<StateClientHooks<false>>(PlatformMetadata::default()).expect("app");
+    assert_eq!(
+        dispatch_probe(&app, None),
+        Some(Observed::Policy {
+            declares_identities: true
+        })
+    );
+    let bare = HttpClient::with_client(IdentityClient {
+        hosts: HOSTS,
+        sent: Arc::new(Mutex::new(Vec::new())),
+    });
+    assert_eq!(
+        dispatch_probe(&app, Some(bare)),
+        Some(Observed::Policy {
+            declares_identities: true
+        }),
+        "router state replaces the request client"
+    );
+
+    let app = App::build::<StateClientHooks<true>>(PlatformMetadata::default()).expect("app");
+    assert_eq!(
+        dispatch_probe(&app, None),
+        Some(Observed::Policy {
+            declares_identities: false
+        }),
+        "an explicit policy is kept"
     );
 }

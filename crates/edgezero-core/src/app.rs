@@ -512,6 +512,17 @@ impl App {
                 "application configuration changed adapter-selected platform metadata"
             )));
         }
+        // Router state replaces the request's client after dispatch attaches the policy.
+        if let Some(client) = app
+            .router
+            .state::<HttpClient>()
+            .filter(|client| client.client_identity_policy().is_none())
+            .cloned()
+        {
+            let policy = Arc::clone(&app.client_identity_policy);
+            app.router
+                .insert_state(client.with_client_identity_policy(policy));
+        }
         app.record_store_requirements_sealed = true;
         Ok(app)
     }
