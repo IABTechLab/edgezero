@@ -115,6 +115,7 @@ impl IdentityClient {
                 StatusCode::FOUND,
                 Some("https://evil.example/end?q=1"),
             ),
+            "/to-http" => head(request, StatusCode::FOUND, Some("http://a.example/end")),
             _ => head(request, StatusCode::OK, None),
         }
     }
@@ -700,6 +701,31 @@ fn redirects_keep_the_identity_and_recheck_every_hop() {
         sent.lock().expect("sent").len(),
         1,
         "the unlisted hop is never sent"
+    );
+}
+
+#[test]
+fn a_redirect_to_http_fails_as_a_redirect_failure() {
+    let limit = OutboundRedirectLimit::new(5).expect("limit");
+    let (client, sent) = identity_client(HOSTS);
+    let failure = block_on(client.follow(get("https://a.example/to-http"), limit, follow_all))
+        .expect_err("http redirect");
+    let OutboundFollowFailure::Hop { index, error } = failure else {
+        panic!("expected a hop failure");
+    };
+    assert_eq!(index, 1);
+    assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        identity_reason(&error),
+        &ClientIdentityError::HostNotAllowed {
+            origin: "http://a.example:80".to_owned(),
+            redirect: true
+        }
+    );
+    assert_eq!(
+        sent.lock().expect("sent").len(),
+        1,
+        "the http hop is never sent"
     );
 }
 

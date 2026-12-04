@@ -197,6 +197,7 @@ impl FollowChain {
             self.index.set(redirect_number);
             let entered_at = head::checked_sample(self.time.clock(), &mut self.previous)
                 .map_err(|error| self.hop(error))?;
+            let http_origin = plain_http_identity_origin(&next);
             prepared = dispatch::prepare(
                 &self.client,
                 next,
@@ -209,7 +210,7 @@ impl FollowChain {
                 },
                 self.scope.clone(),
             )
-            .map_err(|error| self.hop(error))?;
+            .map_err(|error| self.hop(refuse_plain_http_hop(error, http_origin)))?;
             let sent = prepared.request();
             log::debug!(
                 target: "edgezero::outbound::redirect",
@@ -384,6 +385,39 @@ where
             error,
         })?
     })
+}
+
+/// The `http://host:port` origin of an identity hop that is not https.
+fn plain_http_identity_origin(request: &OutboundRequest) -> Option<String> {
+    if request.client_identity.is_none() || request.uri.scheme_str() != Some("http") {
+        return None;
+    }
+    let host = request.uri.host()?.to_ascii_lowercase();
+    Some(format!(
+        "http://{host}:{}",
+        request.uri.port_u16().unwrap_or(80)
+    ))
+}
+
+/// No identity's hosts list an `http` origin, so a hop to one is refused like any
+/// other unlisted redirect target instead of as the application's `RequiresHttps`.
+fn refuse_plain_http_hop(error: EdgeError, http_origin: Option<String>) -> EdgeError {
+    match (error, http_origin) {
+        (
+            EdgeError::ClientIdentity {
+                name,
+                reason: ClientIdentityError::RequiresHttps,
+            },
+            Some(origin),
+        ) => EdgeError::ClientIdentity {
+            name,
+            reason: ClientIdentityError::HostNotAllowed {
+                origin,
+                redirect: true,
+            },
+        },
+        (unchanged, _) => unchanged,
+    }
 }
 
 /// An upstream redirect, not the application, chose a hop's origin, so an

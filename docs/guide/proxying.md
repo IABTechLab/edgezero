@@ -238,12 +238,12 @@ Refusals surface as `EdgeError::ClientIdentity`; read the reason with
 | `ClientIdentityError`                | When                                                                                             | Status |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------ | ------ |
 | `Undeclared`                         | The name is not declared in the manifest                                                         | 500    |
-| `RequiresHttps`                      | The request URI is not `https`                                                                   | 500    |
+| `RequiresHttps`                      | The application's request URI is not `https`                                                     | 500    |
 | `Unsupported { adapter }`            | The adapter cannot present an identity, or an option cannot carry one                            | 500    |
 | `MaterialMissing { which }`          | A binding entry or its store is absent                                                           | 503    |
 | `MaterialInvalid { which }`          | A binding entry is malformed, oversized, or lists a host outside `[capabilities.outbound].hosts` | 503    |
 | `HostNotAllowed { redirect: false }` | The request's origin is not in the identity's hosts                                              | 503    |
-| `HostNotAllowed { redirect: true }`  | A redirect hop's origin is not in the identity's hosts                                           | 502    |
+| `HostNotAllowed { redirect: true }`  | A redirect hop's origin is not in the identity's hosts, including any `http` origin              | 502    |
 
 A read that hits the request deadline keeps the ordinary `GatewayTimeout`. An origin that rejects
 the handshake is a transport failure with the provider's TLS cause where the provider reports one.

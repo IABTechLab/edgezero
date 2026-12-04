@@ -110,7 +110,8 @@ impl fmt::Debug for ClientCertificateChain {
 #[non_exhaustive]
 pub enum ClientIdentityError {
     /// The request's origin is not in the identity's hosts. `origin` is
-    /// `https://host:port`, never a path or query.
+    /// `https://host:port`, or `http://host:port` for a redirect hop, never a
+    /// path or query.
     HostNotAllowed {
         origin: String,
         redirect: bool,
