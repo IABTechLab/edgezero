@@ -2,8 +2,9 @@
 //!
 //! JA4 is a TLS client fingerprinting method by `FoxIO`, licensed under
 //! BSD-3-Clause. JA4+ is a trademark of `FoxIO`. Other JA4+ methods are not
-//! provided. Fingerprints are only ever taken from trusted runtime APIs, never
-//! from request headers.
+//! provided. Fingerprints come from trusted runtime APIs and are never
+//! inferred from unchecked client-supplied headers; Axum may capture an
+//! explicitly configured header from a trusted proxy peer.
 
 use std::fmt;
 
