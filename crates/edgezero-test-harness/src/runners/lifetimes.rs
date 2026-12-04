@@ -55,6 +55,7 @@ struct LogCursors {
     batch: protocol::LogCursor,
     response: protocol::LogCursor,
     diagnose_reset: bool,
+    passed: Vec<&'static str>,
 }
 
 pub(super) fn run(name: &str, run: &Path, records: &mut Records) -> Result<()> {
@@ -112,13 +113,32 @@ pub(super) fn run(name: &str, run: &Path, records: &mut Records) -> Result<()> {
     } else {
         Ok(())
     };
-    let count = count?;
-    diagnostic?;
+    let count = settle_acceptance(
+        name,
+        &cursors.passed,
+        count.and_then(|count| diagnostic.map(|()| count)),
+        records,
+    )?;
     if let Some(count) = count {
         records.push(json!({"event":"lifetime-inventory","adapter":name,
             "status":"pass","cases":count,"qualification":false}))?;
     }
     Ok(())
+}
+
+/// Prints acceptance sentinels only once teardown, startup identity and every log tail passed.
+fn settle_acceptance(
+    adapter: &str,
+    passed: &[&str],
+    settled: Result<Option<usize>>,
+    records: &mut Records,
+) -> Result<Option<usize>> {
+    let count = settled?;
+    acceptance::record(adapter, passed, records)?;
+    if passed.contains(&"connect-timeout") {
+        println!("ez_4_acceptance_06_spin: passed");
+    }
+    Ok(count)
 }
 
 fn combined_count(
@@ -346,11 +366,12 @@ fn checks(
     }
     if adapter == "spin" {
         executed += 1;
-        if let Err(error) = connect::check(port, origins, records) {
-            failures.push(format!("connect-timeout: {error}"));
+        match connect::check(port, origins, records) {
+            Ok(()) => passed.push("connect-timeout"),
+            Err(error) => failures.push(format!("connect-timeout: {error}")),
         }
     }
-    acceptance::record(adapter, &passed, records)?;
+    cursors.passed = passed;
     require(failures.is_empty(), failures.join("; "))?;
     Ok(executed)
 }
@@ -2566,6 +2587,41 @@ fn timing_diagnostics(case: &str, report: &Value, origin: &Value) -> Option<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifetime_sentinels_are_withheld_until_tails_and_teardown_pass() {
+        let passed = [
+            "response-cleanup",
+            "response-cleanup-source-error",
+            "response-cleanup-write-deadline",
+            "connect-timeout",
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let mut records = Records {
+            path: directory.path().join("events.jsonl"),
+            values: Vec::new(),
+        };
+        let failed = combined_count(
+            Ok(Some(12)),
+            Err("unexpected cleanup protocol in final runtime log tail".into()),
+            Ok(0),
+        );
+        assert!(settle_acceptance("fastly", &passed, failed, &mut records).is_err());
+        assert!(records.values.is_empty());
+        assert_eq!(
+            settle_acceptance("fastly", &passed, Ok(Some(12)), &mut records).unwrap(),
+            Some(12)
+        );
+        assert_eq!(records.values.len(), 1);
+        assert_eq!(records.values[0]["sentinel"], "ez_6_acceptance_21_viceroy");
+        let source = include_str!("lifetimes.rs");
+        let checks = &source[source.find("\nfn checks(").unwrap()..];
+        let checks = &checks[..checks.find("\n}\n").unwrap()];
+        assert!(!checks.contains("acceptance::"));
+        let connect = include_str!("lifetimes/connect.rs");
+        let connect = &connect[..connect.find("#[cfg(test)]").unwrap()];
+        assert!(!connect.contains("println!"));
+    }
 
     const AXUM: AdapterBoundary<'static> = AdapterBoundary {
         name: "axum",
