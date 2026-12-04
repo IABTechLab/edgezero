@@ -275,6 +275,11 @@ fn manifest_geo(baked: &BakedManifest) -> Option<&ManifestAdapterGeo> {
     adapter.geo.as_ref()
 }
 
+/// Whether the app bakes an `[adapters.axum.geo]` table; the development runner ignores it.
+pub(crate) fn has_manifest_geo(manifest: &BakedManifest) -> bool {
+    manifest_geo(manifest).is_some()
+}
+
 fn configured_selection(
     env: &EnvConfig,
     manifest: Option<&ManifestAdapterGeo>,
@@ -565,6 +570,18 @@ mod tests {
             #[cfg(not(feature = "geo-cloudfront"))]
             assert_eq!(result, Err(NativeGeoConfigError::UnavailableCloudFront));
         }
+    }
+
+    #[test]
+    fn geo_manifest_table_detection_needs_a_baked_axum_geo_table() {
+        assert!(has_manifest_geo(&baked(
+            r#"{"provider":"cloudfront","alb_peer_cidrs":["10.0.0.0/24"],"origin_credential_header_name":"x-origin-verify"}"#
+        )));
+        assert!(has_manifest_geo(&baked(r#"{"provider":"off"}"#)));
+        assert!(!has_manifest_geo(&BakedManifest::Absent));
+        let without_geo = Manifest::from_baked_json(r#"{"adapters":{"axum":{}}}"#);
+        assert!(matches!(without_geo, BakedManifest::Present(_)));
+        assert!(!has_manifest_geo(&without_geo));
     }
 
     #[test]

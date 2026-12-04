@@ -567,6 +567,11 @@ ordinary runtime logging is `Off`. See [Logging Initialisation](/guide/adapters/
 code. Fastly and Cloudflare always report their platform's geo, and other adapters reject the
 table.
 
+The development runner (`run_app`, and the scaffold's `run_generated_app` without
+`EDGEZERO__STORE_BINDINGS_FILE`) ignores the table and selects geo only from the
+`EDGEZERO__ADAPTER__GEO__*` settings. `run_production_app` and the runners that take
+`AxumRunOptions` apply it.
+
 ```toml
 [adapters.axum.geo]
 provider = "cloudfront"

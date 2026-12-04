@@ -87,7 +87,9 @@ readiness settings, and request records.
   (`cloudfront` or `off`), `alb_peer_cidrs` and `origin_credential_header_name`. Each key is a
   default that the matching `EDGEZERO__ADAPTER__GEO__*` setting overrides at startup, so ALB
   networks can stay out of the compiled manifest. `AxumRunOptions::with_geo` still takes
-  precedence over both. The development `run_app` reads only the settings. Misconfiguration
+  precedence over both. The development runner, `run_app` and the scaffold's `run_generated_app`
+  without `EDGEZERO__STORE_BINDINGS_FILE`, reads only the settings, warns that a baked table is
+  ignored and names it in geo startup errors; `run_production_app` applies it. Misconfiguration
   fails startup instead of turning Geo off. See the
   [native Geo guide](docs/guide/native-geo.md#select-from-the-manifest-and-settings).
 - `AxumRunOptions::geo_capability()` now reports only an explicit `with_geo` selection. Use

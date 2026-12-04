@@ -10,8 +10,9 @@ syntax-valid subdivision is not necessarily assigned or recognized.
 
 ## Select from the manifest and settings
 
-The runner reads `[adapters.axum.geo]` from the app's baked `edgezero.toml`, so an application
-reads `RequestContext::geo()` without its own startup code:
+`run_production_app` and the runners that take `AxumRunOptions` read `[adapters.axum.geo]` from
+the app's baked `edgezero.toml`, so an application reads `RequestContext::geo()` without its own
+startup code. The development runner does not; see below.
 
 ```toml
 [adapters.axum.geo]
@@ -31,8 +32,11 @@ EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS=10.42.1.0/24,10.42.2.0/24
 Precedence, highest first: `AxumRunOptions::with_geo`, then the settings, then the manifest,
 then off. Settings come from the options the runner receives: `from_env` and
 `run_production_app` read them from the process, and options built with `new` carry none, but
-the manifest still applies. The development `run_app` reads only the settings and ignores the
-manifest table, because its deployment-only values are usually absent locally.
+the manifest still applies. The development runner reads only the settings and ignores the
+manifest table, because its deployment-only values are usually absent locally. That runner is
+`run_app`, and also the scaffold's `run_generated_app` unless `EDGEZERO__STORE_BINDINGS_FILE` is
+set; call `run_production_app` to apply the table. When the app bakes a table, the development
+runner logs a warning that it is ignored and names it in any geo startup error.
 `geo_capability_for::<A>()` reports the selection the runner will use. `geo_capability()`
 reports only an explicit `with_geo` selection.
 
