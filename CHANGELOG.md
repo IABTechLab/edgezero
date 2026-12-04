@@ -177,7 +177,9 @@ readiness settings, and request records.
   `EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS` for `run_app`, or pass a `TrustedJa4Header` to
   `AxumDevServer::with_trusted_ja4_header`. The header is read only when the direct peer is in
   that allowlist, and the proxy must overwrite it on every request. Startup fails when only one
-  variable is set, or on an invalid entry, an empty list or a `/0` network. See
+  variable is set, or on an invalid entry, an empty list or a `/0` network. IPv4-mapped entries
+  such as `::ffff:192.0.2.7` are stored as IPv4, and an IPv6 entry spanning `::ffff:0:0/96` is
+  rejected because it would trust every IPv4 peer. See
   [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
 - Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
   `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.
