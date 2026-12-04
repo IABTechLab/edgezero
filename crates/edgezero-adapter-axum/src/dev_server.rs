@@ -328,6 +328,9 @@ impl AxumDevServer {
     }
 
     /// Reads the client's JA4 from a trusted TLS-terminating proxy's header.
+    ///
+    /// [`Self::run`] and [`Self::serve`] fail before listening when the header is `Forwarded`
+    /// or an `X-Forwarded-*` name, because the listener strips those before it reads JA4.
     #[must_use]
     #[inline]
     pub fn with_trusted_ja4_header(mut self, config: TrustedJa4Header) -> Self {
@@ -951,6 +954,7 @@ fn prepare_service(
     )
     .with_phase(reader);
     if let Some(selection) = native.ja4 {
+        selection.check_managed()?;
         service = service.with_ja4_selection(selection);
     }
     if let Some(registry) = stores.config {
@@ -1282,6 +1286,9 @@ where
     let limit = JsonBodyLimit::from_config(&env)?;
     let (policy, request_records) = native_settings(&env)?;
     let ja4 = TrustedJa4Header::from_env(&env)?.map(Ja4Selection::Generic);
+    if let Some(selection) = &ja4 {
+        selection.check_managed()?;
+    }
     Ok((
         env,
         limit,
@@ -2654,10 +2661,20 @@ mod tests {
         let (_, _, unconfigured) =
             capture_dev_environment(Vec::<(OsString, OsString)>::new()).expect("no JA4 config");
         assert!(unconfigured.ja4.is_none());
-        for partial in [header, proxies] {
+        for partial in [header, proxies.clone()] {
             assert!(
                 capture_dev_environment([partial]).is_err(),
                 "a partial JA4 config must fail startup"
+            );
+        }
+        for name in ["x-forwarded-ja4", "Forwarded"] {
+            let forwarding = (
+                OsString::from("EDGEZERO__ADAPTER__JA4_HEADER"),
+                OsString::from(name),
+            );
+            assert!(
+                capture_dev_environment([forwarding, proxies.clone()]).is_err(),
+                "{name} is stripped before JA4 is read, so startup must fail"
             );
         }
     }
@@ -4145,6 +4162,30 @@ mod integration_tests {
             assert_eq!(response.text().await.expect("body"), expected);
             handle.abort();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_rejects_a_forwarding_ja4_header_before_serving() {
+        use tokio::time::timeout;
+        let listener = TokioTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let config = AxumDevServerConfig {
+            addr: listener.local_addr().expect("local addr"),
+            enable_ctrl_c: false,
+            ingress: AxumIngressConfig::default(),
+        };
+        let trusted = TrustedJa4Header::parse("x-forwarded-ja4", "127.0.0.0/8")
+            .expect("should parse trusted proxy config");
+        let server = AxumDevServer::with_config(App::new(RouterService::builder().build()), config)
+            .with_trusted_ja4_header(trusted);
+        let result = timeout(
+            Duration::from_secs(10),
+            server.serve(listener, future::pending()),
+        )
+        .await
+        .expect("startup must fail instead of serving");
+        let _error = result.expect_err("forwarding headers are stripped before JA4 is read");
     }
 
     // Test-only label: the snapshot's `Debug` deliberately hides addresses.
