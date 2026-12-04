@@ -857,9 +857,11 @@ mod tests {
 
     struct FirstSegment;
 
-    // Replays scripted lookups and insert outcomes, recording each insert mode.
+    // Replays scripted lookups and insert outcomes, recording each insert's mode
+    // and body.
     #[derive(Default)]
     struct Scripted {
+        bodies: Mutex<Vec<Bytes>>,
         lookups: Mutex<VecDeque<Result<Option<Record>, KvError>>>,
         modes: Mutex<Vec<RecordWriteMode>>,
         writes: Mutex<VecDeque<Result<RecordWriteOutcome, KvError>>>,
@@ -890,6 +892,10 @@ mod tests {
     }
 
     impl Scripted {
+        fn bodies(&self) -> Vec<Bytes> {
+            self.bodies.lock().unwrap().clone()
+        }
+
         fn modes(&self) -> Vec<RecordWriteMode> {
             self.modes.lock().unwrap().clone()
         }
@@ -899,6 +905,7 @@ mod tests {
             writes: impl IntoIterator<Item = Result<RecordWriteOutcome, KvError>>,
         ) -> Arc<Self> {
             Arc::new(Self {
+                bodies: Mutex::default(),
                 lookups: Mutex::new(lookups.into_iter().collect()),
                 modes: Mutex::default(),
                 writes: Mutex::new(writes.into_iter().collect()),
@@ -952,6 +959,10 @@ mod tests {
             _partition: &RecordPartition,
             write: RecordWrite<'_>,
         ) -> Result<RecordWriteOutcome, KvError> {
+            self.bodies
+                .lock()
+                .unwrap()
+                .push(Bytes::copy_from_slice(write.body));
             self.modes.lock().unwrap().push(write.mode);
             self.writes
                 .lock()
@@ -1040,9 +1051,14 @@ mod tests {
         RecordWriteMode::IfGenerationMatch(RecordGeneration::from_u64(generation))
     }
 
-    fn replacement() -> RecordReplacement {
+    // Plans a body naming the generation it was planned against.
+    fn replacement(current: Option<&Record>) -> RecordReplacement {
+        let body = current.map_or_else(
+            || "next-new".to_owned(),
+            |record| format!("next-{}", record.generation.as_u64()),
+        );
         RecordReplacement {
-            body: Bytes::from_static(b"next"),
+            body: Bytes::from(body),
             metadata: None,
             ttl: None,
         }
@@ -1061,7 +1077,7 @@ mod tests {
             NonZeroU8::new(attempts).unwrap(),
             |current: Option<&Record>| {
                 planned.push(current.map(|record| record.generation));
-                Ok(replacement())
+                Ok(replacement(current))
             },
         ));
         (result, planned)
@@ -1129,6 +1145,11 @@ mod tests {
             "should plan again against the re-read"
         );
         assert_eq!(store.modes(), [if_match(1), if_match(2)]);
+        assert_eq!(
+            store.bodies(),
+            [Bytes::from_static(b"next-1"), Bytes::from_static(b"next-2")],
+            "should write the second plan's body"
+        );
     }
 
     #[test]
@@ -1293,7 +1314,7 @@ mod tests {
         let result = block_on(records.update(
             "group/key",
             NonZeroU8::MIN,
-            |_current: Option<&Record>| Ok::<_, ()>(replacement()),
+            |_current: Option<&Record>| Ok::<_, ()>(replacement(None)),
         ));
 
         assert!(
