@@ -18,6 +18,8 @@ use edgezero_core::{
 use futures_util::StreamExt as _;
 use futures_util::stream::{LocalBoxStream, Stream, iter, once, poll_fn};
 
+const TURN_LIMIT: usize = 64;
+
 #[derive(Default)]
 struct Drivers {
     active: RefCell<BTreeMap<u64, Weak<RefCell<Driver>>>>,
@@ -133,7 +135,7 @@ where
         let completed_at = driver.observed_exchange_failure_at().unwrap_or_else(|| clock.now());
         yield OutboundBatchDriverEvent::Item { index: 0, completed_at, outcome };
     };
-    let mut receiver = schedule_batch(scope, source, progress, time, entered);
+    let mut receiver = schedule_batch(scope, source, progress, time, entered, 1);
     Ok(OutboundPending::new(
         Box::pin(async move {
             match receiver.next().await {
@@ -291,6 +293,7 @@ pub(super) fn schedule_batch<S, T>(
     progress: &Progress<T>,
     time: &OutboundTime,
     entered: MonotonicInstant,
+    slots: usize,
 ) -> LocalBoxStream<'static, OutboundBatchDriverEvent>
 where
     S: Stream<Item = OutboundBatchDriverEvent> + 'static,
@@ -301,12 +304,16 @@ where
     let captured = scope.clone();
     let paired = time.clone();
     let requested = Arc::new(AtomicBool::new(false));
+    // Initial dispatch must visit the finite batch even when its queue yields.
+    let turn_limit = Rc::new(Cell::new(slots.saturating_add(1).max(TURN_LIMIT)));
+    let limit = Rc::clone(&turn_limit);
     let polling = poll_fn(move |cx| {
         let next = pending.next();
         futures_util::pin_mut!(next);
         let source_waker = SourceWake::waker(cx.waker(), &requested);
         let mut source_cx = Context::from_waker(&source_waker);
         driver.with_current(|| {
+            let mut turns = 0;
             loop {
                 requested.store(false, Ordering::Relaxed);
                 if let Poll::Ready(result) =
@@ -317,6 +324,13 @@ where
                         Err(error) => Some(OutboundBatchDriverEvent::Failed(error)),
                     });
                 }
+                if turns == limit.get() {
+                    // The last source poll finalizes any just-serviced provider event.
+                    // Preserve cooperative work for the next poll instead of spinning.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                turns = turns.saturating_add(1);
                 let progressed = match captured.with(|| driver.observe_ready()).and_then(identity) {
                     Ok(progressed) => progressed,
                     Err(error) => {
@@ -346,6 +360,7 @@ where
             })
             .unwrap_or_else(|error| ready.push(OutboundBatchDriverEvent::Failed(error)));
     });
+    turn_limit.set(TURN_LIMIT);
     if ready.is_empty() {
         receiver
     } else {
