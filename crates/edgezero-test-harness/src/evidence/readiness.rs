@@ -2472,7 +2472,22 @@ mod tests {
                     .remove("end_us");
             }),
             ("late read", |p| {
-                operation(&mut p[0], "read")["start_us"] = json!(500_000);
+                let events = samples(leg(p, "exhausted", "buffered"));
+                let wait = events
+                    .iter()
+                    .rposition(|s| s["operation"] == "select")
+                    .unwrap();
+                events[wait]["selected"] = json!(0);
+                events[wait]["end_us"] = json!(499_999);
+                let finish = events
+                    .iter()
+                    .rposition(|s| s["operation"] == "finish")
+                    .unwrap();
+                events.insert(
+                    finish,
+                    json!({"operation":"read", "slot":0, "capacity":1, "bytes":0,
+                        "start_us":500_000, "end_us":500_000}),
+                );
             }),
             ("wrong read capacity", |p| {
                 operation(&mut p[0], "read")["capacity"] = json!(16_384);
@@ -2651,6 +2666,12 @@ mod tests {
                 events.push(eof_finish);
             }),
             ("premature timeout", |p| {
+                let events = samples(leg(p, "silent-head", "buffered"));
+                let wait = events
+                    .iter()
+                    .rposition(|s| s["operation"] == "select")
+                    .unwrap();
+                events[wait]["end_us"] = json!(499_998);
                 operation(leg(p, "silent-head", "buffered"), "finish")["start_us"] = json!(499_999);
             }),
             ("silent head timeout without readiness", |p| {
@@ -2747,5 +2768,17 @@ mod tests {
             accepted.is_empty(),
             "accepted malformed traces: {accepted:?}"
         );
+        for (name, message) in [
+            ("premature timeout", "premature deadline terminal"),
+            ("late read", "operation starts after expiry"),
+        ] {
+            let (_, mutate) = mutations.iter().find(|(label, _)| *label == name).unwrap();
+            let mut probes = baseline.clone();
+            mutate(&mut probes);
+            let error = validate_outbound_readiness(&probes, REVISION)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{name}: {error}");
+        }
     }
 }

@@ -1433,8 +1433,10 @@ mod tests {
                 Poll::Pending
             }));
             let completed_drops = Arc::clone(&drops);
+            let seen = Arc::new(AtomicUsize::new(usize::MAX));
+            let seen_in_completion = Arc::clone(&seen);
             let completion = ResponseEgressCompletion::new(move |_report| {
-                assert_eq!(completed_drops.load(Ordering::SeqCst), 1);
+                seen_in_completion.store(completed_drops.load(Ordering::SeqCst), Ordering::SeqCst);
             });
             let now = MonotonicInstant::now();
             let headers = HeaderMap::new();
@@ -1462,6 +1464,11 @@ mod tests {
                 drops.load(Ordering::SeqCst),
                 1,
                 "retained handles do not retain sources"
+            );
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "the source is revoked before completion runs"
             );
             drop(retained);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
