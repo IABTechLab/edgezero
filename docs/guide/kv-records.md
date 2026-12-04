@@ -177,9 +177,12 @@ page.
 
 ## Select the native format
 
-Fastly uses its native KV record operations. Axum's local provider selects an
-explicit redb record table when the configured ID requires records. Old ordinary
-tables are not converted or silently read as records.
+Fastly uses its native KV record operations. Its `exists_strong` lists the keys
+that start with the full key, at most 8,000 of them. When more remain and none of
+those matched, it returns `KvError::Unavailable` instead of an answer.
+
+Axum's local provider selects an explicit redb record table when the configured ID
+requires records. Old ordinary tables are not converted or silently read as records.
 
 For DynamoDB, opt in to the generated Axum feature and matching bindings tag:
 
