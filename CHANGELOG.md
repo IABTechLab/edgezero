@@ -91,9 +91,9 @@ readiness settings, and request records.
 - `GeoUnavailableReason` adds `MissingReaderIp`, `NoMatch`, and `UnsupportedGeography` and is
   now non-exhaustive. Handle the new reasons where relevant and keep a wildcard that treats
   unknown reasons as unavailable. Add wildcard arms to exhaustive matches on `GeoSource` and
-  `GeoTrustBasis` when upgrading from the earlier CloudFront-only API. Axum callers that
-  match `NativeGeoSelection` or `NativeGeoConfigError` must also account for the new KV
-  variants.
+  `GeoTrustBasis` when upgrading from the earlier CloudFront-only API. `NativeGeoSelection`
+  and `NativeGeoConfigError` are now non-exhaustive, so Axum callers that match either need
+  a wildcard arm. `NativeGeoSelection::Kv` exists only with the `geo-kv` feature.
 - `kv` is reserved for the built-in provider. If an application uses `kv` as a supplied
   provider label, rename it to an application-specific value, such as `example.kv`.
 
