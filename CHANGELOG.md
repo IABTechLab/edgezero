@@ -4,18 +4,29 @@
 
 ### Axum diagnostics and proxy trust
 
-Managed Axum hosting now removes raw `Forwarded` and `X-Forwarded-*` fields before
-admission, even with the default no-trust policy. Use checked metadata in place of those
-headers. Invalid or unresolved assertions from a trusted proxy leave the client unavailable;
-the socket peer is still available separately. Managed framework extractor errors use fixed
-public text. See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration,
-readiness settings, and request records.
+- **Breaking:** Managed Axum hosting now removes raw `Forwarded` and every `X-Forwarded-*`
+  field before admission, under every proxy policy, including the default no-trust policy.
+  Use checked metadata in place of those headers. Invalid or unresolved assertions from a
+  trusted proxy leave the client unavailable; the socket peer is still available separately.
+- **Breaking:** On managed Axum, `edgezero_core::ForwardedHost` returns the trust-checked
+  public host and never reads raw `X-Forwarded-Host`. Without trusted proxy configuration
+  that is the direct `Host`, or `localhost` when there is none. Fastly, Cloudflare, Spin, and
+  the low-level `request::into_core_request` converter still return the raw,
+  client-controlled header.
+- **Breaking:** Managed framework path, query, and form parse errors return fixed text with
+  HTTP 400, and managed `Validated*` extractors return `validation failed` with HTTP 422. JSON
+  parse errors on bodies carrying the native buffering policy, including those from the
+  low-level converter, return `invalid JSON payload` without serde detail.
+
+See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration, readiness
+settings, and request records.
 
 ### Native AWS stores on Axum
 
 - Opt into AppConfig Agent and Secrets Manager for read-only startup snapshots, or DynamoDB
   for live KV. Select providers per logical store ID. All are off by default. `aws-stores`
-  enables the two snapshot providers; add `aws-dynamodb` for KV.
+  enables the two snapshot providers; add `aws-dynamodb` for KV. The managed Axum logger caps
+  AWS SDK log targets at `INFO`, so `trace` logging does not emit SDK request or response bodies.
 - Generated Axum entrypoints preserve local development without a bindings file. With an
   explicit `EDGEZERO__STORE_BINDINGS_FILE`, startup checks compiled features and prepares
   the selected stores before listening. Legacy `run_app` and `run_app_with_preflight` reject
