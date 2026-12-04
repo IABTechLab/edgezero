@@ -1715,15 +1715,11 @@ fn provider_command(
             "host":"127.0.0.1","port":port,"persist":state,
         }))?);
     } else {
-        let manifest = fs::read_to_string(package.join("spin.toml"))?
-            .replace(
-                "../../target/wasm32-wasip2/release/fixture_spin.wasm",
-                &staged.display().to_string(),
-            )
-            .replace(
-                "FIXTURE_MODE = \"retained\"",
-                &format!("FIXTURE_MODE = \"{mode}\""),
-            );
+        let manifest = spin_manifest(
+            &fs::read_to_string(package.join("spin.toml"))?,
+            staged,
+            mode,
+        )?;
         let config = run.join(format!("spin-{mode}.toml"));
         fs::write(&config, manifest)?;
         command
@@ -1734,6 +1730,26 @@ fn provider_command(
         command.args(["--env", &format!("{}={nonce}", startup::NONCE)]);
     }
     Ok(command)
+}
+fn spin_manifest(source: &str, staged: &Path, mode: &str) -> Result<String> {
+    let mut manifest = source.to_owned();
+    for (needle, replacement) in [
+        (
+            "../../target/wasm32-wasip2/release/fixture_spin.wasm".to_owned(),
+            staged.display().to_string(),
+        ),
+        (
+            "FIXTURE_MODE = \"retained\"".to_owned(),
+            format!("FIXTURE_MODE = \"{mode}\""),
+        ),
+    ] {
+        require(
+            manifest.matches(&needle).count() == 1,
+            format!("Spin fixture manifest must contain `{needle}` exactly once"),
+        )?;
+        manifest = manifest.replace(&needle, &replacement);
+    }
+    Ok(manifest)
 }
 /// Runs the provider assertions against a listening runtime, keeping
 /// `failure` pointed at the current phase so a failure record names its step.
@@ -2142,6 +2158,24 @@ mod tests {
             assert!(validate_admission_refusal(&refusal(json!([[name, "t"]]))).is_err());
         }
         assert!(validate_admission_refusal(&json!({"status":403,"body":""})).is_err());
+    }
+
+    #[test]
+    fn spin_manifest_rewrites_exactly_the_staged_source_and_mode() {
+        let shipped =
+            fs::read_to_string(fixture_root().join("crates/fixture-spin/spin.toml")).unwrap();
+        let staged = Path::new("/run/artifacts/fixture_spin.wasm");
+        let manifest = spin_manifest(&shipped, staged, "per-request").unwrap();
+        assert!(manifest.contains("source = \"/run/artifacts/fixture_spin.wasm\""));
+        assert!(manifest.contains("FIXTURE_MODE = \"per-request\""));
+        assert!(!manifest.contains("../../target") && !manifest.contains("\"retained\""));
+        for changed in [
+            shipped.replace("../../target/", "../target/"),
+            shipped.replace("FIXTURE_MODE = \"retained\"", "FIXTURE_MODE = 'retained'"),
+            format!("{shipped}\n# FIXTURE_MODE = \"retained\"\n"),
+        ] {
+            assert!(spin_manifest(&changed, staged, "per-request").is_err());
+        }
     }
 
     #[test]
