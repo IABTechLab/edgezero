@@ -111,7 +111,7 @@ use std::sync::Arc;
 use edgezero_core::env_config::EnvConfig;
 use edgezero_core::geo::{
     GeoAssertion, GeoInput, GeoOutcome, GeoProvider, GeoProviderId, GeoResolution, GeoSource,
-    GeoStatus, GeoTrustBasis, GeoUnavailableReason,
+    GeoStatus, GeoTrustBasis, GeoUnavailableReason, GeoValueError,
 };
 use edgezero_core::http::{HeaderMap, HeaderName};
 use edgezero_core::manifest::{BakedManifest, ManifestAdapterGeo, ManifestGeoProvider};
@@ -351,7 +351,9 @@ impl NativeGeo {
                 id,
                 provider,
             } => {
-                if id == &GeoProviderId::cloudfront() {
+                // Every built-in or platform identity, even one taken from a platform
+                // outcome, fails the label check that owns the reserved list.
+                if GeoProviderId::new(id.as_str()) == Err(GeoValueError::ReservedProviderId) {
                     return Err(NativeGeoConfigError::ReservedProviderId);
                 }
                 Ok(Self::Selected {
@@ -859,20 +861,37 @@ mod tests {
         {
         }
         assert_bounds::<AxumRunOptions>();
-        let error = NativeGeo::validate(&NativeGeoSelection::Supplied {
-            policy: policy(),
-            id: GeoProviderId::cloudfront(),
-            provider: Arc::new(CountingProvider {
-                calls: Arc::default(),
-                result: GeoResolution::Located(GeoLocation::new(
-                    CountryCode::new("US").unwrap(),
-                    None,
-                )),
-            }),
-        })
-        .err()
-        .unwrap();
-        assert_eq!(error, NativeGeoConfigError::ReservedProviderId);
+        // Platform outcomes hand out the other reserved identities.
+        let platform_id = |source| {
+            match GeoOutcome::platform(source, None, None) {
+                GeoOutcome::Selected { provider, .. } => Some(provider),
+                GeoOutcome::NoSelection => None,
+            }
+            .unwrap()
+        };
+        for id in [
+            GeoProviderId::cloudfront(),
+            platform_id(GeoSource::Fastly),
+            platform_id(GeoSource::Cloudflare),
+        ] {
+            let error = NativeGeo::validate(&NativeGeoSelection::Supplied {
+                policy: policy(),
+                id: id.clone(),
+                provider: Arc::new(CountingProvider {
+                    calls: Arc::default(),
+                    result: GeoResolution::Located(GeoLocation::new(
+                        CountryCode::new("US").unwrap(),
+                        None,
+                    )),
+                }),
+            })
+            .err();
+            assert_eq!(
+                error,
+                Some(NativeGeoConfigError::ReservedProviderId),
+                "{id:?}"
+            );
+        }
         let options = AxumRunOptions::new("127.0.0.1:8080".parse().unwrap()).unwrap();
         assert_eq!(options.geo_capability().unwrap(), NativeGeoCapability::Off);
         let supplied = NativeGeoSelection::Supplied {
