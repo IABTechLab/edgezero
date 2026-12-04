@@ -203,8 +203,9 @@ impl CelldRecordKvStore {
             RecordWriteMode::IfGenerationMatch(generation) if generation.as_u64() != 0 => {
                 ("if-generation-match", Some(generation.as_u64().to_string()))
             }
+            // The service never issues generation 0, so it cannot be current.
             RecordWriteMode::IfGenerationMatch(_) => {
-                return Err(invalid("invalid record generation"));
+                return Ok(RecordWriteOutcome::PreconditionFailed);
             }
         };
         let body = serde_json::to_vec(&WireWrite {

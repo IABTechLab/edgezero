@@ -402,8 +402,8 @@ fn parse_manifest(source: &str, path: &Path) -> Result<Manifest, String> {
         .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
     reject_misplaced_capabilities(&value)
         .map_err(|error| format!("failed to validate {}: {error}", path.display()))?;
-    let mut manifest: Manifest = value
-        .try_into()
+    // Deserialize from the source, not `value`, so type errors keep their line and column.
+    let mut manifest: Manifest = toml::from_str(source)
         .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
     manifest
         .validate()
@@ -525,6 +525,17 @@ mod tests {
             );
             assert!(error.contains(&format!("[{section}].endpoint")), "{error}");
         }
+    }
+
+    #[test]
+    fn manifest_type_errors_report_source_location() {
+        let error = super::parse_manifest(
+            "[[triggers.http]]\npath = \"/a\"\n\n[[triggers.http]]\npath = \"/b\"\nmethods = [\"FETCH\"]\n",
+            Path::new("edgezero.toml"),
+        )
+        .expect_err("unknown method must fail");
+        assert!(error.contains("failed to parse edgezero.toml"), "{error}");
+        assert!(error.contains("line 6"), "{error}");
     }
 
     #[test]

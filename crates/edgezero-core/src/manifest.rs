@@ -1353,9 +1353,8 @@ fn deserialize_manifest(contents: &str) -> Result<Manifest, io::Error> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     reject_misplaced_capabilities(&value)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
-    value
-        .try_into()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    // Deserialize from the source, not `value`, so type errors keep their line and column.
+    toml::from_str(contents).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[must_use]
@@ -2762,6 +2761,18 @@ ids = []
         .err()
         .expect("expected err");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn try_load_from_str_type_errors_carry_source_location() {
+        let err = ManifestLoader::try_load_from_str(
+            "[[triggers.http]]\npath = \"/a\"\n\n[[triggers.http]]\npath = \"/b\"\nmethods = [\"FETCH\"]\n",
+        )
+        .err()
+        .expect("unknown method must fail to load");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.contains("line 6"), "error must locate the value: {msg}");
     }
 
     #[test]

@@ -278,9 +278,11 @@ async fn forward(ctx: RequestContext, State(signal): State<Value>) -> Result<Res
                 "internal error: begin requires a buffered request body; use send for a streamed upload" => {
                     "streamed_begin"
                 }
-                "image_optimizer is not supported by fastly begun requests or batches"
-                | "image_optimizer is not supported by cloudflare"
-                | "image_optimizer is not supported by spin" => "unsupported_option",
+                "internal error: image_optimizer is not supported by fastly begun requests or batches"
+                | "internal error: image_optimizer is not supported by cloudflare"
+                | "internal error: image_optimizer is not supported by spin" => {
+                    "unsupported_option"
+                }
                 _ => "other",
             };
             let mut response = Response::new(Body::empty());

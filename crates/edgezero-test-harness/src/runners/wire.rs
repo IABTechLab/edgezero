@@ -329,11 +329,10 @@ pub(super) fn validate_spin_artifact(events: &[Value]) -> Result<()> {
             .ok_or("missing Spin policy receipts")?;
         require(
             event["path"] == path
+                && event["qualification"] == false
                 && requests.len() == 1
                 && requests[0].as_array().is_some_and(|pair| pair.len() == 2)
-                && requests[0][0]
-                    .as_u64()
-                    .is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port))
+                && requests[0][0] == u64::from(origin_port)
                 && requests[0][1] == path,
             "mismatched Spin policy receipt",
         )?;
@@ -1415,7 +1414,7 @@ mod tests {
             let token = format!("case-{index}");
             let path = PolicyCase::new(index).unwrap().path(&token);
             json!({"event":"spin-policy-case","case":index,"token":token,"path":path,
-                "origin_requests":[[1,path]],"report":policy_report(index)})
+                "origin_requests":[[first,path]],"report":policy_report(index),"qualification":false})
         }));
         values.push(json!({"event":"spin-wire-inventory","status":"pass","exchanges":68,"origin_requests":84,"qualification":false}));
         values.push(json!({"event":"spin-policy-inventory","status":"pass","exchanges":26,"origin_requests":26,"qualification":false}));
@@ -1593,6 +1592,8 @@ mod tests {
             (68, "/report/request/decoded_cap", json!(11)),
             (68, "/report/source/released", json!(false)),
             (68, "/origin_requests/0/1", json!("/foreign")),
+            (68, "/origin_requests/0/0", json!(4003)),
+            (68, "/qualification", json!(true)),
             (68, "/token", json!("foreign")),
         ] {
             let mut changed = valid.clone();

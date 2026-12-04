@@ -424,6 +424,54 @@ mod tests {
         assert!(deadline_body_releases_source());
     }
 
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn unbound_record_requirement_answers_a_server_error() {
+        use edgezero_adapter_spin::outbound::test_support::dispatch_ingress_with;
+        use edgezero_core::RecordKeyLayout;
+        use edgezero_core::http::{Method, Uri};
+        use std::io::Error as IoError;
+
+        struct Layout;
+        impl RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "spin.record-contract"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        let mut app = build_test_app();
+        app.require_record_store("identity", Layout).unwrap();
+        // No record registry is wired, so every route answers 500 before routing.
+        let mut envelope = block_on(dispatch_ingress_with(
+            &app,
+            Method::GET,
+            Uri::from_static("/uri"),
+            || Ok(stream::empty::<Result<Bytes, IoError>>()),
+            Ok,
+        ))
+        .expect("response");
+        assert_eq!(
+            envelope.response_mut().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     #[test]
     fn router_dispatches_get_and_returns_response() {
         let app = build_test_app();
@@ -2327,6 +2375,8 @@ mod outbound_contract_tests {
             .timeout(Duration::ZERO);
         for validate in [validate_request, validate_batch_request] {
             let error = validate(&request).expect_err("unsupported option");
+            assert!(matches!(error, edgezero_core::EdgeError::Internal { .. }));
+            assert_eq!(error.status().as_u16(), 500);
             assert!(error.message().contains("image_optimizer"));
             assert!(error.message().contains("spin"));
         }
@@ -2356,7 +2406,7 @@ mod outbound_contract_tests {
                 let error = validate(&request).expect_err("unsupported authority wins");
                 assert_eq!(
                     error.message(),
-                    "Spin cannot separate the outbound Host authority from the connection target"
+                    "internal error: Spin cannot separate the outbound Host authority from the connection target"
                 );
             }
             assert_eq!(polls.load(Ordering::SeqCst), 0);
@@ -2392,6 +2442,35 @@ mod outbound_contract_tests {
     }
 
     #[test]
+    fn declared_upload_length_over_cap_fails_before_spin_dispatch() {
+        use edgezero_core::http::request_builder;
+
+        for declared in ["8", "9"] {
+            let inbound = request_builder()
+                .method(Method::POST)
+                .header("content-length", declared)
+                .body(Body::stream(stream::pending::<Bytes>()))
+                .expect("inbound request");
+            let request = OutboundRequest::from_request(
+                inbound,
+                "https://example.com/upload".parse::<Uri>().expect("URI"),
+            )
+            .expect("forwarded request")
+            .max_request_body_bytes(8);
+            let result = validate_request(&request);
+            if declared == "9" {
+                let error = result.expect_err("declared overflow before Spin sends its length");
+                assert_eq!(
+                    error.request_body_overflow_origin(),
+                    Some(edgezero_core::RequestBodyOverflowOrigin::OutboundUpload)
+                );
+            } else {
+                result.expect("declared length within cap");
+            }
+        }
+    }
+
+    #[test]
     fn batch_preflight_precedence_and_indices() {
         let requests = [
             request().body(Bytes::from_static(b"buffered")),
@@ -2417,6 +2496,35 @@ mod outbound_contract_tests {
             .expect("valid portable authority");
 
         let error = validate_request(&request).expect_err("unsupported on Spin");
-        assert!(matches!(error, edgezero_core::EdgeError::BadRequest { .. }));
+        assert!(matches!(error, edgezero_core::EdgeError::Internal { .. }));
+    }
+
+    #[test]
+    fn host_denial_is_internal_while_request_size_limits_stay_client_errors() {
+        use edgezero_adapter_spin::outbound::test_support::map_spin_host_error;
+        use edgezero_core::EdgeError;
+        use edgezero_core::error::BudgetSource;
+        use edgezero_core::error_detail::ProviderFailurePhase;
+        use edgezero_core::time::{Deadline, MonotonicInstant};
+        use spin_sdk::wasip3::http::types::ErrorCode;
+
+        let now = MonotonicInstant::now();
+        let live = Deadline::at_instant(now.checked_add(Duration::from_secs(30)).expect("live"));
+        let map = |code: &ErrorCode| {
+            map_spin_host_error(
+                code,
+                live,
+                BudgetSource::Default,
+                now,
+                ProviderFailurePhase::Send,
+            )
+        };
+        let denied = map(&ErrorCode::HttpRequestDenied);
+        assert!(matches!(denied, EdgeError::Internal { .. }));
+        assert_eq!(denied.status().as_u16(), 500);
+        assert!(denied.provider_failure_detail().is_some());
+        let oversized = map(&ErrorCode::HttpRequestUriTooLong);
+        assert!(matches!(oversized, EdgeError::BadRequest { .. }));
+        assert!(oversized.provider_failure_detail().is_some());
     }
 }
