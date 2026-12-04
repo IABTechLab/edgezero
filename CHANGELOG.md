@@ -180,7 +180,9 @@ readiness settings, and request records.
   that allowlist, and the proxy must overwrite it on every request. Startup fails when only one
   variable is set, or on an invalid entry, an empty list or a `/0` network. IPv4-mapped entries
   such as `::ffff:192.0.2.7` are stored as IPv4, and an IPv6 entry spanning `::ffff:0:0/96` is
-  rejected because it would trust every IPv4 peer. See
+  rejected because it would trust every IPv4 peer. Startup also fails, including through
+  `with_trusted_ja4_header`, when the header is `Forwarded` or an `X-Forwarded-*` name, because
+  the listener removes those before it reads JA4. See
   [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
 - Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
   `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.

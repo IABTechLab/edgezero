@@ -907,6 +907,10 @@ they like, so its requests pass the peer check. Use
 In code, build the setting with `TrustedJa4Header::parse(header, cidrs)` and
 pass it to `AxumDevServer::with_trusted_ja4_header`.
 
+The header cannot be `Forwarded` or an `X-Forwarded-*` name. The listener
+removes those before it reads JA4, so startup fails on one, from the variables
+or from `with_trusted_ja4_header`.
+
 The managed listener checks the peer against its own socket address. An
 application's received-head preparer cannot change the decision by editing
 request extensions.

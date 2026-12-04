@@ -19,6 +19,7 @@ use edgezero_core::manifest::{BakedManifest, ManifestJa4Source};
 use ipnet::IpNet;
 
 use crate::geo::ProtectedCloudFrontAlb;
+use crate::trusted_proxy::is_forwarding_header;
 
 /// The fixed header `CloudFront` writes the viewer's JA4 to when an origin request policy includes it.
 const CLOUDFRONT_JA4_HEADER: &str = "cloudfront-viewer-ja4-fingerprint";
@@ -136,12 +137,26 @@ impl Ja4Selection {
         }
     }
 
+    /// Reject a generic header the managed listener would never see: it strips every
+    /// forwarding header before it reads JA4.
+    pub(crate) fn check_managed(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Generic(config) if is_forwarding_header(&config.header) => bail!(
+                "JA4 proxy header `{}` is a forwarding header, which the managed listener removes \
+                 before reading JA4",
+                config.header.as_str()
+            ),
+            Self::Generic(_) | Self::ProtectedCloudFront(_) => Ok(()),
+        }
+    }
+
     /// Resolve the managed listener's JA4 source from `[adapters.axum.ja4] source`, the
     /// resolved Geo selection's protected `CloudFront` path, and the generic proxy settings.
     ///
     /// # Errors
     /// Protected JA4 needs a Geo selection that carries the protected path (`CloudFront` or a
-    /// supplied provider) and cannot be combined with generic proxy JA4.
+    /// supplied provider) and cannot be combined with generic proxy JA4. A generic header in
+    /// the forwarding family is rejected.
     pub(crate) fn resolve(
         manifest: &BakedManifest,
         protected_path: Option<ProtectedCloudFrontAlb>,
@@ -155,7 +170,13 @@ impl Ja4Selection {
             BakedManifest::Absent | BakedManifest::Malformed(_) | _ => None,
         };
         match source {
-            None => Ok(generic.map(Self::Generic)),
+            None => {
+                let selection = generic.map(Self::Generic);
+                if let Some(generic_selection) = &selection {
+                    generic_selection.check_managed()?;
+                }
+                Ok(selection)
+            }
             Some(ManifestJa4Source::ProtectedCloudFront) => {
                 if generic.is_some() {
                     bail!(
@@ -379,5 +400,29 @@ mod tests {
                 .is_none(),
             "Geo off carries no protected path"
         );
+    }
+
+    #[test]
+    fn managed_ja4_rejects_forwarding_header_names() {
+        use super::Ja4Selection;
+        use edgezero_core::manifest::BakedManifest;
+        for name in [
+            "x-forwarded-ja4",
+            "X-Forwarded-JA4",
+            "forwarded",
+            "Forwarded",
+        ] {
+            // The unmanaged converter keeps forwarding headers, so the name still parses there.
+            let generic = TrustedJa4Header::parse(name, "10.0.0.1").expect("should parse config");
+            let error = Ja4Selection::resolve(&BakedManifest::Absent, None, Some(generic.clone()))
+                .expect_err("the managed listener strips forwarding headers before reading JA4");
+            assert!(error.to_string().contains("forwarding header"), "{error}");
+            let _error = Ja4Selection::Generic(generic)
+                .check_managed()
+                .expect_err("a forwarding header name is rejected");
+        }
+        Ja4Selection::Generic(config())
+            .check_managed()
+            .expect("a dedicated header name is accepted");
     }
 }
