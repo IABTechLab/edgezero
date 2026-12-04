@@ -792,7 +792,6 @@ mod tests {
     use std::env;
     use std::net::{IpAddr, Ipv4Addr};
     use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
     use tokio::time::advance;
 
@@ -1002,6 +1001,10 @@ mod tests {
     }
 
     fn logging_probe(scenario: &str, level: &str) -> String {
+        logging_probe_with(scenario, level, &[])
+    }
+
+    fn logging_probe_with(scenario: &str, level: &str, vars: &[(&str, &str)]) -> String {
         let output = Command::new(env::current_exe().expect("test executable"))
             .args([
                 "--exact",
@@ -1018,6 +1021,7 @@ mod tests {
                 (scenario == "invalid-ingress")
                     .then_some(("EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS", "0")),
             )
+            .envs(vars.iter().copied())
             .output()
             .expect("isolated logging probe");
         let stdout = String::from_utf8(output.stdout).expect("probe stdout");
@@ -1076,6 +1080,12 @@ mod tests {
                 let result = run_app::<OwnedLoggingConfiguration>();
                 assert_eq!(log::max_level(), LevelFilter::Debug);
                 result
+            }
+            "occupied-listener" => {
+                let error = run_app::<FailingConfiguration>()
+                    .expect_err("configuration must fail before the occupied listener is bound");
+                assert_eq!(error.to_string(), "application configuration failed");
+                return;
             }
             "config-diagnostics" => {
                 SimpleLogger::new()
@@ -1195,14 +1205,21 @@ mod tests {
 
     #[test]
     fn failing_configuration_prevents_listener_boundary() {
-        let bind_calls = AtomicUsize::new(0);
-        let result = build_app_for_dispatch::<FailingConfiguration>().map(|_app| {
-            bind_calls.fetch_add(1, Ordering::SeqCst);
-        });
-
-        let error = result.expect_err("configuration must fail before listener bind");
-        assert_eq!(error.to_string(), "application configuration failed");
-        assert_eq!(bind_calls.load(Ordering::SeqCst), 0);
+        let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy a port");
+        let port = occupied
+            .local_addr()
+            .expect("occupied address")
+            .port()
+            .to_string();
+        logging_probe_with(
+            "occupied-listener",
+            "off",
+            &[
+                ("EDGEZERO__ADAPTER__HOST", "127.0.0.1"),
+                ("EDGEZERO__ADAPTER__PORT", &port),
+            ],
+        );
+        drop(occupied);
     }
 
     #[test]
@@ -1220,16 +1237,13 @@ mod tests {
                 Err(EdgeError::service_unavailable("route state unavailable"))
             }
         }
-        let bind_calls = AtomicUsize::new(0);
-        let result = build_app_for_dispatch::<FailingRoutes>().map(|_app| {
-            bind_calls.fetch_add(1, Ordering::SeqCst);
-        });
-        let error = result.expect_err("route failure must precede the listener boundary");
+        let error = build_app_for_dispatch::<FailingRoutes>()
+            .map(drop)
+            .expect_err("route failure must precede the listener boundary");
         assert_eq!(
             error.downcast_ref::<EdgeError>().unwrap().status().as_u16(),
             503
         );
-        assert_eq!(bind_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
