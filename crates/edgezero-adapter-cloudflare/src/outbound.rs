@@ -576,7 +576,7 @@ mod worker_impl {
     fn build_headers(headers: &HeaderMap) -> Result<Headers, EdgeError> {
         let mut worker_headers = Headers::new();
         super::copy_header_values(headers, &mut worker_headers, |name| {
-            EdgeError::bad_request(format!("header value is not valid UTF-8: {name}"))
+            EdgeError::internal(anyhow::anyhow!("header value is not valid UTF-8: {name}"))
         })
         .map_err(diagnose_worker_preparation_error)?;
         Ok(worker_headers)
@@ -2377,7 +2377,8 @@ mod worker_impl {
             );
             let invalid = build_headers(&headers).expect_err("non-UTF8 rejection");
             assert!(invalid.provider_failure_detail().is_none());
-            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert!(matches!(invalid, EdgeError::Internal { .. }));
+            assert_eq!(invalid.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
             let mut response_headers = Headers::new();
             headers.insert(
@@ -3903,9 +3904,9 @@ fn validate_supported_options(request: &OutboundRequest) -> Result<(), EdgeError
         ));
     }
     if request.image_optimizer_options().is_some() {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "image_optimizer is not supported by cloudflare",
-        ));
+        )));
     }
     if matches!(
         request.cache_policy_setting(),

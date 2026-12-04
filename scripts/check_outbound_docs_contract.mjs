@@ -2090,7 +2090,8 @@ for (const requiredFragment of [
   'OutboundBatchTermination::Cutoff',
   'OutboundBatchFailure',
   'send_all_until(requests, observation_cutoff)',
-  'poll ready SDK heads and buffered-body pipelines until quiescent',
+  'poll ready SDK heads and buffered-body pipelines until no provider work is ready',
+  'provider progress is re-polled at most 64 times per readiness pass',
   'each raw read of at most 16 KiB',
   'observation-specific timers; the pipeline retains its original deadline timer',
 ]) {

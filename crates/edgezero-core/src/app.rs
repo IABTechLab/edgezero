@@ -476,6 +476,13 @@ impl App {
         framing: IngressFraming,
     ) -> Result<IngressDispatchOutcome, EdgeError> {
         let head_parts = IngressHeadParts::from_request(&request, head_accounting, framing);
+        if let Err(error) = head_parts.validate_normalized(self.ingress_head_limits) {
+            return Ok(self.detached_ingress_error_egress(
+                error,
+                request.method().clone(),
+                request_start,
+            ));
+        }
         match self.begin_ingress(head_parts, request_start)? {
             IngressBeginOutcome::Admitted(prepared) => Ok(IngressDispatchOutcome::Response(
                 Box::new(self.dispatch_admitted(prepared, request).await),
@@ -2284,6 +2291,64 @@ mod tests {
             .expect("response"),
         );
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn dispatch_ingress_enforces_head_limits_and_framing() {
+        use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let router = RouterService::builder()
+            .get("/x", move |_ctx: RequestContext| {
+                let invocations = Arc::clone(&handler_calls);
+                async move {
+                    invocations.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, EdgeError>("ok")
+                }
+            })
+            .build();
+        let mut app = App::new(router);
+        app.set_ingress_head_limits(
+            IngressHeadLimits::default()
+                .with_max_request_target_bytes(16)
+                .expect("target limit")
+                .with_max_request_header_count(2)
+                .expect("header count limit"),
+        );
+        let ambiguous = |target: String| {
+            let mut request = request_builder()
+                .method(Method::GET)
+                .uri(target)
+                .body(Body::empty())
+                .expect("request");
+            request
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+            request
+                .headers_mut()
+                .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            request
+        };
+
+        for (request, status) in [
+            (
+                ambiguous(format!("/x?{}", "a".repeat(200))),
+                StatusCode::URI_TOO_LONG,
+            ),
+            (ambiguous("/x".to_owned()), StatusCode::BAD_REQUEST),
+        ] {
+            let response = complete_dispatch(
+                block_on(app.dispatch_ingress(
+                    request,
+                    app.monotonic_now(),
+                    IngressHeadAccounting::HostManaged,
+                    IngressFraming::HostManaged,
+                ))
+                .expect("dispatch"),
+            );
+            assert_eq!(response.status(), status);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler must not run");
     }
 
     #[test]

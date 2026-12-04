@@ -32,6 +32,22 @@ async fn dispatch_selected<A: Hooks>(
     if !retained {
         return edgezero_adapter_cloudflare::run_app::<A>(req, env, ctx).await;
     }
+    // `dispatch_app` leaves logging to the caller; mirror `run_app`'s managed install.
+    if !A::owns_logging() {
+        let level = env
+            .var("EDGEZERO__LOGGING__LEVEL")
+            .ok()
+            .map(|value| value.to_string());
+        let config = edgezero_core::env_config::EnvConfig::from_vars(
+            level
+                .as_deref()
+                .map(|value| ("EDGEZERO__LOGGING__LEVEL", value)),
+        );
+        edgezero_adapter_cloudflare::init_logger(edgezero_core::resolve_logging_level(&config))
+            .map_err(|_error| {
+                worker::Error::RustError("managed logger initialization failed".to_owned())
+            })?;
+    }
     let clock = MonotonicClock::default();
     let start = clock.now();
     match retained_app::<A>(cell, edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM) {

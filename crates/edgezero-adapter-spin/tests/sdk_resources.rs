@@ -403,10 +403,10 @@ mod tests {
                 } else {
                     block_on(client.send(request)).expect_err("unsupported authority")
                 };
-                assert!(matches!(error, EdgeError::BadRequest { .. }));
+                assert!(matches!(error, EdgeError::Internal { .. }));
                 assert_eq!(
                     error.message(),
-                    "Spin cannot separate the outbound Host authority from the connection target"
+                    "internal error: Spin cannot separate the outbound Host authority from the connection target"
                 );
                 assert_eq!(polls.load(Ordering::SeqCst), 0);
                 assert!(released.upgrade().is_none(), "rejected source released");
@@ -914,7 +914,7 @@ mod tests {
                 }),
                 ExpectedError::Unreachable,
             ),
-            (ErrorCode::HttpRequestDenied, ExpectedError::BadRequest),
+            (ErrorCode::HttpRequestDenied, ExpectedError::Internal),
             (
                 ErrorCode::HttpRequestLengthRequired,
                 ExpectedError::Internal,

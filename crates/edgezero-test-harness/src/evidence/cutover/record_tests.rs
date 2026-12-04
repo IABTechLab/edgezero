@@ -96,8 +96,6 @@ fn frozen_export_rejects_missing_provenance_draft_relabelling_and_unattested_cha
         );
     }
     for (path, replacement) in [
-        ("/stage", json!("pre-freeze")),
-        ("/source_state", json!("working-tree")),
         ("/results/0/samples", json!(2)),
         ("/results/0/artifact_sha256", Value::Null),
     ] {
@@ -108,12 +106,19 @@ fn frozen_export_rejects_missing_provenance_draft_relabelling_and_unattested_cha
             "{path}"
         );
     }
-    for flag in ["qualification", "characterization"] {
-        let mut input = fixture.input.clone();
-        input[flag] = json!(flag == "characterization");
+    for (field, value) in [
+        ("stage", json!("pre-freeze")),
+        ("source_state", json!("working-tree")),
+        ("qualification", json!(false)),
+        ("characterization", json!(true)),
+    ] {
+        let mut draft = Fixture::new();
+        draft.input[field] = value;
+        draft.reseal();
+        let error = draft.export().unwrap_err().to_string();
         assert!(
-            record::export_frozen_record(&fixture.manifest, &input, &fixture.context).is_err(),
-            "{flag}"
+            error.contains("draft or characterization observations cannot be frozen"),
+            "{field}: {error}"
         );
     }
     let mut relabelled =

@@ -83,6 +83,7 @@ pub enum StoreExtractionReason {
     Deserialization,
     IntegrityMismatch,
     InvalidKey,
+    InvalidSecretKey,
     InvalidSecretValue,
     MalformedEnvelope,
     MissingBlob,
@@ -112,9 +113,11 @@ impl StoreExtractionReason {
                 "service_unavailable"
             }
             Self::InvalidKey => "bad_request",
-            Self::Deserialization | Self::MissingBlob | Self::MissingSecret | Self::Validation => {
-                "config_out_of_date"
-            }
+            Self::Deserialization
+            | Self::InvalidSecretKey
+            | Self::MissingBlob
+            | Self::MissingSecret
+            | Self::Validation => "config_out_of_date",
         }
     }
 
@@ -132,6 +135,7 @@ impl StoreExtractionReason {
             Self::BackendUnavailable
             | Self::DeadlineExceeded
             | Self::Deserialization
+            | Self::InvalidSecretKey
             | Self::MissingBlob
             | Self::MissingSecret
             | Self::SecretBackendUnavailable
@@ -1943,6 +1947,12 @@ mod tests {
                 400_u16,
                 "bad_request",
                 false,
+            ),
+            (
+                StoreExtractionReason::InvalidSecretKey,
+                503_u16,
+                "config_out_of_date",
+                true,
             ),
             (
                 StoreExtractionReason::InvalidSecretValue,

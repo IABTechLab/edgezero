@@ -3619,6 +3619,26 @@ fn buffered_upload_overflow_is_rejected_during_common_preflight() {
 }
 
 #[test]
+fn declared_upload_length_over_cap_is_rejected_during_common_preflight() {
+    for (declared, method) in [("7", Method::POST), ("8", Method::PUT), ("9", Method::POST)] {
+        let mut request =
+            forwarded_length_fixture(&[("content-length", declared)]).max_request_body_bytes(8);
+        request.method = method;
+        let result = validate_for_dispatch(&request, OutboundSendMode::Send);
+        if declared == "9" {
+            let error = result.expect_err("declared overflow before any upstream send");
+            assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(
+                error.request_body_overflow_origin(),
+                Some(RequestBodyOverflowOrigin::OutboundUpload)
+            );
+        } else {
+            result.expect("declared length within cap");
+        }
+    }
+}
+
+#[test]
 fn dispatch_validation_precedence_table() {
     for method in [
         Method::GET,

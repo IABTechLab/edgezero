@@ -220,20 +220,7 @@ impl SecretStore for InMemorySecretStore {
             return Err(SecretError::DeadlineExceeded);
         }
         let result = self.get_bytes(store_name, key).await;
-        if deadline.is_expired_at(clock.now()) {
-            return Err(SecretError::DeadlineExceeded);
-        }
-        let value = result?;
-        let backend_bytes = value.as_ref().map_or(Ok(0_u64), |stored_value| {
-            u64::try_from(stored_value.len()).map_err(|_length_error| SecretError::ValueTooLarge)
-        })?;
-        if backend_bytes > max_backend_bytes || backend_bytes > max_value_bytes {
-            return Err(SecretError::ValueTooLarge);
-        }
-        Ok(BoundedStoreRead {
-            backend_bytes,
-            value,
-        })
+        finish_bounded_secret_read(result, clock, deadline, max_backend_bytes, max_value_bytes)
     }
 }
 
@@ -446,21 +433,13 @@ macro_rules! ready_secret_store_bounded_read {
                         ::anyhow::anyhow!("ready secret-store test fixture returned pending"),
                     ));
                 };
-                if deadline.is_expired_at(clock.now()) {
-                    return Err($crate::secret_store::SecretError::DeadlineExceeded);
-                }
-                let value = result?;
-                let backend_bytes = value.as_ref().map_or(Ok(0_u64), |stored_value| {
-                    u64::try_from(stored_value.len())
-                        .map_err(|_length_error| $crate::secret_store::SecretError::ValueTooLarge)
-                })?;
-                if backend_bytes > max_backend_bytes || backend_bytes > max_value_bytes {
-                    return Err($crate::secret_store::SecretError::ValueTooLarge);
-                }
-                Ok($crate::config_store::BoundedStoreRead {
-                    backend_bytes,
-                    value,
-                })
+                $crate::secret_store::finish_bounded_secret_read(
+                    result,
+                    clock,
+                    deadline,
+                    max_backend_bytes,
+                    max_value_bytes,
+                )
             })
         }
     };
@@ -673,6 +652,46 @@ mod tests {
         .expect_err("equality expiry must beat a ready provider error");
 
         assert!(matches!(error, SecretError::DeadlineExceeded));
+    }
+
+    #[test]
+    fn finish_bounded_secret_read_applies_deadline_before_result_and_caps() {
+        let terminal = MonotonicInstant::now();
+        let clock = MonotonicClock::new(move || terminal);
+        let expired = Deadline::at_instant(terminal);
+        let live = Deadline::at_instant(
+            terminal
+                .checked_add(Duration::from_secs(1))
+                .expect("live deadline"),
+        );
+        let value = || Ok(Some(Bytes::from_static(b"abc123")));
+
+        for result in [value(), Err(SecretError::Unavailable)] {
+            let error = finish_bounded_secret_read(result, &clock, expired, 6, 6)
+                .expect_err("equality expiry wins");
+            assert!(matches!(error, SecretError::DeadlineExceeded));
+        }
+        let live_error =
+            finish_bounded_secret_read(Err(SecretError::Unavailable), &clock, live, 6, 6)
+                .expect_err("live provider error");
+        assert!(matches!(live_error, SecretError::Unavailable));
+        for (max_backend_bytes, max_value_bytes) in [(5, 6), (6, 5)] {
+            let error = finish_bounded_secret_read(
+                value(),
+                &clock,
+                live,
+                max_backend_bytes,
+                max_value_bytes,
+            )
+            .expect_err("either cap rejects");
+            assert!(matches!(error, SecretError::ValueTooLarge));
+        }
+        let exact = finish_bounded_secret_read(value(), &clock, live, 6, 6).expect("exact caps");
+        assert_eq!(exact.backend_bytes, 6);
+        assert_eq!(exact.value, Some(Bytes::from_static(b"abc123")));
+        let missing = finish_bounded_secret_read(Ok(None), &clock, live, 0, 0).expect("missing");
+        assert_eq!(missing.backend_bytes, 0);
+        assert_eq!(missing.value, None);
     }
 
     #[test]
