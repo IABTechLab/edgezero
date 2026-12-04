@@ -1414,7 +1414,9 @@ constructor row is historical and superseded by the six-argument outbound migrat
 `owns_logging = true` now explicitly owns backend installation, backend filters, and the facade
 maximum before entering an adapter runner. `resolve_logging_level(&EnvConfig)` shares runtime
 level resolution. Managed Axum/Fastly loggers retain `edgezero::boot` warnings and errors at
-`Warn` even when ordinary logging is `Error` or `Off`. Cloudflare/Spin initializers remain no-ops.
+`Warn` even when ordinary logging is `Error` or `Off`. Cloudflare and Spin managed runners install
+their console/stderr backends, with the same boot filter, through fallible `init_logger(level)`;
+a preinstalled foreign logger fails the request unless the app sets `owns_logging = true`.
 
 Fastly `runtime_env_config`, `FastlyRuntimeConfig`, and `emit_boot_diagnostics()` are removed.
 Custom entrypoints use baked `Hooks::logging_for("fastly")` and logical store aliases through
