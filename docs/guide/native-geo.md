@@ -346,8 +346,11 @@ For application-owned response headers, use middleware on `Ok(Response)` and ins
 `App::set_admitted_error_response_finalizer` for admitted dispatch errors. This optional
 synchronous callback receives `&GeoOutcome` and `&mut Response` after the existing error
 renderer, without resolving the provider again. EdgeZero preserves failure classification,
-rendered status, and required protocol headers. Detached and pre-admission errors have no
-resolved outcome and bypass the callback.
+rendered status, and required protocol headers. The callback runs only for errors from
+routing, extractors, middleware, and handlers. Errors an adapter raises after admission but
+before routing (opening the request body, record-store requirement validation, and Axum
+outbound transport initialization) bypass it even when Geo was already resolved, as do
+detached and pre-admission errors.
 
 ## CloudFront assertion rules
 
