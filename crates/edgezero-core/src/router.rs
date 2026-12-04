@@ -1443,6 +1443,80 @@ mod tests {
     }
 
     #[test]
+    fn continued_hook_cannot_swallow_a_routed_read_deadline() {
+        use crate::{AdmissionDecision, IngressGrant, MonotonicClock, ResponseEgressCompletion};
+        use bytes::Bytes;
+        use futures_util::stream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SwallowBody;
+
+        #[async_trait::async_trait(?Send)]
+        impl PreDispatchHook for SwallowBody {
+            async fn handle(
+                &self,
+                request: &mut PreDispatchRequest,
+            ) -> Result<Option<Response>, EdgeError> {
+                let _ignored = request.body_bytes(32).await;
+                Ok(None)
+            }
+        }
+
+        async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
+            ctx.extensions()
+                .get::<Arc<AtomicUsize>>()
+                .expect("handler counter")
+                .fetch_add(1, Ordering::SeqCst);
+            Ok("handler ran after a swallowed deadline".to_owned())
+        }
+
+        let router = RouterService::builder()
+            .pre_dispatch_hook(SwallowBody)
+            .post("/expired", handler)
+            .build();
+        let mut app = App::new(router.clone());
+        let start = MonotonicInstant::now();
+        let now = Arc::new(Mutex::new(start));
+        let sampled = Arc::clone(&now);
+        app.set_monotonic_clock(MonotonicClock::new(move || *sampled.lock().unwrap()));
+        app.set_ingress_admission_policy(|head| AdmissionDecision::Admit {
+            completion: ResponseEgressCompletion::empty(),
+            grant: IngressGrant::empty(),
+            read_deadline: head.read_deadline_after(Duration::from_millis(1)),
+        });
+        let handled = Arc::new(AtomicUsize::new(0));
+        let mut request = request_builder()
+            .method(Method::POST)
+            .uri("/expired")
+            .body(Body::from_stream(stream::iter([Ok(Bytes::from_static(
+                b"body",
+            ))])))
+            .expect("request");
+        request.extensions_mut().insert(Arc::clone(&handled));
+        let resolved = router.resolve(&Method::POST, "/expired");
+        let head = IngressHead::from_request(
+            &request,
+            start,
+            resolved.resolution().clone(),
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressAdmissionOutcome::Admitted {
+            completion,
+            ingress,
+        } = app.admit_ingress(&head).expect("admitted before expiry")
+        else {
+            panic!("expected admission");
+        };
+        *now.lock().unwrap() = start + Duration::from_millis(1);
+        let error = block_on(router.dispatch_resolved(resolved, request, ingress))
+            .expect_err("the hook cannot bypass the admitted read deadline");
+        assert_eq!(error.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+        drop(completion);
+    }
+
+    #[test]
     fn streams_body_through_router() {
         use bytes::Bytes;
         use futures_util::StreamExt as _;
