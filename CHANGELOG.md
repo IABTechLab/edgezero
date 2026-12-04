@@ -55,6 +55,20 @@ readiness settings, and request records.
   Geo headers before the received-head preparer, admission and middleware run. Read
   `ctx.geo()` instead of those headers.
 
+### Admitted error response finalizer
+
+- Add `App::set_admitted_error_response_finalizer`, an optional synchronous callback for
+  rendered admitted dispatch errors. It runs once after the error renderer with the request's
+  existing `GeoOutcome` and `&mut Response`, and never resolves Geo again. EdgeZero then
+  restores the rendered status, required protocol headers and failure classification. Without
+  a finalizer, behavior is unchanged.
+- The callback covers errors from routing, extractors, middleware and handlers. Errors an
+  adapter raises after admission but before routing (opening the request body, record-store
+  requirement validation and Axum outbound transport initialization) bypass it even when Geo
+  was already resolved, as do detached and pre-admission errors. Use middleware for
+  successful responses, including application-returned error statuses. See
+  [Read the immutable request outcome](docs/guide/native-geo.md#read-the-immutable-request-outcome).
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
