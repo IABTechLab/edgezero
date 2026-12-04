@@ -92,7 +92,7 @@ Do not automatically prefer one family, combine them, or use the unselected fami
 
 Respect repeated-field order and existing received-head limits. The implementation plan must give a finite parsing/allocation bound derived from those limits and the selected parser, including any stricter chain bound. Do not allocate an unbounded vector of forwarding elements or accept a queue/item-count argument as a byte bound.
 
-Malformed syntax, ambiguous duplicate fields, invalid recognized values, or exceeding the forwarding-parser bound invalidates the whole selected assertion. Continue the otherwise valid request with direct host and scheme, but no effective client. The socket peer remains available. No partially accepted host or HTTPS assertion survives that malformed result. Existing HTTP head/framing violations still use their established rejection/abort path.
+Malformed syntax, ambiguous duplicate fields, invalid recognized values, or exceeding the forwarding-parser bound in what the trust walk reads (the list members it consumes from the right, plus the final proxy's host/proto fields) invalidates the whole selected assertion. Members left of the walk's boundary come from the client or an untrusted hop; they are never parsed, so they cannot invalidate or exhaust the bounds of what trusted proxies appended. Continue the otherwise valid request with direct host and scheme, but no effective client. The socket peer remains available. No partially accepted host or HTTPS assertion survives that malformed result. Existing HTTP head/framing violations still use their established rejection/abort path.
 
 Absent fields fall back individually to direct facts. Syntactically valid unknown/obfuscated client nodes do not become IP addresses and do not permit traversal past that node. Record only a bounded ignored/unresolved reason, never the raw invalid value.
 
@@ -102,7 +102,7 @@ Start from the direct socket peer. Consume asserted predecessor addresses from r
 
 For `Visitor → Cloudflare → AWS load balancer → EdgeZero`, trust the relevant load-balancer and Cloudflare networks to walk through both. If Cloudflare is not configured as trusted, its address is the effective boundary, not an invented original visitor address. A gateway may instead verify its upstream chain and provide one sanitized assertion.
 
-Never use universal leftmost selection or a fixed hop count. Missing predecessor information, an unknown/obfuscated node, or exhaustion while every represented address is still trusted cannot establish another original visitor. Stop and leave the effective client unavailable, marked as unresolved. Valid final-proxy host and scheme may still be accepted. Do not skip the gap. A malformed address invalidates the whole selected assertion under the rule above.
+Never use universal leftmost selection or a fixed hop count. Missing predecessor information, an unknown/obfuscated node, or exhaustion while every represented address is still trusted cannot establish another original visitor. Stop and leave the effective client unavailable, marked as unresolved. Valid final-proxy host and scheme may still be accepted. Do not skip the gap. A malformed address the walk reaches invalidates the whole selected assertion under the rule above.
 
 Conceptual pseudocode, not implementation:
 
@@ -120,7 +120,7 @@ client_boundary(peer, ordered_predecessors, trusted_networks):
     return unavailable_client(reason = unresolved_chain)
 ```
 
-Parse/validate the selected assertion before this walk. This pseudocode does not authorize skipping malformed input or borrowing another header family. A boundary address is not proof of the original visitor when another untrusted proxy stands in front of it.
+Parse/validate each member as this walk reaches it, and never parse members beyond the boundary. This pseudocode does not authorize skipping malformed input or borrowing another header family. A boundary address is not proof of the original visitor when another untrusted proxy stands in front of it.
 
 ### Public host and HTTPS assertions
 
@@ -280,7 +280,7 @@ Exercise the supported production/managed native host over real HTTP/1 sockets w
 | Family selection                   | Conflicting families, missing selected fields, and an apparently valid unselected family follow configured selection with no borrowing.                                                                                    |
 | Parsing                            | Repeated field order, lists, quoting/escaping, IPv6, duplicates, unknown/obfuscated nodes, invalid ports/schemes/authorities, and parser limits follow deterministic policy.                                               |
 | Spoofed prefix                     | Local single-/multi-proxy fixtures cannot select attacker-added prefixes beyond the first untrusted hop. Cover partial trust, gaps, all-trusted exhaustion, and a gateway replacing the chain.                             |
-| Malformed whole-set fallback       | A trusted proxy supplies a bad client address plus otherwise valid host/HTTPS assertions. The request continues with no effective client and direct host/scheme. The direct peer and a safe reason remain available; stripped forwarding values do not.     |
+| Malformed whole-set fallback       | A trusted proxy supplies a bad client address plus otherwise valid host/HTTPS assertions. The request continues with no effective client and direct host/scheme. The direct peer and a safe reason remain available; stripped forwarding values do not. A malformed visitor-written prefix left of the walk's boundary is never read and keeps the trusted assertions. |
 | Missing/unknown values             | Absent fields fall back individually. Unknown nodes or missing predecessor links cannot enable traversal past the gap. An unresolved chain leaves the effective client unavailable while preserving any valid final-proxy host/scheme.                                      |
 | Host/HTTPS provenance              | Final-proxy assertions survive a controlled HTTPS-at-ingress/HTTP-at-EdgeZero deployment. Client-supplied values and earlier-hop host/proto assertions cannot override them.                                               |
 | Configuration                      | Empty/default trust, CIDR edges, mapped IPv6 equivalence, invalid entries/modes, missing family, `/0`, and equivalent trust-all policies are exercised. Invalid configuration fails before Ready.                          |

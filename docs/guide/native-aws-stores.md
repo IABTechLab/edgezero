@@ -241,11 +241,14 @@ credential sources, or response bodies.
 ### Dependency logging
 
 EdgeZero redacts its own startup errors and diagnostics and adds no per-request store logs.
-It does not suppress SDK or dependency `DEBUG` and `TRACE` events. Those events can expose
-secret ARNs, credential-source metadata and, when `LOG_SENSITIVE_BODIES=true`, response details.
-DynamoDB model debug output can expose keys and payload bytes even with sensitive-body logging
-off. Keep dependency `DEBUG` and `TRACE` off in production unless you have reviewed the process
-filters, sinks, and sensitive-body settings.
+SDK `DEBUG` and `TRACE` events can expose secret ARNs, credential-source metadata and, when
+`LOG_SENSITIVE_BODIES=true`, response details. DynamoDB request, response and model debug output
+can expose keys and payload bytes even with sensitive-body logging off. The managed Axum logger
+therefore caps the `aws_config`, `aws_runtime`, `aws_sdk*`, `aws_sigv4` and `aws_smithy*` log
+targets at `INFO`, even when `EDGEZERO__LOGGING__LEVEL` is `debug` or `trace`. Other dependency
+targets follow the configured level. The providers install no logger or filter of their own.
+To see SDK `DEBUG` or `TRACE`, set `owns_logging = true` and install your own logger and
+filters, after reviewing the process filters, sinks, and sensitive-body settings.
 
 ## Account-free integration tests
 

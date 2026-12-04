@@ -1265,8 +1265,12 @@ git = "https://example.invalid/spin-sdk-test"
         // has to touch both files.
         let repo_tool_versions =
             include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tool-versions"));
-        let got = build_tool_versions(&["cloudflare".to_owned(), "fastly".to_owned()]);
-        for tool in ["rust", "nodejs", "fastly", "viceroy"] {
+        let got = build_tool_versions(&[
+            "cloudflare".to_owned(),
+            "fastly".to_owned(),
+            "spin".to_owned(),
+        ]);
+        for tool in ["rust", "nodejs", "fastly", "viceroy", "spin"] {
             let want = repo_tool_versions
                 .lines()
                 .find(|line| line.starts_with(&format!("{tool} ")))

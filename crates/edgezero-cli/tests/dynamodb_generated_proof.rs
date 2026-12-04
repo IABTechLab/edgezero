@@ -318,7 +318,8 @@ mod tests {
                     )
                     .env("AWS_ENDPOINT_URL", endpoint)
                     .env("EDGEZERO__STORE_BINDINGS_FILE", binding)
-                    .env("EDGEZERO__DATA_DIR", project.join("must-not-create-data"))
+                    // DATA_DIR stays unset: opening any local KV store fails strict
+                    // startup with `DATA_DIR: required for declared stores`.
                     .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
                     .env("EDGEZERO__ADAPTER__PORT", address.port().to_string())
                     .env("KV_PROOF_MODE", mode)
@@ -503,7 +504,7 @@ namespace = "{NAMESPACE}"
             fixture: &DynamoFixture,
             binary: &Path,
         ) {
-            // Reject the explicit binding before local data, SDK calls, or listener startup.
+            // Reject the explicit binding before SDK calls or listener startup.
             let mut rejected =
                 GeneratedApp::start(binary, project, bindings, &fixture.endpoint, "read");
             let exit_deadline = deadline_after(WAIT);
@@ -526,10 +527,6 @@ namespace = "{NAMESPACE}"
             assert!(
                 !status.success() && stderr.contains("provider not compiled"),
                 "default-off process must fail at provider selection: {status}\n{stderr}"
-            );
-            assert!(
-                !project.join("must-not-create-data").exists(),
-                "default-off selection must not create local DATA_DIR"
             );
             assert!(
                 TcpStream::connect_timeout(&rejected.address, Duration::from_millis(50)).is_err(),

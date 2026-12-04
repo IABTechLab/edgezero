@@ -1607,18 +1607,25 @@ pub(super) async fn probe(ctx: RequestContext) -> Result<Response, EdgeError> {
         .map_err(EdgeError::internal)
 }
 
+fn upload_target(probe: &Probe) -> Result<Uri, EdgeError> {
+    Uri::builder()
+        .scheme(probe.base.scheme().cloned().ok_or_else(invalid)?)
+        .authority(probe.base.authority().cloned().ok_or_else(invalid)?)
+        .path_and_query(format!("/forward/send/{}", probe.token))
+        .build()
+        .map_err(EdgeError::internal)
+}
+
 async fn upload_rules(
     ctx: RequestContext,
     probe: Probe,
     client: HttpClient,
 ) -> Result<Response, EdgeError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let target = Uri::builder()
-        .scheme("http")
-        .authority(probe.base.authority().cloned().ok_or_else(invalid)?)
-        .path_and_query(format!("/forward/send/{}", probe.token))
-        .build()
-        .map_err(EdgeError::internal)?;
+    let target = upload_target(&probe)?;
+    if !super::origins::allows(&target) {
+        return Err(invalid());
+    }
     let streamed_post = |polls: Arc<AtomicUsize>| -> Result<OutboundRequest, EdgeError> {
         OutboundRequest::new(Method::POST, target.clone())?
             .header("x-request-token", &probe.token)
@@ -1663,6 +1670,27 @@ async fn upload_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_target_keeps_the_validated_base_scheme_and_authority() {
+        for (base, expected) in [
+            (
+                "https://localhost:1234/lifetimes/T/begin-upload-rules",
+                "https://localhost:1234/forward/send/T",
+            ),
+            (
+                "http://127.0.0.1:4001/lifetimes/T/begin-upload-rules",
+                "http://127.0.0.1:4001/forward/send/T",
+            ),
+        ] {
+            let probe = Probe {
+                case: "begin-upload-rules".to_owned(),
+                token: "T".to_owned(),
+                base: base.parse().unwrap(),
+            };
+            assert_eq!(upload_target(&probe).unwrap().to_string(), expected);
+        }
+    }
     use crate::outbound_test_support::TestTime;
     use bytes::Bytes;
     use edgezero_core::http::{Method, StatusCode, request_builder};

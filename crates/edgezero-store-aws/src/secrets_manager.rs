@@ -688,7 +688,16 @@ mod tests {
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .env("AWS_ENDPOINT_URL_SECRETS_MANAGER", endpoint)
             .env("AWS_RETRY_MODE", "standard")
-            .env("AWS_MAX_ATTEMPTS", "3")
+            // The exhaustion scenario lets the environment allow more attempts than the
+            // provider's fixed policy, so only the explicit client cap can stop at three.
+            .env(
+                "AWS_MAX_ATTEMPTS",
+                if scenario == "retry-exhausted" {
+                    "5"
+                } else {
+                    "3"
+                },
+            )
             .env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
             .env("EDGEZERO_SECRETS_SCENARIO", scenario)
             .stdin(Stdio::null())
@@ -740,6 +749,25 @@ mod tests {
             "standard SDK performs at most three total attempts"
         );
         assert!(requests.iter().all(|body| body.contains(TEST_ARN)));
+    }
+
+    #[test]
+    fn real_sdk_retry_cap_is_three_even_when_the_environment_allows_more() {
+        let (endpoint, fixture) = loopback_fixture(vec![
+            FixtureResponse::InternalError,
+            FixtureResponse::InternalError,
+            FixtureResponse::InternalError,
+        ]);
+        let child = isolated_sdk_child(&endpoint, "retry-exhausted");
+        let requests = fixture.join().expect("fixture thread");
+        // The endpoint stays open but unanswered after the script, so a fourth attempt
+        // times out and the child reports a deadline instead of the expected failure.
+        assert!(
+            child.status.success(),
+            "SDK must stop after three attempts: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(requests.len(), 3);
     }
 
     #[test]
@@ -982,6 +1010,10 @@ mod tests {
         clippy::print_stdout,
         reason = "the child reports its closed error category to the parent fixture"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one child entry point maps every scripted SDK scenario to its expected outcome"
+    )]
     #[tokio::test]
     async fn sdk_child_entry() {
         let Ok(scenario) = std::env::var("EDGEZERO_SECRETS_SCENARIO") else {
@@ -1070,7 +1102,8 @@ mod tests {
                     crate::PreparationError::Malformed
                 );
             }
-            "denied" | "decryption" | "missing" | "invalid-request" | "timeout" | "oversize" => {
+            "denied" | "decryption" | "missing" | "invalid-request" | "timeout" | "oversize"
+            | "retry-exhausted" => {
                 let expected = match scenario.as_str() {
                     "denied" => crate::PreparationError::AccessDenied,
                     "decryption" => crate::PreparationError::Decryption,
@@ -1078,6 +1111,7 @@ mod tests {
                     "invalid-request" => crate::PreparationError::InvalidResource,
                     "timeout" => crate::PreparationError::Deadline,
                     "oversize" => crate::PreparationError::SizeLimit,
+                    "retry-exhausted" => crate::PreparationError::Unavailable,
                     _ => panic!("unknown failure scenario"),
                 };
                 let error = result.err().expect("failed preparation must not publish");
