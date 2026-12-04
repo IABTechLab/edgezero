@@ -137,9 +137,11 @@ readiness settings, and request records.
   without support return `501 Not Implemented` at registration.
 - Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
   Cloudflare and Spin `Unsupported` (tracked in #478 and #483).
-- Axum production, `run_app` and `AxumDevServer::run` shutdown now waits for registered after-response tasks within the
-  existing shutdown grace, after connections drain. Tasks still pending at the grace make the
-  process exit non-zero with `grace exhausted`.
+- Axum production shutdown (`run_production_app*`, `run_app_with_options*`,
+  `run_app_with_native_stores`) now waits for registered after-response tasks within the existing
+  shutdown grace, after connections drain. Tasks still pending at the grace make shutdown fail with
+  `grace exhausted`. The development `run_app` and `AxumDevServer` paths cancel pending tasks and
+  log how many were abandoned.
 
 ### Portable client info
 

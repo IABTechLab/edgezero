@@ -365,12 +365,14 @@ Both supporting adapters are `BoundedCooperative`: the budget cannot interrupt a
 CPU-bound or blocking work overruns it.
 
 - Axum spawns each task on the server's executor and releases it when Hyper drops the response body.
-  Shutdown through the production entrypoints, `run_app` and `AxumDevServer::run` (fixed 10 s grace)
-  waits for registered tasks after connections drain, within the same grace
-  (`EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS` where configurable). Tasks still pending at the grace
-  are cancelled, and the process exits with the existing `grace exhausted` failure; a second signal
-  still stops immediately. The prebound `AxumDevServer::serve` embedding cancels them, consistent
-  with its cancel-not-drain contract. Blocking work in a task also delays the shared executor.
+  Production shutdown (`run_production_app*` on SIGINT or Unix SIGTERM, `run_app_with_options*` and
+  `run_app_with_native_stores` when their stop future resolves) waits for registered tasks after
+  connections drain, within the same grace (`EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS` or
+  `AxumRunOptions`). Tasks still pending at the grace are cancelled, and shutdown fails with the
+  existing `grace exhausted` error; in standalone production a second signal still stops
+  immediately. The development `run_app`, `AxumDevServer::run` and `AxumDevServer::serve` cancel
+  pending tasks at shutdown, like their in-flight connections, and log how many were abandoned.
+  Blocking work in a task also delays the shared executor.
 - Fastly drives the tasks after the response attempt ends, before the request callback returns,
   inside the same outbound scope. The deadline is checked before every poll of a task; a blocked
   hostcall cannot be preempted. The tasks delay the next request on a reused
