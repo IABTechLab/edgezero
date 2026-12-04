@@ -315,9 +315,7 @@ pub(super) fn check(port: u16, origins: &WireOrigins, records: &mut Records) -> 
         "report":report,"client_error":reply.as_ref().err().map(ToString::to_string),
         "source":source.as_ref().ok(),"source_error":source.as_ref().err().map(ToString::to_string),
         "certain_fault_interval_us":bounds,"same_rate_assumed":true,"clock_sync_proven":false,"qualification":false}))?;
-    checked?;
-    println!("ez_4_acceptance_06_spin: passed");
-    Ok(())
+    checked
 }
 
 #[cfg(test)]

@@ -79,12 +79,12 @@ fn detached_error_envelope(
 
 /// Convert a Spin `Request` into an `EdgeZero` core `Request`.
 ///
-/// Preserves the body as a lazy stream, inserts `SpinRequestContext`, and adds
-/// an outbound [`HttpClient`] to extensions.
+/// Preserves the body as a lazy stream without a read deadline, inserts
+/// `SpinRequestContext`, and adds an outbound [`HttpClient`] to extensions.
+/// The body is not read here; read failures surface when it is consumed.
 ///
 /// # Errors
-/// Returns [`EdgeError::bad_request`] if the request body cannot be read or
-/// the core `Request` cannot be built from the resulting parts.
+/// Never returns an error; the `Result` is kept for the established signature.
 #[inline]
 #[expect(
     clippy::unused_async,

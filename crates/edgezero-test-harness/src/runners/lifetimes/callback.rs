@@ -141,6 +141,23 @@ enum WireEvidence {
     UnverifiedHttp500,
 }
 
+/// Viceroy's guest-exit 500 has no content type and a plain-text trap body; EdgeZero
+/// renders errors as `application/json` `{"error":...}` and the fixture stamps its launch.
+fn application_rendered(reply: &Value) -> bool {
+    let headers = reply["headers"].as_array().map_or(&[][..], Vec::as_slice);
+    let stamped = headers.iter().any(|field| {
+        field[0].as_str().is_some_and(|name| {
+            name.eq_ignore_ascii_case("content-type")
+                || name.eq_ignore_ascii_case(crate::startup::HEADER)
+        })
+    });
+    let rendered = serde_json::from_value::<Vec<u8>>(reply["body_bytes"].clone())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|body| body.get("error").is_some());
+    stamped || rendered
+}
+
 fn validate_wire(
     wrapper: &str,
     mode: &str,
@@ -149,7 +166,7 @@ fn validate_wire(
 ) -> Result<WireEvidence> {
     if !delivered(mode) {
         return match reply {
-            Ok(reply) if reply["status"]==500=>Ok(WireEvidence::UnverifiedHttp500),
+            Ok(reply) if reply["status"]==500 && !application_rendered(reply)=>Ok(WireEvidence::UnverifiedHttp500),
             Err(error) if error.downcast_ref::<net::ResponseHeadAborted>().is_some()=>Ok(WireEvidence::PeerClosedWithoutHead),
             _=>Err("early callback exit produced an application response or an unproved reader failure".into()),
         };
@@ -763,6 +780,40 @@ mod tests {
                         validate_wire(wrapper, mode, "case", &Ok(json!({"status":500}))).unwrap(),
                         WireEvidence::UnverifiedHttp500
                     );
+                    let host = b"error while executing at wasm backtrace:\n    0: 0x1 - fixture.wasm!__wasi_proc_exit\n\nCaused by:\n    Exited with i32 exit status 1";
+                    assert_eq!(
+                        validate_wire(
+                            wrapper,
+                            mode,
+                            "case",
+                            &Ok(json!({"status":500,"headers":[["content-length","120"],["date","Tue, 03 Nov 2026 05:48:56 GMT"]],"body_bytes":host.as_slice()}))
+                        )
+                        .unwrap(),
+                        WireEvidence::UnverifiedHttp500
+                    );
+                    let rendered = serde_json::to_vec(&json!({"error":{"status":500,"kind":"internal","message":"internal server error"}})).unwrap();
+                    for headers in [
+                        json!([["content-type", "application/json"]]),
+                        json!([["Content-Type", "text/plain"]]),
+                        json!([["x-edgezero-fixture-launch", "v1"]]),
+                        json!([]),
+                    ] {
+                        let body = if headers == json!([]) {
+                            rendered.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        assert!(
+                            validate_wire(
+                                wrapper,
+                                mode,
+                                "case",
+                                &Ok(json!({"status":500,"headers":headers,"body_bytes":body}))
+                            )
+                            .is_err(),
+                            "{headers}"
+                        );
+                    }
                     assert!(
                         validate_wire(wrapper, mode, "case", &reply(wrapper, mode, "case"))
                             .is_err()

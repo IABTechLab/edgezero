@@ -94,8 +94,9 @@ manifest declaration.
 `edgezero build`, `serve` and `deploy` for Spin require the selected component's
 `allowed_outbound_hosts` to equal `[capabilities.outbound].hosts` from `edgezero.toml` once both are
 canonicalized (order, case, duplicates and default ports are ignored). A missing field, or a list
-wider or narrower than the manifest, fails before the Spin CLI runs. With no `hosts` declaration,
-the expected field is:
+wider or narrower than the manifest, fails before the Spin CLI runs. The checked file is the one
+`[adapters.spin.adapter].manifest` names, or `spin.toml` in the application root when that key is
+unset; with neither, these commands fail. With no `hosts` declaration, the expected field is:
 
 ```toml
 # spin.toml
@@ -104,6 +105,9 @@ allowed_outbound_hosts = ["https://*:*"]
 ```
 
 With `hosts = ["api.example.com"]`, declare `allowed_outbound_hosts = ["https://api.example.com"]`.
+Entries with another literal scheme, such as `redis://cache:6379` or `postgres://db:5432`, serve
+Spin's non-HTTP outbound APIs and are never consulted for outbound HTTP, so the check ignores them. Wildcard-scheme (`*://`), templated (`{{ ... }}`), CIDR and
+port-range entries fail, because EdgeZero cannot verify them against `[capabilities.outbound].hosts`.
 
 Spin exposes raw header bytes and drives isolated batch slots in completion order. Cache bypass
 adds no synthetic origin header because the adapter owns no intermediary cache. A wire-authority

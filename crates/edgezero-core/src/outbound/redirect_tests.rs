@@ -542,7 +542,7 @@ fn redirect_limit_accepts_only_one_through_twenty() {
     for value in [0, 21, usize::MAX] {
         assert!(matches!(
             OutboundRedirectLimit::new(value),
-            Err(EdgeError::BadRequest { .. })
+            Err(EdgeError::Internal { .. })
         ));
     }
     for value in 1..=20 {
