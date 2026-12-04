@@ -68,9 +68,30 @@ impl Imported {
     }
 }
 
-fn locations(reader: impl Read) -> Result<HashMap<u32, Option<Location>>> {
+fn require_headers(headers: &csv::StringRecord, required: &[&str]) -> Result<()> {
+    for name in required {
+        ensure!(
+            headers.iter().filter(|header| header == name).count() == 1,
+            "CSV requires exactly one {name} column"
+        );
+    }
+    Ok(())
+}
+
+fn locations(reader: impl Read, city: bool) -> Result<HashMap<u32, Option<Location>>> {
+    let mut csv = csv::Reader::from_reader(reader);
+    let headers = csv.headers()?;
+    require_headers(headers, &["geoname_id", "country_iso_code"])?;
+    let subdivisions = headers
+        .iter()
+        .filter(|header| *header == "subdivision_1_iso_code")
+        .count();
+    ensure!(
+        subdivisions <= 1 && (!city || subdivisions == 1),
+        "CSV subdivision column does not match the edition schema"
+    );
     let mut out = HashMap::new();
-    for row in csv::Reader::from_reader(reader).deserialize::<LocationRow>() {
+    for row in csv.deserialize::<LocationRow>() {
         let row = row?;
         let location = if row.country_iso_code.is_empty() {
             ensure!(
@@ -100,8 +121,10 @@ fn blocks(
     locations: &HashMap<u32, Option<Location>>,
     family: u8,
 ) -> Result<Vec<SourceRange>> {
+    let mut csv = csv::Reader::from_reader(reader);
+    require_headers(csv.headers()?, &["network", "geoname_id"])?;
     let mut out = Vec::new();
-    for row in csv::Reader::from_reader(reader).deserialize::<BlockRow>() {
+    for row in csv.deserialize::<BlockRow>() {
         let row = row?;
         ensure!(
             address(row.network.addr()).0 == family,
@@ -180,7 +203,7 @@ pub fn load(directory: &Path) -> Result<Imported> {
         .collect();
     // Hash the same byte stream CSV consumes, rather than re-reading mutable files.
     let mut reader = HashedReader::open(&directory.join(&files[0]))?;
-    let locations = locations(&mut reader)?;
+    let locations = locations(&mut reader, city)?;
     let mut hashes = vec![reader.finish()];
     let mut reader = HashedReader::open(&directory.join(&files[1]))?;
     let raw4 = blocks(&mut reader, &locations, 4)?;
@@ -305,8 +328,47 @@ mod tests {
     const LOCATIONS: &str = "geoname_id,country_iso_code,subdivision_1_iso_code,country_name\n1,US,CA,\"United, States\"\n2,GB,,United Kingdom\n3,,,\n";
 
     #[test]
+    fn schema_checks_preserve_reordered_blank_and_header_only_inputs() {
+        let loc = locations(
+            "ignored,country_iso_code,geoname_id\nextra,US,1\n".as_bytes(),
+            false,
+        )
+        .unwrap();
+        let raw = blocks(
+            "geoname_id,network,ignored\n,1.0.0.0/24,extra\n".as_bytes(),
+            &loc,
+            4,
+        )
+        .unwrap();
+        assert_eq!(raw[0].location, None);
+        for family in [4, 6] {
+            assert!(
+                blocks("network,geoname_id\n".as_bytes(), &loc, family)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(
+            locations(
+                "geoname_id,country_iso_code,subdivision_1_iso_code\n".as_bytes(),
+                true
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            locations(
+                "geoname_id,country_iso_code,subdivision_1_iso_code,subdivision_1_iso_code\n"
+                    .as_bytes(),
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn csv_join_country_only_and_no_registered_fallback() {
-        let loc = locations(LOCATIONS.as_bytes()).unwrap();
+        let loc = locations(LOCATIONS.as_bytes(), true).unwrap();
         let raw = blocks("network,geoname_id,registered_country_geoname_id\n1.0.0.0/24,,1\n1.0.1.0/24,1,2\n1.0.2.0/24,2,1\n1.0.3.0/24,3,1\n".as_bytes(), &loc, 4).unwrap();
         assert_eq!(raw[0].location, None);
         assert_eq!(raw[1].location, Some(Location::new("US", "CA").unwrap()));
@@ -317,7 +379,7 @@ mod tests {
 
     #[test]
     fn source_codes_are_preserved_without_changing_core_policy() {
-        let loc = locations("geoname_id,country_iso_code\n1,XK\n".as_bytes()).unwrap();
+        let loc = locations("geoname_id,country_iso_code\n1,XK\n".as_bytes(), false).unwrap();
         let raw = blocks("network,geoname_id\n0.0.0.0/0,1\n".as_bytes(), &loc, 4).unwrap();
         let (ranges, stats) = project(&raw);
         assert!(!ranges[0].location.core_country_supported());
@@ -327,11 +389,20 @@ mod tests {
     #[test]
     fn invalid_csv_data_is_rejected() {
         assert!(
-            locations("geoname_id,country_iso_code,subdivision_1_iso_code\n1,,CA\n".as_bytes())
-                .is_err()
+            locations(
+                "geoname_id,country_iso_code,subdivision_1_iso_code\n1,,CA\n".as_bytes(),
+                true
+            )
+            .is_err()
         );
-        assert!(locations("geoname_id,country_iso_code\n1,US\n1,GB\n".as_bytes()).is_err());
-        let loc = locations(LOCATIONS.as_bytes()).unwrap();
+        assert!(
+            locations(
+                "geoname_id,country_iso_code\n1,US\n1,GB\n".as_bytes(),
+                false
+            )
+            .is_err()
+        );
+        let loc = locations(LOCATIONS.as_bytes(), true).unwrap();
         for (csv, family) in [
             ("network,geoname_id\n1.0.0.0/24,999\n", 4),
             ("network,geoname_id\n::/0,1\n", 4),
@@ -344,7 +415,7 @@ mod tests {
 
     #[test]
     fn inclusive_endpoint_overlap_is_rejected_before_projection() {
-        let loc = locations(LOCATIONS.as_bytes()).unwrap();
+        let loc = locations(LOCATIONS.as_bytes(), true).unwrap();
         // An unlocated row would disappear during projection, so check the import error.
         let equal_endpoint = "network,geoname_id\n1.0.0.0/24,1\n1.0.0.255/32,\n";
         let result = blocks(equal_endpoint.as_bytes(), &loc, 4);
@@ -355,7 +426,7 @@ mod tests {
 
     #[test]
     fn projection_merges_only_adjacent_equal_locations_and_preserves_gaps() {
-        let loc = locations(LOCATIONS.as_bytes()).unwrap();
+        let loc = locations(LOCATIONS.as_bytes(), true).unwrap();
         let raw = blocks("network,geoname_id\n0.0.0.0/32,1\n0.0.0.1/32,1\n0.0.0.2/32,\n0.0.0.3/32,1\n255.255.255.255/32,2\n".as_bytes(), &loc, 4).unwrap();
         let (ranges, stats) = project(&raw);
         assert_eq!(stats.without_country, 1);
