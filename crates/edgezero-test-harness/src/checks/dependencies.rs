@@ -84,6 +84,13 @@ fn audit(lock: &str, graph: &Value, expected: &[[String; 3]]) -> Result<()> {
 }
 
 fn audit_map_features(tree: &str) -> Result<()> {
+    require(
+        tree.lines()
+            .next()
+            .is_some_and(|line| line.starts_with("serde_json v"))
+            && tree.contains("serde_json feature \""),
+        "no-CLI graph output lacks the serde_json package and feature lines",
+    )?;
     for feature in ["indexmap", "preserve_order"] {
         require(
             !tree.contains(&format!("serde_json feature \"{feature}\"")),
@@ -235,9 +242,21 @@ mod tests {
 
     #[test]
     fn no_cli_graph_keeps_the_btree_json_map() {
-        audit_map_features("serde_json v1\nnormal consumer\n").unwrap();
+        let tree = "serde_json v1.0.0\n|-- serde_json feature \"default\"\n";
+        audit_map_features(tree).unwrap();
         for feature in ["indexmap", "preserve_order"] {
-            assert!(audit_map_features(&format!("serde_json feature \"{feature}\"\n")).is_err());
+            assert!(
+                audit_map_features(&format!("{tree}|-- serde_json feature \"{feature}\"\n"))
+                    .is_err()
+            );
+        }
+        for unanchored in [
+            "",
+            "warning: nothing to print.\n",
+            "serde_json v1.0.0\n|-- edgezero-core v0.1.0\n",
+            "edgezero-core v0.1.0\n|-- serde_json feature \"default\"\n",
+        ] {
+            assert!(audit_map_features(unanchored).is_err(), "{unanchored:?}");
         }
     }
 }

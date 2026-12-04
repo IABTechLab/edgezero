@@ -158,9 +158,9 @@ impl AxumOutboundClient {
 
     fn validate_options(request: &OutboundRequest) -> Result<(), EdgeError> {
         if request.image_optimizer_options().is_some() {
-            return Err(EdgeError::bad_request(
+            return Err(EdgeError::internal(anyhow::anyhow!(
                 "image_optimizer is not supported by axum",
-            ));
+            )));
         }
         Ok(())
     }
@@ -1312,7 +1312,8 @@ mod clock_tests {
         let client =
             HttpClient::with_client(AxumOutboundClient::try_new(executor_handle.clone()).unwrap());
         let error = block_on(client.send(request)).expect_err("unsupported");
-        assert!(matches!(error, EdgeError::BadRequest { .. }));
+        assert!(matches!(error, EdgeError::Internal { .. }));
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(error.message().contains("image_optimizer"));
         assert!(error.message().contains("axum"));
         assert_eq!(polls.get(), 0);
@@ -1344,7 +1345,7 @@ mod clock_tests {
             let error = client.send(request
                 .image_optimizer(OutboundImageOptimizerOptions::new())
                 .timeout(Duration::from_secs(1))).await.expect_err("unsupported before dispatch");
-            assert!(matches!(error, EdgeError::BadRequest { .. }));
+            assert!(matches!(error, EdgeError::Internal { .. }));
             assert!(error.message().contains("image_optimizer") && error.message().contains("axum"));
         }
         assert_eq!(polls.load(Ordering::SeqCst), 0, "inbound GET remains unread");
@@ -1384,7 +1385,7 @@ mod clock_tests {
         assert!(matches!(
             results.slots().first(),
             Some(OutboundCollectedSlot::Resolved(edgezero_core::OutboundSlotResult {
-                outcome: Err(EdgeError::BadRequest { .. }),
+                outcome: Err(EdgeError::Internal { .. }),
                 ..
             }))
         ));

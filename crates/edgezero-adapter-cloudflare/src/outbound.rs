@@ -570,7 +570,7 @@ mod worker_impl {
     fn build_headers(headers: &HeaderMap) -> Result<Headers, EdgeError> {
         let mut worker_headers = Headers::new();
         super::copy_header_values(headers, &mut worker_headers, |name| {
-            EdgeError::bad_request(format!("header value is not valid UTF-8: {name}"))
+            EdgeError::internal(anyhow::anyhow!("header value is not valid UTF-8: {name}"))
         })
         .map_err(diagnose_worker_preparation_error)?;
         Ok(worker_headers)
@@ -2232,6 +2232,26 @@ mod worker_impl {
         }
 
         #[wasm_bindgen_test]
+        fn only_bypass_requests_the_no_store_fetch_cache_mode() {
+            for (policy, expected) in [
+                (OutboundCachePolicy::Bypass, "no-store"),
+                (OutboundCachePolicy::PlatformDefault, "default"),
+            ] {
+                let request = build_worker_request(
+                    &Method::GET,
+                    "https://example.com/",
+                    &HeaderMap::new(),
+                    None,
+                    policy,
+                )
+                .expect("Workers request");
+                let cache = Reflect::get(request.inner(), &JsValue::from_str("cache"))
+                    .expect("request cache mode");
+                assert_eq!(cache.as_string().as_deref(), Some(expected), "{policy:?}");
+            }
+        }
+
+        #[wasm_bindgen_test]
         fn provider_diagnostics_preserve_preparation_errors_without_changing_sources() {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -2285,7 +2305,8 @@ mod worker_impl {
             );
             let invalid = build_headers(&headers).expect_err("non-UTF8 rejection");
             assert!(invalid.provider_failure_detail().is_none());
-            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert!(matches!(invalid, EdgeError::Internal { .. }));
+            assert_eq!(invalid.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
             let mut response_headers = Headers::new();
             headers.insert(
@@ -3803,9 +3824,9 @@ fn timeout_error(cause: BudgetSource) -> EdgeError {
 ))]
 fn validate_supported_options(request: &OutboundRequest) -> Result<(), EdgeError> {
     if request.image_optimizer_options().is_some() {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "image_optimizer is not supported by cloudflare",
-        ));
+        )));
     }
     Ok(())
 }

@@ -40,8 +40,6 @@ use std::time::Duration;
 use edgezero_core::error::EdgeError;
 #[cfg(any(feature = "fastly", test))]
 use edgezero_core::error::{BadGatewayReason, BudgetSource};
-#[cfg(test)]
-use edgezero_core::outbound::OutboundBatchDriverEvent;
 #[cfg(feature = "test-utils")]
 use edgezero_core::outbound::validate_for_dispatch;
 #[cfg(any(feature = "fastly", feature = "test-utils"))]
@@ -262,6 +260,7 @@ mod fastly_impl {
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
+    #[cfg(test)]
     use async_stream::stream;
     use base16ct::lower::encode_string;
     use bytes::Bytes;
@@ -981,22 +980,7 @@ mod fastly_impl {
                     .boxed_local()
                 })
                 .collect::<FuturesUnordered<_>>();
-            let driver = progress.clone();
-            let completions = stream! {
-                let mut active = exchanges;
-                let mut cutoff_reached = false;
-                while !active.is_empty() {
-                    match driver.drive(active.next()).await {
-                        Ok(Some((event, beyond_cutoff))) => { cutoff_reached |= beyond_cutoff; yield event; },
-                        Ok(None) => break,
-                        Err(error) => {
-                            yield OutboundBatchDriverEvent::Failed(error);
-                            return;
-                        }
-                    }
-                }
-                if cutoff_reached { yield OutboundBatchDriverEvent::Cutoff; }
-            };
+            let completions = super::scope::drive_completions(progress.clone(), exchanges);
             let receiver = super::scope::schedule_batch(
                 &scope,
                 completions,
@@ -6833,17 +6817,11 @@ fn validate_supported_options(
     if request.image_optimizer_options().is_some()
         && matches!(mode, OutboundSendMode::Batch | OutboundSendMode::Begin)
     {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "image_optimizer is not supported by fastly begun requests or batches",
-        ));
+        )));
     }
     Ok(())
-}
-
-#[cfg(any(feature = "fastly", test))]
-#[cfg(test)]
-fn driver_selection_failure(error: EdgeError) -> OutboundBatchDriverEvent {
-    OutboundBatchDriverEvent::Failed(error)
 }
 
 /// Runs the target-neutral Fastly batch preflight contract in native tests.
@@ -6887,10 +6865,11 @@ mod send_failure_policy_tests {
             );
         for mode in [OutboundSendMode::Begin, OutboundSendMode::Batch] {
             let error = validate_supported_options(&request, mode).expect_err("unsupported mode");
-            assert_eq!(error.status().as_u16(), 400);
+            assert!(matches!(error, EdgeError::Internal { .. }));
+            assert_eq!(error.status().as_u16(), 500);
             assert_eq!(
                 error.message(),
-                "image_optimizer is not supported by fastly begun requests or batches"
+                "internal error: image_optimizer is not supported by fastly begun requests or batches"
             );
         }
         for mode in [OutboundSendMode::Send, OutboundSendMode::Follow] {
@@ -7159,41 +7138,6 @@ mod send_failure_policy_tests {
             classify_send_failure(SendFailure::ImageOptimizerUnavailable, budget, start);
         assert_eq!(unavailable.message(), "Fastly outbound request failed");
         assert_eq!(unavailable.to_string(), "Fastly outbound request failed");
-    }
-
-    #[test]
-    fn selection_failure_preserves_its_diagnostic_and_previously_collected_slots() {
-        let event = driver_selection_failure(EdgeError::internal(anyhow::anyhow!(
-            "Fastly readiness returned an invalid handle index"
-        )));
-        let OutboundBatchDriverEvent::Failed(_) = &event else {
-            panic!("selection failure must become a driver failure event");
-        };
-        let completed = OutboundBatchDriverEvent::Item {
-            index: 0,
-            completed_at: testing::instant(),
-            outcome: Err(EdgeError::bad_gateway("completed slot failure")),
-        };
-        let batch = OutboundBatch::from_driver(
-            testing::batch_context(2),
-            stream::iter([completed, event]),
-            testing::owner(),
-        );
-        let failure =
-            block_on(batch.collect()).expect_err("selection failure must fail collection");
-
-        assert_eq!(
-            failure.error().to_string(),
-            "internal error: Fastly readiness returned an invalid handle index"
-        );
-        assert!(matches!(
-            failure.slots().first(),
-            Some(OutboundCollectedSlot::Resolved(_))
-        ));
-        assert!(matches!(
-            failure.slots().get(1),
-            Some(OutboundCollectedSlot::Unresolved)
-        ));
     }
 
     #[test]

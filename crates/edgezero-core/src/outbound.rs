@@ -442,7 +442,8 @@ pub trait OutboundHttpClient: Send + Sync {
     /// Checks provider support without I/O, tasks, timers or body polling.
     ///
     /// # Errors
-    /// Returns a typed client error for unsupported options or operation modes.
+    /// Returns an internal error for unsupported options or operation modes, since the handler
+    /// built the request.
     fn validate_supported_options(
         &self,
         request: &OutboundRequest,
@@ -1896,10 +1897,10 @@ pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU6
 /// uploads; Batch requires buffered uploads and responses. Validation never polls a body.
 ///
 /// # Errors
-/// Returns [`EdgeError::PayloadTooLarge`] for a buffered upload over its byte cap,
-/// or [`EdgeError::Internal`] when a common contract invariant is invalid, since the handler
-/// built the request. Individual adapters may reject additional target-specific constraints
-/// during request preparation.
+/// Returns [`EdgeError::PayloadTooLarge`] for a buffered upload over its byte cap or a forwarded
+/// upload whose declared length exceeds it, or [`EdgeError::Internal`] when a common contract
+/// invariant is invalid, since the handler built the request. Individual adapters may reject
+/// additional target-specific constraints during request preparation.
 #[inline]
 pub fn validate_for_dispatch(
     request: &OutboundRequest,
@@ -1958,6 +1959,17 @@ pub fn validate_for_dispatch(
     }
     if let Some(bytes) = request.body.as_bytes()
         && u64::try_from(bytes.len()).map_or(true, |length| length > request.max_request_body_bytes)
+    {
+        return Err(EdgeError::payload_too_large(
+            RequestBodyOverflowOrigin::OutboundUpload,
+        ));
+    }
+    // A declared length over the cap must fail before an adapter forwards that declaration.
+    if !matches!(request.method, Method::GET | Method::HEAD)
+        && request
+            .body
+            .forwarded_content_length()
+            .is_some_and(|declared| declared > request.max_request_body_bytes)
     {
         return Err(EdgeError::payload_too_large(
             RequestBodyOverflowOrigin::OutboundUpload,
