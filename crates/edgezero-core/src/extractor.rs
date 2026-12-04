@@ -1685,7 +1685,7 @@ fn map_secret_error(
             Some(field_name.to_owned()),
         ),
         SecretError::Validation(_msg) => EdgeError::store_extraction(
-            StoreExtractionReason::InvalidKey,
+            StoreExtractionReason::InvalidSecretKey,
             format!(
                 "the secret referenced by `{field_name}` was rejected by its store (details redacted)"
             ),
@@ -3854,6 +3854,75 @@ mod tests {
                 "field_path names the secret field: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn app_config_secret_key_rejected_by_store_is_config_out_of_date() {
+        use crate::config_store::{BoundedStoreRead, ConfigStore, ConfigStoreError};
+        use crate::response::IntoResponse as _;
+        use bytes::Bytes;
+        struct BlobStore(String);
+        #[async_trait(?Send)]
+        impl ConfigStore for BlobStore {
+            async fn get(
+                &self,
+                _key: &str,
+            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
+                Ok(Some(self.0.clone().into()))
+            }
+
+            ready_config_store_bounded_read!();
+        }
+
+        struct RejectingSecretStore;
+        #[async_trait(?Send)]
+        impl SecretStore for RejectingSecretStore {
+            async fn get_bytes(
+                &self,
+                _store_name: &str,
+                _key: &str,
+            ) -> Result<Option<Bytes>, SecretError> {
+                panic!("typed extraction must not call unbounded secret reads");
+            }
+
+            async fn get_bytes_bounded(
+                &self,
+                _store_name: &str,
+                _key: &str,
+                _clock: &MonotonicClock,
+                _deadline: Deadline,
+                _max_backend_bytes: u64,
+                _max_value_bytes: u64,
+            ) -> Result<BoundedStoreRead<Bytes>, SecretError> {
+                Err(SecretError::Validation("bad name".into()))
+            }
+        }
+
+        // The key name comes from the operator-pushed blob, so a store rejecting it is a
+        // deployment misconfiguration, never the client's fault.
+        let blob = make_envelope(serde_json::json!({ "greeting": "hi", "api_token": "api-token" }));
+        let ctx =
+            ctx_with_config_and_secrets(BlobStore(blob), "key", RejectingSecretStore, "vault");
+        let err = block_on(AppConfig::<SecretCfg>::from_request(&ctx))
+            .expect_err("rejected secret key must error");
+        assert_eq!(
+            err.store_extraction_reason(),
+            Some(StoreExtractionReason::InvalidSecretKey)
+        );
+        let response = err.into_response().expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(HeaderValue::as_bytes),
+            Some(b"60".as_slice())
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(response.body().as_bytes().expect("buffered body"))
+                .expect("JSON error body");
+        assert_eq!(body["error"]["kind"], "config_out_of_date");
+        assert_eq!(body["error"]["field_path"], "api_token");
     }
 
     #[test]

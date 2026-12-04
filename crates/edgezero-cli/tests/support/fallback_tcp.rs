@@ -5,11 +5,19 @@ use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::str;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const WIRE_LIMIT: u64 = 8192;
 const IO_BUDGET: Duration = Duration::from_secs(8);
+const HEALTH: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+const START_ATTEMPTS: usize = 3;
+
+/// macOS marks a new socket close-on-exec only after `socket()` returns, so a child spawned by a
+/// parallel test in that gap inherits the socket and keeps its port bound. Port reservations and
+/// child spawns in this test binary hold this lock so they never overlap.
+static RESERVE_OR_SPAWN: Mutex<()> = Mutex::new(());
 
 struct DeadlineSocket {
     deadline: Instant,
@@ -141,15 +149,11 @@ impl Server {
         )
     }
 
-    fn start(mut command: Command) -> Self {
+    fn spawn(command: &mut Command) -> Self {
+        let log = tempfile::tempfile().expect("server diagnostics");
+        let spawning = reserve_or_spawn();
         let reservation = TcpListener::bind("127.0.0.1:0").expect("reserve fallback test port");
         let address = reservation.local_addr().expect("reserved address");
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("EDGEZERO__") {
-                command.env_remove(key);
-            }
-        }
-        let log = tempfile::tempfile().expect("server diagnostics");
         command
             .env("EDGEZERO__ADAPTER__HOST", "127.0.0.1")
             .env("EDGEZERO__ADAPTER__PORT", address.port().to_string())
@@ -157,25 +161,47 @@ impl Server {
             .stdout(Stdio::from(log.try_clone().expect("stdout diagnostics")))
             .stderr(Stdio::from(log.try_clone().expect("stderr diagnostics")));
         drop(reservation);
-        let mut server = Self {
-            child: command.spawn().expect("start application"),
-            log,
+        let child = command.spawn().expect("start application");
+        drop(spawning);
+        Self {
             address,
-        };
-        let started = Instant::now();
-        loop {
-            server.assert_running();
-            if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
-                server.assert_running();
-                return server;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(15),
-                "application startup timeout: {}",
-                server.diagnostics()
-            );
-            thread::sleep(Duration::from_millis(20));
+            child,
+            log,
         }
+    }
+
+    /// Starts the application on a fresh loopback port and waits until `GET /` answers with
+    /// `expected_health`. Another process can still take the released port before the child binds
+    /// it, so a child that exits before readiness is retried on a new port a bounded number of times.
+    fn start(mut command: Command, expected_health: &[u8]) -> Self {
+        for (key, _) in env::vars_os() {
+            if key.to_string_lossy().starts_with("EDGEZERO__") {
+                command.env_remove(key);
+            }
+        }
+        let mut exits = Vec::new();
+        for _attempt in 0..START_ATTEMPTS {
+            let mut server = Self::spawn(&mut command);
+            let started = Instant::now();
+            loop {
+                let exited = server.child.try_wait().expect("application state");
+                if exited.is_some() {
+                    exits.push(server.diagnostics());
+                    break;
+                }
+                if probe_health(server.address, expected_health) {
+                    server.assert_running();
+                    return server;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "application startup timeout: {}",
+                    server.diagnostics()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        panic!("application exited before readiness on every port: {exits:?}");
     }
 }
 
@@ -188,6 +214,42 @@ impl Drop for Server {
         drop(self.child.kill());
         drop(self.child.wait());
     }
+}
+
+pub fn reserve_or_spawn() -> MutexGuard<'static, ()> {
+    RESERVE_OR_SPAWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether one bounded `GET /` at `address` returns 200 with `expected` as its body; a foreign
+/// listener that took a released port does not.
+fn probe_health(address: SocketAddr, expected: &[u8]) -> bool {
+    let Ok(mut socket) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) else {
+        return false;
+    };
+    if socket
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .and_then(|()| socket.write_all(HEALTH))
+        .is_err()
+    {
+        return false;
+    }
+    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(1)) else {
+        return false;
+    };
+    let mut reader = DeadlineSocket { deadline, socket };
+    let mut bytes = Vec::new();
+    if (&mut reader)
+        .take(WIRE_LIMIT)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    parse_replies(&bytes).is_ok_and(|replies| {
+        matches!(replies.as_slice(), [reply] if reply.status == 200 && reply.body == expected)
+    })
 }
 
 fn parse_replies(mut wire: &[u8]) -> io::Result<Vec<Reply>> {
@@ -303,8 +365,8 @@ fn record(app: &str, case: &str, replies: &[Reply], elapsed: Duration) {
 }
 
 pub fn assert_fallbacks(command: Command, app: &str, expected_health: &[u8]) {
-    let mut server = Server::start(command);
-    let health = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut server = Server::start(command, expected_health);
+    let health = HEALTH;
     let (healthy, initial_elapsed) = server.exchange(health);
     assert_eq!(healthy.len(), 1);
     assert_eq!(healthy[0].status, 200);
