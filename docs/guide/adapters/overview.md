@@ -229,7 +229,9 @@ outer finalizers retain their behavior.
 
 Handlers and middleware read the client's JA4 fingerprint through one
 provider-neutral accessor, `RequestContext::ja4()`. Adapters record it on
-`RequestIngress`; it is never derived from request headers.
+`RequestIngress`. JA4 is never inferred from unchecked client-supplied headers;
+Axum may capture an explicitly configured header from a
+[trusted proxy](./axum#ja4-from-a-trusted-proxy) peer.
 
 ```rust
 use edgezero_core::ja4::{CapturedJa4, Ja4Unavailable};
