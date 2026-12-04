@@ -419,7 +419,10 @@ async function handleWorker(request, env) {
       const id = request.headers.get(MUTATION_HEADER);
       if (id === null || !/^[A-Za-z0-9_-]{22}$/.test(id)) fail("invalid_input");
       meta.mutationId = id;
-      meta.applyBefore = received + LIMITS.applyWindowMs;
+      // The client's remaining budget in milliseconds, when sent, shortens the window.
+      const budget = request.headers.get(APPLY_BEFORE_HEADER);
+      const allowed = budget === null ? BigInt(LIMITS.applyWindowMs) : decimal(budget);
+      meta.applyBefore = received + Math.min(Number(allowed), LIMITS.applyWindowMs);
     }
     const stub = env.EDGEZERO_STORE.get(env.EDGEZERO_STORE.idFromName(OBJECT_PREFIX + namespace));
     let response;

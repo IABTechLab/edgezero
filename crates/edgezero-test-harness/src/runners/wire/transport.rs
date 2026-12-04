@@ -200,8 +200,8 @@ fn stats(value: &Value, configurations: u64) -> Result<()> {
 fn unsupported(value: &Value) -> Result<()> {
     typed_error(
         value,
-        "bad_request",
-        400,
+        "internal",
+        500,
         None,
         None,
         Some("unsupported_optimizer"),
@@ -523,8 +523,8 @@ fn validate_report(
                 )?;
                 typed_error(
                     outcome,
-                    "bad_request",
-                    400,
+                    "internal",
+                    500,
                     None,
                     None,
                     None,
@@ -816,8 +816,8 @@ pub(super) mod tests {
 
     fn rejected() -> Value {
         failed(
-            "bad_request",
-            400,
+            "internal",
+            500,
             None,
             None,
             Some("unsupported_optimizer"),
@@ -899,7 +899,7 @@ pub(super) mod tests {
                     json!({"step":"follow","uri":uri(1,"second"),"redirects":1,"stop":null,"settings":settings,"outcome":plain,"before":backend(2),"after":backend(2)}),
                 ],
                 "denied" => vec![
-                    json!({"step":"denied","hop":1,"outcome":failed("bad_request",400,None,None,None,Some("Spin { cause: HttpRequestDenied }"))}),
+                    json!({"step":"denied","hop":1,"outcome":failed("internal",500,None,None,None,Some("Spin { cause: HttpRequestDenied }"))}),
                 ],
                 "connect-short" | "head-900" => vec![
                     json!({"step":case,"uri":uri(0,if *case=="head-900" {case} else {"plain"}),

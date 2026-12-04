@@ -8,8 +8,8 @@ use edgezero_core::error::EdgeError;
 use edgezero_core::error_detail::{ProviderFailureDetail, SpinTimeoutOption};
 use edgezero_core::http::{HeaderMap, Method};
 use edgezero_core::outbound::{
-    OutboundBatch, OutboundBatchContext, OutboundFuture, OutboundHead, OutboundPending,
-    OutboundResponse, OutboundResponseContext, OutboundTime,
+    OutboundBatch, OutboundDispatchRequest, OutboundFuture, OutboundHead, OutboundPending,
+    OutboundPreparedBatch, OutboundResponseContext, OutboundTime,
 };
 use edgezero_core::time::{DispatchBudget, MonotonicClock, MonotonicInstant};
 use spin_sdk::wasip3::http::types::{
@@ -23,7 +23,6 @@ type RequestBodyResources = (
     Option<StreamReader<u8>>,
     FutureReader<Result<Option<Fields>, ErrorCode>>,
 );
-type Slot = (usize, DispatchBudget, OutboundFuture<OutboundResponse>);
 
 #[doc(hidden)]
 #[inline]
@@ -117,18 +116,27 @@ where
     super::super::race_deadline(future, budget, time, previous, failure_detail).await
 }
 
+/// Runs the production `begin` composition around a caller-supplied head dispatch.
 #[doc(hidden)]
 #[inline]
-pub fn schedule_exchange(
-    future: OutboundFuture<OutboundResponse>,
-) -> Result<OutboundPending, EdgeError> {
-    super::super::scheduling::schedule_exchange(future, super::spawn_outbound_task)
+pub fn begin_with<Dispatch>(
+    request: OutboundDispatchRequest,
+    dispatch: Dispatch,
+) -> Result<OutboundPending, EdgeError>
+where
+    Dispatch: FnOnce(OutboundDispatchRequest) -> OutboundFuture<OutboundHead>,
+{
+    super::begin_with(request, dispatch)
 }
 
+/// Runs the production `start_batch_until` composition around a caller-supplied head dispatch.
 #[doc(hidden)]
 #[inline]
-pub fn schedule_prepared_batch(context: OutboundBatchContext, slots: Vec<Slot>) -> OutboundBatch {
-    super::super::scheduling::schedule_prepared_batch(context, slots, super::spawn_outbound_task)
+pub fn start_batch_with<Dispatch>(batch: OutboundPreparedBatch, dispatch: Dispatch) -> OutboundBatch
+where
+    Dispatch: FnMut(OutboundDispatchRequest) -> OutboundFuture<OutboundHead>,
+{
+    super::start_batch_with(batch, dispatch)
 }
 
 #[doc(hidden)]

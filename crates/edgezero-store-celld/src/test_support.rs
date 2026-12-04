@@ -29,6 +29,7 @@ pub(crate) const SERVICE_HEADERS: &str =
     "x-edgezero-store-version: 1\r\nx-edgezero-store-instance: AAAAAAAAAAAAAAAAAAAAAA\r\n";
 
 pub(crate) struct Request {
+    pub(crate) apply_before: Option<String>,
     pub(crate) body: Vec<u8>,
     pub(crate) mutation_id: Option<String>,
     pub(crate) connection: usize,
@@ -207,6 +208,7 @@ where
         let mut authorization = None;
         let mut encoding = None;
         let mut mutation_id = None;
+        let mut apply_before = None;
         loop {
             let mut line = String::new();
             if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -231,6 +233,9 @@ where
                 if name.eq_ignore_ascii_case("x-edgezero-mutation-id") {
                     mutation_id = Some(value.to_owned());
                 }
+                if name.eq_ignore_ascii_case("x-edgezero-apply-before") {
+                    apply_before = Some(value.to_owned());
+                }
             }
         }
         let mut body = vec![0; length];
@@ -238,6 +243,7 @@ where
             return;
         }
         let request = Request {
+            apply_before,
             body,
             mutation_id,
             connection,

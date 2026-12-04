@@ -802,6 +802,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn mutations_send_their_remaining_budget_and_reads_send_none() {
+        let fixture = Fixture::new(vec![]).await;
+        let endpoint = Url::parse(fixture.endpoint()).unwrap();
+        let now = MonotonicInstant::now();
+        let limits = CelldPreparationLimits {
+            operation_timeout_ms: 4_321,
+            ..CelldPreparationLimits::default()
+        };
+        let client = Arc::new(
+            ScopedClient::new(
+                endpoint.clone(),
+                None,
+                MonotonicClock::new(move || now),
+                limits,
+            )
+            .unwrap(),
+        );
+        let kv = CelldKvStore::new(client, endpoint, "state".to_owned(), limits);
+        kv.put_bytes("k", Bytes::from_static(b"v")).await.unwrap();
+        kv.delete("k").await.unwrap();
+        kv.get_bytes("k").await.unwrap();
+        kv.exists("k").await.unwrap();
+        kv.list_keys_page("", None, 1).await.unwrap();
+        let requests = fixture.requests().await;
+        let budgets: Vec<_> = requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.apply_before.as_deref()))
+            .collect();
+        assert_eq!(
+            budgets,
+            [
+                ("POST", Some("4321")),
+                ("POST", Some("4321")),
+                ("GET", None),
+                ("HEAD", None),
+                ("GET", None),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_changed_or_missing_store_instance_fails_instead_of_answering() {
         let other =
             "x-edgezero-store-version: 1\r\nx-edgezero-store-instance: BBBBBBBBBBBBBBBBBBBBBB\r\n";
