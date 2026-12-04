@@ -55,6 +55,20 @@ readiness settings, and request records.
   Geo headers before the received-head preparer, admission and middleware run. Read
   `ctx.geo()` instead of those headers.
 
+### Admitted error response finalizer
+
+- Add `App::set_admitted_error_response_finalizer`, an optional synchronous callback for
+  rendered admitted dispatch errors. It runs once after the error renderer with the request's
+  existing `GeoOutcome` and `&mut Response`, and never resolves Geo again. EdgeZero then
+  restores the rendered status, required protocol headers and failure classification. Without
+  a finalizer, behavior is unchanged.
+- The callback covers errors from routing, extractors, middleware and handlers. Errors an
+  adapter raises after admission but before routing (opening the request body, record-store
+  requirement validation and Axum outbound transport initialization) bypass it even when Geo
+  was already resolved, as do detached and pre-admission errors. Use middleware for
+  successful responses, including application-returned error statuses. See
+  [Read the immutable request outcome](docs/guide/native-geo.md#read-the-immutable-request-outcome).
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
@@ -116,10 +130,11 @@ readiness settings, and request records.
   timeouts, Axum-only fields and settings left beside `provider = "off"`.
 - Publish datasets with the operator-only loader in `examples/geo-spin-loader`. Serving performs
   exact-key reads and never writes to KV.
-- The Cloudflare guide now documents platform geography through `run_app`, `dispatch_app` and
-  `CloudflareService`: country from `cf.country`, subdivision from `cf.regionCode`, and
-  `MissingMetadata` for a missing country or Cloudflare's `XX` and `T1`, with no `CF-IPCountry`
-  fallback.
+- The Cloudflare guide now documents platform geography through `run_app` and `dispatch_app`
+  with `[adapters.cloudflare.client_info] direct_ingress = true`: country from `cf.country`,
+  subdivision from `cf.regionCode`, and `MissingMetadata` for a missing country or Cloudflare's
+  `XX` and `T1`, with no `CF-IPCountry` fallback. Without the declaration, and always through
+  `CloudflareService`, `ctx.geo()` reports `UntrustedIngress`; see Portable client info below.
 - `EnvConfig::keys_below` lists the keys under a settings prefix without their values.
 - Managed Spin dispatch now strips `x-edgezero-geo-ip` and `x-edgezero-geo-token` before admission, middleware
   and handlers, even when geo is off. Rename application headers that use these names. Axum
@@ -177,7 +192,11 @@ readiness settings, and request records.
   `EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS` for `run_app`, or pass a `TrustedJa4Header` to
   `AxumDevServer::with_trusted_ja4_header`. The header is read only when the direct peer is in
   that allowlist, and the proxy must overwrite it on every request. Startup fails when only one
-  variable is set, or on an invalid entry, an empty list or a `/0` network. See
+  variable is set, or on an invalid entry, an empty list or a `/0` network. IPv4-mapped entries
+  such as `::ffff:192.0.2.7` are stored as IPv4, and an IPv6 entry spanning `::ffff:0:0/96` is
+  rejected because it would trust every IPv4 peer. Startup also fails, including through
+  `with_trusted_ja4_header`, when the header is `Forwarded` or an `X-Forwarded-*` name, because
+  the listener removes those before it reads JA4. See
   [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
 - Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
   `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.

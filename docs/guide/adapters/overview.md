@@ -297,7 +297,11 @@ perform canonical adapter admission.
 
 Handlers and middleware read the client's JA4 fingerprint through one
 provider-neutral accessor, `RequestContext::ja4()`. Adapters record it on
-`RequestIngress`; it is never derived from request headers.
+`RequestIngress`. JA4 is never inferred from unchecked client-supplied headers;
+Axum may capture an explicitly configured header from a
+[trusted proxy](./axum#ja4-from-a-trusted-proxy) peer, or the fixed
+`CloudFront-Viewer-JA4-Fingerprint` header from a
+[protected CloudFront](./axum#ja4-from-protected-cloudfront) ALB peer.
 
 ```rust
 use edgezero_core::ja4::{CapturedJa4, Ja4Unavailable};

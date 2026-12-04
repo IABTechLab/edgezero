@@ -365,14 +365,20 @@ trusted proxy policy and never parses forwarding headers a second time:
 | Checked ingress                                                              | `effective_client()`                         | `effective_client_ip()` |
 | ---------------------------------------------------------------------------- | -------------------------------------------- | ----------------------- |
 | Client accepted from a trusted chain                                         | `TrustedForwarded` or `TrustedXForwardedFor` | The client              |
-| Peer not trusted, including the default no-trust policy                      | `DirectPeer`                                 | The peer                |
+| Peer not in the trusted proxy policy, including the default no-trust policy  | `DirectPeer`                                 | The peer                |
 | Trusted peer that sent no client node, or a chain whose every hop is trusted | `PeerFallback(Missing)`                      | `None`                  |
 | Trusted peer with an obfuscated node such as `for=_hidden`                   | `PeerFallback(Missing)`                      | `None`                  |
 | Trusted peer with a malformed assertion                                      | `PeerFallback(Rejected)`                     | `None`                  |
 
 An untrusted peer that sends `Forwarded` or `X-Forwarded-For` is reported as `DirectPeer`: its
-socket address is the client. A host accepted from a trusted proxy does not mean the client
-was: the client can still fall back to the proxy while the host is forwarded. Repeated
+socket address is the client. Only the [trusted proxy policy](../axum-diagnostics.md) makes a
+peer a proxy here. A peer listed only in the protected CloudFront ALB networks
+(`alb_peer_cidrs`) or in `EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS` is still `DirectPeer`, so
+`effective_client_ip()` returns that proxy's own address. Add those networks to
+`EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS`, with a forwarding header family, for
+`effective_client_ip()` to skip them; the client then follows the forwarding headers those
+proxies send, as in the rows above. A host accepted from a trusted proxy does not mean the
+client was: the client can still fall back to the proxy while the host is forwarded. Repeated
 `X-Forwarded-For` fields join into one chain, but a duplicate `X-Forwarded-Host` or
 `X-Forwarded-Proto` rejects the whole assertion, including a valid client. IPv4-mapped IPv6
 addresses are reported as IPv4. Viewer TLS is `NotExposed`: the listener serves plain HTTP, and
@@ -852,7 +858,9 @@ EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.0.2.7
 
 Both variables must be set together. Entries are CIDRs or bare IPs; startup
 fails on an invalid entry, an empty list or a `/0` network. IPv4-mapped IPv6
-peers match their IPv4 networks.
+peers and entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as
+`192.0.2.7`; an IPv6 entry covering every mapped address, such as
+`::ffff:0:0/96` or `::/64`, is rejected like `/0`.
 
 | Request                                          | `ctx.ja4()`                                      |
 | ------------------------------------------------ | ------------------------------------------------ |
@@ -871,6 +879,14 @@ omits it when the value is empty:
 ```nginx
 proxy_set_header X-JA4 $http_ssl_ja4;
 ```
+
+Without FoxIO's module, `$http_ssl_ja4` is not JA4: nginx resolves it as the
+client's own `Ssl-Ja4` request header, and `nginx -t` still accepts the
+configuration, so the client chooses the value Axum records. Before relying on
+it, send a request with a valid fingerprint in a client `Ssl-Ja4` header, over
+HTTPS and over plain HTTP, and confirm `ctx.ja4()` never reports that value.
+Also confirm the module is loaded: `nginx -V` lists it, or a `load_module`
+line loads it.
 
 nginx inherits `proxy_set_header` from an enclosing block only when the
 current block defines none. A `location` that sets its own
@@ -891,9 +907,16 @@ they like, so its requests pass the peer check. Use
 In code, build the setting with `TrustedJa4Header::parse(header, cidrs)` and
 pass it to `AxumDevServer::with_trusted_ja4_header`.
 
+The header cannot be `Forwarded` or an `X-Forwarded-*` name. The listener
+removes those before it reads JA4, so startup fails on one, from the variables
+or from `with_trusted_ja4_header`.
+
 The managed listener checks the peer against its own socket address. An
 application's received-head preparer cannot change the decision by editing
 request extensions.
+
+This allowlist covers JA4 only. Unless the trusted proxy policy also lists the
+proxy, [`ctx.client_info()`](#client-info) reports it as the visitor.
 
 ### JA4 from protected CloudFront
 
@@ -922,6 +945,8 @@ source = "protected-cloudfront"
 Startup fails before listening when protected JA4 is selected and Geo is off, Geo uses
 KV, or the `EDGEZERO__ADAPTER__JA4_*` variables are also set. An unknown country or a failed
 Geo lookup does not change JA4. The credential header is removed before handlers, as for Geo.
+The ALB networks admit Geo and JA4 only. Unless the trusted proxy policy also lists them,
+[`ctx.client_info()`](#client-info) reports the ALB node as the visitor.
 The development runner reads settings only and ignores this manifest table, as it does for Geo.
 A generated project's `main` calls `run_generated_app`, which stays on the development runner
 unless `EDGEZERO__STORE_BINDINGS_FILE` selects a native bindings file. Without that file, call

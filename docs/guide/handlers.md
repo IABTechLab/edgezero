@@ -276,7 +276,7 @@ use edgezero_core::client_info::{Capture, ClientIpSource};
 use edgezero_core::context::RequestContext;
 
 fn visitor_ip(ctx: &RequestContext) -> Option<std::net::IpAddr> {
-    // `None` for an unmanaged request, an unavailable address, or a trusted proxy's own address.
+    // `None` for an unmanaged request, an unavailable address, or a `PeerFallback` proxy address.
     ctx.client_info()?.effective_client_ip()
 }
 
@@ -308,8 +308,9 @@ request has one. Each field is either captured with its source or unavailable wi
 `direct_peer()` is the transport peer, when the adapter can see one. `effective_client()` is
 the address the adapter accepted as the client, with a `ClientIpSource`.
 `effective_client_ip()` returns it unless the source is `PeerFallback`, which means the peer is
-a trusted proxy and no client behind it could be resolved. `DirectPeer` still assumes that no
-unconfigured proxy sits in front of the peer; check the source when that matters.
+a trusted proxy and no client behind it could be resolved. `DirectPeer` assumes the peer is the
+visitor, not a proxy missing from the adapter's trusted proxy configuration; on Axum, see
+[Client info](./adapters/axum.md#client-info). Check the source when that matters.
 
 `tls_version()` and `tls_cipher()` keep provider strings exactly as reported. Fastly reports
 OpenSSL cipher names such as `ECDHE-RSA-AES128-GCM-SHA256`; Cloudflare reports names such as

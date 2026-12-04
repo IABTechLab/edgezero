@@ -709,8 +709,10 @@ impl App {
     /// The callback runs exactly once after the configured error renderer, with the same
     /// immutable geographic outcome supplied to the admitted request context. It does not
     /// resolve geography again. Use middleware to finalize successful dispatch responses,
-    /// including application-returned error statuses. Detached errors, pre-admission errors,
-    /// and admitted body-conversion errors without a resolved outcome bypass this hook.
+    /// including application-returned error statuses. Errors an adapter raises after admission
+    /// but before routing (opening the request body, record-store requirement validation, and
+    /// Axum outbound transport initialization) bypass this hook even when Geo was already
+    /// resolved, as do detached and pre-admission errors.
     ///
     /// `EdgeZero` preserves failure classification and reapplies the rendered status and
     /// mandatory protocol headers after the callback. With no finalizer, behavior is unchanged.
