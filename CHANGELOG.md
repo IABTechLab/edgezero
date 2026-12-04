@@ -69,6 +69,33 @@ readiness settings, and request records.
   successful responses, including application-returned error statuses. See
   [Read the immutable request outcome](docs/guide/native-geo.md#read-the-immutable-request-outcome).
 
+### Outbound client identities (mTLS)
+
+- Declare a TLS client identity with `[capabilities.outbound.client-identities.<name>]`. Names are
+  1 to 64 characters of `[a-z0-9-]` and cannot start or end with `-`. The optional `config-store`
+  and `secret-store` fields default to the declared store defaults. The new
+  `outbound-client-identity` capability is `Native` on Fastly and `Unsupported` on Cloudflare,
+  Spin and Axum. Select an identity per request with
+  `OutboundRequest::client_identity(ClientIdentityName)`. Redirect hops keep the identity and are
+  checked again, and identity responses bypass the provider's response cache. See
+  [Client Certificates (mTLS)](docs/guide/proxying.md#client-certificates-mtls).
+- Refusals return `EdgeError::ClientIdentity`, and `EdgeError::client_identity_error()` gives the
+  `ClientIdentityError`. `Undeclared`, `RequiresHttps` and `Unsupported` answer 500.
+  `MaterialMissing`, `MaterialInvalid` and `HostNotAllowed` answer 503, or 502 for a redirect hop,
+  including a redirect to `http`. Response bodies carry only fixed text for the status.
+- `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
+  as router state. Build a client the application keeps elsewhere in `configure` with
+  `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- Only Fastly presents identities; Cloudflare, Spin and Axum reject them as `Unsupported`. On
+  Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
+  `<name>.private-key` in its Secret Store. `edgezero build`, `serve` and `deploy` reject an
+  identity whose stores cannot be resolved, through the new `Adapter::validate_client_identities`
+  hook, which the CLI capability gate calls for the selected adapter. Rotate by writing the key
+  before the certificate. See
+  [Fastly client certificates](docs/guide/adapters/fastly.md#client-certificates).
+- Fastly dynamic backend names now use the `ez_b31v2_` prefix instead of `ez_b31v1_`. Hashes for
+  backends without an identity are otherwise unchanged.
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
