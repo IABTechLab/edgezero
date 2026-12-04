@@ -2033,6 +2033,7 @@ mod outbound_contract_tests {
         assert!(matches!(error, edgezero_core::EdgeError::Internal { .. }));
     }
 
+    #[cfg(feature = "spin")]
     #[test]
     fn host_denial_is_internal_while_request_size_limits_stay_client_errors() {
         use edgezero_adapter_spin::outbound::test_support::map_spin_host_error;
