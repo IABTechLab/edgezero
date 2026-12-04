@@ -682,9 +682,9 @@ mod tests {
 
     #[test]
     fn unreachable_runtime_never_records_a_passing_inventory() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        // Bound but not listening for the whole test, so no other test can reuse the port.
+        let runtime = NonListeningTargets::bind().unwrap();
+        let port = runtime.ports[0];
         let directory = tempfile::tempdir().unwrap();
         let mut records = crate::Records {
             path: directory.path().join("events.jsonl"),
