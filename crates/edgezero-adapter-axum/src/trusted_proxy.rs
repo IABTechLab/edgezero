@@ -418,7 +418,7 @@ pub(crate) fn normalize(
     metadata
 }
 
-fn is_forwarding_header(name: &HeaderName) -> bool {
+pub(crate) fn is_forwarding_header(name: &HeaderName) -> bool {
     name.as_str() == "forwarded" || name.as_str().starts_with("x-forwarded-")
 }
 

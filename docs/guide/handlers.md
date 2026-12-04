@@ -277,7 +277,7 @@ use edgezero_core::client_info::{Capture, ClientIpSource};
 use edgezero_core::context::RequestContext;
 
 fn visitor_ip(ctx: &RequestContext) -> Option<std::net::IpAddr> {
-    // `None` for an unmanaged request, an unavailable address, or a trusted proxy's own address.
+    // `None` for an unmanaged request, an unavailable address, or a `PeerFallback` proxy address.
     ctx.client_info()?.effective_client_ip()
 }
 
@@ -309,8 +309,9 @@ request has one. Each field is either captured with its source or unavailable wi
 `direct_peer()` is the transport peer, when the adapter can see one. `effective_client()` is
 the address the adapter accepted as the client, with a `ClientIpSource`.
 `effective_client_ip()` returns it unless the source is `PeerFallback`, which means the peer is
-a trusted proxy and no client behind it could be resolved. `DirectPeer` still assumes that no
-unconfigured proxy sits in front of the peer; check the source when that matters.
+a trusted proxy and no client behind it could be resolved. `DirectPeer` assumes the peer is the
+visitor, not a proxy missing from the adapter's trusted proxy configuration; on Axum, see
+[Client info](./adapters/axum.md#client-info). Check the source when that matters.
 
 `tls_version()` and `tls_cipher()` keep provider strings exactly as reported. Fastly reports
 OpenSSL cipher names such as `ECDHE-RSA-AES128-GCM-SHA256`; Cloudflare reports names such as
@@ -360,9 +361,9 @@ installed handle checks the budget and task limit first, returning `500` for inv
 unsupported schedulers return `501` after those checks pass. See the
 [after-response task matrix](./capabilities.md#after-response-task-matrix). Declare
 `after-response-tasks` as a required capability when the work is not optional. Tasks return `()`, so
-handle and log their own failures. A task cannot register further tasks. Cloudflare caps the
-effective budget at 30 seconds, and the shared Workers lifetime may end sooner; use durable
-platform queues when completion and retries must survive an invocation.
+handle and log their own failures. A task cannot register further tasks. On Cloudflare the shared
+Workers lifetime may end tasks sooner than their budget; use durable platform queues when
+completion and retries must survive an invocation.
 
 ### Store Extractors
 

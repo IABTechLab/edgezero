@@ -565,7 +565,7 @@ host handoff, not confirmation that the client received the response.
 
 Before the first user-task poll, the adapter yields to a host event turn so synchronous
 work cannot delay the response Promise handoff, including for a 204 response.
-The effective cooperative budget is `min(budget, 30 seconds)`, measured from one
+The cooperative budget (at most 30 seconds, enforced at registration) is measured from one
 shared release instant. Host-turn and executor scheduling delays consume that budget;
 a task first polled after expiry is cancelled without polling its user future.
 Construct outbound requests inside the task so they use its fresh callback scope.
