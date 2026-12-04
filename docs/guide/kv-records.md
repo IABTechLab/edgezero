@@ -208,9 +208,11 @@ items have no TTL and must not be removed with values.
 
 Record PKs encode format, namespace, layout identity and declared partition. Value
 and retained allocator SKs contain the unchanged full key under separate `r#` and
-`g#` kinds. Every attempted insert allocates a per-key u64 marker with UpdateItem,
-then uses conditional or unconditional PutItem. Gaps and out-of-allocation-order
-commits are valid. No namespace-wide item is updated by every insert.
+`g#` kinds. An insert allocates a per-key u64 marker with UpdateItem, then uses
+conditional or unconditional PutItem. A CAS on a generation the key never allocated
+stops at that UpdateItem with `PreconditionFailed`; it creates no allocator and
+sends no PutItem. Gaps and out-of-allocation-order commits are valid. No
+namespace-wide item is updated by every insert.
 
 The runtime needs DescribeTable, GetItem, UpdateItem, PutItem, DeleteItem, Query
 and Scan on the reviewed table. Scan's broad read access differs from a
