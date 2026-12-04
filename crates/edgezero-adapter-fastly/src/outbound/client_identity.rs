@@ -6,7 +6,6 @@
 //! is resolved at most once per inbound request; the key is opened only when a
 //! backend has to be registered.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use edgezero_core::error::EdgeError;
@@ -63,9 +62,16 @@ pub(super) trait ConfigEntryReader {
     fn read(&self, store: &str, key: &str, limit: u64) -> Result<Option<String>, ConfigReadError>;
 }
 
-type BindingEntries = HashMap<String, Result<Arc<ConfigBinding>, ClientIdentityError>>;
+#[derive(Debug)]
+struct BindingEntry {
+    metadata: ClientIdentityMetadata,
+    policy: ClientIdentityPolicy,
+    outcome: Result<Arc<ConfigBinding>, ClientIdentityError>,
+}
 
-/// Bindings resolved during one inbound request, keyed by identity name.
+type BindingEntries = Vec<BindingEntry>;
+
+/// Bindings resolved during one inbound request, separated by binding and policy.
 #[derive(Debug, Default)]
 pub(super) struct BindingCache {
     entries: Mutex<BindingEntries>,
@@ -85,9 +91,12 @@ impl BindingCache {
         policy: &ClientIdentityPolicy,
         reader: &dyn ConfigEntryReader,
     ) -> Result<Arc<ConfigBinding>, BindingFailure> {
-        let key = metadata.name().as_str();
-        if let Some(cached) = self.lock()?.get(key) {
-            return cached.clone().map_err(BindingFailure::Material);
+        if let Some(cached) = self
+            .lock()?
+            .iter()
+            .find(|entry| &entry.metadata == metadata && &entry.policy == policy)
+        {
+            return cached.outcome.clone().map_err(BindingFailure::Material);
         }
         let loaded = load_config_binding(metadata, policy, reader);
         let cacheable = match &loaded {
@@ -96,7 +105,11 @@ impl BindingCache {
             Err(BindingFailure::DeadlineExceeded | BindingFailure::Unavailable) => None,
         };
         if let Some(entry) = cacheable {
-            self.lock()?.insert(key.to_owned(), entry);
+            self.lock()?.push(BindingEntry {
+                metadata: metadata.clone(),
+                policy: policy.clone(),
+                outcome: entry,
+            });
         }
         loaded
     }

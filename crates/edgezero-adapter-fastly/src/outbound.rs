@@ -628,7 +628,6 @@ mod fastly_impl {
 
     /// Native outbound HTTP implementation for Fastly Compute.
     pub struct FastlyOutboundClient {
-        bindings: Arc<client_identity::BindingCache>,
         time: OutboundTime,
     }
 
@@ -639,22 +638,11 @@ mod fastly_impl {
             Self::with_time(native_time(MonotonicClock::default()))
         }
 
-        /// A client for one dispatch that shares this request's identity bindings.
-        fn sharing(&self, time: OutboundTime) -> Self {
-            Self {
-                bindings: Arc::clone(&self.bindings),
-                time,
-            }
-        }
-
         /// Builds a client that evaluates every outbound lifetime against `clock`.
         #[must_use]
         #[inline]
         pub fn with_time(time: OutboundTime) -> Self {
-            Self {
-                bindings: Arc::default(),
-                time,
-            }
+            Self { time }
         }
 
         fn ensure_backend(
@@ -748,31 +736,35 @@ mod fastly_impl {
             let observation = observation::for_scope(context.scope());
             let budget = context.budget();
             let mut identity = planned_identity?;
-            let certificate =
-                match &client_identity {
-                    None => None,
-                    Some((metadata, policy)) => {
-                        let reader = client_identity::FastlyConfigEntries {
-                            clock: context.clock(),
-                            deadline: budget.deadline,
-                        };
-                        let binding = self.bindings.resolve(metadata, policy, &reader).map_err(
-                            |failure| {
+            let certificate = match &client_identity {
+                None => None,
+                Some((metadata, policy)) => {
+                    let reader = client_identity::FastlyConfigEntries {
+                        clock: context.clock(),
+                        deadline: budget.deadline,
+                    };
+                    let bindings = context
+                        .scope()
+                        .provider_state(client_identity::BindingCache::default)?;
+                    let binding =
+                        bindings
+                            .resolve(metadata, policy, &reader)
+                            .map_err(|failure| {
                                 client_identity::binding_error(metadata, failure, || {
                                     timeout_error(budget.cause)
                                 })
-                            },
-                        )?;
-                        binding.hosts.check(&parts.uri).map_err(|reason| {
-                            EdgeError::client_identity(metadata.name(), reason)
-                        })?;
-                        identity.client_identity = Some((
-                            metadata.name().as_str().to_owned(),
-                            binding.chain.chain_fingerprint(),
-                        ));
-                        Some((metadata, binding))
-                    }
-                };
+                            })?;
+                    binding
+                        .hosts
+                        .check(&parts.uri)
+                        .map_err(|reason| EdgeError::client_identity(metadata.name(), reason))?;
+                    identity.client_identity = Some((
+                        metadata.name().as_str().to_owned(),
+                        binding.chain.chain_fingerprint(),
+                    ));
+                    Some((metadata, binding))
+                }
+            };
             if !parts.headers.contains_key(ACCEPT_ENCODING) {
                 parts
                     .headers
@@ -890,12 +882,11 @@ mod fastly_impl {
         }
 
         fn pipeline(
-            &self,
             plan: RequestPlan,
             progress: &NativeProgress,
         ) -> OutboundFuture<OutboundResponse> {
             let failure = plan.context.exchange_failure();
-            let client = self.sharing(plan.context.time().clone());
+            let client = Self::with_time(plan.context.time().clone());
             let exchange_progress = progress.with_exchange_failure(failure.clone());
             Box::pin(async move {
                 let budget = plan.context.budget();
@@ -948,7 +939,7 @@ mod fastly_impl {
 
         #[inline]
         fn dispatch_head(&self, request: OutboundDispatchRequest) -> OutboundFuture<OutboundHead> {
-            let client = self.sharing(request.time().clone());
+            let client = Self::with_time(request.time().clone());
             let selected_progress = super::scope::native_progress(
                 request.scope(),
                 request.time(),
@@ -986,7 +977,7 @@ mod fastly_impl {
                 .with_exchange_failure(failure.clone());
             super::scope::begin(
                 &scope,
-                self.pipeline(plan, &progress),
+                Self::pipeline(plan, &progress),
                 &progress,
                 &time,
                 entered,
@@ -1045,7 +1036,7 @@ mod fastly_impl {
                 .map(|(index, plan)| {
                     let budget = plan.context.budget();
                     let failure = plan.context.exchange_failure();
-                    let future = self.pipeline(plan, &progress);
+                    let future = Self::pipeline(plan, &progress);
                     let clock = time.clock().clone();
                     async move {
                         let outcome = future.await;
@@ -5908,6 +5899,80 @@ mod fastly_impl {
                 Some(&ClientIdentityError::MaterialMissing {
                     which: ClientIdentityMaterial::Store
                 })
+            );
+        }
+
+        #[test]
+        fn retained_identity_client_refreshes_the_captured_request_binding() {
+            use super::super::client_identity::{BindingCache, ConfigEntryReader, ConfigReadError};
+            use edgezero_core::manifest::ManifestLoader;
+            use edgezero_core::{ClientIdentityError, ClientIdentityName, OutboundScopeOwner};
+
+            struct RepairedEntries;
+            impl ConfigEntryReader for RepairedEntries {
+                fn read(
+                    &self,
+                    _store: &str,
+                    key: &str,
+                    _limit: u64,
+                ) -> Result<Option<String>, ConfigReadError> {
+                    Ok(match key {
+                        "mtls.hosts" => Some("https://pbs.example".to_owned()),
+                        "mtls.certificate" => Some("-----BEGIN CERTIFICATE-----\nbGVhZiBkZXI=\n-----END CERTIFICATE-----\n".to_owned()),
+                        _ => None,
+                    })
+                }
+            }
+            let manifest = ManifestLoader::load_from_str(
+                "[capabilities.outbound.client-identities.mtls]\nconfig-store = 'absent_config'\nsecret-store = 'absent_secrets'\n[stores.config]\nids = ['absent_config']\n[stores.secrets]\nids = ['absent_secrets']\n",
+            );
+            let policy = Arc::new(ClientIdentityPolicy::from_manifest(manifest.manifest()));
+            let name = ClientIdentityName::new("mtls").expect("name");
+            let time = native_time(MonotonicClock::default());
+            let client = FastlyOutboundClient::with_time(time.clone());
+            let request = || {
+                OutboundRequest::get("https://outside.example/")
+                    .expect("request")
+                    .client_identity(name.clone())
+            };
+            let first = OutboundScopeOwner::callback();
+            let first_dispatch = first.with(|| {
+                testing::dispatch_with_policy(request(), time.clone(), Arc::clone(&policy))
+            });
+            let missing = client
+                .configure(first_dispatch)
+                .err()
+                .expect("missing runtime binding");
+            assert!(matches!(
+                missing.client_identity_error(),
+                Some(ClientIdentityError::MaterialMissing { .. })
+            ));
+            first.close();
+
+            let second = OutboundScopeOwner::callback();
+            let cache = second
+                .scope()
+                .provider_state(BindingCache::default)
+                .expect("second request cache");
+            cache
+                .resolve(
+                    policy.identity(&name).expect("identity"),
+                    &policy,
+                    &RepairedEntries,
+                )
+                .expect("repaired binding in new request");
+            let second_dispatch =
+                second.with(|| testing::dispatch_with_policy(request(), time, Arc::clone(&policy)));
+            let error = client
+                .configure(second_dispatch)
+                .err()
+                .expect("unlisted origin");
+            assert!(
+                matches!(
+                    error.client_identity_error(),
+                    Some(ClientIdentityError::HostNotAllowed { .. })
+                ),
+                "the retained client must read the new request's binding: {error:?}"
             );
         }
 

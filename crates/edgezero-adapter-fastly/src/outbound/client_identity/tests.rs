@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use edgezero_core::OutboundScopeOwner;
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::StatusCode;
 use edgezero_core::manifest::ManifestLoader;
@@ -108,7 +110,11 @@ fn binding_is_read_once_per_inbound_request() {
     let policy = policy();
     let identity = metadata(&policy, "mtls");
     let reader = complete();
-    let cache = BindingCache::default();
+    let owner = OutboundScopeOwner::callback();
+    let cache = owner
+        .scope()
+        .provider_state(BindingCache::default)
+        .expect("request cache");
 
     let first = cache.resolve(&identity, &policy, &reader).expect("binding");
     assert_eq!(
@@ -134,7 +140,12 @@ fn binding_is_read_once_per_inbound_request() {
     );
     assert_eq!(reader.read_count(), 2, "the second dispatch reads nothing");
 
-    let next_request = BindingCache::default();
+    owner.close();
+    let next_owner = OutboundScopeOwner::callback();
+    let next_request = next_owner
+        .scope()
+        .provider_state(BindingCache::default)
+        .expect("next request cache");
     let _reread = next_request
         .resolve(&identity, &policy, &reader)
         .expect("reread");
@@ -143,6 +154,156 @@ fn binding_is_read_once_per_inbound_request() {
         4,
         "the next inbound request reads again"
     );
+}
+
+#[test]
+fn overlapping_request_families_keep_their_own_rotated_bindings() {
+    let policy = policy();
+    let identity = metadata(&policy, "mtls");
+    let first_owner = OutboundScopeOwner::callback();
+    let first = first_owner
+        .scope()
+        .provider_state(BindingCache::default)
+        .expect("first cache");
+    let original_reader = complete();
+    let original = first
+        .resolve(&identity, &policy, &original_reader)
+        .expect("original binding");
+    let body = first_owner.with(OutboundScopeOwner::response_body);
+
+    let second_owner = OutboundScopeOwner::callback();
+    let second = second_owner
+        .scope()
+        .provider_state(BindingCache::default)
+        .expect("second cache");
+    let mut rotated_reader = complete();
+    rotated_reader.entries.insert(
+        ("certs".to_owned(), "mtls.hosts".to_owned()),
+        Ok(Some("https://rotated.example".to_owned())),
+    );
+    rotated_reader.entries.insert(
+        ("certs".to_owned(), "mtls.certificate".to_owned()),
+        Ok(Some(
+            certificate().replace("bGVhZiBkZXI=", "cm90YXRlZCBkZXI="),
+        )),
+    );
+    let rotated = second
+        .resolve(&identity, &policy, &rotated_reader)
+        .expect("rotated binding");
+    assert_ne!(
+        original.chain.chain_fingerprint(),
+        rotated.chain.chain_fingerprint()
+    );
+    assert_eq!(
+        rotated.hosts.origins().collect::<Vec<_>>(),
+        [("rotated.example", 443)]
+    );
+    let inherited = body
+        .scope()
+        .provider_state(BindingCache::default)
+        .expect("body cache");
+    assert!(Rc::ptr_eq(&inherited, &first));
+    assert!(!Rc::ptr_eq(&inherited, &second));
+    let retained = inherited
+        .resolve(&identity, &policy, &rotated_reader)
+        .expect("retained binding");
+    assert_eq!(
+        retained.chain.chain_fingerprint(),
+        original.chain.chain_fingerprint()
+    );
+    assert_eq!(original_reader.read_count(), 2);
+    assert_eq!(rotated_reader.read_count(), 2);
+}
+
+#[test]
+fn repaired_material_is_read_by_the_next_request_family() {
+    let policy = policy();
+    let identity = metadata(&policy, "mtls");
+    let failed_owner = OutboundScopeOwner::callback();
+    let failed = failed_owner
+        .scope()
+        .provider_state(BindingCache::default)
+        .expect("failed request cache");
+    failed
+        .resolve(&identity, &policy, &FakeReader::new([]))
+        .expect_err("missing material");
+    failed_owner.close();
+    let repaired_owner = OutboundScopeOwner::callback();
+    let repaired = repaired_owner
+        .scope()
+        .provider_state(BindingCache::default)
+        .expect("repaired request cache");
+    let reader = complete();
+    repaired
+        .resolve(&identity, &policy, &reader)
+        .expect("repaired binding");
+    repaired
+        .resolve(&identity, &policy, &reader)
+        .expect("cached repaired binding");
+    assert_eq!(reader.read_count(), 2);
+}
+
+#[test]
+fn cache_separates_identity_store_aliases() {
+    let first_policy = policy();
+    let second_policy = ClientIdentityPolicy::from_manifest(
+        ManifestLoader::load_from_str(&MANIFEST.replace("certs", "other_certs")).manifest(),
+    );
+    let first_identity = metadata(&first_policy, "mtls");
+    let second_identity = metadata(&second_policy, "mtls");
+    let first_reader = complete();
+    let mut second_reader = complete();
+    second_reader.entries = second_reader
+        .entries
+        .into_iter()
+        .map(|((_, key), value)| (("other_certs".to_owned(), key), value))
+        .collect();
+    second_reader.entries.insert(
+        ("other_certs".to_owned(), "mtls.hosts".to_owned()),
+        Ok(Some("https://other.example".to_owned())),
+    );
+    let cache = BindingCache::default();
+    cache
+        .resolve(&first_identity, &first_policy, &first_reader)
+        .expect("first alias");
+    let second = cache
+        .resolve(&second_identity, &second_policy, &second_reader)
+        .expect("second alias");
+    assert_eq!(
+        second.hosts.origins().collect::<Vec<_>>(),
+        [("other.example", 443)]
+    );
+    assert_eq!(second_reader.read_count(), 2);
+}
+
+#[test]
+fn cache_separates_identity_host_policies_in_both_orders() {
+    let permissive = policy();
+    let restrictive = ClientIdentityPolicy::from_manifest(
+        ManifestLoader::load_from_str(&format!(
+            "[capabilities.outbound]\nhosts = [\"https://other.example\"]\n{MANIFEST}"
+        ))
+        .manifest(),
+    );
+    let identity = metadata(&permissive, "mtls");
+    for policies in [[&permissive, &restrictive], [&restrictive, &permissive]] {
+        let cache = BindingCache::default();
+        let reader = complete();
+        for selected in policies {
+            let result = cache.resolve(&identity, selected, &reader);
+            if selected == &permissive {
+                result.expect("permitted hosts");
+            } else {
+                assert_eq!(
+                    material(result.expect_err("outside allowlist")),
+                    ClientIdentityError::MaterialInvalid {
+                        which: ClientIdentityMaterial::Hosts,
+                    }
+                );
+            }
+        }
+        assert_eq!(reader.read_count(), 4);
+    }
 }
 
 #[test]
