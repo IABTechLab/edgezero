@@ -180,6 +180,9 @@ page.
 Fastly uses its native KV record operations. Its `exists_strong` lists the keys
 that start with the full key, at most 8,000 of them. When more remain and none of
 those matched, it returns `KvError::Unavailable` instead of an answer.
+`run_app` binds every declared ID. The manual `FastlyService::with_kv` binds a
+record layout only under the ID `default` and answers 500 for any other record ID;
+`run_app_with_config` wires no KV and rejects a record declaration at assembly.
 
 Axum's local provider selects an explicit redb record table when the configured ID
 requires records. Old ordinary tables are not converted or silently read as records.

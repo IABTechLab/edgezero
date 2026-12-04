@@ -173,6 +173,23 @@ impl<'app> FastlyService<'app> {
         Prepare: FnOnce(&mut FastlyRequest, &mut Extensions),
     {
         let request_start = self.app.monotonic_now();
+        // The bare KV handle binds only the "default" ID, so no other record ID can be served.
+        if self
+            .app
+            .record_store_requirements()
+            .keys()
+            .any(|id| id != "default")
+        {
+            let error = EdgeError::internal(anyhow::anyhow!(
+                "FastlyService binds a record store only under the default ID; use run_app for named record stores"
+            ));
+            return Ok(DispatchOutcome::Detached(App::assembly_error_egress(
+                error,
+                req.get_method().clone(),
+                request_start,
+                self.app.monotonic_clock(),
+            )));
+        }
         let config_store = match self.config {
             ConfigSource::Handle(handle) => Some(handle),
             ConfigSource::Name(name) => Some(open_config_handle(&name)),
@@ -354,6 +371,12 @@ impl<'app> FastlyService<'app> {
     /// dispatch continues. Pair with `require_kv()` to explicitly fail
     /// before dispatch. Canonical metadata-driven declarations instead
     /// open lazily and return typed failures only when used.
+    ///
+    /// The handle is registered under the ID `"default"`, so only a record
+    /// layout declared for `"default"` binds here. An app that declares a
+    /// record store under any other ID answers every request with a 500
+    /// before preparation; use [`run_app`](crate::run_app) for named record
+    /// stores.
     #[must_use]
     #[inline]
     pub fn with_kv<S>(mut self, name: S) -> Self
@@ -1231,6 +1254,30 @@ mod synthesis_tests {
         }
     }
 
+    struct DispatchLayout;
+
+    impl edgezero_core::RecordKeyLayout for DispatchLayout {
+        fn id(&self) -> &'static str {
+            "fastly.record-dispatch"
+        }
+
+        fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+            Ok("group/")
+        }
+
+        fn validate(&self) -> Result<(), KvError> {
+            Ok(())
+        }
+
+        fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+            Ok(())
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+    }
+
     fn kv_handle() -> KvHandle {
         let store: Arc<dyn KvStore> = Arc::new(NoopKvStore);
         KvHandle::new(store)
@@ -1310,29 +1357,6 @@ mod synthesis_tests {
 
     #[test]
     fn unbound_record_requirements_answer_server_errors_on_every_route() {
-        struct Layout;
-        impl edgezero_core::RecordKeyLayout for Layout {
-            fn id(&self) -> &'static str {
-                "fastly.record-dispatch"
-            }
-
-            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
-                Ok("group/")
-            }
-
-            fn validate(&self) -> Result<(), KvError> {
-                Ok(())
-            }
-
-            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
-                Ok(())
-            }
-
-            fn version(&self) -> u32 {
-                1
-            }
-        }
-
         // A missing registry or an unregistered ID is a deployment fault, while an
         // ordinary-only binding keeps the unsupported-records answer.
         for (id, kv, status) in [
@@ -1347,7 +1371,7 @@ mod synthesis_tests {
                     })
                     .build(),
             );
-            app.require_record_store(id, Layout).unwrap();
+            app.require_record_store(id, DispatchLayout).unwrap();
             let outcome = dispatch_with_handles(
                 &app,
                 FastlyRequest::get("https://example.com/plain"),
@@ -1364,6 +1388,23 @@ mod synthesis_tests {
             };
             assert_eq!(envelope.response_mut().status().as_u16(), status, "{id}");
         }
+    }
+
+    #[test]
+    fn service_rejects_record_ids_its_default_binding_cannot_serve() {
+        let mut app = App::new(RouterService::builder().build());
+        app.require_record_store("sessions", DispatchLayout)
+            .unwrap();
+        let outcome = FastlyService::new(&app)
+            .with_kv("sessions")
+            .dispatch_with(FastlyRequest::get("https://example.com/"), |_, _| {
+                panic!("an unservable record ID must fail before preparation")
+            })
+            .expect("dispatch");
+        let DispatchOutcome::Detached(mut envelope) = outcome else {
+            panic!("an unservable record ID must answer before routing");
+        };
+        assert_eq!(envelope.response_mut().status().as_u16(), 500);
     }
 
     #[cfg(target_arch = "wasm32")]
