@@ -874,6 +874,14 @@ omits it when the value is empty:
 proxy_set_header X-JA4 $http_ssl_ja4;
 ```
 
+Without FoxIO's module, `$http_ssl_ja4` is not JA4: nginx resolves it as the
+client's own `Ssl-Ja4` request header, and `nginx -t` still accepts the
+configuration, so the client chooses the value Axum records. Before relying on
+it, send a request with a valid fingerprint in a client `Ssl-Ja4` header, over
+HTTPS and over plain HTTP, and confirm `ctx.ja4()` never reports that value.
+Also confirm the module is loaded: `nginx -V` lists it, or a `load_module`
+line loads it.
+
 nginx inherits `proxy_set_header` from an enclosing block only when the
 current block defines none. A `location` that sets its own
 `proxy_set_header Host …` silently drops an `X-JA4` set at the `server` or
