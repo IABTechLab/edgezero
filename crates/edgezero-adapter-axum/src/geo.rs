@@ -70,6 +70,37 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
+//! Selections and startup errors are non-exhaustive: `geo-kv` adds a selection
+//! variant, so a match needs a wildcard arm to compile with any feature set:
+//! ```
+//! #![deny(unreachable_patterns)]
+//! use edgezero_adapter_axum::geo::{NativeGeoConfigError, NativeGeoSelection};
+//! fn describe(selection: &NativeGeoSelection) -> &'static str {
+//!     match selection {
+//!         NativeGeoSelection::Off => "off",
+//!         NativeGeoSelection::CloudFront { .. } => "cloudfront",
+//!         NativeGeoSelection::Supplied { .. } => "supplied",
+//!         _ => "another provider",
+//!     }
+//! }
+//! # fn category(error: NativeGeoConfigError) -> u8 {
+//! #     match error {
+//! #         NativeGeoConfigError::InvalidProtectedPolicy
+//! #         | NativeGeoConfigError::InvalidCredentialHeader
+//! #         | NativeGeoConfigError::UnavailableCloudFront
+//! #         | NativeGeoConfigError::ReservedProviderId
+//! #         | NativeGeoConfigError::InvalidSelection
+//! #         | NativeGeoConfigError::UnavailableKv
+//! #         | NativeGeoConfigError::MissingKvBinding
+//! #         | NativeGeoConfigError::KvPreparationDeadline
+//! #         | NativeGeoConfigError::KvPreparationFailed => 0,
+//! #         _ => 1,
+//! #     }
+//! # }
+//! assert_eq!(describe(&NativeGeoSelection::Off), "off");
+//! # assert_eq!(category(NativeGeoConfigError::InvalidSelection), 0);
+//! ```
+//!
 //! Consumers distinguish every outcome. Even a located country/subdivision pair
 //! is an estimate, and subdivision membership is not verified:
 //! ```
@@ -135,6 +166,7 @@ use kv::{KvGeoReaderIp, KvGeoSelection};
 
 /// Bounded startup configuration categories. No policy inputs are retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum NativeGeoConfigError {
     #[error("native_geo: invalid protected source policy")]
     InvalidProtectedPolicy,
@@ -233,6 +265,7 @@ impl fmt::Debug for ProtectedCloudFrontAlb {
 
 /// One complete deployment selection. Repeated `with_geo` calls replace it.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub enum NativeGeoSelection {
     #[default]
     Off,

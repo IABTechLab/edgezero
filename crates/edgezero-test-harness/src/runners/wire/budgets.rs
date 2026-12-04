@@ -649,7 +649,7 @@ pub(super) fn run(
     retain_case_result(cleanup.map(|_| ()), &mut first_hard);
     records.push(json!({"event":"fastly-budget-inventory","adapter":adapter,
         "cases":CASES.len(),"origin_requests":CASES.iter().map(|case|expected_labels(case).len()).sum::<usize>(),
-        "ports":ports,"status":"pass","qualification":false}))?;
+        "ports":ports,"status":if first_hard.is_none(){"pass"}else{"fail"},"qualification":false}))?;
     let persisted =
         match super::super::ci::read_events(&records.path, super::super::ci::WIRE_ARTIFACT_RECORDS)
         {
@@ -663,6 +663,12 @@ pub(super) fn run(
         .get(first..)
         .ok_or_else(|| "truncated budget artifact".into())
         .and_then(|events| validate_artifact(events, adapter));
+    if let Err(error) = &checked {
+        records.push(
+            json!({"event":"fastly-budget-readback","adapter":adapter,"status":"fail",
+            "error":error.to_string(),"qualification":false}),
+        )?;
+    }
     retain_case_result(checked, &mut first_hard);
     if let Some(error) = first_hard {
         return Err(error);
@@ -673,6 +679,22 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_runtime_never_records_a_passing_inventory() {
+        // Bound but not listening for the whole test, so no other test can reuse the port.
+        let runtime = NonListeningTargets::bind().unwrap();
+        let port = runtime.ports[0];
+        let directory = tempfile::tempdir().unwrap();
+        let mut records = crate::Records {
+            path: directory.path().join("events.jsonl"),
+            values: Vec::new(),
+        };
+        assert!(run("fastly", port, &mut records).is_err());
+        assert!(!records.values.iter().any(|event| {
+            event["event"] == "fastly-budget-inventory" && event["status"] == "pass"
+        }));
+    }
 
     #[test]
     fn strict_budget_probes_keep_the_existing_qualification_owner() {

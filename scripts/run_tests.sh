@@ -21,6 +21,11 @@ for target in wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2; do
   fi
 done
 
+if [[ -z "${VICEROY_BIN:-}" || ! -x "$VICEROY_BIN" ]]; then
+  echo "VICEROY_BIN must name the repaired Viceroy built per patches/viceroy/README.md; the pinned stock runtime lacks hostcalls the Fastly suite asserts" >&2
+  exit 1
+fi
+
 run() {
   echo "==> $*"
   "$@"

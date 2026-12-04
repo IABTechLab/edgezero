@@ -1221,8 +1221,11 @@ mod tests {
                 .now_or_never()
                 .expect("unsupported options reject without waiting")
                 .expect_err("Axum cannot use native image optimization");
-            assert!(matches!(error, EdgeError::BadRequest { .. }));
-            assert_eq!(error.message(), "image_optimizer is not supported by axum");
+            assert!(matches!(error, EdgeError::Internal { .. }));
+            assert_eq!(
+                error.message(),
+                "internal error: image_optimizer is not supported by axum"
+            );
             assert_eq!(probe.polls.load(Ordering::SeqCst), 0);
             Err(error)
         }
@@ -1245,7 +1248,7 @@ mod tests {
         )
         .await
         .expect("pending ingress must not delay unsupported-option refusal");
-        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.starts_with("HTTP/1.1 500"), "{response}");
         assert_eq!(exit.expect("connection"), ConnectionExit::Completed);
         assert!(!accepted);
         assert!(receipt.is_none());

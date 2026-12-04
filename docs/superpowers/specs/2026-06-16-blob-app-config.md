@@ -2923,7 +2923,7 @@ reason remains inspectable even when several reasons share one wire kind.
 | No default secret registry | caught before read | `MissingRegistry` | 500 / `internal` |
 | Referenced named store is unknown | caught before read | `UnknownStore` | 500 / `internal` |
 | Secret key not found | bounded read returns `value: None` | `MissingSecret` | 503 / `config_out_of_date` |
-| Store rejects key shape | `SecretError::Validation(..)` | `InvalidKey` | 400 / `bad_request` |
+| Store rejects key shape | `SecretError::Validation(..)` | `InvalidSecretKey` | 503 / `config_out_of_date` |
 | Secret bytes are not UTF-8 | caught after bounded byte read | `InvalidSecretValue` | 500 / `internal` |
 | Secret store unavailable | `SecretError::Unavailable` | `SecretBackendUnavailable` | 503 / `service_unavailable` |
 | Bounded read deadline expires | `SecretError::DeadlineExceeded` | `DeadlineExceeded` | 503 / `service_unavailable` |
@@ -2977,7 +2977,7 @@ fn map_secret_error(
             Some(field_name.to_owned()),
         ),
         SecretError::Validation(_msg) => EdgeError::store_extraction(
-            StoreExtractionReason::InvalidKey,
+            StoreExtractionReason::InvalidSecretKey,
             format!("the secret referenced by `{field_name}` was rejected by its store (details redacted)"),
             Some(field_name.to_owned()),
         ),
@@ -4226,6 +4226,7 @@ pub enum StoreExtractionReason {
     Deserialization,
     IntegrityMismatch,
     InvalidKey,
+    InvalidSecretKey,
     InvalidSecretValue,
     MalformedEnvelope,
     MissingBlob,
@@ -4259,8 +4260,8 @@ The mapping is total and centralized in `EdgeError::{status_code, kind, response
 | Reason | HTTP / kind | `Retry-After` | `field_path` |
 | --- | --- | --- | --- |
 | `BackendUnavailable`, `DeadlineExceeded`, `SecretBackendUnavailable` | 503 / `service_unavailable` | absent | optional only for a secret field |
-| `Deserialization`, `MissingBlob`, `MissingSecret`, `Validation` | 503 / `config_out_of_date` | `60` | optional for typed-data/validation/secret failures; absent for a missing root blob |
-| `InvalidKey` | 400 / `bad_request` | absent | absent for an invalid root key; optional safe schema field path for a secret reference |
+| `Deserialization`, `InvalidSecretKey`, `MissingBlob`, `MissingSecret`, `Validation` | 503 / `config_out_of_date` | `60` | optional for typed-data/validation/secret failures; absent for a missing root blob |
+| `InvalidKey` | 400 / `bad_request` | absent | absent (invalid root config key) |
 | `BackendFailure`, `IntegrityMismatch`, `InvalidSecretValue`, `MalformedEnvelope`, `MissingRegistry`, `StructuralLimit`, `UnknownStore`, `UnsupportedVersion`, `ValueTooLarge` | 500 / `internal` | absent | optional only when a typed field selected the store/value |
 
 `ValueTooLarge` covers any per-blob, per-secret, or cumulative extraction byte cap from

@@ -251,6 +251,63 @@ test("a mutation held past its apply window does not apply, but its duplicate st
   assert.equal(await value.text(), "v");
 });
 
+test("the client's remaining budget bounds when a held mutation may still apply", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const env = environment(trustedPolicy);
+  const namespace = env.EDGEZERO_STORE;
+  const deliver = namespace.get.bind(namespace);
+  // Holds the next object delivery, as a peer tunnel resend or cell recovery can.
+  let hold = null;
+  namespace.get = (id) => {
+    const stub = deliver(id);
+    return {
+      fetch: async (request) => {
+        const gate = hold;
+        hold = null;
+        if (gate !== null) await gate();
+        return stub.fetch(request);
+      },
+    };
+  };
+  const heldWrite = async (key, budget, heldMs) => {
+    let release;
+    const held = new Promise((resolve) => {
+      hold = () => new Promise((resume) => { release = resume; resolve(); });
+    });
+    const headers = budget === undefined ? {} : { "x-edgezero-apply-before": budget };
+    const first = call(env, `/v1/stores/state/put?key=${key}`, { method: "POST", body: "first", id: mutationId(), headers });
+    await held;
+    t.mock.timers.tick(heldMs);
+    assert.equal((await put(env, key, "later")).status, 204);
+    release();
+    return first;
+  };
+
+  const unbounded = await heldWrite("no-budget", undefined, 7_000);
+  assert.equal(unbounded.status, 204, "without a budget the 10 second window still applies");
+  assert.equal(await (await get(env, "no-budget")).text(), "first");
+
+  const bounded = await heldWrite("budget", "5000", 7_000);
+  assert.equal(bounded.status, 504);
+  assert.deepEqual(await bounded.json(), { error: "deadline" });
+  assert.equal(await (await get(env, "budget")).text(), "later");
+
+  const capped = await heldWrite("large-budget", "60000", 11_000);
+  assert.equal(capped.status, 504, "a budget never extends the 10 second window");
+  assert.equal(await (await get(env, "large-budget")).text(), "later");
+
+  for (const budget of ["", "soon", "-1", "1.5", "01", "18446744073709551616"]) {
+    const rejected = await call(env, "/v1/stores/state/put?key=malformed", {
+      method: "POST",
+      body: "v",
+      id: mutationId(),
+      headers: { "x-edgezero-apply-before": budget },
+    });
+    assert.equal(rejected.status, 400, `budget ${JSON.stringify(budget)}`);
+  }
+  assert.equal((await get(env, "malformed")).status, 404);
+});
+
 test("TTL hides expired rows, renews on overwrite, and plain put removes expiry", async () => {
   mock.timers.enable({ apis: ["Date"], now: 5_000_000 });
   try {

@@ -86,6 +86,12 @@ saturated lookup limit yields a provider error. A verified gap yields `NoMatch`.
 outside the supported country set, such as `XK`, yields `UnsupportedGeography`. Neither is a
 storage error.
 
+A provider error also logs a warning on the `edgezero::native` target:
+`event=geo_lookup_failed reason=saturated`, `reason=timeout`, or `reason=store` for a failed
+read or a missing or corrupt object. Each reason is logged once until lookups recover. The first
+completed lookup at least 60 seconds after the last failure logs `event=geo_lookup_recovered`.
+These lines never include the reader IP or a store key.
+
 With celld, grant the application only `read` on the Geo alias. With DynamoDB, the serving role
 needs `DescribeTable` and `GetItem` on the chosen table; restrict `GetItem` to the Geo namespace
 with `dynamodb:LeadingKeys` where applicable. The operator can publish and retire with the

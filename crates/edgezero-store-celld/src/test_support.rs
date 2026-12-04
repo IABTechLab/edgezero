@@ -29,6 +29,7 @@ pub(crate) const SERVICE_HEADERS: &str =
     "x-edgezero-store-version: 1\r\nx-edgezero-store-instance: AAAAAAAAAAAAAAAAAAAAAA\r\n";
 
 pub(crate) struct Request {
+    pub(crate) apply_before: Option<String>,
     pub(crate) body: Vec<u8>,
     pub(crate) mutation_id: Option<String>,
     #[cfg(feature = "records")]
@@ -209,6 +210,7 @@ where
     let mut authorization = None;
     let mut encoding = None;
     let mut mutation_id = None;
+    let mut apply_before = None;
     #[cfg(feature = "records")]
     let mut expected_instance = None;
     #[cfg(feature = "records")]
@@ -237,6 +239,9 @@ where
             if name.eq_ignore_ascii_case("x-edgezero-mutation-id") {
                 mutation_id = Some(value.to_owned());
             }
+            if name.eq_ignore_ascii_case("x-edgezero-apply-before") {
+                apply_before = Some(value.to_owned());
+            }
             #[cfg(feature = "records")]
             if name.eq_ignore_ascii_case("x-edgezero-expected-instance") {
                 expected_instance = Some(value.to_owned());
@@ -252,6 +257,7 @@ where
         return None;
     }
     Some(Request {
+        apply_before,
         body,
         mutation_id,
         #[cfg(feature = "records")]
