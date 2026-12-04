@@ -833,68 +833,88 @@ mod spin_impl {
 
         #[inline]
         fn begin(&self, request: OutboundDispatchRequest) -> Result<OutboundPending, EdgeError> {
-            ensure_p3_context()?;
-            let future = self.dispatch_head(request);
-            super::scheduling::schedule_exchange(
-                async move { future.await?.finish().await }.boxed_local(),
-                spawn_outbound_task,
-            )
+            begin_with(request, |prepared| self.dispatch_head(prepared))
         }
 
         #[inline]
         fn start_batch_until(&self, batch: OutboundPreparedBatch) -> OutboundBatch {
-            let (context, slots) = batch.into_slots();
-            if slots.is_empty() {
-                return OutboundBatch::cutoff(context);
-            }
-            let completed_at = context.clock().now();
-            if context.observation_cutoff().is_expired_at(completed_at) {
-                let mut events = Vec::new();
-                let mut unresolved = false;
-                for (index, request) in slots {
-                    let budget = request.budget();
-                    if budget
-                        .own_deadline_expired_before(context.observation_cutoff(), completed_at)
-                    {
-                        events.push(OutboundBatchDriverEvent::Item {
-                            index,
-                            completed_at,
-                            outcome: Err(timeout_error(budget.cause)),
-                        });
-                    } else {
-                        unresolved = true;
-                    }
-                }
-                if unresolved {
-                    events.push(OutboundBatchDriverEvent::Cutoff);
-                }
-                return OutboundBatch::from_driver(
-                    context,
-                    iter(events),
-                    OutboundExchangeOwner::new(|| {}),
-                );
-            }
-            if let Err(error) = ensure_p3_context() {
-                return OutboundBatch::from_driver(
-                    context,
-                    once(async move { edgezero_core::OutboundBatchDriverEvent::Failed(error) }),
-                    OutboundExchangeOwner::new(|| {}),
-                );
-            }
-            let exchanges = slots
-                .into_iter()
-                .map(|(index, request)| {
-                    let budget = request.budget();
-                    let head = self.dispatch_head(request);
-                    (
-                        index,
-                        budget,
-                        async move { head.await?.finish().await }.boxed_local(),
-                    )
-                })
-                .collect();
-            super::scheduling::schedule_prepared_batch(context, exchanges, spawn_outbound_task)
+            start_batch_with(batch, |prepared| self.dispatch_head(prepared))
         }
+    }
+
+    /// Schedules a begun exchange eagerly; shared with the SDK-resource fixture client.
+    fn begin_with<Dispatch>(
+        request: OutboundDispatchRequest,
+        dispatch: Dispatch,
+    ) -> Result<OutboundPending, EdgeError>
+    where
+        Dispatch: FnOnce(OutboundDispatchRequest) -> OutboundFuture<OutboundHead>,
+    {
+        ensure_p3_context()?;
+        let future = dispatch(request);
+        super::scheduling::schedule_exchange(
+            async move { future.await?.finish().await }.boxed_local(),
+            spawn_outbound_task,
+        )
+    }
+
+    /// Schedules every batch slot eagerly; shared with the SDK-resource fixture client.
+    fn start_batch_with<Dispatch>(
+        batch: OutboundPreparedBatch,
+        mut dispatch: Dispatch,
+    ) -> OutboundBatch
+    where
+        Dispatch: FnMut(OutboundDispatchRequest) -> OutboundFuture<OutboundHead>,
+    {
+        let (context, slots) = batch.into_slots();
+        if slots.is_empty() {
+            return OutboundBatch::cutoff(context);
+        }
+        let completed_at = context.clock().now();
+        if context.observation_cutoff().is_expired_at(completed_at) {
+            let mut events = Vec::new();
+            let mut unresolved = false;
+            for (index, request) in slots {
+                let budget = request.budget();
+                if budget.own_deadline_expired_before(context.observation_cutoff(), completed_at) {
+                    events.push(OutboundBatchDriverEvent::Item {
+                        index,
+                        completed_at,
+                        outcome: Err(timeout_error(budget.cause)),
+                    });
+                } else {
+                    unresolved = true;
+                }
+            }
+            if unresolved {
+                events.push(OutboundBatchDriverEvent::Cutoff);
+            }
+            return OutboundBatch::from_driver(
+                context,
+                iter(events),
+                OutboundExchangeOwner::new(|| {}),
+            );
+        }
+        if let Err(error) = ensure_p3_context() {
+            return OutboundBatch::from_driver(
+                context,
+                once(async move { edgezero_core::OutboundBatchDriverEvent::Failed(error) }),
+                OutboundExchangeOwner::new(|| {}),
+            );
+        }
+        let exchanges = slots
+            .into_iter()
+            .map(|(index, request)| {
+                let budget = request.budget();
+                let head = dispatch(request);
+                (
+                    index,
+                    budget,
+                    async move { head.await?.finish().await }.boxed_local(),
+                )
+            })
+            .collect();
+        super::scheduling::schedule_prepared_batch(context, exchanges, spawn_outbound_task)
     }
 
     fn request_fields(
