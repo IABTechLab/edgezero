@@ -285,8 +285,9 @@ impl ClientInfo {
     /// The effective client address when its source identifies a client rather
     /// than a trusted proxy. Returns `None` for [`ClientIpSource::PeerFallback`].
     ///
-    /// [`ClientIpSource::DirectPeer`] still assumes no unconfigured proxy sits in
-    /// front of the peer; inspect [`Self::effective_client`] for the source.
+    /// [`ClientIpSource::DirectPeer`] assumes the peer is the visitor, not a proxy
+    /// missing from the adapter's trusted proxy configuration; inspect
+    /// [`Self::effective_client`] for the source.
     #[inline]
     #[must_use]
     pub fn effective_client_ip(&self) -> Option<IpAddr> {

@@ -9,7 +9,7 @@
 //! cannot forge it. List only proxies the operator runs: shared provider ranges
 //! such as `CloudFront`'s let any of that provider's customers pass the check.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::{Context as _, bail};
 use edgezero_core::env_config::EnvConfig;
@@ -19,6 +19,7 @@ use edgezero_core::manifest::{BakedManifest, ManifestJa4Source};
 use ipnet::IpNet;
 
 use crate::geo::ProtectedCloudFrontAlb;
+use crate::trusted_proxy::is_forwarding_header;
 
 /// The fixed header `CloudFront` writes the viewer's JA4 to when an origin request policy includes it.
 const CLOUDFRONT_JA4_HEADER: &str = "cloudfront-viewer-ja4-fingerprint";
@@ -83,8 +84,9 @@ impl TrustedJa4Header {
     ///
     /// # Errors
     /// Fails when the header name is invalid, the list is empty, an entry is
-    /// not a CIDR or IP, or an entry is a `/0` network that would trust every
-    /// peer.
+    /// not a CIDR or IP, or an entry would trust every IPv4 or IPv6 peer (a `/0`
+    /// network, or an IPv6 network covering `::ffff:0:0/96`). IPv4-mapped
+    /// entries match as their IPv4 networks.
     #[inline]
     pub fn parse(header_name: &str, proxy_list: &str) -> anyhow::Result<Self> {
         let header = HeaderName::from_bytes(header_name.trim().as_bytes())
@@ -135,12 +137,26 @@ impl Ja4Selection {
         }
     }
 
+    /// Reject a generic header the managed listener would never see: it strips every
+    /// forwarding header before it reads JA4.
+    pub(crate) fn check_managed(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Generic(config) if is_forwarding_header(&config.header) => bail!(
+                "JA4 proxy header `{}` is a forwarding header, which the managed listener removes \
+                 before reading JA4",
+                config.header.as_str()
+            ),
+            Self::Generic(_) | Self::ProtectedCloudFront(_) => Ok(()),
+        }
+    }
+
     /// Resolve the managed listener's JA4 source from `[adapters.axum.ja4] source`, the
     /// resolved Geo selection's protected `CloudFront` path, and the generic proxy settings.
     ///
     /// # Errors
     /// Protected JA4 needs a Geo selection that carries the protected path (`CloudFront` or a
-    /// supplied provider) and cannot be combined with generic proxy JA4.
+    /// supplied provider) and cannot be combined with generic proxy JA4. A generic header in
+    /// the forwarding family is rejected.
     pub(crate) fn resolve(
         manifest: &BakedManifest,
         protected_path: Option<ProtectedCloudFrontAlb>,
@@ -154,7 +170,13 @@ impl Ja4Selection {
             BakedManifest::Absent | BakedManifest::Malformed(_) | _ => None,
         };
         match source {
-            None => Ok(generic.map(Self::Generic)),
+            None => {
+                let selection = generic.map(Self::Generic);
+                if let Some(generic_selection) = &selection {
+                    generic_selection.check_managed()?;
+                }
+                Ok(selection)
+            }
             Some(ManifestJa4Source::ProtectedCloudFront) => {
                 if generic.is_some() {
                     bail!(
@@ -172,10 +194,21 @@ impl Ja4Selection {
 }
 
 fn parse_proxy(entry: &str) -> anyhow::Result<IpNet> {
-    let network = entry
+    let mut network = entry
         .parse::<IpNet>()
         .or_else(|_error| entry.parse::<IpAddr>().map(IpNet::from))
         .with_context(|| format!("invalid JA4 trusted proxy `{entry}`"))?;
+    // Peers are matched in canonical form, so IPv4-mapped entries must be IPv4
+    // too. A network shorter than /96 that spans the mapped range would trust
+    // every IPv4 peer.
+    if let IpNet::V6(v6) = network {
+        if v6.prefix_len() < 96 && v6.contains(&Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()) {
+            bail!("JA4 trusted proxy `{entry}` would trust every IPv4 peer");
+        }
+        if let Some(ipv4) = v6.network().to_ipv4_mapped() {
+            network = IpNet::new(IpAddr::V4(ipv4), v6.prefix_len().saturating_sub(96))?;
+        }
+    }
     if network.prefix_len() == 0 {
         bail!("JA4 trusted proxy `{entry}` would trust every peer");
     }
@@ -228,6 +261,38 @@ mod tests {
     }
 
     #[test]
+    fn ja4_proxy_mapped_entries_match_ipv4_and_mapped_peers() {
+        for (proxies, trusted, untrusted) in [
+            ("::ffff:127.0.0.1", "127.0.0.1:1", "127.0.0.2:1"),
+            (
+                "::ffff:127.0.0.1/128",
+                "[::ffff:127.0.0.1]:1",
+                "127.0.0.2:1",
+            ),
+            ("::ffff:10.0.0.0/104", "10.1.2.3:1", "11.0.0.1:1"),
+            (
+                "::ffff:10.0.0.0/104",
+                "[::ffff:10.9.9.9]:1",
+                "[::ffff:11.0.0.1]:1",
+            ),
+        ] {
+            let config = TrustedJa4Header::parse("x-ja4", proxies).expect("should parse config");
+            let capture = |peer: &str| {
+                config.capture(Some(peer.parse().expect("peer")), &headers(&[FINGERPRINT]))
+            };
+            assert!(
+                matches!(capture(trusted), CapturedJa4::Captured { .. }),
+                "{proxies} should trust {trusted}"
+            );
+            assert_eq!(
+                capture(untrusted),
+                CapturedJa4::Unavailable(Ja4Unavailable::NotExposed),
+                "{proxies} should not trust {untrusted}"
+            );
+        }
+    }
+
+    #[test]
     fn ja4_proxy_untrusted_or_unknown_peer_is_not_exposed() {
         let not_exposed = CapturedJa4::Unavailable(Ja4Unavailable::NotExposed);
         for address in [
@@ -268,6 +333,9 @@ mod tests {
             ("x-ja4", "10.0.0.0/33"),
             ("x-ja4", "0.0.0.0/0"),
             ("x-ja4", "::/0"),
+            ("x-ja4", "::ffff:0:0/96"),
+            ("x-ja4", "::ffff:10.0.0.0/80"),
+            ("x-ja4", "::/64"),
             ("bad header", "10.0.0.1"),
         ] {
             assert!(
@@ -332,5 +400,29 @@ mod tests {
                 .is_none(),
             "Geo off carries no protected path"
         );
+    }
+
+    #[test]
+    fn managed_ja4_rejects_forwarding_header_names() {
+        use super::Ja4Selection;
+        use edgezero_core::manifest::BakedManifest;
+        for name in [
+            "x-forwarded-ja4",
+            "X-Forwarded-JA4",
+            "forwarded",
+            "Forwarded",
+        ] {
+            // The unmanaged converter keeps forwarding headers, so the name still parses there.
+            let generic = TrustedJa4Header::parse(name, "10.0.0.1").expect("should parse config");
+            let error = Ja4Selection::resolve(&BakedManifest::Absent, None, Some(generic.clone()))
+                .expect_err("the managed listener strips forwarding headers before reading JA4");
+            assert!(error.to_string().contains("forwarding header"), "{error}");
+            let _error = Ja4Selection::Generic(generic)
+                .check_managed()
+                .expect_err("a forwarding header name is rejected");
+        }
+        Ja4Selection::Generic(config())
+            .check_managed()
+            .expect("a dedicated header name is accepted");
     }
 }
