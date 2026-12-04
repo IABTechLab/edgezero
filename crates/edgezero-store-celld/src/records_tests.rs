@@ -299,6 +299,24 @@ async fn only_validated_conditional_rejection_is_precondition_failed() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn generation_zero_never_matches_and_is_rejected_without_a_request() {
+    let fixture = Fixture::new(vec![capabilities()]).await;
+    let kv = store(&fixture).await;
+    assert_eq!(
+        kv.insert(
+            "p/k",
+            write(RecordWriteMode::IfGenerationMatch(
+                RecordGeneration::from_u64(0)
+            ))
+        )
+        .await
+        .unwrap(),
+        RecordWriteOutcome::PreconditionFailed
+    );
+    assert_eq!(fixture.count().await, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn missing_keys_require_a_store_instance_not_a_proxy_404() {
     let fixture = Fixture::new(vec![
         capabilities(),

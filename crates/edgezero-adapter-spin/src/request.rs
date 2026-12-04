@@ -462,7 +462,15 @@ where
                 registry.validate_record_requirements(app.record_store_requirements())
             });
         if let Err(error) = validation {
-            return Ok(deliver(app.admitted_error_egress(prepared, error.into()))?);
+            // A missing or mismatched record binding is a deployment fault, not a client error.
+            let response_error = if matches!(error, KvError::Unsupported { .. }) {
+                EdgeError::from(error)
+            } else {
+                EdgeError::internal(error)
+            };
+            return Ok(deliver(
+                app.admitted_error_egress(prepared, response_error),
+            )?);
         }
     }
     if let Some(registry) = config_registry {
@@ -800,6 +808,66 @@ mod synthesis_tests {
             .expect("response");
             assert_eq!(envelope.response_mut().status().as_u16(), status);
             assert_eq!(constructed.get(), constructions);
+        }
+    }
+
+    #[test]
+    fn unbound_record_requirements_answer_server_errors_on_every_route() {
+        struct Layout;
+        impl edgezero_core::RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "spin.record-dispatch"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        // A missing registry or an unregistered ID is a deployment fault, while an
+        // ordinary-only binding keeps the unsupported-records answer.
+        for (id, kv, status) in [
+            ("identity", None, 500),
+            ("identity", Some(kv_handle()), 500),
+            ("default", Some(kv_handle()), 501),
+        ] {
+            let mut app = App::new(
+                RouterService::builder()
+                    .get("/plain", |_ctx: RequestContext| async {
+                        Ok::<_, EdgeError>("plain")
+                    })
+                    .build(),
+            );
+            app.require_record_store(id, Layout).unwrap();
+            let mut envelope = block_on(dispatch_ingress_stream_with_timer_and(
+                &app,
+                request_builder()
+                    .uri("/plain")
+                    .body(Body::empty())
+                    .expect("head"),
+                Stores {
+                    kv,
+                    ..Default::default()
+                },
+                app.monotonic_now(),
+                || Ok(iter(Vec::<Result<Bytes, IoError>>::new())),
+                |_| pending_timer::<()>(),
+                Ok,
+            ))
+            .expect("response");
+            assert_eq!(envelope.response_mut().status().as_u16(), status, "{id}");
         }
     }
 
