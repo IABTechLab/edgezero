@@ -1950,6 +1950,35 @@ mod outbound_contract_tests {
     }
 
     #[test]
+    fn declared_upload_length_over_cap_fails_before_spin_dispatch() {
+        use edgezero_core::http::request_builder;
+
+        for declared in ["8", "9"] {
+            let inbound = request_builder()
+                .method(Method::POST)
+                .header("content-length", declared)
+                .body(Body::stream(stream::pending::<Bytes>()))
+                .expect("inbound request");
+            let request = OutboundRequest::from_request(
+                inbound,
+                "https://example.com/upload".parse::<Uri>().expect("URI"),
+            )
+            .expect("forwarded request")
+            .max_request_body_bytes(8);
+            let result = validate_request(&request);
+            if declared == "9" {
+                let error = result.expect_err("declared overflow before Spin sends its length");
+                assert_eq!(
+                    error.request_body_overflow_origin(),
+                    Some(edgezero_core::RequestBodyOverflowOrigin::OutboundUpload)
+                );
+            } else {
+                result.expect("declared length within cap");
+            }
+        }
+    }
+
+    #[test]
     fn batch_preflight_precedence_and_indices() {
         let requests = [
             request().body(Bytes::from_static(b"buffered")),
