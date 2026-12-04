@@ -496,6 +496,13 @@ pub(super) fn run(adapter: &str, port: u16, records: &mut Records) -> Result<()>
         "late or partial forwarding origin connection",
     )?;
     records.push(json!({"event":"inbound-forwarding-inventory","adapter":adapter,"ports":ports,"cases":cases(adapter).len(),"origin_requests":total,"accepted":total,"status":"pass","qualification":false}))?;
+    if adapter == "spin" {
+        declared_length_controls(port, records)?;
+    }
+    validate_artifact(
+        &super::super::ci::read_events(&records.path, super::super::ci::WIRE_ARTIFACT_RECORDS)?,
+        adapter,
+    )?;
     let environment = match adapter {
         "fastly" => "viceroy",
         "cloudflare" => "workerd",
@@ -515,13 +522,6 @@ pub(super) fn run(adapter: &str, port: u16, records: &mut Records) -> Result<()>
     if adapter == "fastly" {
         println!("ez_1_acceptance_11_viceroy: passed");
     }
-    if adapter == "spin" {
-        declared_length_controls(port, records)?;
-    }
-    validate_artifact(
-        &super::super::ci::read_events(&records.path, super::super::ci::WIRE_ARTIFACT_RECORDS)?,
-        adapter,
-    )?;
     Ok(())
 }
 
@@ -703,6 +703,17 @@ fn validate_pump_control(event: &Value) -> Result<()> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn acceptance_sentinels_follow_length_controls_and_persisted_readback() {
+        let source = include_str!("forwarding.rs");
+        let run = &source[source.find("pub(super) fn run(").unwrap()..];
+        let run = &run[..run.find("\nfn declared_length_controls(").unwrap()];
+        let controls = run.find("declared_length_controls(port").unwrap();
+        let readback = run.find("validate_artifact(").unwrap();
+        let sentinel = run.find("println!(\"ez_1_acceptance_").unwrap();
+        assert!(controls < readback && readback < sentinel);
+    }
 
     fn rewrite_report(event: &mut Value, change: impl FnOnce(&mut Value)) {
         change(&mut event["report"]);
