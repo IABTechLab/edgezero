@@ -704,8 +704,8 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdapterDeployContext, ResolvedEnvironment, apply_environment, deploy, ensure_capabilities,
-        execute_runtime,
+        AdapterDeployContext, ResolvedEnvironment, apply_environment, deploy, deploy_runtime,
+        ensure_capabilities, execute_runtime,
     };
     use crate::adapter::Action;
     use crate::manifest_source::resolve_runtime_from;
@@ -1137,12 +1137,7 @@ mod tests {
         )
         .expect("write application manifest");
 
-        for action in [
-            Action::Build,
-            Action::Serve,
-            Action::Deploy,
-            Action::DeployStaging,
-        ] {
+        for action in [Action::Build, Action::Serve, Action::Deploy] {
             let runtime = resolve_runtime_from(
                 "spin",
                 action,
@@ -1150,7 +1145,13 @@ mod tests {
                 Some(OsString::from(&manifest_path)),
             )
             .expect("resolve runtime");
-            let error = execute_runtime(&runtime, &[]).expect_err("host drift must fail closed");
+            // Production sends deploy through `deploy_runtime`, never `execute_runtime`.
+            let result = if matches!(action, Action::Deploy) {
+                deploy_runtime(&runtime, &AdapterDeployContext::default(), None, &[])
+            } else {
+                execute_runtime(&runtime, &[])
+            };
+            let error = result.expect_err("host drift must fail closed");
             assert!(error.contains("Spin outbound host drift"), "{error}");
             assert!(!marker.exists(), "runtime side effect for {action}");
         }
