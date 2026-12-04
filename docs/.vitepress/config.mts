@@ -9,8 +9,10 @@ export default defineConfig({
   // part of the published site. They sit in `docs/` so the doc tooling
   // (prettier, eslint) covers them, but VitePress should skip them: the
   // raw spec text contains literal `{{ … }}` interpolations inside inline
-  // code that Vue's compiler would otherwise try to evaluate.
-  srcExclude: ['superpowers/**'],
+  // code that Vue's compiler would otherwise try to evaluate. `audits/`
+  // holds internal audit records and raw local evidence, which are not
+  // published either.
+  srcExclude: ['superpowers/**', 'audits/**'],
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config
     nav: [
@@ -36,8 +38,9 @@ export default defineConfig({
           { text: 'Routing', link: '/guide/routing' },
           { text: 'Handlers & Extractors', link: '/guide/handlers' },
           { text: 'Middleware', link: '/guide/middleware' },
+          { text: 'Capabilities', link: '/guide/capabilities' },
           { text: 'Streaming', link: '/guide/streaming' },
-          { text: 'Proxying', link: '/guide/proxying' },
+          { text: 'Outbound HTTP', link: '/guide/proxying' },
           { text: 'KV Storage', link: '/guide/kv' },
         ],
       },
