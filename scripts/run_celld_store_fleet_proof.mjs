@@ -8,7 +8,8 @@
 //
 // Checks:
 //   1. stock celld resends the lost call (the proxy sees the mutation twice);
-//   2. the client still gets the first outcome and the value is applied once;
+//   2. the client still gets the first outcome, and the resend, held until a
+//      later write to the same key commits on B, does not overwrite it;
 //   3. acknowledged writes survive kill -9 of the owner and takeover by A.
 //
 // Requirements: CELLD_BIN (official release), docker, curl. Missing
@@ -107,33 +108,72 @@ async function waitForReady(check, label, timeoutMs = 60_000, signal) {
   }
 }
 
-/** Forwards to the real internal listener; can drop one reply after forwarding a matching request. */
+/**
+ * Forwards to the real internal listener. It can drop the reply to one matching
+ * request once the target starts answering it, and hold a selected delivery of a
+ * counted marker until `release()`.
+ */
 export function faultProxy(listenPort, targetPort) {
-  const state = { dropNext: null, forwarded: new Map(), server: null };
+  const state = {
+    dropNext: null,
+    droppedAfterReply: new Set(),
+    forwarded: new Map(),
+    holdDelivery: new Map(),
+    release: null,
+    server: null,
+  };
   const sockets = new Set();
   state.server = createServer((client) => {
     const upstream = connect(targetPort, "127.0.0.1");
     sockets.add(client);
     sockets.add(upstream);
-    let dropping = false;
+    let dropping = null;
     let dropTimer;
+    let held = null;
     client.on("data", (chunk) => {
+      if (held !== null) {
+        held.push(chunk);
+        return;
+      }
       const text = chunk.toString("latin1");
+      let hold = false;
       for (const [marker, count] of state.forwarded) {
-        if (text.includes(marker)) state.forwarded.set(marker, count + 1);
+        if (text.includes(marker)) {
+          state.forwarded.set(marker, count + 1);
+          hold ||= state.holdDelivery.get(marker) === count + 1;
+        }
+      }
+      if (hold) {
+        held = [chunk];
+        state.release = () => {
+          state.release = null;
+          if (!upstream.destroyed) upstream.write(Buffer.concat(held));
+          held = null;
+        };
+        return;
       }
       if (state.dropNext !== null && text.includes(state.dropNext)) {
+        dropping = state.dropNext;
         state.dropNext = null;
-        dropping = true;
         upstream.write(chunk);
-        dropTimer = setTimeout(() => client.destroy(), 300);
+        // Failure path only: a target that never answers is not a dropped reply.
+        dropTimer = setTimeout(() => client.destroy(), 10_000);
         return;
       }
       upstream.write(chunk);
     });
-    upstream.on("data", (chunk) => { if (!dropping) client.write(chunk); });
+    upstream.on("data", (chunk) => {
+      if (dropping === null) {
+        client.write(chunk);
+        return;
+      }
+      // The target is answering, so it ran the request. Lose the answer.
+      state.droppedAfterReply.add(dropping);
+      client.destroy();
+    });
     const close = () => {
       clearTimeout(dropTimer);
+      held = null;
       sockets.delete(client);
       sockets.delete(upstream);
       client.destroy();
@@ -260,16 +300,27 @@ export async function runFleetProof({ env = process.env, log = console.log } = {
     if (await read(viaA, "forwarded") !== "a") throw new Error("forwarded read failed");
     await delay(300, undefined, { signal });
 
-    // 1 and 2: lose the reply after B ran the mutation.
+    // 1 and 2: lose the reply after B ran the mutation, then hold celld's
+    // resend while a later write to the same key commits on B. A resend that
+    // applied again would overwrite that later write.
     const id = mutationId();
     proxy.forwarded.set(id, 0);
     proxy.dropNext = id;
-    const lost = await put(viaA, "lost-reply", "once", id);
+    proxy.holdDelivery.set(id, 2);
+    let settled = false;
+    const pending = put(viaA, "lost-reply", "once", id);
+    pending.then(() => { settled = true; }, () => { settled = true; });
+    await waitFor(async () => proxy.release !== null || settled, "the resend of the lost call");
+    if (proxy.release === null) throw new Error("stock celld did not resend the lost call; the fault was not exercised");
+    if (!proxy.droppedAfterReply.has(id)) throw new Error("node B did not answer the first delivery before the proxy dropped it");
+    if (await read(viaB, "lost-reply") !== "once") throw new Error("node B did not run the first delivery");
+    if ((await put(viaB, "lost-reply", "interleaved")).status !== 204) throw new Error("interleaved write through B failed");
+    proxy.release();
+    const lost = await pending;
     const deliveries = proxy.forwarded.get(id);
     log(`lost-reply mutation: client status ${lost.status}, proxy forwarded it ${deliveries} time(s)`);
-    if (deliveries < 2) throw new Error("stock celld did not resend the lost call; the fault was not exercised");
     if (lost.status !== 204) throw new Error(`a resent mutation must return its first outcome, got ${lost.status}`);
-    if (await read(viaA, "lost-reply") !== "once") throw new Error("lost-reply value is wrong");
+    if (await read(viaA, "lost-reply") !== "interleaved") throw new Error("the resent mutation applied again over a later write");
 
     // 3: acknowledged writes survive kill -9 of the owner and takeover by A.
     const keys = [];
@@ -283,7 +334,7 @@ export async function runFleetProof({ env = process.env, log = console.log } = {
     for (const [index, key] of keys.entries()) {
       if (await read(viaA, key) !== `v${index}`) throw new Error(`acknowledged write ${key} lost after takeover`);
     }
-    if (await read(viaA, "lost-reply") !== "once") throw new Error("lost-reply value changed after takeover");
+    if (await read(viaA, "lost-reply") !== "interleaved") throw new Error("lost-reply value changed after takeover");
     log("Fleet proof passed: resend neutralized, acknowledged writes survived owner loss.");
   } finally {
     try { await cleanup(); } finally {

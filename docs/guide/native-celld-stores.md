@@ -236,7 +236,7 @@ EDGEZERO_GENERATED_TEST_TARGET_DIR=/absolute/path/to/disposable-build-cache \
 node scripts/run_native_celld_integration.mjs
 ```
 
-The fleet proof needs the binary, Docker and curl. It starts a disposable bucket container and two nodes, drops one reply between them, and checks that celld's resend applies nothing twice. It then kills the owning node and checks that every acknowledged write survives takeover:
+The fleet proof needs the binary, Docker and curl. It starts a disposable bucket container and two nodes, and drops one reply between them after the owning node has run the write. It holds celld's resend of that call until a later write to the same key commits, then checks that the client gets the first outcome and that the resend does not overwrite the later write. It then kills the owning node and checks that every acknowledged write survives takeover:
 
 ```sh
 CELLD_BIN=/absolute/path/to/official/celld node scripts/run_celld_store_fleet_proof.mjs
