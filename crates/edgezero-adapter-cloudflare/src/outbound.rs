@@ -2232,6 +2232,26 @@ mod worker_impl {
         }
 
         #[wasm_bindgen_test]
+        fn only_bypass_requests_the_no_store_fetch_cache_mode() {
+            for (policy, expected) in [
+                (OutboundCachePolicy::Bypass, "no-store"),
+                (OutboundCachePolicy::PlatformDefault, "default"),
+            ] {
+                let request = build_worker_request(
+                    &Method::GET,
+                    "https://example.com/",
+                    &HeaderMap::new(),
+                    None,
+                    policy,
+                )
+                .expect("Workers request");
+                let cache = Reflect::get(request.inner(), &JsValue::from_str("cache"))
+                    .expect("request cache mode");
+                assert_eq!(cache.as_string().as_deref(), Some(expected), "{policy:?}");
+            }
+        }
+
+        #[wasm_bindgen_test]
         fn provider_diagnostics_preserve_preparation_errors_without_changing_sources() {
             let mut headers = HeaderMap::new();
             headers.insert(
