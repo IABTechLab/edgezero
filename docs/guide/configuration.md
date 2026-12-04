@@ -574,11 +574,11 @@ origin_credential_header_name = "x-origin-verify-randomsuffix"
 # alb_peer_cidrs usually comes from EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS at deploy time
 ```
 
-| Field                           | Runtime override                                        | Description                                 |
-| ------------------------------- | ------------------------------------------------------- | ------------------------------------------- |
-| `provider`                      | `EDGEZERO__ADAPTER__GEO__PROVIDER`                      | `cloudfront` or `off`                       |
-| `alb_peer_cidrs`                | `EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS` (comma list)   | ALB peer networks admitted as the source    |
-| `origin_credential_header_name` | `EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME` | Header the ALB strips; never the credential |
+| Field                           | Runtime override                                        | Description                                                                            |
+| ------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `provider`                      | `EDGEZERO__ADAPTER__GEO__PROVIDER`                      | `cloudfront` or `off`                                                                  |
+| `alb_peer_cidrs`                | `EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS` (comma list)   | ALB peer networks admitted as the source                                               |
+| `origin_credential_header_name` | `EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME` | Header the ALB checks; EdgeZero removes it while geo is selected; never the credential |
 
 Each runtime setting overrides its manifest key. See the [native Geo guide](./native-geo.md#select-from-the-manifest-and-settings)
 for precedence and validation.
