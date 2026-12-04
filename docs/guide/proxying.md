@@ -232,6 +232,9 @@ Refusals surface as `EdgeError::ClientIdentity`; read the reason with
 
 A read that hits the request deadline keeps the ordinary `GatewayTimeout`. An origin that rejects
 the handshake is a transport failure with the provider's TLS cause where the provider reports one.
+A rendered refusal carries only fixed text for its status (`internal server error`,
+`service unavailable` or `bad gateway`) in the response body. The identity name, origin and reason
+stay in `Display`, logs and `client_identity_error()`.
 
 Only Fastly presents identities today; Cloudflare, Spin and Axum reject them with `Unsupported`.
 See [Fastly client certificates](/guide/adapters/fastly#client-certificates) for its binding.

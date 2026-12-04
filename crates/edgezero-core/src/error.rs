@@ -833,6 +833,13 @@ impl EdgeError {
             EdgeError::ResponseTooLarge { .. } => {
                 "upstream response exceeded configured limits".to_owned()
             }
+            // The reason names the identity, upstream origins and binding state.
+            EdgeError::ClientIdentity { reason, .. } => match reason.wire_status() {
+                StatusCode::BAD_GATEWAY => "bad gateway",
+                StatusCode::SERVICE_UNAVAILABLE => "service unavailable",
+                _ => "internal server error",
+            }
+            .to_owned(),
             EdgeError::BadRequest { .. }
             | EdgeError::ConfigOutOfDate { .. }
             | EdgeError::MethodNotAllowed { .. }
@@ -842,7 +849,6 @@ impl EdgeError {
             | EdgeError::RequestHeaderFieldsTooLarge { .. }
             | EdgeError::RequestTimeout { .. }
             | EdgeError::ServiceUnavailable { .. }
-            | EdgeError::ClientIdentity { .. }
             | EdgeError::StoreExtraction { .. }
             | EdgeError::UriTooLong { .. }
             | EdgeError::Validation { .. } => self.message(),
@@ -1310,6 +1316,63 @@ mod tests {
                 !encoded.contains("connection refused"),
                 "provider diagnostic escaped in {encoded}"
             );
+        }
+    }
+
+    #[test]
+    fn client_identity_wire_messages_do_not_expose_identity_or_origin() {
+        use crate::outbound::{ClientIdentityMaterial, ClientIdentityName};
+
+        let name = ClientIdentityName::new("prebid-server").expect("valid name");
+        let origin = "https://pbs.internal.example:8443".to_owned();
+        let cases = [
+            (
+                ClientIdentityError::HostNotAllowed {
+                    origin: origin.clone(),
+                    redirect: false,
+                },
+                "service unavailable",
+            ),
+            (
+                ClientIdentityError::HostNotAllowed {
+                    origin,
+                    redirect: true,
+                },
+                "bad gateway",
+            ),
+            (
+                ClientIdentityError::MaterialMissing {
+                    which: ClientIdentityMaterial::Key,
+                },
+                "service unavailable",
+            ),
+            (ClientIdentityError::Undeclared, "internal server error"),
+            (
+                ClientIdentityError::Unsupported { adapter: "fastly" },
+                "internal server error",
+            ),
+        ];
+
+        for (reason, public_message) in cases {
+            let error = EdgeError::client_identity(&name, reason);
+            assert!(
+                error.message().contains("prebid-server"),
+                "the diagnostic remains available before wire conversion"
+            );
+            let response = error.into_response().expect("response");
+            let body = parse_body(response);
+            assert_eq!(body["error"]["message"], public_message);
+            let encoded = body.to_string();
+            assert!(
+                !encoded.contains("prebid-server"),
+                "name escaped in {encoded}"
+            );
+            assert!(
+                !encoded.contains("pbs.internal"),
+                "origin escaped in {encoded}"
+            );
+            assert!(!encoded.contains("fastly"), "adapter escaped in {encoded}");
+            assert!(!encoded.contains("key"), "material escaped in {encoded}");
         }
     }
 
