@@ -424,6 +424,54 @@ mod tests {
         assert!(deadline_body_releases_source());
     }
 
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn unbound_record_requirement_answers_a_server_error() {
+        use edgezero_adapter_spin::outbound::test_support::dispatch_ingress_with;
+        use edgezero_core::RecordKeyLayout;
+        use edgezero_core::http::{Method, Uri};
+        use std::io::Error as IoError;
+
+        struct Layout;
+        impl RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "spin.record-contract"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        let mut app = build_test_app();
+        app.require_record_store("identity", Layout).unwrap();
+        // No record registry is wired, so every route answers 500 before routing.
+        let mut envelope = block_on(dispatch_ingress_with(
+            &app,
+            Method::GET,
+            Uri::from_static("/uri"),
+            || Ok(stream::empty::<Result<Bytes, IoError>>()),
+            Ok,
+        ))
+        .expect("response");
+        assert_eq!(
+            envelope.response_mut().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     #[test]
     fn router_dispatches_get_and_returns_response() {
         let app = build_test_app();
