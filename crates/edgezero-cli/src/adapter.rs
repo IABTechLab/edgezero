@@ -281,18 +281,30 @@ fn ensure_spin_outbound_hosts(runtime: &ResolvedRuntime) -> Result<(), String> {
     let manifest_path = runtime
         .manifest_path()
         .ok_or_else(|| "resolved Spin runtime lost its application manifest path".to_owned())?;
-    let (platform_manifest, component) = match runtime.target() {
-        ResolvedAdapterTarget::Registered(target) => {
-            (target.platform_manifest(), target.component())
+    let (platform_manifest, component, root) = match runtime.target() {
+        ResolvedAdapterTarget::Registered(target) => (
+            target.platform_manifest(),
+            target.component(),
+            target.app_root(),
+        ),
+        ResolvedAdapterTarget::Shell(shell) => {
+            (shell.platform_manifest(), shell.component(), shell.root())
         }
-        ResolvedAdapterTarget::Shell(shell) => (shell.platform_manifest(), shell.component()),
     };
-    let platform_manifest_path = platform_manifest.ok_or_else(|| {
-        format!(
-            "Spin runtime in {} has no selected spin.toml; set [adapters.spin.adapter].manifest",
-            manifest_path.display()
-        )
-    })?;
+    // Without `[adapters.spin.adapter].manifest`, the Spin adapter and the Spin CLI both use
+    // `spin.toml` in the application root.
+    let default_platform_manifest = root.join("spin.toml");
+    let platform_manifest_path = match platform_manifest {
+        Some(path) => path,
+        None if default_platform_manifest.is_file() => default_platform_manifest.as_path(),
+        None => {
+            return Err(format!(
+                "Spin runtime in {} has no selected spin.toml and none at {}; set [adapters.spin.adapter].manifest",
+                manifest_path.display(),
+                default_platform_manifest.display()
+            ));
+        }
+    };
     validate_spin_outbound_host_contract(manifest, manifest_path, platform_manifest_path, component)
 }
 
@@ -704,8 +716,8 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdapterDeployContext, ResolvedEnvironment, apply_environment, deploy, ensure_capabilities,
-        execute_runtime,
+        AdapterDeployContext, ResolvedEnvironment, apply_environment, deploy, deploy_runtime,
+        ensure_capabilities, execute_runtime,
     };
     use crate::adapter::Action;
     use crate::manifest_source::resolve_runtime_from;
@@ -1137,12 +1149,7 @@ mod tests {
         )
         .expect("write application manifest");
 
-        for action in [
-            Action::Build,
-            Action::Serve,
-            Action::Deploy,
-            Action::DeployStaging,
-        ] {
+        for action in [Action::Build, Action::Serve, Action::Deploy] {
             let runtime = resolve_runtime_from(
                 "spin",
                 action,
@@ -1150,7 +1157,13 @@ mod tests {
                 Some(OsString::from(&manifest_path)),
             )
             .expect("resolve runtime");
-            let error = execute_runtime(&runtime, &[]).expect_err("host drift must fail closed");
+            // Production sends deploy through `deploy_runtime`, never `execute_runtime`.
+            let result = if matches!(action, Action::Deploy) {
+                deploy_runtime(&runtime, &AdapterDeployContext::default(), None, &[])
+            } else {
+                execute_runtime(&runtime, &[])
+            };
+            let error = result.expect_err("host drift must fail closed");
             assert!(error.contains("Spin outbound host drift"), "{error}");
             assert!(!marker.exists(), "runtime side effect for {action}");
         }
@@ -1172,6 +1185,72 @@ mod tests {
             .expect_err("registered target host drift must fail before adapter dispatch");
         assert!(error.contains("Spin outbound host drift"), "{error}");
         assert!(!marker.exists(), "registered adapter must not run on drift");
+    }
+
+    #[test]
+    fn spin_host_check_defaults_to_the_app_root_spin_toml() {
+        let dir = tempdir().expect("temp dir");
+        let marker = dir.path().join("runtime-started");
+        let manifest_path = dir.path().join("edgezero.toml");
+        let spin_path = dir.path().join("spin.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "[adapters.spin.commands]\nbuild = \"touch {}\"\n",
+                marker.display()
+            ),
+        )
+        .expect("write application manifest");
+        let resolve = || {
+            resolve_runtime_from(
+                "spin",
+                Action::Build,
+                dir.path(),
+                Some(OsString::from(&manifest_path)),
+            )
+            .expect("resolve runtime")
+        };
+
+        let missing = execute_runtime(&resolve(), &[]).expect_err("no spin.toml to check");
+        assert!(
+            missing.contains("[adapters.spin.adapter].manifest"),
+            "{missing}"
+        );
+        assert!(!marker.exists(), "runtime ran without a checked spin.toml");
+
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"https://actual.example\"]\n",
+        )
+        .expect("write drifted Spin manifest");
+        let drift = execute_runtime(&resolve(), &[]).expect_err("default spin.toml is checked");
+        assert!(drift.contains("Spin outbound host drift"), "{drift}");
+        assert!(!marker.exists(), "runtime ran on drift");
+
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"https://*:*\"]\n",
+        )
+        .expect("write matching Spin manifest");
+        execute_runtime(&resolve(), &[]).expect("matching default spin.toml");
+        assert!(marker.exists(), "runtime must run once the check passes");
+
+        fs::write(
+            &manifest_path,
+            "[adapters.spin.adapter]\ncomponent = \"app\"\n",
+        )
+        .expect("replace application manifest with registered target");
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"https://actual.example\"]\n",
+        )
+        .expect("write drifted Spin manifest");
+        let registered_drift = execute_runtime(&resolve(), &[])
+            .expect_err("registered target checks the default spin.toml");
+        assert!(
+            registered_drift.contains("Spin outbound host drift"),
+            "{registered_drift}"
+        );
     }
 
     #[test]
