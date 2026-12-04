@@ -149,6 +149,14 @@ fn canonical_regular_file(path: &Path, label: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// The Cargo workspace root above `dir`, or `None` outside any Cargo project, where discovery
+/// must not walk the invocation directory's subtree.
+fn cargo_workspace_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .any(|ancestor| ancestor.join("Cargo.toml").exists())
+        .then(|| find_workspace_root(dir))
+}
+
 #[expect(
     clippy::filetype_is_file,
     reason = "manifest discovery intentionally excludes symbolic links before canonicalization"
@@ -204,7 +212,10 @@ fn discover_default_manifest(invocation_dir: &Path) -> Result<Option<PathBuf>, S
         }
     }
 
-    let workspace = canonical_directory(&find_workspace_root(invocation_dir), "workspace root")?;
+    let Some(workspace_root) = cargo_workspace_root(invocation_dir) else {
+        return Ok(None);
+    };
+    let workspace = canonical_directory(&workspace_root, "workspace root")?;
     let mut candidates = Vec::new();
     collect_named_files(&workspace, "edgezero.toml", 9, &mut candidates);
     choose_nearest(invocation_dir, candidates, "application manifest")
@@ -221,7 +232,10 @@ fn discover_platform_manifest(
             return canonical_regular_file(&candidate, "platform manifest").map(Some);
         }
     }
-    let workspace = canonical_directory(&find_workspace_root(invocation_dir), "workspace root")?;
+    let Some(workspace_root) = cargo_workspace_root(invocation_dir) else {
+        return Ok(None);
+    };
+    let workspace = canonical_directory(&workspace_root, "workspace root")?;
     let mut candidates = Vec::new();
     collect_named_files(&workspace, name, 9, &mut candidates);
     candidates.retain(|path| {
@@ -500,6 +514,30 @@ mod tests {
 
         let result = resolve_runtime_from("axum", Action::Build, temp.path(), None);
         assert!(result.is_err_and(|error| error.contains("ambiguous application manifest")));
+    }
+
+    #[test]
+    fn runtime_resolver_does_not_scan_outside_a_cargo_workspace() {
+        let temp = TempDir::new().expect("temp dir");
+        assert!(
+            temp.path()
+                .ancestors()
+                .all(|ancestor| !ancestor.join("Cargo.toml").exists()),
+            "fixture requires a temp dir outside any Cargo project"
+        );
+        write_manifest(&temp.path().join("a/b"), "axum", "axum.toml", None);
+
+        let runtime = resolve_runtime_from("axum", Action::Build, temp.path(), None)
+            .expect("resolve without a manifest");
+        assert!(runtime.manifest_path().is_none());
+        let ResolvedAdapterTarget::Registered(target) = runtime.target() else {
+            panic!("no contract resolves a registered target");
+        };
+        assert!(target.platform_manifest().is_none());
+        assert_eq!(
+            target.app_root(),
+            fs::canonicalize(temp.path()).expect("canonical invocation")
+        );
     }
 
     #[test]
