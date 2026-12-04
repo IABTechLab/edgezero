@@ -988,7 +988,7 @@ mod tests {
                         "X-Forwarded-For: bad-address\r\n"
                     },
                     "accepted",
-                    Some("127.0.0.1"),
+                    Some("192.0.2.1"),
                     "selected.example",
                     "https",
                 ),

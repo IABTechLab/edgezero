@@ -1010,6 +1010,10 @@ mod tests {
         clippy::print_stdout,
         reason = "the child reports its closed error category to the parent fixture"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one child entry point maps every scripted SDK scenario to its expected outcome"
+    )]
     #[tokio::test]
     async fn sdk_child_entry() {
         let Ok(scenario) = std::env::var("EDGEZERO_SECRETS_SCENARIO") else {
