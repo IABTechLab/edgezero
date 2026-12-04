@@ -120,6 +120,44 @@ fn city_and_country_cli_build_oracle_and_deterministic_inventory() {
 }
 
 #[test]
+fn malformed_csv_headers_fail_before_publishing_an_artifact() {
+    for (file, csv) in [
+        (
+            "Blocks-IPv4.csv",
+            "network,private-header-marker\n0.0.0.0/0,1\n",
+        ),
+        ("Blocks-IPv6.csv", "network\n::/0\n"),
+        ("Blocks-IPv4.csv", "geoname_id\n"),
+        ("Blocks-IPv4.csv", "network,geoname_id,geoname_id\n"),
+        ("Locations-en.csv", "geoname_id,country_iso_code\n1,US\n"),
+        ("Locations-en.csv", "geoname_id,subdivision_1_iso_code\n"),
+        (
+            "Locations-en.csv",
+            "country_iso_code,subdivision_1_iso_code\n",
+        ),
+        (
+            "Locations-en.csv",
+            "geoname_id,country_iso_code,country_iso_code,subdivision_1_iso_code\n",
+        ),
+    ] {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        source(src.path(), true);
+        fs::write(src.path().join(format!("GeoLite2-City-{file}")), csv).unwrap();
+        let result = command(&["build", text(src.path()), text(out.path()), "1024"]);
+        assert_eq!(result.status.code(), Some(1), "{file}: {csv}");
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-header-marker"));
+        for artifact in ["receipt.json", "inventory.json", "build-report.json"] {
+            assert!(
+                !out.path().join(artifact).exists(),
+                "{artifact} was published"
+            );
+        }
+    }
+}
+
+#[test]
 fn too_deep_build_does_not_commit_a_receipt_and_can_retry() {
     let src = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
