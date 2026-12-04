@@ -94,8 +94,9 @@ manifest declaration.
 `edgezero build`, `serve` and `deploy` for Spin require the selected component's
 `allowed_outbound_hosts` to equal `[capabilities.outbound].hosts` from `edgezero.toml` once both are
 canonicalized (order, case, duplicates and default ports are ignored). A missing field, or a list
-wider or narrower than the manifest, fails before the Spin CLI runs. With no `hosts` declaration,
-the expected field is:
+wider or narrower than the manifest, fails before the Spin CLI runs. The checked file is the one
+`[adapters.spin.adapter].manifest` names, or `spin.toml` in the application root when that key is
+unset; with neither, these commands fail. With no `hosts` declaration, the expected field is:
 
 ```toml
 # spin.toml
