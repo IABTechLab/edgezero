@@ -69,8 +69,8 @@ explicitly treats as optional:
 
 ```toml
 [capabilities]
-required = ["outbound-deadlines"]
-optional = ["outbound-http"]
+required = ["outbound-cache-bypass"]
+optional = ["outbound-deadlines", "outbound-http"]
 
 [capabilities.outbound]
 hosts = ["https://api.example.com", "https://*.example.net:*"]

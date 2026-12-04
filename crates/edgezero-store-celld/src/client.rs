@@ -31,6 +31,7 @@ use url::Url;
 use crate::PreparationError;
 use crate::settings::{CelldAccessToken, CelldPreparationLimits};
 
+const APPLY_BEFORE_HEADER: &str = "x-edgezero-apply-before";
 const ERROR_CAP: usize = 1_024;
 const INSTANCE_HEADER: &str = "x-edgezero-store-instance";
 const MUTATION_HEADER: &str = "x-edgezero-mutation-id";
@@ -188,7 +189,10 @@ impl ScopedClient {
             request = request.header(AUTHORIZATION, authorization.clone());
         }
         if kind.mutation() {
-            request = request.header(MUTATION_HEADER, mutation_id()?);
+            // The service stops applying the mutation once this budget has passed.
+            request = request
+                .header(MUTATION_HEADER, mutation_id()?)
+                .header(APPLY_BEFORE_HEADER, budget.as_millis().to_string());
         }
         if let Some(payload) = body {
             request = request

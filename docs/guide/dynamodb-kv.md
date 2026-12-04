@@ -133,11 +133,13 @@ At runtime, SDK failures such as access denial, throttling and timeout all retur
 `KvError::Unavailable`. EdgeZero does not log each failure or pass through SDK error
 chains. Its diagnostics do not retain raw keys, values, credentials or cursors.
 
-**Dependency DEBUG/TRACE is not suppressed.** DynamoDB SDK model Debug can expose item keys and values, including binary bytes,
-without Secrets Manager's sensitive-output protections. Review application logging
-filters before enabling SDK diagnostics. The provider does not install subscriber
-suppression or change global logging. Do not assume `LOG_SENSITIVE_BODIES=false`
-redacts DynamoDB model Debug.
+**SDK DEBUG/TRACE can expose stored data.** DynamoDB SDK request, response and model Debug
+output can expose item keys and values, including binary bytes, without Secrets Manager's
+sensitive-output protections. The managed Axum logger caps AWS SDK log targets at `INFO`, so
+`EDGEZERO__LOGGING__LEVEL=trace` does not emit those records. The provider itself installs no
+logger and does not change global logging. With `owns_logging = true` the application owns
+these filters; review them before enabling SDK diagnostics. Do not assume
+`LOG_SENSITIVE_BODIES=false` redacts DynamoDB model Debug.
 
 Default verification uses deterministic fixtures and the actual SDK wire path
 with explicit dummy credentials and literal-loopback endpoints. The advisory CI job

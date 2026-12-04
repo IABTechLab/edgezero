@@ -1,5 +1,8 @@
-error: failed to parse tests/fixtures/logging_config_bad_level.toml: logging level must be trace, debug, info, warn, error, or off (got `verbose`)
-       in `logging`
+error: failed to parse tests/fixtures/logging_config_bad_level.toml: TOML parse error at line 1, column 2
+         |
+       1 | [logging.fastly]
+         |  ^^^^^^^
+       logging level must be trace, debug, info, warn, error, or off (got `verbose`)
 
  --> tests/ui/logging_config_bad_level.rs:2:44
   |
