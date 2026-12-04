@@ -1471,6 +1471,7 @@ errors remain visible on stderr regardless of runtime logging level.
 | Unknown top-level `edgezero.toml` keys, previously ignored                                            | Rejected at load and when `app!` compiles. Use only `adapters`, `app`, `capabilities`, `environment`, `logging`, `stores` and `triggers`                           |
 | Spin `allowed_outbound_hosts`, previously unchecked                                                   | Spin `build` / `serve` / `deploy` require it to equal the canonical `[capabilities.outbound].hosts` (default `["https://*:*"]`)                                    |
 | `validate_for_dispatch` / `image_optimizer::validate_options` contract violations as 400              | 500 `Internal`, `message()` `internal error: <text>`; match `EdgeError::Internal`. Forwarding a non-portable method or buffered GET/HEAD body answers 500          |
+| Adapter unsupported-option, Spin host-denial and `OutboundRedirectLimit::new` rejections as 400       | 500 `Internal`: Image Optimizer on Axum, Cloudflare, Spin or Fastly begin/batch; Spin Host override or host denial; non-UTF-8 Cloudflare header value              |
 | Validated extractor 422 messages echoing rejected values from the validator's `Display`               | `` {field}: failed `{rule}` validation ``, naming only the first violating field                                                                                   |
 
 Earlier PR revisions additionally require these migrations:
