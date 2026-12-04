@@ -1397,6 +1397,11 @@ checkpoints and unverified qualification gates rather than presenting them as ne
   integrity failure, deserialization, validation, overflow, deadline, and provider-read failures
   through `StoreExtractionReason` and typed store errors rather than the previous coarse extraction
   classifications.
+- Classify a secret key name that its store rejects (for example Axum's environment-variable
+  charset or Spin's `InvalidName`) as `StoreExtractionReason::InvalidSecretKey`: 503
+  `config_out_of_date` with `Retry-After: 60` and the secret's `field_path`, as before. The name
+  comes from the pushed config blob, so `InvalidKey` (400 `bad_request`) covers only the root
+  config-store key.
 - Require provider implementations of `ConfigStore::get_bounded` and
   `SecretStore::get_bytes_bounded`; there is no default unbounded-read-then-check implementation.
   Return `BoundedStoreRead` with explicit backend bytes and an optional value.
@@ -1444,7 +1449,9 @@ constructor row is historical and superseded by the six-argument outbound migrat
 `owns_logging = true` now explicitly owns backend installation, backend filters, and the facade
 maximum before entering an adapter runner. `resolve_logging_level(&EnvConfig)` shares runtime
 level resolution. Managed Axum/Fastly loggers retain `edgezero::boot` warnings and errors at
-`Warn` even when ordinary logging is `Error` or `Off`. Cloudflare/Spin initializers remain no-ops.
+`Warn` even when ordinary logging is `Error` or `Off`. Cloudflare and Spin managed runners install
+their console/stderr backends, with the same boot filter, through fallible `init_logger(level)`;
+a preinstalled foreign logger fails the request unless the app sets `owns_logging = true`.
 
 Fastly `runtime_env_config`, `FastlyRuntimeConfig`, and `emit_boot_diagnostics()` are removed.
 Custom entrypoints use baked `Hooks::logging_for("fastly")` and logical store aliases through
@@ -1500,12 +1507,18 @@ errors remain visible on stderr regardless of runtime logging level.
 | Decoder helpers without a memory policy                                                               | Codec helpers accepting decoder budgets and Brotli window policy                                                                                                   |
 | Response-returning Fastly entrypoints and `#[fastly::main]`                                           | An undecorated `main` calling a send-owning adapter runner                                                                                                         |
 | Transport-blind response converters and stream-buffer fallback constants                              | Adapter-owned response-egress coordinators                                                                                                                         |
+| Spin `SpinFullResponse` from `run_app`, `dispatch_app`, `AppExt::dispatch` and `request::dispatch*`   | `SpinResponse`, the raw WASIp3 response whose body the adapter's egress coordinator writes. Return it unchanged; change responses in middleware or handlers        |
 | Fastly `runtime_env_config(...) -> EnvConfig`                                                         | Removed. Use `run_app`, `run_app_with_hooks`, or `request::send_request_with_registries_and_hooks` with baked `Hooks::stores()` and `Hooks::logging_for("fastly")` |
+| Fastly `request::into_core_request_with_registries` (convert, then drive `oneshot`)                   | `request::send_request_with_registries_and_hooks` with `prepare` / `finalize` hooks, or `run_app_with_hooks`; `request::into_core_request` without registries      |
+| Fastly `run_app_with_request_extensions` / `serve_app_with_request_extensions`                        | `run_app_with_hooks` / `serve_app_with_hooks`. `prepare` receives `&mut fastly::Request` and the extensions; `finalize` borrows routed responses                   |
+| Fastly logging `endpoint` `stdout` / `stderr`, or containing `:` or a line feed, previously accepted  | Rejected at load and when `app!` compiles. Name a provisioned Fastly log endpoint (for example `app_log`); use `echo_stdout = true` for stdout output              |
 | `RequestContext::request()` and `request_mut()`                                                       | `method()`, `uri()`, `version()`, `headers()`/`headers_mut()`, `extensions()`/`extensions_mut()`, `parts()`/`parts_mut()`; `take_body()` or `into_request()`       |
+| `PreDispatchHook::handle(&mut Request)` and hook body replacement through `body_mut()`                | `handle(&mut PreDispatchRequest)` with bounded `body_bytes(max)`, `transform_body(max_in, max_out, f)`, `map_body(max_out, f)`. Changed heads are revalidated      |
 | Public Axum `EdgeZeroAxumService` and the `service` / `response` modules (now private)                | `dev_server::run_app` / `run_app_with_preflight`, or `AxumDevServer::with_config` with its store setters and `run()` / `serve(listener, shutdown)`                 |
 | Unknown top-level `edgezero.toml` keys, previously ignored                                            | Rejected at load and when `app!` compiles. Use only `adapters`, `app`, `capabilities`, `environment`, `logging`, `stores` and `triggers`                           |
-| Spin `allowed_outbound_hosts`, previously unchecked                                                   | Spin `build` / `serve` / `deploy` require it to equal the canonical `[capabilities.outbound].hosts` (default `["https://*:*"]`)                                    |
+| Spin `allowed_outbound_hosts`, previously unchecked                                                   | HTTP entries of the configured, else app-root, `spin.toml` must equal `[capabilities.outbound].hosts` (default `["https://*:*"]`) for `build`/`serve`/`deploy`     |
 | `validate_for_dispatch` / `image_optimizer::validate_options` contract violations as 400              | 500 `Internal`, `message()` `internal error: <text>`; match `EdgeError::Internal`. Forwarding a non-portable method or buffered GET/HEAD body answers 500          |
+| Adapter unsupported-option, Spin host-denial and `OutboundRedirectLimit::new` rejections as 400       | 500 `Internal`: Image Optimizer on Axum, Cloudflare, Spin or Fastly begin/batch; Spin Host override or host denial; non-UTF-8 Cloudflare header value              |
 | Validated extractor 422 messages echoing rejected values from the validator's `Display`               | `` {field}: failed `{rule}` validation ``, naming only the first violating field                                                                                   |
 
 Earlier PR revisions additionally require these migrations:

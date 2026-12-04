@@ -100,7 +100,7 @@ fn reviewed_catalog_scenarios_preserve_all_parser_policy_and_selection_outcomes(
     );
     assert_eq!(
         hash(&inventory_bytes),
-        "a13e874bb64465bee8df9414d607627338871f5a6473951ba8f3a2da0b961c22"
+        "fc89bb75c4b22b6c4c0304a220f0460a0a16c5f957f4b9661006fb5490e6201d"
     );
     assert_eq!(
         reviewed["original_test_titles"].as_array().unwrap().len(),

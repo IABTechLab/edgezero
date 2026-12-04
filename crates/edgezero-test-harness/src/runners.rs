@@ -80,6 +80,21 @@ fn built_executable(output: &[u8], name: &str) -> Result<PathBuf> {
         })
         .ok_or_else(|| format!("Cargo did not report an executable for {name}").into())
 }
+fn validate_admission_refusal(reply: &Value) -> Result<()> {
+    require(
+        reply["status"] == 403
+            && reply["body"] == ""
+            && reply["headers"].as_array().is_some_and(|fields| {
+                !fields.iter().any(|field| {
+                    field[0].as_str().is_some_and(|name| {
+                        name.eq_ignore_ascii_case("x-fixture-finalized")
+                            || name.eq_ignore_ascii_case("x-fixture-attempts")
+                    })
+                })
+            }),
+        "admission refusal wire response differs",
+    )
+}
 /// Copies a built artifact (file or directory) into the run directory, so a
 /// concurrent build into the shared target cannot swap it under a running
 /// server; the copy is what gets served and fingerprinted.
@@ -91,7 +106,9 @@ fn stage(from: &Path, run: &Path) -> Result<PathBuf> {
     Ok(to)
 }
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    if from.is_dir() {
+    let metadata = fs::symlink_metadata(from)?;
+    require(!metadata.is_symlink(), "staged artifact contains a symlink")?;
+    if metadata.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
@@ -357,15 +374,11 @@ fn custom_initialization_contract(
 }
 
 pub fn fastly(args: &Args, run: &Path, records: &mut Records) -> Result<()> {
-    if args.suite == "outbound-lifetimes" {
-        return lifetimes::run("fastly", run, records);
-    }
     let Some(exe) = executable("VICEROY_BIN", "viceroy") else {
         return records.push(json!({"status":"unsupported","reason":"Viceroy unavailable"}));
     };
-    let version = Command::new(&exe).arg("--version").output()?;
-    require(version.status.success(), "Viceroy version command failed")?;
-    let version = String::from_utf8(version.stdout)?.trim().to_owned();
+    let version = capture_command(Command::new(&exe).arg("--version"), run, "viceroy-version")?;
+    let version = String::from_utf8(version)?.trim().to_owned();
     let pins = fs::read_to_string(repository_root().join(".tool-versions"))?;
     let pin = pins
         .lines()
@@ -376,6 +389,9 @@ pub fn fastly(args: &Args, run: &Path, records: &mut Records) -> Result<()> {
     if version.split_whitespace().nth(1) != Some(pin) {
         // Keep going: an unpinned Viceroy still gets signal, and a failure still exits 1.
         records.push(json!({"status":"unverified","adapter":"fastly","reason":format!("Viceroy version {version} does not match pinned {pin}")}))?;
+    }
+    if args.suite == "outbound-lifetimes" {
+        return lifetimes::run("fastly", run, records);
     }
     if args.suite == "outbound-wire" {
         return wire::run("fastly", run, records);
@@ -581,14 +597,7 @@ fn custom_delivery_checks(
         );
         let wire = match response {
             Ok(reply) if case == "refuse" => {
-                require(
-                    reply["status"] == 403
-                        && reply["body"] == ""
-                        && !reply["headers"].as_array().unwrap().iter().any(|field| {
-                            field[0] == "x-fixture-finalized" || field[0] == "x-fixture-attempts"
-                        }),
-                    "admission refusal wire response differs",
-                )?;
+                validate_admission_refusal(&reply)?;
                 reply
             }
             Ok(reply) => {
@@ -1581,10 +1590,19 @@ fn provider_build(
         )?;
         return Ok(None);
     };
-    records.push(json!({"event":"runtime","adapter":name,"executable":exe,"version":String::from_utf8_lossy(&Command::new(&exe).arg("--version").output()?.stdout).trim()}))?;
+    let version = capture_command(
+        Command::new(&exe).arg("--version"),
+        run,
+        &format!("{name}-version"),
+    )?;
+    records.push(json!({"event":"runtime","adapter":name,"executable":exe,"version":String::from_utf8_lossy(&version).trim()}))?;
     let (staged, wasm) = if name == "spin" {
-        let help = Command::new(&exe).args(["up", "--help"]).output()?;
-        fs::write(run.join("spin-up-help.txt"), &help.stdout)?;
+        let help = capture_command(
+            Command::new(&exe).args(["up", "--help"]),
+            run,
+            "spin-up-help",
+        )?;
+        fs::write(run.join("spin-up-help.txt"), &help)?;
         records.push(json!({"event":"runtime_controls","adapter":"spin","selected":"host defaults","source":"spin-up-help.txt"}))?;
         checked(cargo_build()?.args([
             "build",
@@ -1697,15 +1715,11 @@ fn provider_command(
             "host":"127.0.0.1","port":port,"persist":state,
         }))?);
     } else {
-        let manifest = fs::read_to_string(package.join("spin.toml"))?
-            .replace(
-                "../../target/wasm32-wasip2/release/fixture_spin.wasm",
-                &staged.display().to_string(),
-            )
-            .replace(
-                "FIXTURE_MODE = \"retained\"",
-                &format!("FIXTURE_MODE = \"{mode}\""),
-            );
+        let manifest = spin_manifest(
+            &fs::read_to_string(package.join("spin.toml"))?,
+            staged,
+            mode,
+        )?;
         let config = run.join(format!("spin-{mode}.toml"));
         fs::write(&config, manifest)?;
         command
@@ -1716,6 +1730,26 @@ fn provider_command(
         command.args(["--env", &format!("{}={nonce}", startup::NONCE)]);
     }
     Ok(command)
+}
+fn spin_manifest(source: &str, staged: &Path, mode: &str) -> Result<String> {
+    let mut manifest = source.to_owned();
+    for (needle, replacement) in [
+        (
+            "../../target/wasm32-wasip2/release/fixture_spin.wasm".to_owned(),
+            staged.display().to_string(),
+        ),
+        (
+            "FIXTURE_MODE = \"retained\"".to_owned(),
+            format!("FIXTURE_MODE = \"{mode}\""),
+        ),
+    ] {
+        require(
+            manifest.matches(&needle).count() == 1,
+            format!("Spin fixture manifest must contain `{needle}` exactly once"),
+        )?;
+        manifest = manifest.replace(&needle, &replacement);
+    }
+    Ok(manifest)
 }
 /// Runs the provider assertions against a listening runtime, keeping
 /// `failure` pointed at the current phase so a failure record names its step.
@@ -2081,6 +2115,83 @@ fn faults(exe: &Path, run: &Path, records: &mut Records) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_rejects_symlinks_instead_of_copying_their_targets() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("private.js"), b"private-fixture-token").unwrap();
+        for link in ["escape.js", "loop"] {
+            let build = tempfile::tempdir().unwrap();
+            let root = build.path().join("build");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("worker.js"), b"export default {};").unwrap();
+            if link == "loop" {
+                symlink(".", root.join(link)).unwrap();
+            } else {
+                symlink(outside.path().join("private.js"), root.join(link)).unwrap();
+            }
+            let run = tempfile::tempdir().unwrap();
+            assert!(stage(&root, run.path()).is_err(), "{link}");
+            assert!(!run.path().join("artifacts/build").join(link).exists());
+        }
+        let build = tempfile::tempdir().unwrap();
+        symlink(
+            outside.path().join("private.js"),
+            build.path().join("app.wasm"),
+        )
+        .unwrap();
+        let run = tempfile::tempdir().unwrap();
+        assert!(stage(&build.path().join("app.wasm"), run.path()).is_err());
+    }
+
+    #[test]
+    fn admission_refusal_rejects_application_headers_in_any_case() {
+        let refusal = |headers: Value| json!({"status":403,"body":"","headers":headers});
+        validate_admission_refusal(&refusal(json!([["content-length", "0"]]))).unwrap();
+        for name in [
+            "x-fixture-finalized",
+            "X-Fixture-Finalized",
+            "X-FIXTURE-ATTEMPTS",
+        ] {
+            assert!(validate_admission_refusal(&refusal(json!([[name, "t"]]))).is_err());
+        }
+        assert!(validate_admission_refusal(&json!({"status":403,"body":""})).is_err());
+    }
+
+    #[test]
+    fn spin_manifest_rewrites_exactly_the_staged_source_and_mode() {
+        let shipped =
+            fs::read_to_string(fixture_root().join("crates/fixture-spin/spin.toml")).unwrap();
+        let staged = Path::new("/run/artifacts/fixture_spin.wasm");
+        let manifest = spin_manifest(&shipped, staged, "per-request").unwrap();
+        assert!(manifest.contains("source = \"/run/artifacts/fixture_spin.wasm\""));
+        assert!(manifest.contains("FIXTURE_MODE = \"per-request\""));
+        assert!(!manifest.contains("../../target") && !manifest.contains("\"retained\""));
+        for changed in [
+            shipped.replace("../../target/", "../target/"),
+            shipped.replace("FIXTURE_MODE = \"retained\"", "FIXTURE_MODE = 'retained'"),
+            format!("{shipped}\n# FIXTURE_MODE = \"retained\"\n"),
+        ] {
+            assert!(spin_manifest(&changed, staged, "per-request").is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_probes_run_under_process_supervision() {
+        assert!(!include_str!("runners.rs").contains(&[".output", "()"].concat()));
+    }
+
+    #[test]
+    fn fastly_lifetimes_dispatch_follows_the_viceroy_pin_check() {
+        let source = include_str!("runners.rs");
+        let fastly = &source[source.find("pub fn fastly(").unwrap()..];
+        let fastly = &fastly[..fastly.find("\n}\n").unwrap()];
+        let pin = fastly.find("does not match pinned").unwrap();
+        let lifetimes = fastly.find("lifetimes::run(\"fastly\"").unwrap();
+        assert!(pin < lifetimes);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -199,6 +199,8 @@ The isolated integration harness has its own workspace and lockfile. Also run
 `cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml`.
 The complete prescribed suite is `scripts/run_tests.sh`; it includes the
 adapter feature matrices, excluded demo/generated projects and harness checks.
+It requires `VICEROY_BIN` to name the repaired Viceroy built per
+`patches/viceroy/README.md`; the pinned stock release cannot pass the Fastly suite.
 Runtime/hosted qualification is separate; see `crates/edgezero-test-harness/SUITES.md`.
 
 Docs CI additionally runs ESLint + Prettier on the `docs/` directory.
