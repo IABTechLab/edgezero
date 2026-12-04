@@ -6833,9 +6833,9 @@ fn validate_supported_options(
     if request.image_optimizer_options().is_some()
         && matches!(mode, OutboundSendMode::Batch | OutboundSendMode::Begin)
     {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "image_optimizer is not supported by fastly begun requests or batches",
-        ));
+        )));
     }
     Ok(())
 }
@@ -6887,10 +6887,11 @@ mod send_failure_policy_tests {
             );
         for mode in [OutboundSendMode::Begin, OutboundSendMode::Batch] {
             let error = validate_supported_options(&request, mode).expect_err("unsupported mode");
-            assert_eq!(error.status().as_u16(), 400);
+            assert!(matches!(error, EdgeError::Internal { .. }));
+            assert_eq!(error.status().as_u16(), 500);
             assert_eq!(
                 error.message(),
-                "image_optimizer is not supported by fastly begun requests or batches"
+                "internal error: image_optimizer is not supported by fastly begun requests or batches"
             );
         }
         for mode in [OutboundSendMode::Send, OutboundSendMode::Follow] {

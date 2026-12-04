@@ -11,13 +11,13 @@ fn unknown_late(case: &Case, adapter: &str, report: &Value) -> bool {
     case.mode == "late" && adapter == "cloudflare" && report["host_signal"]["body_absent"] == false
 }
 
-/// Status and error kind of a case rejected before dispatch. A client's GET/HEAD body and an
-/// unsupported option answer 400; a streamed `begin` upload is the handler's own contract
-/// violation and answers 500.
+/// Status and error kind of a case rejected before dispatch. A client's GET/HEAD body answers
+/// 400; an unsupported option and a streamed `begin` upload are the handler's own contract
+/// violations and answer 500.
 fn rejection(mode: &str) -> Option<(u16, &'static str)> {
     match mode {
-        "reject" | "unsupported" => Some((400, "bad_request")),
-        "begin-post" => Some((500, "internal")),
+        "reject" => Some((400, "bad_request")),
+        "unsupported" | "begin-post" => Some((500, "internal")),
         _ => None,
     }
 }

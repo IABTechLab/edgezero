@@ -442,7 +442,8 @@ pub trait OutboundHttpClient: Send + Sync {
     /// Checks provider support without I/O, tasks, timers or body polling.
     ///
     /// # Errors
-    /// Returns a typed client error for unsupported options or operation modes.
+    /// Returns an internal error for unsupported options or operation modes, since the handler
+    /// built the request.
     fn validate_supported_options(
         &self,
         request: &OutboundRequest,

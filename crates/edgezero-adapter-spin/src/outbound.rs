@@ -1363,8 +1363,10 @@ fn map_spin_host_error(
         | ErrorCode::ConnectionReadTimeout
         | ErrorCode::ConnectionWriteTimeout
         | ErrorCode::HttpResponseTimeout => timeout_error(BudgetSource::Unspecified),
-        ErrorCode::HttpRequestDenied
-        | ErrorCode::HttpRequestBodySize(_)
+        ErrorCode::HttpRequestDenied => EdgeError::internal(anyhow::anyhow!(
+            "Spin HTTP host denied the outbound destination; check allowed_outbound_hosts"
+        )),
+        ErrorCode::HttpRequestBodySize(_)
         | ErrorCode::HttpRequestUriTooLong
         | ErrorCode::HttpRequestHeaderSectionSize(_)
         | ErrorCode::HttpRequestHeaderSize(_) => {
@@ -1532,14 +1534,14 @@ fn validate_batch_request(request: &OutboundRequest) -> Result<(), EdgeError> {
 #[cfg(any(feature = "test-utils", all(feature = "spin", target_arch = "wasm32")))]
 fn validate_request(request: &OutboundRequest, mode: OutboundSendMode) -> Result<(), EdgeError> {
     if request.image_optimizer_options().is_some() {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "image_optimizer is not supported by spin",
-        ));
+        )));
     }
     if request.has_host_authority_override() {
-        return Err(EdgeError::bad_request(
+        return Err(EdgeError::internal(anyhow::anyhow!(
             "Spin cannot separate the outbound Host authority from the connection target",
-        ));
+        )));
     }
     validate_for_dispatch(request, mode)
 }

@@ -158,10 +158,10 @@ fn error(error: &EdgeError) -> Value {
         _ => (None, None),
     };
     let rejection = match error.message().as_str() {
-        "image_optimizer is not supported by axum"
-        | "image_optimizer is not supported by cloudflare"
-        | "image_optimizer is not supported by spin"
-        | "image_optimizer is not supported by fastly begun requests or batches" => {
+        "internal error: image_optimizer is not supported by axum"
+        | "internal error: image_optimizer is not supported by cloudflare"
+        | "internal error: image_optimizer is not supported by spin"
+        | "internal error: image_optimizer is not supported by fastly begun requests or batches" => {
             Some("unsupported_optimizer")
         }
         "internal error: GET/HEAD request must not carry a body" => Some("get_body"),

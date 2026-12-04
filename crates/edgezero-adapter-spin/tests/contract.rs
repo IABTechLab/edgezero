@@ -1883,6 +1883,8 @@ mod outbound_contract_tests {
             .timeout(Duration::ZERO);
         for validate in [validate_request, validate_batch_request] {
             let error = validate(&request).expect_err("unsupported option");
+            assert!(matches!(error, edgezero_core::EdgeError::Internal { .. }));
+            assert_eq!(error.status().as_u16(), 500);
             assert!(error.message().contains("image_optimizer"));
             assert!(error.message().contains("spin"));
         }
@@ -1912,7 +1914,7 @@ mod outbound_contract_tests {
                 let error = validate(&request).expect_err("unsupported authority wins");
                 assert_eq!(
                     error.message(),
-                    "Spin cannot separate the outbound Host authority from the connection target"
+                    "internal error: Spin cannot separate the outbound Host authority from the connection target"
                 );
             }
             assert_eq!(polls.load(Ordering::SeqCst), 0);
@@ -1973,6 +1975,35 @@ mod outbound_contract_tests {
             .expect("valid portable authority");
 
         let error = validate_request(&request).expect_err("unsupported on Spin");
-        assert!(matches!(error, edgezero_core::EdgeError::BadRequest { .. }));
+        assert!(matches!(error, edgezero_core::EdgeError::Internal { .. }));
+    }
+
+    #[test]
+    fn host_denial_is_internal_while_request_size_limits_stay_client_errors() {
+        use edgezero_adapter_spin::outbound::test_support::map_spin_host_error;
+        use edgezero_core::EdgeError;
+        use edgezero_core::error::BudgetSource;
+        use edgezero_core::error_detail::ProviderFailurePhase;
+        use edgezero_core::time::{Deadline, MonotonicInstant};
+        use spin_sdk::wasip3::http::types::ErrorCode;
+
+        let now = MonotonicInstant::now();
+        let live = Deadline::at_instant(now.checked_add(Duration::from_secs(30)).expect("live"));
+        let map = |code: &ErrorCode| {
+            map_spin_host_error(
+                code,
+                live,
+                BudgetSource::Default,
+                now,
+                ProviderFailurePhase::Send,
+            )
+        };
+        let denied = map(&ErrorCode::HttpRequestDenied);
+        assert!(matches!(denied, EdgeError::Internal { .. }));
+        assert_eq!(denied.status().as_u16(), 500);
+        assert!(denied.provider_failure_detail().is_some());
+        let oversized = map(&ErrorCode::HttpRequestUriTooLong);
+        assert!(matches!(oversized, EdgeError::BadRequest { .. }));
+        assert!(oversized.provider_failure_detail().is_some());
     }
 }
