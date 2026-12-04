@@ -3584,6 +3584,67 @@ mod tests {
     }
 
     #[test]
+    fn batch_selection_failure_preserves_its_diagnostic_and_collected_slots() {
+        use super::super::{scope::drive_completions, testing};
+        use edgezero_core::{OutboundBatch, OutboundBatchDriverEvent, OutboundCollectedSlot};
+        use futures_util::future::LocalBoxFuture;
+        use futures_util::stream::FuturesUnordered;
+        let (progress, observed, now) = fixture();
+        observed.borrow_mut().invalid_index = true;
+        let released = Rc::new(Cell::new(0));
+        let completed_clock = progress.clock();
+        let completed: LocalBoxFuture<'static, _> = Box::pin(async move {
+            let event = OutboundBatchDriverEvent::Item {
+                index: 0,
+                completed_at: completed_clock.now(),
+                outcome: Err(EdgeError::bad_gateway("completed slot failure")),
+            };
+            (event, false)
+        });
+        let head = progress.head(
+            handle(0, 0, false, &released),
+            budget(&now, 100, BudgetSource::PerCallTimeout),
+        );
+        let clock = progress.clock();
+        let pending: LocalBoxFuture<'static, _> = Box::pin(async move {
+            let outcome = head
+                .receive()
+                .await
+                .and_then(|_| Err(EdgeError::internal(anyhow::anyhow!("unreachable"))));
+            let event = OutboundBatchDriverEvent::Item {
+                index: 1,
+                completed_at: clock.now(),
+                outcome,
+            };
+            (event, false)
+        });
+        let exchanges = [completed, pending]
+            .into_iter()
+            .collect::<FuturesUnordered<_>>();
+        let batch = OutboundBatch::from_driver(
+            testing::batch_context(2),
+            drive_completions(progress.clone(), exchanges),
+            testing::owner(),
+        );
+        let failure =
+            block_on(batch.collect()).expect_err("selection failure must fail collection");
+        assert_eq!(
+            failure.error().to_string(),
+            "internal error: Fastly readiness returned an invalid handle index"
+        );
+        assert!(matches!(
+            failure.slots().first(),
+            Some(OutboundCollectedSlot::Resolved(_))
+        ));
+        assert!(matches!(
+            failure.slots().get(1),
+            Some(OutboundCollectedSlot::Unresolved)
+        ));
+        assert_eq!(observed.borrow().waits.len(), 1);
+        assert_eq!(released.get(), 1);
+    }
+
+    #[test]
     fn backwards_clock_fails_before_readiness_or_source_io() {
         let (progress, observed, now) = fixture();
         let released = Rc::new(Cell::new(0));

@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::progress::{Progress, SourceWake, Transport};
+use async_stream::stream;
 use edgezero_core::{
     EdgeError, MonotonicInstant, OutboundBatchDriverEvent, OutboundExchangeOwner, OutboundFuture,
     OutboundPending, OutboundProgressRuntime, OutboundResponse, OutboundScope, OutboundTime,
 };
 use futures_util::StreamExt as _;
-use futures_util::stream::{LocalBoxStream, Stream, iter, once, poll_fn};
+use futures_util::future::LocalBoxFuture;
+use futures_util::stream::{FuturesUnordered, LocalBoxStream, Stream, iter, once, poll_fn};
 
 const TURN_LIMIT: usize = 64;
 
@@ -284,6 +286,30 @@ pub(super) fn runtime() -> Rc<dyn OutboundProgressRuntime> {
     #[cfg(not(feature = "fastly"))]
     {
         Rc::new(edgezero_core::IndependentOutboundProgress)
+    }
+}
+
+/// Yields batch completions in arrival order; a readiness failure ends the stream as `Failed`.
+pub(super) fn drive_completions<T>(
+    driver: Progress<T>,
+    mut active: FuturesUnordered<LocalBoxFuture<'static, (OutboundBatchDriverEvent, bool)>>,
+) -> impl Stream<Item = OutboundBatchDriverEvent> + 'static
+where
+    T: Transport + 'static,
+{
+    stream! {
+        let mut cutoff_reached = false;
+        while !active.is_empty() {
+            match driver.drive(active.next()).await {
+                Ok(Some((event, beyond_cutoff))) => { cutoff_reached |= beyond_cutoff; yield event; },
+                Ok(None) => break,
+                Err(error) => {
+                    yield OutboundBatchDriverEvent::Failed(error);
+                    return;
+                }
+            }
+        }
+        if cutoff_reached { yield OutboundBatchDriverEvent::Cutoff; }
     }
 }
 
