@@ -410,30 +410,24 @@ pub(super) fn run(exe: &Path, parent: &Path, records: &mut Records) -> Result<()
     if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
         build.env("CARGO_TARGET_DIR", target);
     }
-    let built = build
-        .args([
-            "build",
-            "--locked",
-            "--offline",
-            "--release",
-            "-p",
-            "fixture-fastly",
-            "--features",
-            "client-identity",
-            "--bin",
-            BIN,
-            "--target",
-            "wasm32-wasip1",
-            "--message-format=json-render-diagnostics",
-        ])
-        .stderr(Stdio::from(fs::File::create(run.join("build.log"))?))
-        .output()?;
-    fs::write(run.join("build.jsonl"), &built.stdout)?;
-    require(
-        built.status.success(),
-        "Fastly client identity fixture build failed",
-    )?;
-    let wasm = stage(&built_executable(&built.stdout, BIN)?, &run)?;
+    build.args([
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "fixture-fastly",
+        "--features",
+        "client-identity",
+        "--bin",
+        BIN,
+        "--target",
+        "wasm32-wasip1",
+        "--message-format=json-render-diagnostics",
+    ]);
+    let stdout = run.join("build.jsonl");
+    Process::spawn_with_stdout(&mut build, &run.join("build.log"), &stdout)?.wait_success()?;
+    let wasm = stage(&built_executable(&fs::read(stdout)?, BIN)?, &run)?;
     records.push(json!({
         "event":"build", "adapter":"fastly", "suite":"client-identity",
         "variant":"fastly-client-identity", "target":"wasm32-wasip1",

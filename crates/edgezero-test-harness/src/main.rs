@@ -2006,6 +2006,11 @@ esac
     }
 
     #[test]
+    fn client_identity_build_cancellation_reaps_cargo_and_descendants() {
+        assert_cargo_cancellation("fastly", "client-identity");
+    }
+
+    #[test]
     fn progress_metadata_cancellation_reaps_cargo_and_descendants() {
         assert_cargo_cancellation("cloudflare", "outbound-progress");
     }
