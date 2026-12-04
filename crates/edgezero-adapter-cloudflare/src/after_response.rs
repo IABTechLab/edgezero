@@ -71,7 +71,6 @@ use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
 use futures::channel::oneshot;
 use futures_util::future::{Either, FutureExt as _, LocalBoxFuture, poll_fn, select};
 
-const MAX_BUDGET: Duration = Duration::from_secs(30);
 const REGISTRATION_ERROR: &str =
     "after-response tasks can only be registered by their own request while it is handled";
 
@@ -182,26 +181,25 @@ async fn run_bounded(
     released_at: MonotonicInstant,
     time: OutboundTime,
 ) {
-    let effective_budget = budget.min(MAX_BUDGET);
     if time.clock().now() < released_at {
         log::warn!("after-response clock moved backwards; the task was cancelled");
         return;
     }
-    let deadline = Deadline::at_instant(
-        released_at
-            .checked_add(effective_budget)
-            .unwrap_or(released_at),
-    );
+    let deadline = Deadline::at_instant(released_at.checked_add(budget).unwrap_or(released_at));
     let callback = OutboundScopeOwner::callback();
     let result = callback
         .run(
             AssertUnwindSafe(async move {
                 match select(time.wait_until(deadline), task).await {
                     Either::Left((Ok(()), _task)) => {
-                        log::warn!("after-response task exceeded its {effective_budget:?} budget and was cancelled");
+                        log::warn!(
+                            "after-response task exceeded its {budget:?} budget and was cancelled"
+                        );
                     }
                     Either::Left((Err(error), _task)) => {
-                        log::warn!("after-response task timer failed; the task was cancelled: {error}");
+                        log::warn!(
+                            "after-response task timer failed; the task was cancelled: {error}"
+                        );
                     }
                     Either::Right(((), _timer)) => {}
                 }
@@ -423,12 +421,13 @@ mod tests {
         }
     }
 
-    use super::{AssertUnwindSafe, MAX_BUDGET, ReleaseGuard, run_bounded};
+    use super::{AssertUnwindSafe, ReleaseGuard, run_bounded};
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use edgezero_core::after_response::MAX_AFTER_RESPONSE_BUDGET;
     use edgezero_core::error::EdgeError;
     use edgezero_core::outbound::OutboundTime;
     use edgezero_core::time::MonotonicClock;
@@ -603,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn huge_budget_is_capped_and_timer_failure_drops_local_task_unpolled() {
+    fn timer_failure_drops_local_task_unpolled() {
         struct Probe(Rc<Cell<bool>>);
         #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Probe {
@@ -620,7 +619,10 @@ mod tests {
         let time = OutboundTime::new(
             MonotonicClock::new(move || start),
             move |deadline, paired_clock| {
-                assert_eq!(deadline.remaining_at(paired_clock.now()), Some(MAX_BUDGET));
+                assert_eq!(
+                    deadline.remaining_at(paired_clock.now()),
+                    Some(MAX_AFTER_RESPONSE_BUDGET)
+                );
                 Box::pin(async { Err(EdgeError::internal(anyhow::anyhow!("timer failure"))) })
             },
         );
@@ -631,7 +633,7 @@ mod tests {
                 pending::<()>().await;
             }
             .boxed_local(),
-            Duration::MAX,
+            MAX_AFTER_RESPONSE_BUDGET,
             start,
             time,
         ));

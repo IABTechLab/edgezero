@@ -379,8 +379,8 @@ so CPU-bound or blocking work overruns it.
   `serve_app` instance, and a caller-sent native replacement after an uncommitted delivery.
 - Cloudflare registers gated tasks with Workers `waitUntil`. Tasks start after the adapter's
   response writer terminates (or bodyless native handoff), including delivery failure and
-  disconnect. Each task gets an effective budget of `min(budget, 30 seconds)` starting at release,
-  with a fresh outbound callback scope. Workers independently shares an allowance of up to
+  disconnect. Each task's budget starts at release, and the task runs with a fresh outbound
+  callback scope. Workers independently shares an allowance of up to
   30 seconds after response completion or disconnect across all `waitUntil` calls; platform
   CPU/memory limits or earlier termination can shorten execution. Tasks have no persistence or
   automatic retry. See [Workers context limits](https://developers.cloudflare.com/workers/runtime-apis/context/#waituntil).

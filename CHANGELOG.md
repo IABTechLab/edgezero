@@ -130,7 +130,7 @@ readiness settings, and request records.
 ### After-Response Tasks (#476, #478)
 
 - Cloudflare runs gated `waitUntil` tasks after terminal response egress, with fresh
-  outbound scopes and effective budgets capped at 30 seconds. Workers lifetime limits
+  outbound scopes and budgets measured from release. Workers lifetime limits
   still apply; tasks have no persistence or automatic retries.
 
 - Add `RequestContext::after_response(budget, task)` and the adapter-facing
