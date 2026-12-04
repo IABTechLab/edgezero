@@ -65,8 +65,8 @@ pub(super) trait ConfigEntryReader {
 #[derive(Debug)]
 struct BindingEntry {
     metadata: ClientIdentityMetadata,
-    policy: ClientIdentityPolicy,
     outcome: Result<Arc<ConfigBinding>, ClientIdentityError>,
+    policy: ClientIdentityPolicy,
 }
 
 type BindingEntries = Vec<BindingEntry>;
