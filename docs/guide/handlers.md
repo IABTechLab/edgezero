@@ -201,13 +201,19 @@ async fn check_host(Host(host): Host) -> Text<String> {
     Text::new(format!("Host: {}", host))
 }
 
-// Extract from X-Forwarded-Host first, then Host header
-// Use this when behind a reverse proxy or load balancer
+// Managed Axum: the trust-checked public host (configure EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS
+// and FORWARDING_HEADER_FAMILY). Without trust it is the direct Host.
+// Fastly, Cloudflare, Spin and the low-level Axum converter: raw, client-controlled
+// X-Forwarded-Host, then Host. Do not use it for redirects, cache keys or tenant routing
+// unless a proxy you control sets or strips it.
 #[action]
 async fn check_forwarded(ForwardedHost(host): ForwardedHost) -> Text<String> {
     Text::new(format!("Effective host: {}", host))
 }
 ```
+
+On managed Axum, see
+[Migrate applications from raw headers](/guide/axum-diagnostics#migrate-applications-from-raw-headers).
 
 ### Request Context
 

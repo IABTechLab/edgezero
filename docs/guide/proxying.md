@@ -90,8 +90,10 @@ Adapter implementers that spawn local work use the core `OutboundTask::new` runn
 Registration is fallible before spawning. Dropping either side releases the producer even if
 the other handle is retained; adapters supply only their provider spawn and abort operations.
 Completion receivers observe already-scheduled work. On Fastly, `is_ready` and batch `check`
-poll ready SDK heads and buffered-body pipelines until quiescent, checking fresh readiness before
-each raw read of at most 16 KiB. They never call blocking host waits or selection, or add
+poll ready SDK heads and buffered-body pipelines until no provider work is ready, checking fresh
+readiness before each raw read of at most 16 KiB. Work that keeps waking itself without
+provider progress is re-polled at most 64 times per readiness pass, then waits for the next poll.
+They never call blocking host waits or selection, or add
 observation-specific timers; the pipeline retains its original deadline timer.
 On the other adapters, these checks only observe work scheduled on the provider executor.
 

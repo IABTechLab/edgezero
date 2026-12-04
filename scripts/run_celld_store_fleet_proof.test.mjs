@@ -197,6 +197,7 @@ test("the fault proxy forwards a marked request once, drops its reply, then pass
     assert.equal(await exchange(proxyPort, "request-with-marker"), "");
     assert.deepEqual(seen, ["request-with-marker"], "the target ran the request");
     assert.equal(proxy.forwarded.get("marker"), 1);
+    assert.ok(proxy.droppedAfterReply.has("marker"), "the drop followed the target's answer");
     assert.equal(await exchange(proxyPort, "plain"), "reply:plain");
   } finally {
     proxy.server.close();
@@ -217,6 +218,64 @@ test("the fault proxy can hold delivery before the target runs it", async () => 
     proxy.holdUntil.set("held-marker", until);
     assert.equal(await exchange(proxyPort, "held-marker"), "reply:held-marker");
     assert.ok(Date.now() >= until, "delivery was not released before the selected deadline");
+  } finally {
+    proxy.server.close();
+    target.close();
+  }
+});
+
+test("the fault proxy waits for a slow target's answer before dropping it", async () => {
+  let answeredAt;
+  const target = createServer((socket) => socket.on("data", async (chunk) => {
+    await delay(500);
+    answeredAt = Date.now();
+    socket.end(`reply:${chunk}`);
+  }));
+  const targetPort = await listen(target);
+  const probe = createServer();
+  const proxyPort = await listen(probe);
+  await new Promise((resolve) => probe.close(resolve));
+  const proxy = faultProxy(proxyPort, targetPort);
+  try {
+    await new Promise((resolve) => proxy.server.once("listening", resolve));
+    proxy.dropNext = "marker";
+    assert.equal(await exchange(proxyPort, "slow-marker"), "");
+    assert.ok(answeredAt !== undefined && Date.now() >= answeredAt, "the client lost its connection before the target answered");
+    assert.ok(proxy.droppedAfterReply.has("marker"));
+  } finally {
+    proxy.server.close();
+    target.close();
+  }
+});
+
+test("the fault proxy holds a selected delivery of a marked request until released", async () => {
+  const seen = [];
+  const target = createServer((socket) => socket.on("data", (chunk) => {
+    seen.push(chunk.toString());
+    socket.end(`reply:${chunk}`);
+  }));
+  const targetPort = await listen(target);
+  const probe = createServer();
+  const proxyPort = await listen(probe);
+  await new Promise((resolve) => probe.close(resolve));
+  const proxy = faultProxy(proxyPort, targetPort);
+  try {
+    await new Promise((resolve) => proxy.server.once("listening", resolve));
+    proxy.forwarded.set("marker", 0);
+    proxy.dropNext = "marker";
+    proxy.holdDelivery.set("marker", 2);
+    assert.equal(await exchange(proxyPort, "first-marker"), "");
+    assert.ok(proxy.droppedAfterReply.has("marker"));
+    assert.equal(proxy.release, null);
+    const resent = exchange(proxyPort, "second-marker");
+    await until(() => proxy.release !== null);
+    await delay(100);
+    assert.deepEqual(seen, ["first-marker"], "the held delivery has not reached the target");
+    proxy.release();
+    assert.equal(await resent, "reply:second-marker");
+    assert.deepEqual(seen, ["first-marker", "second-marker"]);
+    assert.equal(proxy.forwarded.get("marker"), 2);
+    assert.equal(await exchange(proxyPort, "third-marker"), "reply:third-marker", "only the selected delivery is held");
   } finally {
     proxy.server.close();
     target.close();

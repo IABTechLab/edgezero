@@ -1018,16 +1018,17 @@ mod tests {
                     "selected.example",
                     "https",
                 ),
+                // A malformed visitor-written prefix left of the boundary is never read.
                 (
                     if family == "forwarded" {
                         "Forwarded: for=bad-address;host=good.example;proto=https\r\n"
                     } else {
                         "X-Forwarded-For: bad-address\r\n"
                     },
-                    "malformed",
-                    None,
-                    "direct.example:8080",
-                    "http",
+                    "accepted",
+                    Some("127.0.0.1"),
+                    "selected.example",
+                    "https",
                 ),
                 (
                     if family == "forwarded" {
@@ -2921,9 +2922,12 @@ mod tests {
         assert_eq!(v4_entries.next().expect("root").key, v4_root);
         fs::remove_file(artifact.path(&v4_entries.next().expect("second leaf").key))
             .expect("remove leaf");
-        let failed = geo_response(&server, "Forwarded: for=192.0.2.238\r\n");
-        assert_eq!(failed["geo"]["status"], "provider_failure");
+        for _ in 0..2_u8 {
+            let failed = geo_response(&server, "Forwarded: for=192.0.2.238\r\n");
+            assert_eq!(failed["geo"]["status"], "provider_failure");
+        }
         finish_geo(&mut server, &cwd);
+        assert_single_store_warning(&server.log(), "192.0.2.238");
 
         let no_proxy_addr = address();
         let mut no_proxy = kv_geo_command(&cwd, no_proxy_addr, &pin, "forwarded-required");
@@ -2944,6 +2948,18 @@ mod tests {
             failed_command,
             failed_addr,
             "pinned KV data could not be prepared",
+        );
+    }
+
+    /// Operators see one IP-free warning per failure reason, not one per request.
+    #[cfg(feature = "geo-kv")]
+    fn assert_single_store_warning(log: &str, reader: &str) {
+        assert!(log.contains("event=geo_ready"), "{log}");
+        assert!(!log.contains(reader), "{log}");
+        assert_eq!(
+            log.matches("event=geo_lookup_failed reason=store").count(),
+            1,
+            "{log}"
         );
     }
 

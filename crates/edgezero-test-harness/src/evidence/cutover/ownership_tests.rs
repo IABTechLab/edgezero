@@ -556,14 +556,14 @@ fn executable_mutations_cannot_be_replaced_by_comments_or_constant_fragments() {
         (
             "runners/lifetimes.rs",
             "run",
-            "let count = count?;\n    diagnostic?;",
-            "diagnostic?;\n    let count = count?;",
+            "count.and_then(|count| diagnostic.map(|()| count)),",
+            "count,",
         ),
         (
             "runners/lifetimes.rs",
             "run",
-            "let count = count?;\n    diagnostic?;",
-            "let count = Some(1);\n    diagnostic?;",
+            "count.and_then(|count| diagnostic.map(|()| count)),",
+            "Ok(Some(1)),",
         ),
         (
             "runners/lifetimes.rs",

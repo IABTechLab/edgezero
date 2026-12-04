@@ -226,7 +226,7 @@ fn p5_probe(request: &Request, case: &str) -> Result<(), fastly::Error> {
         Ok(json!({"send":sent,"follow":followed}))
     });
     let probe = json!({"event":"fastly-p5-probe","case":case,"token":token,
-        "revision":env!("EDGEZERO_QUALIFICATION_REVISION"),"qualification":false,
+        "revision":option_env!("EDGEZERO_QUALIFICATION_REVISION").unwrap_or("unrecorded"),"qualification":false,
         "a_uri":a_uri,"b_uri":b_uri,"response_decoding":format!("{decoding:?}"),
         "result":result.map_err(|error|p5_failure(&error))});
     Response::from_body(serde_json::to_string(&probe)?)
@@ -348,7 +348,7 @@ fn client_probe(
         Ok(json!({"termination":format!("{termination:?}"),"slots":slots}))
     });
     let probe = json!({"event":"fastly-client-progress","case":case,"consumption":consumption,
-        "token":token,"revision":env!("EDGEZERO_QUALIFICATION_REVISION"),"result":result.map_err(|e|client_failure(&e)),"completed_us":start.elapsed().as_micros(),"qualification":false});
+        "token":token,"revision":option_env!("EDGEZERO_QUALIFICATION_REVISION").unwrap_or("unrecorded"),"result":result.map_err(|e|client_failure(&e)),"completed_us":start.elapsed().as_micros(),"qualification":false});
     println!("{probe}");
     Response::from_body(serde_json::to_string(&probe)?)
         .with_header(

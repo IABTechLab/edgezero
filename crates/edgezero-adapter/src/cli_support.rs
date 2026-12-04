@@ -10,7 +10,7 @@ use std::process::Command;
 
 #[cfg(test)]
 use edgezero_core::manifest::ManifestLoader;
-use edgezero_core::manifest::{Manifest, canonicalize_outbound_hosts};
+use edgezero_core::manifest::{Manifest, canonicalize_outbound_host, canonicalize_outbound_hosts};
 
 /// Walks up the directory tree looking for `manifest_name` alongside a `Cargo.toml`.
 #[inline]
@@ -213,6 +213,10 @@ pub fn validate_spin_outbound_host_contract(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let http_hosts = platform_hosts
+        .into_iter()
+        .filter(|entry| !names_non_http_scheme(entry))
+        .collect::<Vec<_>>();
     let expected = canonicalize_outbound_hosts(manifest.capabilities.outbound.hosts.as_deref())
         .map_err(|error| {
             format!(
@@ -220,9 +224,13 @@ pub fn validate_spin_outbound_host_contract(
                 manifest_path.display()
             )
         })?;
-    let actual = canonicalize_outbound_hosts(Some(&platform_hosts)).map_err(|error| {
+    let actual = canonicalize_outbound_hosts(Some(&http_hosts)).map_err(|error| {
+        let entry = http_hosts
+            .iter()
+            .find(|entry| canonicalize_outbound_host(entry).is_err())
+            .map_or("", String::as_str);
         format!(
-            "invalid [component.{component}].allowed_outbound_hosts in {}: {error}",
+            "invalid [component.{component}].allowed_outbound_hosts entry {entry:?} in {}: {error}; EdgeZero cannot verify it against [capabilities.outbound].hosts",
             spin_manifest_path.display()
         )
     })?;
@@ -234,6 +242,22 @@ pub fn validate_spin_outbound_host_contract(
         manifest_path.display(),
         spin_manifest_path.display()
     ))
+}
+
+/// Whether `entry` names a literal URL scheme other than `http` or `https`.
+///
+/// Such entries serve Spin's non-HTTP outbound APIs (Redis, PostgreSQL, MySQL, MQTT, TCP); Spin's
+/// outbound HTTP never consults them. Wildcard (`*://`) and templated schemes are not literal and
+/// stay subject to the HTTP host check.
+fn names_non_http_scheme(entry: &str) -> bool {
+    entry.split_once("://").is_some_and(|(scheme, _authority)| {
+        scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+            && scheme.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+            })
+            && !scheme.eq_ignore_ascii_case("http")
+            && !scheme.eq_ignore_ascii_case("https")
+    })
 }
 
 #[cfg(test)]
@@ -417,7 +441,7 @@ mod tests {
 
         fs::write(
             &spin_path,
-            "[component.app]\nallowed_outbound_hosts = [\"ftp://example.com\"]\n",
+            "[component.app]\nallowed_outbound_hosts = [\"https://*:1..5\"]\n",
         )
         .expect("replace Spin manifest");
         let error = validate_spin_outbound_host_contract(
@@ -428,6 +452,68 @@ mod tests {
         )
         .expect_err("malformed platform host");
         assert!(error.contains("invalid [component.app]"), "{error}");
+
+        // Outbound HTTP never consults a non-HTTP entry, so the HTTPS default is still missing.
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"ftp://example.com\"]\n",
+        )
+        .expect("replace Spin manifest");
+        let drift = validate_spin_outbound_host_contract(
+            loader.manifest(),
+            &manifest_path,
+            &spin_path,
+            None,
+        )
+        .expect_err("HTTPS default missing");
+        assert!(drift.contains("Spin outbound host drift"), "{drift}");
+    }
+
+    #[test]
+    fn spin_selected_component_ignores_non_http_outbound_entries() {
+        let dir = tempdir().expect("temp dir");
+        let manifest_path = dir.path().join("edgezero.toml");
+        let spin_path = dir.path().join("spin.toml");
+        fs::write(&manifest_path, "").expect("write app manifest");
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"https://*:*\", \"redis://cache:6379\", \"postgres://db.internal:5432\", \"mysql://db.internal\", \"mqtt://broker:1883\"]\n",
+        )
+        .expect("write Spin manifest");
+        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
+
+        validate_spin_outbound_host_contract(loader.manifest(), &manifest_path, &spin_path, None)
+            .expect("outbound HTTP never consults non-HTTP entries");
+    }
+
+    #[test]
+    fn spin_selected_component_names_unverifiable_outbound_entries() {
+        let dir = tempdir().expect("temp dir");
+        let manifest_path = dir.path().join("edgezero.toml");
+        let spin_path = dir.path().join("spin.toml");
+        fs::write(&manifest_path, "").expect("write app manifest");
+        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
+        for entry in [
+            "*://example.com",
+            "{{ scheme }}://example.com",
+            "https://{{ api_host }}",
+            "https://10.0.0.0/8",
+        ] {
+            fs::write(
+                &spin_path,
+                format!("[component.app]\nallowed_outbound_hosts = [\"https://*:*\", {entry:?}]\n"),
+            )
+            .expect("write Spin manifest");
+            let error = validate_spin_outbound_host_contract(
+                loader.manifest(),
+                &manifest_path,
+                &spin_path,
+                None,
+            )
+            .expect_err("unverifiable entry must fail closed");
+            assert!(error.contains(&format!("{entry:?}")), "{error}");
+            assert!(error.contains("EdgeZero cannot verify"), "{error}");
+        }
     }
 
     #[test]

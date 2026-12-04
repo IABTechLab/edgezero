@@ -6,17 +6,26 @@ mod tests {
     fn pending_proof_requires_the_owned_inode_and_exact_destination() {
         let table = "header\n0: 0100007F:9C40 0100007F:1234 02 0 0 0 0 0 17\n1: 0100007F:9C41 0100007F:1234 01 0 0 0 0 0 18\n";
         let target = "127.0.0.1:4660".parse().unwrap();
-        let rows = owned_rows(table, &[17, 18], target).unwrap();
+        let rows = owned_rows(table.as_bytes(), TCP_TABLE_BYTES, &[17, 18], target).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows[0].pending(target));
         assert!(!rows[1].pending(target));
-        assert!(owned_rows(table, &[99], target).unwrap().is_empty());
         assert!(
-            owned_rows(table, &[17], "127.0.0.1:4661".parse().unwrap())
+            owned_rows(table.as_bytes(), TCP_TABLE_BYTES, &[99], target)
                 .unwrap()
                 .is_empty()
         );
-        assert!(owned_rows("header\nshort\n", &[17], target).is_err());
+        assert!(
+            owned_rows(
+                table.as_bytes(),
+                TCP_TABLE_BYTES,
+                &[17],
+                "127.0.0.1:4661".parse().unwrap()
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(owned_rows(&b"header\nshort\n"[..], TCP_TABLE_BYTES, &[17], target).is_err());
     }
 
     #[test]
@@ -165,10 +174,10 @@ mod resolver_tests {
     }
 
     #[test]
-    fn enforces_exact_process_entry_limit_even_after_finding_owner() {
+    fn enforces_exact_group_entry_limit_without_counting_other_processes() {
         let root = tempfile::tempdir().unwrap();
         process(root.path(), 100, 100, 1000, &[17], TCP);
-        for pid in 1000..5095 {
+        for pid in 1000..6000 {
             fs::create_dir(root.path().join(pid.to_string())).unwrap();
             fs::write(
                 root.path().join(format!("{pid}/stat")),
@@ -176,10 +185,36 @@ mod resolver_tests {
             )
             .unwrap();
         }
+        for pid in 10_000..14_095 {
+            process(root.path(), pid, 100, u64::from(pid), &[], TCP);
+        }
         assert!(resolve_listener_at(root.path(), 100, endpoint()).is_ok());
-        fs::create_dir(root.path().join("5095")).unwrap();
-        fs::write(root.path().join("5095/stat"), stat(5095, 200, 5095)).unwrap();
+        process(root.path(), 14_095, 100, 14_095, &[], TCP);
         assert!(resolve_listener_at(root.path(), 100, endpoint()).is_err());
+    }
+
+    #[test]
+    fn namespace_wide_tcp_table_keeps_only_owned_rows() {
+        let foreign = (0..500)
+            .map(|index| {
+                format!(
+                    "{:<149}\n",
+                    format!(
+                        "{index}: 0100007F:{:04X} 0100007F:1F90 06 0 0 0 0 0 {}",
+                        20_000 + index,
+                        1_000 + index
+                    )
+                )
+            })
+            .collect::<String>();
+        let table = format!("{TCP}{foreign}");
+        assert!(table.len() > 64 * 1024);
+        let root = tempfile::tempdir().unwrap();
+        process(root.path(), 100, 100, 1000, &[17], &table);
+        let owner = resolve_listener_at(root.path(), 100, endpoint()).unwrap();
+        assert_eq!(owner.listener_inode, 17);
+        let observed = observe_pinned_at(root.path(), &owner, endpoint()).unwrap();
+        assert_eq!(observed.rows.len(), 1);
     }
 
     #[test]
@@ -200,19 +235,43 @@ mod resolver_tests {
         fs::write(root.path().join("100/stat"), "x".repeat(16 * 1024 + 1)).unwrap();
         assert!(resolve_listener_at(root.path(), 100, endpoint()).is_err());
         fs::write(root.path().join("100/stat"), original).unwrap();
-        let table = format!("{}{TCP}", "h".repeat(64 * 1024 - TCP.len()));
-        fs::write(root.path().join("100/net/tcp"), &table).unwrap();
+        let header = format!("{}\n", "h".repeat(4095));
+        fs::write(
+            root.path().join("100/net/tcp"),
+            format!("{header}{}", &TCP[7..]),
+        )
+        .unwrap();
         assert!(resolve_listener_at(root.path(), 100, endpoint()).is_ok());
-        fs::write(root.path().join("100/net/tcp"), format!("h{table}")).unwrap();
+        fs::write(
+            root.path().join("100/net/tcp"),
+            format!("h{header}{}", &TCP[7..]),
+        )
+        .unwrap();
         assert!(resolve_listener_at(root.path(), 100, endpoint()).is_err());
+        assert_eq!(TCP_TABLE_BYTES, 256 * 1024 * 1024);
+        let owned_target = |table: &str, limit| {
+            owned_rows(table.as_bytes(), limit, &[17], endpoint()).map(|rows| rows.len())
+        };
+        assert_eq!(owned_target(TCP, TCP.len() as u64).unwrap(), 1);
+        assert!(owned_target(TCP, TCP.len() as u64 - 1).is_err());
     }
 }
 use crate::evidence::{Result, require};
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::BTreeSet, fs, io::Read, net::SocketAddr, path::Path, thread, time::Duration,
+    collections::BTreeSet,
+    fs,
+    io::{BufRead, BufReader, Read},
+    net::SocketAddr,
+    path::Path,
+    thread,
+    time::Duration,
 };
+
+// `net/tcp` lists every IPv4 socket in the network namespace, not just this process's.
+const TCP_TABLE_BYTES: u64 = 256 * 1024 * 1024;
+const TCP_ROW_BYTES: u64 = 4096;
 
 pub struct Fault {
     _listener: Socket,
@@ -319,8 +378,6 @@ fn resolve_listener_at(root: &Path, group: u32, target: SocketAddr) -> Result<Li
             else {
                 continue;
             };
-            entries += 1;
-            require(entries <= 4096, "process inspection exceeded 4096 entries")?;
             let pid = name.parse()?;
             let candidate = match identity(root, pid) {
                 Ok(candidate) => candidate,
@@ -336,6 +393,11 @@ fn resolve_listener_at(root: &Path, group: u32, target: SocketAddr) -> Result<Li
             if candidate.process_group != group {
                 continue;
             }
+            entries += 1;
+            require(
+                entries <= 4096,
+                "owned process group inspection exceeded 4096 entries",
+            )?;
             let observed = observe_at(root, pid, target, Some(candidate))?;
             for row in observed.rows {
                 if row.state != 10
@@ -425,9 +487,26 @@ fn address(text: &str) -> Result<SocketAddr> {
     )))
 }
 
-fn owned_rows(table: &str, owned: &[u64], target: SocketAddr) -> Result<Vec<Row>> {
+fn owned_rows(table: impl Read, limit: u64, owned: &[u64], target: SocketAddr) -> Result<Vec<Row>> {
+    let mut table = BufReader::new(table.take(limit + 1));
     let mut rows = Vec::new();
-    for line in table.lines().skip(1) {
+    let mut line = String::new();
+    let mut consumed = 0_u64;
+    let mut header = true;
+    loop {
+        line.clear();
+        let read = (&mut table).take(TCP_ROW_BYTES + 1).read_line(&mut line)? as u64;
+        if read == 0 {
+            break;
+        }
+        consumed += read;
+        require(
+            consumed <= limit && read <= TCP_ROW_BYTES,
+            "TCP socket table exceeded its limit",
+        )?;
+        if std::mem::take(&mut header) {
+            continue;
+        }
         let columns: Vec<_> = line.split_ascii_whitespace().collect();
         require(columns.len() >= 10, "invalid TCP process row")?;
         let inode = columns[9].parse()?;
@@ -488,7 +567,8 @@ fn observe_at(
             }
         }
         owned_rows(
-            &bounded_file(root.join(pid.to_string()).join("net/tcp"), 64 * 1024)?,
+            fs::File::open(root.join(pid.to_string()).join("net/tcp"))?,
+            TCP_TABLE_BYTES,
             &owned,
             target,
         )

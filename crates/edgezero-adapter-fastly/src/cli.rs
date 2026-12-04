@@ -5407,12 +5407,24 @@ fn build_from_manifest(manifest: &Path, extra_args: &[String]) -> Result<PathBuf
 }
 
 /// Whether `args` already carries the Fastly CLI's non-interactive
-/// switch, in either its long (`--non-interactive`) or short (`-i`)
-/// form. Used to avoid passing the flag twice when a caller already
-/// supplied it via `deploy-args` passthrough.
+/// switch: long (`--non-interactive`, `--non-interactive=<bool>`), short
+/// (`-i`), or inside a group of boolean short flags (`-vqi`). Used to
+/// avoid passing the flag twice when a caller already supplied it via
+/// `deploy-args` passthrough; the Fastly CLI rejects a repeated flag.
 fn has_non_interactive(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "--non-interactive" || arg == "-i")
+    args.iter().any(|arg| {
+        arg == "--non-interactive"
+            || arg.starts_with("--non-interactive=")
+            || arg
+                .strip_prefix('-')
+                .filter(|short| !short.starts_with('-'))
+                .is_some_and(|short| {
+                    short.contains('i')
+                        && short
+                            .bytes()
+                            .all(|byte| matches!(byte, b'd' | b'y' | b'i' | b'q' | b'v'))
+                })
+    })
 }
 
 /// Build the argv for `fastly compute deploy`, appending
@@ -7683,14 +7695,28 @@ mod tests {
 
     #[test]
     fn build_compute_deploy_args_does_not_duplicate_caller_flag() {
-        for flag in ["--non-interactive", "-i"] {
+        // The Fastly CLI rejects a repeated `non-interactive` flag, in any spelling.
+        for flag in [
+            "--non-interactive",
+            "-i",
+            "-vqi",
+            "-yi",
+            "--non-interactive=true",
+            "--non-interactive=false",
+        ] {
             let argv = build_compute_deploy_args(&owned(&[flag]));
             assert_eq!(
-                argv.iter()
-                    .filter(|arg| *arg == "--non-interactive" || *arg == "-i")
-                    .count(),
-                1,
+                argv,
+                owned(&["compute", "deploy", flag]),
                 "must not pass the non-interactive switch twice ({flag})"
+            );
+        }
+        for flag in ["-vq", "-tidy"] {
+            let argv = build_compute_deploy_args(&owned(&[flag]));
+            assert_eq!(
+                argv,
+                owned(&["compute", "deploy", flag, "--non-interactive"]),
+                "only a group of boolean short flags can carry the switch ({flag})"
             );
         }
     }
@@ -13512,7 +13538,6 @@ echo 'unexpected' >&2; exit 1
                 "review",
                 "--service-id",
                 "SVC1",
-                "--non-interactive"
             ]
         );
         fs::remove_file(&record).unwrap();

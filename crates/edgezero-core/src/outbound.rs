@@ -453,7 +453,8 @@ pub trait OutboundHttpClient: Send + Sync {
     /// Checks provider support without I/O, tasks, timers or body polling.
     ///
     /// # Errors
-    /// Returns a typed client error for unsupported options or operation modes.
+    /// Returns an internal error for unsupported options or operation modes, since the handler
+    /// built the request.
     fn validate_supported_options(
         &self,
         request: &OutboundRequest,
@@ -1923,10 +1924,10 @@ pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU6
 /// uploads; Batch requires buffered uploads and responses. Validation never polls a body.
 ///
 /// # Errors
-/// Returns [`EdgeError::PayloadTooLarge`] for a buffered upload over its byte cap,
-/// or [`EdgeError::Internal`] when a common contract invariant is invalid, since the handler
-/// built the request. Individual adapters may reject additional target-specific constraints
-/// during request preparation.
+/// Returns [`EdgeError::PayloadTooLarge`] for a buffered upload over its byte cap or a forwarded
+/// upload whose declared length exceeds it, or [`EdgeError::Internal`] when a common contract
+/// invariant is invalid, since the handler built the request. Individual adapters may reject
+/// additional target-specific constraints during request preparation.
 #[inline]
 pub fn validate_for_dispatch(
     request: &OutboundRequest,
@@ -1945,20 +1946,7 @@ pub fn validate_for_dispatch(
         )));
     }
     image_optimizer::validate_options(request)?;
-    if let OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) =
-        request.cache_policy_setting()
-    {
-        let keys = value.as_bytes();
-        if !keys
-            .iter()
-            .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
-            || !keys.iter().any(u8::is_ascii_graphic)
-        {
-            return Err(EdgeError::bad_request(
-                "surrogate keys must be a non-empty space-separated list of printable ASCII keys",
-            ));
-        }
-    }
+    validate_surrogate_keys(request.cache_policy_setting())?;
     if !matches!(
         request.method,
         Method::GET
@@ -2004,6 +1992,17 @@ pub fn validate_for_dispatch(
             RequestBodyOverflowOrigin::OutboundUpload,
         ));
     }
+    // A declared length over the cap must fail before an adapter forwards that declaration.
+    if !matches!(request.method, Method::GET | Method::HEAD)
+        && request
+            .body
+            .forwarded_content_length()
+            .is_some_and(|declared| declared > request.max_request_body_bytes)
+    {
+        return Err(EdgeError::payload_too_large(
+            RequestBodyOverflowOrigin::OutboundUpload,
+        ));
+    }
     if request
         .connect_timeout
         .is_some_and(|timeout| timeout.is_zero())
@@ -2030,6 +2029,22 @@ pub fn validate_for_dispatch(
             return Err(EdgeError::internal(anyhow::anyhow!(
                 "outbound batches require buffered responses; use send for a streamed response",
             )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_surrogate_keys(policy: &OutboundCachePolicy) -> Result<(), EdgeError> {
+    if let OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) = policy {
+        let keys = value.as_bytes();
+        if !keys
+            .iter()
+            .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
+            || !keys.iter().any(u8::is_ascii_graphic)
+        {
+            return Err(EdgeError::bad_request(
+                "surrogate keys must be a non-empty space-separated list of printable ASCII keys",
+            ));
         }
     }
     Ok(())

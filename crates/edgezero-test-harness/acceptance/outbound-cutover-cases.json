@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "source": "docs/superpowers/specs/2026-10-17-edgezero-pr275-requirements.md",
-  "source_digest": "45f265a199a91ccaf7bb08dc5bff6ff5d62fa27915437d7058c7aaddd2394c21",
+  "source_digest": "c27f2779ec5126221ef5716abbdb37df4919441b5796bc232bb471bd37713ae8",
   "status": "Required-local acceptance reconciliation in progress. Run the existing evidence checker with --coverage for derived binding counts and explicit local, external, conditional and unpromoted follow-up scope. Readiness is not qualification or applicability approval. Mandatory EZ-1.14 compile-only prerequisite: README.md#mandatory-forwarding-example-doctest (Q1/Q2). Hosted and exact-candidate qualification remain separate; no EZ-25.42 adoption.",
   "external_prerequisites": [
     {
@@ -11927,7 +11927,7 @@
     {
       "case_id": "EZ-9/acceptance/19",
       "source_id": "EZ-9/acceptance/19",
-      "source_digest": "bec1d13db1bee0aa8deed2abeaaac480b1a2f8c41bd221494176c3a1980ce9c8",
+      "source_digest": "b93bc9db3f7a6577f9374d7275f0a8fbf761c9d39c111227b5d52154ce25e32a",
       "requirement_ids": [
         "EZ-9.1",
         "EZ-9.2",
@@ -11958,7 +11958,7 @@
       "substep": "EZ-9-acceptance-19-spin",
       "sentinel": "ez_9_acceptance_19_spin",
       "command": "scripts/test_integration.sh --adapter spin --suite ci --output crates/edgezero-test-harness/fixtures/reusable-app/.runs/outbound/redirect/spin",
-      "expected": "Spin 4.1. A redirect to a plain-HTTP host that is not declared fails at that hop with Spin's denial, which F maps to 400 (`edgezero:crates/edgezero-adapter-spin/src/outbound.rs:1358-1364`). That Spin 4.1 reports this case as `HttpRequestDenied` is **Unverified**, and this criterion records what it reports.",
+      "expected": "Spin 4.1. A redirect to a plain-HTTP host that is not declared fails at that hop with Spin's denial, which F maps to 500 (`edgezero:crates/edgezero-adapter-spin/src/outbound.rs:1358-1364`). That Spin 4.1 reports this case as `HttpRequestDenied` is **Unverified**, and this criterion records what it reports.",
       "artifact_path": "outbound/redirect/spin/wire/events.jsonl",
       "implementation": "ready",
       "comparison": false

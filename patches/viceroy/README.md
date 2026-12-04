@@ -102,7 +102,8 @@ VICEROY_BIN="$VICEROY_SOURCE/target/debug/viceroy" scripts/test_integration.sh -
 
 The fixture must still use its own target directory, as the existing launcher enforces. The
 expanded suite requires 135 probes and 147 origin receipts, including three direct/selected
-error comparisons. Unmodified 0.21.0 remains a failed control; the repaired executable must
+error comparisons. The recorded failed control is unmodified 0.21.0; stock 0.22.0 keeps the same
+unrepaired readiness code, but no 0.22.0 control run is recorded. The repaired executable must
 preserve `UnexpectedEof` in both modes. Any HTTP-readiness primitive or exchange-timing failure
 exits 1. Timer-only controls are separate observations: lateness remains recorded, not waived.
 Even a passing
@@ -113,10 +114,13 @@ The current-operation multiplexer checkpoint extends this same suite with eighte
 full-buffer probes and twelve actual Send/Batch client probes. The 135-probe baseline stays
 separately validated. Actual-client probes require exact payloads, typed source errors and
 request-correlated origin receipts; preflight failures do not count as exercised receive paths.
-CI selects the separate `outbound-client-progress` suite and requires exactly exit 2, exactly one
-passing functional inventory with twelve probes, twelve expected probes and eighteen origin
-requests, `qualification: false`, an explicit unverified/unqualified disposition and no failure
-records. This functional gate does not run the full SDK timing matrix. The opt-in
+CI selects the separate `outbound-client-progress` suite and requires exactly exit 2 and two
+inventories, exactly one of each, both passing with `qualification: false`:
+`fastly-client-progress-inventory` with twelve probes, twelve expected probes and eighteen origin
+requests, and `fastly-p5-inventory` with twenty-three two-origin, pending-head, image-optimizer and
+identity/gzip/passthrough parity probes, twenty-three expected probes and forty-three origin
+requests. It also requires an explicit unverified/unqualified disposition and no failure records.
+This functional gate does not run the full SDK timing matrix. The opt-in
 `outbound-readiness` diagnostic above retains that complete matrix, its strict timing validators
 and exit-1 failures unchanged; timing misses are not waived or relabeled as passes.
 
@@ -140,6 +144,7 @@ recorded separately; the earlier report and its binary identities are not rewrit
 The [timeout-readback record](../../docs/audits/evidence/2026-11-02-viceroy-timeout-readback.json)
 names the combined patch and actual SDK control, and discloses the prior failed control's missing
 binary identity rather than treating it as frozen evidence.
-Strict upstream clippy under Rust 1.98.1 reported the same diagnostics
-on the untouched v0.21.0 base and repaired source (7 library / 25 test errors); this patch does not
-suppress or refactor those unrelated upstream warnings. EdgeZero's own strict clippy is separate.
+The local repair record's strict upstream clippy run under Rust 1.98.1 reported the same
+diagnostics on the untouched v0.21.0 base and the body-only repair (7 library / 25 test errors).
+No clippy baseline is recorded for v0.22.0 or the later repairs. This patch does not suppress or
+refactor unrelated upstream warnings. EdgeZero's own strict clippy is separate.

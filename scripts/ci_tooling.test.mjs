@@ -91,6 +91,55 @@ esac
   assert.doesNotMatch(failure.stdout, /isolation graphs passed/);
 });
 
+test("complete local suite requires the repaired Viceroy before any long step", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "edgezero-run-tests-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const calls = join(directory, "calls.jsonl");
+  for (const executable of ["cargo", "rustup", "npm", "node"]) {
+    writeFileSync(
+      join(directory, executable),
+      `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.TOOLING_CALLS, JSON.stringify([${JSON.stringify(executable)}, ...args]) + "\\n");
+if (${JSON.stringify(executable)} === "rustup") {
+  process.stdout.write("wasm32-unknown-unknown\\nwasm32-wasip1\\nwasm32-wasip2\\n");
+}
+process.exit(${JSON.stringify(executable)} === "npm" ? 41 : 0);
+`,
+      { mode: 0o755 },
+    );
+  }
+  const viceroy = join(directory, "viceroy-readiness");
+  writeFileSync(viceroy, "#!/bin/sh\n", { mode: 0o755 });
+  for (const selected of [undefined, join(directory, "missing"), viceroy]) {
+    writeFileSync(calls, "");
+    const env = { ...process.env, PATH: `${directory}:/usr/bin:/bin`, TOOLING_CALLS: calls };
+    delete env.VICEROY_BIN;
+    if (selected) {
+      env.VICEROY_BIN = selected;
+    }
+    const result = spawnSync("/bin/bash", [join(root, "scripts/run_tests.sh")], {
+      encoding: "utf8",
+      env,
+      timeout: 10_000,
+    });
+    const recorded = readFileSync(calls, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map(JSON.parse);
+    if (selected === viceroy) {
+      assert.equal(result.status, 41, result.stderr || result.error?.message);
+      assert.deepEqual(recorded.at(-1).slice(0, 2), ["npm", "ci"]);
+    } else {
+      assert.equal(result.status, 1, result.stderr || result.error?.message);
+      assert.match(result.stderr, /VICEROY_BIN must name the repaired Viceroy/);
+      assert.ok(recorded.every(([program]) => program === "rustup"), JSON.stringify(recorded));
+    }
+  }
+});
+
 test(yamlContractName, () => {
   assert.deepEqual(tests.on, {
     push: { branches: ["main"] },
@@ -425,6 +474,17 @@ test("adapter Clippy caches cover both isolated fixture build roots", () => {
   }
 });
 
+test("Fastly fixture Clippy lints every feature-gated binary and module", () => {
+  const step = format.jobs["adapter-clippy"].steps.find(
+    (candidate) => candidate.name === "Clippy ${{ matrix.adapter }} lifecycle fixture",
+  );
+  assert.match(
+    step.run,
+    /if \[\[ "\$\{ADAPTER\}" == fastly \]\]; then\n\s+feature_args=\(--all-features\)\n\s*fi/,
+  );
+  assert.match(step.run, /"\$\{feature_args\[@\]\}" --all-targets -- -D warnings/);
+});
+
 test("required host/check names stay intact and the aggregate fails closed", () => {
   assert.deepEqual(host.strategy.matrix.suite, [
     "workspace",
@@ -683,6 +743,18 @@ for (const damage of ["binary", "version", "identity", "compiler"]) {
     assert.equal(f.calls().filter((c) => c.args[0] === "install").length, 2);
   });
 }
+
+test("repair refuses a pre-existing source directory and leaves it untouched", (t) => {
+  const f = fixture(t);
+  f.ok("stock");
+  const source = join(f.temp, "viceroy-readiness-source");
+  mkdirSync(source);
+  writeFileSync(join(source, "keep"), "local work\n");
+  const result = f.run("repair");
+  assert.notEqual(result.status, 0);
+  assert.equal(readFileSync(join(source, "keep"), "utf8"), "local work\n");
+  assert.equal(f.calls().filter((c) => c.args[0] !== "--version").length, 1);
+});
 
 test("stock install failure or wrong installed version cannot publish a usable runtime", (t) => {
   const f = fixture(t);
