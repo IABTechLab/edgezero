@@ -91,7 +91,9 @@ fn stage(from: &Path, run: &Path) -> Result<PathBuf> {
     Ok(to)
 }
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    if from.is_dir() {
+    let metadata = fs::symlink_metadata(from)?;
+    require(!metadata.is_symlink(), "staged artifact contains a symlink")?;
+    if metadata.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
@@ -2081,6 +2083,36 @@ fn faults(exe: &Path, run: &Path, records: &mut Records) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_rejects_symlinks_instead_of_copying_their_targets() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("private.js"), b"private-fixture-token").unwrap();
+        for link in ["escape.js", "loop"] {
+            let build = tempfile::tempdir().unwrap();
+            let root = build.path().join("build");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("worker.js"), b"export default {};").unwrap();
+            if link == "loop" {
+                symlink(".", root.join(link)).unwrap();
+            } else {
+                symlink(outside.path().join("private.js"), root.join(link)).unwrap();
+            }
+            let run = tempfile::tempdir().unwrap();
+            assert!(stage(&root, run.path()).is_err(), "{link}");
+            assert!(!run.path().join("artifacts/build").join(link).exists());
+        }
+        let build = tempfile::tempdir().unwrap();
+        symlink(
+            outside.path().join("private.js"),
+            build.path().join("app.wasm"),
+        )
+        .unwrap();
+        let run = tempfile::tempdir().unwrap();
+        assert!(stage(&build.path().join("app.wasm"), run.path()).is_err());
+    }
 
     #[cfg(unix)]
     #[test]
