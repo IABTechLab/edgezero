@@ -80,6 +80,21 @@ fn built_executable(output: &[u8], name: &str) -> Result<PathBuf> {
         })
         .ok_or_else(|| format!("Cargo did not report an executable for {name}").into())
 }
+fn validate_admission_refusal(reply: &Value) -> Result<()> {
+    require(
+        reply["status"] == 403
+            && reply["body"] == ""
+            && reply["headers"].as_array().is_some_and(|fields| {
+                !fields.iter().any(|field| {
+                    field[0].as_str().is_some_and(|name| {
+                        name.eq_ignore_ascii_case("x-fixture-finalized")
+                            || name.eq_ignore_ascii_case("x-fixture-attempts")
+                    })
+                })
+            }),
+        "admission refusal wire response differs",
+    )
+}
 /// Copies a built artifact (file or directory) into the run directory, so a
 /// concurrent build into the shared target cannot swap it under a running
 /// server; the copy is what gets served and fingerprinted.
@@ -582,14 +597,7 @@ fn custom_delivery_checks(
         );
         let wire = match response {
             Ok(reply) if case == "refuse" => {
-                require(
-                    reply["status"] == 403
-                        && reply["body"] == ""
-                        && !reply["headers"].as_array().unwrap().iter().any(|field| {
-                            field[0] == "x-fixture-finalized" || field[0] == "x-fixture-attempts"
-                        }),
-                    "admission refusal wire response differs",
-                )?;
+                validate_admission_refusal(&reply)?;
                 reply
             }
             Ok(reply) => {
@@ -2120,6 +2128,20 @@ mod tests {
         .unwrap();
         let run = tempfile::tempdir().unwrap();
         assert!(stage(&build.path().join("app.wasm"), run.path()).is_err());
+    }
+
+    #[test]
+    fn admission_refusal_rejects_application_headers_in_any_case() {
+        let refusal = |headers: Value| json!({"status":403,"body":"","headers":headers});
+        validate_admission_refusal(&refusal(json!([["content-length", "0"]]))).unwrap();
+        for name in [
+            "x-fixture-finalized",
+            "X-Fixture-Finalized",
+            "X-FIXTURE-ATTEMPTS",
+        ] {
+            assert!(validate_admission_refusal(&refusal(json!([[name, "t"]]))).is_err());
+        }
+        assert!(validate_admission_refusal(&json!({"status":403,"body":""})).is_err());
     }
 
     #[test]
