@@ -439,11 +439,24 @@ result. Outcomes retain provider `kv`; a location has `GeoSource::Kv` and
 - A valid dataset gap: `NoMatch`; a source country unsupported by core: `UnsupportedGeography`.
 - A country without subdivision remains country-only.
 
+A `ProviderFailure` also logs a warning on the `edgezero::boot` target, which the managed
+logger keeps at Warn whatever the runtime level: `event=geo_lookup_failed reason=credential`
+when the credential variable is missing, unreadable or not a valid token, `reason=binding`
+when no KV handle for `store_id` reached the request, `reason=timeout` when the secret read
+or lookup ran out of time, and `reason=store` for a failed read or a missing or corrupt
+pinned object. A wrong store label or missing `key_value_stores` grant also logs the
+`declared Spin KV store` open warning. These lines never include the visitor IP, the token,
+a store key or error text; untrusted or incomplete visitor input logs nothing. Each reason
+is logged once per component instance, so a host that creates an instance per request logs
+one line per failing request. No state outlives the instance, so unlike Axum there is no
+`event=geo_lookup_recovered`: the warnings stop when lookups recover.
+
 Managed dispatch (`run_app`, `run_app_with_platform`, and `dispatch_app`) strips both
 private headers before admission, middleware and handlers, even when geo is off; original bytes still count toward header limits. Public header
-or extension mutations cannot change the private outcome. Configuration errors fail
-assembly; ordinary geo errors do not themselves choose an HTTP status or grant
-permission. Applications must define unavailable/error policy and geography-sensitive
+or extension mutations cannot change the private outcome. Selection errors fail
+assembly. A missing or invalid credential variable, store binding or pinned dataset is
+found only per request, as `ProviderFailure` with the warning above. Geo errors do not
+themselves choose an HTTP status or grant permission. Applications must define unavailable/error policy and geography-sensitive
 cache behavior, including error responses. Local runtime verification does not certify
 hosted proxy protection, data accuracy, licensed-data permissions or production load.
 

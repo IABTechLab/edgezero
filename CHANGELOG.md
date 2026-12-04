@@ -117,6 +117,10 @@ readiness settings, and request records.
 - An invalid selection fails assembly, so every request gets a redacted 500. This covers
   unknown `EDGEZERO__ADAPTER__GEO__*` keys, undeclared stores, malformed pins, out-of-range
   timeouts, Axum-only fields and settings left beside `provider = "off"`.
+- A Spin KV lookup that fails for a deployment reason logs
+  `event=geo_lookup_failed reason=credential|binding|timeout|store` on the `edgezero::boot`
+  target, once per reason per component instance, without the visitor IP, token, keys or
+  error text. Spin keeps no state between instances, so it logs no `event=geo_lookup_recovered`.
 - Publish datasets with the operator-only loader in `examples/geo-spin-loader`. Serving performs
   exact-key reads and never writes to KV.
 - The Cloudflare guide now documents platform geography through `run_app`, `dispatch_app` and
