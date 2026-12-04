@@ -110,8 +110,10 @@ The binary is placed in `target/release/my-app-adapter-axum`.
 
 ## Choose an entrypoint
 
-- **Development.** `run_app` is the default in generated Axum apps and keeps local
-  bind and store defaults. After binding, it logs the listening URL. Ctrl-C closes
+- **Development.** Generated Axum apps call `run_generated_app`. Without
+  `EDGEZERO__STORE_BINDINGS_FILE` it runs the `run_app` development runner, which keeps
+  local bind and store defaults; with the locator it uses strict production startup.
+  After binding, `run_app` logs the listening URL. Ctrl-C closes
   owned connections, including in-flight requests, and returns success. The
   lower-level `AxumDevServer::run` and `serve` do the same on Ctrl-C when
   `enable_ctrl_c` is true. With `serve`, a caller can also cancel using its shutdown
