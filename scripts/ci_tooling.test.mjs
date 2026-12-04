@@ -710,6 +710,18 @@ for (const damage of ["binary", "version", "identity", "compiler"]) {
   });
 }
 
+test("repair refuses a pre-existing source directory and leaves it untouched", (t) => {
+  const f = fixture(t);
+  f.ok("stock");
+  const source = join(f.temp, "viceroy-readiness-source");
+  mkdirSync(source);
+  writeFileSync(join(source, "keep"), "local work\n");
+  const result = f.run("repair");
+  assert.notEqual(result.status, 0);
+  assert.equal(readFileSync(join(source, "keep"), "utf8"), "local work\n");
+  assert.equal(f.calls().filter((c) => c.args[0] !== "--version").length, 1);
+});
+
 test("stock install failure or wrong installed version cannot publish a usable runtime", (t) => {
   const f = fixture(t);
   assert.equal(f.run("stock", { FAIL_COMMAND: "install" }).status, 37);
