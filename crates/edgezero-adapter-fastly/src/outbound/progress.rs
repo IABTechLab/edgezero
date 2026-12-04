@@ -1756,6 +1756,129 @@ mod tests {
     }
 
     #[test]
+    fn batch_readiness_preserves_frozen_clock_timer_yields() {
+        use super::super::scope::schedule_batch;
+        use edgezero_core::{OutboundBatchDriverEvent, OutboundScopeOwner, OutboundTime};
+        use futures_util::stream::poll_fn as poll_stream;
+
+        let callback = OutboundScopeOwner::callback();
+        let (progress, observed, now) = fixture();
+        let started = *now.lock().unwrap();
+        let armed = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&armed);
+        let time = OutboundTime::new(progress.clock(), move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let mut timer = time.wait_until(Deadline::at_instant(
+            started.checked_add(Duration::from_secs(1)).unwrap(),
+        ));
+        let polls = Arc::clone(&armed);
+        let source = poll_stream(move |cx| {
+            if polls.load(Ordering::SeqCst) >= 1000 {
+                return Poll::Ready(Some(OutboundBatchDriverEvent::Cutoff));
+            }
+            assert!(timer.as_mut().poll(cx).is_pending());
+            Poll::Pending
+        });
+        let mut receiver = callback
+            .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started, 1));
+        let before = armed.load(Ordering::SeqCst);
+        assert!(before < 1000, "bootstrap consumed cooperative timer yields");
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waiting = Waker::from(Arc::clone(&wakes));
+        assert!(
+            receiver
+                .as_mut()
+                .poll_next(&mut Context::from_waker(&waiting))
+                .is_pending()
+        );
+        assert!(armed.load(Ordering::SeqCst) - before < 1000);
+        assert!(
+            wakes.0.load(Ordering::SeqCst) > 0,
+            "the next turn remains runnable"
+        );
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "readiness never blocks in host selection"
+        );
+    }
+
+    #[test]
+    fn batch_readiness_finalizes_the_last_bounded_provider_turn() {
+        use super::super::scope::schedule_batch;
+        use edgezero_core::{OutboundBatchDriverEvent, OutboundScopeOwner, OutboundTime};
+
+        let callback = OutboundScopeOwner::callback();
+        let (progress, observed, now) = fixture();
+        observed.borrow_mut().spurious_heads = usize::MAX;
+        let started = *now.lock().unwrap();
+        let selected = budget(&now, 100, BudgetSource::PerCallTimeout);
+        let released = Rc::new(Cell::new(0));
+        let retired = Rc::clone(&released);
+        let driver = progress.clone();
+        let source = stream! {
+            for id in 1_u32..=64 {
+                assert_eq!(driver.head(handle(id, 0, false, &retired), selected).receive().await.unwrap(), id);
+            }
+            yield OutboundBatchDriverEvent::Item {
+                index: 0,
+                completed_at: driver.clock().now(),
+                outcome: Err(EdgeError::bad_request("completed pipeline")),
+            };
+        };
+        let time = OutboundTime::new(progress.clock(), super::wait_current);
+        let mut receiver = callback
+            .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started, 1));
+        observed.borrow_mut().spurious_heads = 0;
+        let completed = started + Duration::from_millis(7);
+        *now.lock().unwrap() = completed;
+        let Poll::Ready(Some(OutboundBatchDriverEvent::Item { completed_at, .. })) = receiver
+            .as_mut()
+            .poll_next(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("the final source poll must publish the 64th provider result");
+        };
+        *now.lock().unwrap() = started + Duration::from_millis(150);
+        assert_eq!(completed_at, completed);
+        assert_eq!(released.get(), 64);
+        assert!(observed.borrow().waits.is_empty());
+    }
+
+    #[test]
+    fn batch_bootstrap_visits_every_cooperatively_yielding_slot() {
+        use super::super::scope::schedule_batch;
+        use edgezero_core::{OutboundBatchDriverEvent, OutboundScopeOwner, OutboundTime};
+        use futures_util::stream::FuturesUnordered;
+
+        let callback = OutboundScopeOwner::callback();
+        let (progress, observed, now) = fixture();
+        let started = *now.lock().unwrap();
+        let dispatched = Rc::new(Cell::new(0_usize));
+        let exchanges = repeat_with(|| {
+            let recorded = Rc::clone(&dispatched);
+            let mut entered = false;
+            poll_fn(move |cx| {
+                if !entered {
+                    entered = true;
+                    recorded.set(recorded.get() + 1);
+                }
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            })
+        })
+        .take(257)
+        .collect::<FuturesUnordered<_>>();
+        let source = exchanges.map(|()| OutboundBatchDriverEvent::Cutoff);
+        let time = OutboundTime::new(progress.clock(), super::wait_current);
+        let receiver = callback
+            .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started, 257));
+        assert_eq!(dispatched.get(), 257, "eager launch reaches every slot");
+        assert!(observed.borrow().waits.is_empty());
+        drop(receiver);
+    }
+
+    #[test]
     fn batch_bootstrap_buffers_ready_events_and_releases_an_undrained_prefix() {
         use super::super::scope::schedule_batch;
         use edgezero_core::{OutboundBatchDriverEvent, OutboundScopeOwner, OutboundTime};
@@ -1770,7 +1893,7 @@ mod tests {
             let recorded = Rc::clone(&dispatched);
             let source = stream! {
                 let _owner = owner;
-                for index in 0..3 {
+                for index in 0..129 {
                     recorded.set(recorded.get() + 1);
                     yield OutboundBatchDriverEvent::Item {
                         index,
@@ -1787,8 +1910,8 @@ mod tests {
             };
             let time = OutboundTime::new(progress.clock(), super::wait_current);
             let mut receiver = callback
-                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started));
-            assert_eq!(dispatched.get(), 4, "setup must not stop at a ready item");
+                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started, 129));
+            assert_eq!(dispatched.get(), 130, "setup must not stop at a ready item");
             assert!(observed.borrow().waits.is_empty());
             assert!(matches!(
                 receiver
@@ -1834,8 +1957,8 @@ mod tests {
             yield OutboundBatchDriverEvent::Item { index: 4, completed_at: clock.now(), outcome: Err(EdgeError::bad_gateway("terminal fixture")) };
         };
         let time = OutboundTime::new(progress.clock(), super::wait_current);
-        let mut receiver =
-            callback.with(|| schedule_batch(&callback.scope(), source, &progress, &time, started));
+        let mut receiver = callback
+            .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started, 1));
         assert!(
             observed.borrow().waits.is_empty(),
             "scheduling never waits for the host"
@@ -1949,7 +2072,7 @@ mod tests {
                 sibling.receive().await.unwrap();
             };
             let receiver = callback
-                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered));
+                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered, 1));
             let context = testing::batch_context_for_requests(
                 repeat_with(|| {
                     OutboundRequest::get("https://fixture.invalid/")
@@ -2115,6 +2238,7 @@ mod tests {
                 &progress,
                 &OutboundTime::new(progress.clock(), super::wait_current),
                 entered,
+                1,
             )
         });
         observed.borrow_mut().spurious_heads = 0;
@@ -2178,8 +2302,8 @@ mod tests {
             time.clone(),
             Deadline::at_instant(entered + Duration::from_secs(1)),
         );
-        let scheduled =
-            callback.with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered));
+        let scheduled = callback
+            .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered, 1));
         let mut batch = OutboundBatch::from_driver(context, scheduled, testing::owner());
         observed.borrow_mut().spurious_heads = 0;
         observed.borrow_mut().advance_on_head = Some((2, entered + Duration::from_millis(150)));
@@ -2252,7 +2376,7 @@ mod tests {
                 Deadline::at_instant(entered + Duration::from_secs(1)),
             );
             let driver = callback
-                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered));
+                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered, 1));
             receivers.push(OutboundBatch::from_driver(
                 context,
                 driver,
@@ -2461,7 +2585,7 @@ mod tests {
             let context =
                 testing::batch_context_for_requests(vec![request()], time.clone(), cutoff);
             let driver = callback
-                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered));
+                .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered, 1));
             receivers.push(OutboundBatch::from_driver(
                 context,
                 driver,
@@ -2637,8 +2761,8 @@ mod tests {
             time.clone(),
             Deadline::at_instant(entered + Duration::from_secs(1)),
         );
-        let scheduled =
-            callback.with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered));
+        let scheduled = callback
+            .with(|| schedule_batch(&callback.scope(), source, &progress, &time, entered, 1));
         let mut batch = OutboundBatch::from_driver(context, scheduled, testing::owner());
         for index in [1, 0] {
             *now.lock().unwrap() = entered + durations[index];
