@@ -446,7 +446,7 @@ remain non-preemptible. Progress is cooperative, not autonomous during applicati
 and does not establish hosted isolation.
 Local error-preserving readiness and bounded subsequent reads require the explicitly selected
 [Viceroy repair](https://github.com/IABTechLab/edgezero/blob/main/patches/viceroy/README.md);
-stock Viceroy 0.21.0 both loses source errors and can report empty frames as ready even though
+stock Viceroy 0.22.0, like 0.21.0, both loses source errors and can report empty frames as ready even though
 the SDK read skips them and waits again. A stock-runtime read after fresh readiness can therefore
 block past the deadline or cutoff; it does not establish the bounded-read guarantee.
 Hosted runtime behavior and resource ownership remain unqualified, so support stays BestEffort.
@@ -722,7 +722,7 @@ local observation, not a hosted or universal framing guarantee. The existing wir
 the actual downstream headers, token-bound origin receipts and compressed bytes.
 
 Original-coding policy is wired through all four adapters. Local controlled-origin checks cover
-gzip/deflate/Brotli on Axum, pinned Viceroy 0.21.0, Spin 4.1 and workerd 2026-09-10, in buffered and
+gzip/deflate/Brotli on Axum, then-pinned Viceroy 0.21.0, Spin 4.1 and workerd 2026-09-10, in buffered and
 streamed modes, including 206 and Decode controls. These are working-tree characterizations, not
 hosted qualification. The [Cloudflare record](https://github.com/IABTechLab/edgezero/blob/main/docs/audits/evidence/2026-10-20-cloudflare-outbound.json)
 retains exact build tools, served artifacts and compatibility settings. The subsequent
