@@ -106,7 +106,7 @@ allowed_outbound_hosts = ["https://*:*"]
 
 With `hosts = ["api.example.com"]`, declare `allowed_outbound_hosts = ["https://api.example.com"]`.
 Entries with another literal scheme, such as `redis://cache:6379` or `postgres://db:5432`, serve
-Spin's non-HTTP outbound APIs and are never consulted for outbound HTTP, so the check ignores them. Wildcard-scheme (`*://`), templated (`{{ ... }}`), CIDR and
+Spin's non-HTTP outbound APIs and are never consulted for outbound HTTP, so the check ignores them. Wildcard-scheme (`*://`), templated (Spin variable), CIDR and
 port-range entries fail, because EdgeZero cannot verify them against `[capabilities.outbound].hosts`.
 
 Spin exposes raw header bytes and drives isolated batch slots in completion order. Cache bypass
