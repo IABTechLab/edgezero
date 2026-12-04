@@ -612,9 +612,8 @@ and remove the cache to roll back; default generated entry points are unchanged.
 
 ## After-response tasks
 
-Spin does not run after-response tasks. Core checks registration limits first: the budget must
-be positive and at most 30 seconds, and the request must have a task slot available. Violating
-those limits returns `500`. Registrations that pass these checks reach Spin's scheduler and
+Spin does not run after-response tasks. Core checks the budget first: it must be positive and at
+most 30 seconds, or registration returns `500`. Registrations that pass reach Spin's scheduler and
 return `EdgeError::NotImplemented` (`501`) with the message
 `after-response tasks are not supported by the Spin adapter`, exported as
 `edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`. The task is dropped without being polled.

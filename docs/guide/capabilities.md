@@ -387,8 +387,8 @@ so CPU-bound or blocking work overruns it.
 - Spin rejects registrations that pass core's budget and task-limit checks with `501 Not Implemented`
   and the message `after-response tasks are not supported by the Spin adapter`
   (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`). The task is dropped without being polled.
-  Core returns `500` for a zero budget, a budget above 30 seconds, or an exhausted task limit before
-  calling the scheduler.
+  Core returns `500` for a zero budget or a budget above 30 seconds before calling the scheduler. A
+  refused registration does not use one of the 64 task slots, so Spin never reaches the task limit.
 
 ## Outbound Matrix
 
