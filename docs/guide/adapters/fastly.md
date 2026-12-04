@@ -293,12 +293,23 @@ cannot be resolved from its explicit field or the declared default.
 
 ### Rotation
 
-Overwrite `<name>.certificate` in the Config Store and `<name>.private-key` in the Secret Store in
-quick succession, then confirm with a request. The two writes go to two stores and are not
-atomic: a request that reads one new entry and one old entry presents a mismatched pair and fails
-its handshake. The next inbound request reads both again, so the window closes once both writes
-have propagated. A changed chain registers a new backend, so no request reuses a connection made
-with the old certificate.
+Write the new `<name>.private-key` to the Secret Store first. As soon as it has propagated, write
+the new `<name>.certificate` to the Config Store, then confirm with a request. The order matters.
+Each inbound request that uses the identity reads the certificate again, but the key is read only
+when a backend is registered. The backend name covers the identity name and the chain, not the key, and a sandbox
+reuses a registered backend for every later request that reads the same chain. `run_app` starts a
+fresh sandbox per request, while `serve_app`, `serve_app_with_hooks` and `serve_custom` keep their
+backends until the sandbox ends.
+
+The two writes go to two stores and are not atomic, so rotation always has a failure window.
+Between the key and the certificate propagating, each new registration pairs the old chain with
+the new key and fails its handshake: every request under `run_app`, and each sandbox that had
+not yet registered the old chain under `serve_app`. That window closes once the new certificate
+propagates, because a changed chain registers a new backend with the new key. If the certificate
+propagates before the key instead, a sandbox can register the new chain with the old key and
+keep reusing that backend after the key arrives. Under `serve_app` that sandbox fails every
+request to that identity until the sandbox ends. No request reuses a connection made with the old
+certificate.
 
 ### Local Development
 
