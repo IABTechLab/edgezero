@@ -223,7 +223,7 @@ where
                     }
                 )
             } else {
-                matches!(error, EdgeError::BadRequest { .. })
+                matches!(error, EdgeError::Internal { .. })
                     && error.message().contains("image_optimizer")
                     && error.message().contains(adapter)
             })?;

@@ -499,7 +499,7 @@ cargo test -p edgezero-adapter-fastly --features fastly --target wasm32-wasip1 -
 
 This installs the stock reference runtime. The bounded-readiness, subsequent-read and native
 backend timeout setter/getter readback legs instead
-require the explicitly selected, hash-verified [tracked Viceroy repair](https://github.com/IABTechLab/edgezero/blob/docs/outbound-http-spec/patches/viceroy/README.md).
+require the explicitly selected, hash-verified [tracked Viceroy repair](https://github.com/IABTechLab/edgezero/blob/main/patches/viceroy/README.md).
 Select that binary through `CARGO_TARGET_WASM32_WASIP1_RUNNER` and the harness's `VICEROY_BIN`;
 do not cite stock 0.22.0 as bounded-read or timeout-readback evidence. The SDK readback assertions
 are intentional: the tracked repair implements those hostcalls, while stock 0.22.0 does not.
