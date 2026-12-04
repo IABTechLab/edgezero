@@ -1879,6 +1879,18 @@ case "$1" in
 esac
 "#).unwrap();
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+        let viceroy = fixture.0.join("viceroy");
+        let pins = fs::read_to_string(repository_root().join(".tool-versions")).unwrap();
+        let version = pins
+            .lines()
+            .find_map(|line| line.strip_prefix("viceroy "))
+            .unwrap();
+        fs::write(
+            &viceroy,
+            format!("#!/bin/sh\nprintf 'viceroy {}\\n'\n", version.trim()),
+        )
+        .unwrap();
+        fs::set_permissions(&viceroy, fs::Permissions::from_mode(0o700)).unwrap();
         let output = fixture.0.join("evidence");
         let mut command = static_check_command(&fixture, "--help");
         command
@@ -1891,6 +1903,7 @@ esac
             .env("RUSTC", executable("RUSTC", "rustc").unwrap())
             .env("WRANGLER_BIN", &cargo)
             .env("WORKER_BUILD_BIN", &cargo);
+        command.env("VICEROY_BIN", &viceroy);
         let mut controller =
             Process::spawn(&mut command, &fixture.0.join("controller.log")).unwrap();
         fixture.ready();
@@ -1953,6 +1966,11 @@ esac
     #[test]
     fn progress_build_cancellation_reaps_cargo_and_descendants() {
         assert_cargo_cancellation("axum", "outbound-progress");
+    }
+
+    #[test]
+    fn record_contract_build_cancellation_reaps_cargo_and_descendants() {
+        assert_cargo_cancellation("fastly", "record-contract");
     }
 
     #[test]
