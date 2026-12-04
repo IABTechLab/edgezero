@@ -220,30 +220,24 @@ pub(super) fn run(exe: &Path, parent: &Path, records: &mut Records) -> Result<()
     if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
         build.env("CARGO_TARGET_DIR", target);
     }
-    let output = build
-        .args([
-            "build",
-            "--locked",
-            "--offline",
-            "--release",
-            "-p",
-            "fixture-fastly",
-            "--features",
-            "records",
-            "--bin",
-            BIN,
-            "--target",
-            "wasm32-wasip1",
-            "--message-format=json-render-diagnostics",
-        ])
-        .stderr(Stdio::from(fs::File::create(run.join("build.log"))?))
-        .output()?;
-    fs::write(run.join("build.jsonl"), &output.stdout)?;
-    require(
-        output.status.success(),
-        "Fastly record fixture build failed",
-    )?;
-    let wasm = stage(&built_executable(&output.stdout, BIN)?, &run)?;
+    build.args([
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "fixture-fastly",
+        "--features",
+        "records",
+        "--bin",
+        BIN,
+        "--target",
+        "wasm32-wasip1",
+        "--message-format=json-render-diagnostics",
+    ]);
+    let stdout = run.join("build.jsonl");
+    Process::spawn_with_stdout(&mut build, &run.join("build.log"), &stdout)?.wait_success()?;
+    let wasm = stage(&built_executable(&fs::read(stdout)?, BIN)?, &run)?;
     let config = run.join("fastly.toml");
     fs::copy(
         fixture_root().join("crates/fixture-fastly/fastly.toml"),
