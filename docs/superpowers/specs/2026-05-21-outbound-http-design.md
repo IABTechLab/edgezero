@@ -4892,7 +4892,10 @@ runtime belongs in a separate CLI lifecycle specification.
   URI rules (§3.1.3): lowercase scheme and host; strip `:443` for `https` and
   `:80` for `http`; reject userinfo and fragments. Manifest host entries are
   declarations, not request targets, so paths and queries are also rejected. Drift
-  comparison is set-based and order-insensitive.
+  comparison is set-based and order-insensitive. A platform entry with another literal
+  scheme (for example `redis://` or `postgres://`) serves Spin's non-HTTP outbound APIs,
+  which outbound HTTP never consults, so the comparison skips it. Wildcard-scheme
+  (`*://`) and templated entries still fail as unverifiable.
 
   The absent default deliberately remains `["https://*:*"]`; it is not widened to
   cleartext HTTP. Apps that need cleartext outbound access declare it explicitly.
