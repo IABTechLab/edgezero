@@ -94,6 +94,22 @@ settings, and request records.
   native TTL on `ttl_epoch_s`; never delete their per-key allocator rows. celld records need
   the stock store service's record API version 1.
 
+### KV-backed Geo
+
+- Axum can opt into lookup from a pinned KV dataset with the `geo-kv` feature. Off is still
+  the default. See the [native Geo guide](docs/guide/native-geo.md#serve-a-csv-backed-kv-index)
+  for setup and request budgets. Request-time lookup failures log
+  `event=geo_lookup_failed reason=saturated|timeout|store` once per reason, then
+  `event=geo_lookup_recovered`, without reader IPs or keys.
+- `GeoUnavailableReason` adds `MissingReaderIp`, `NoMatch`, and `UnsupportedGeography` and is
+  now non-exhaustive. Handle the new reasons where relevant and keep a wildcard that treats
+  unknown reasons as unavailable. Add wildcard arms to exhaustive matches on `GeoSource` and
+  `GeoTrustBasis` when upgrading from the earlier CloudFront-only API. `NativeGeoSelection`
+  and `NativeGeoConfigError` are now non-exhaustive, so Axum callers that match either need
+  a wildcard arm. `NativeGeoSelection::Kv` exists only with the `geo-kv` feature.
+- `kv` is reserved for the built-in provider. If an application uses `kv` as a supplied
+  provider label, rename it to an application-specific value, such as `example.kv`.
+
 ### Axum buffered JSON limits and body API
 
 - **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB

@@ -3,6 +3,8 @@
 
 #[path = "../../../edgezero-core/tests/fixtures/production_handlers.rs"]
 mod fixture;
+#[cfg(feature = "geo-kv")]
+mod geo_artifact;
 
 use std::cell::Cell;
 use std::env;
@@ -44,6 +46,7 @@ use edgezero_core::ingress::{
     AdmissionDecision, CheckedEffectiveHost, CheckedHostSource, IngressGrant,
 };
 use edgezero_core::key_value_store::KvHandle;
+use edgezero_core::manifest::{BakedManifest, Manifest};
 use edgezero_core::middleware::{Middleware, Next};
 use edgezero_core::params::PathParams;
 use edgezero_core::probe::{self, LifecyclePhase, LifecycleReader};
@@ -300,6 +303,9 @@ impl Hooks for FixtureApp {
         log::info!("fixture configured");
         if mode().starts_with("geo-") {
             app.set_ingress_admission_policy(|head| {
+                if head.target().path() == "/geo-abort" {
+                    return AdmissionDecision::Abort;
+                }
                 assert!(
                     !head.headers().contains_key("x-origin-verify-fixture"),
                     "origin credential removed before admission"
@@ -323,6 +329,17 @@ impl Hooks for FixtureApp {
             app.set_monotonic_clock(MonotonicClock::new(move || frozen));
         }
         Ok(())
+    }
+
+    /// `geo-manifest` bakes `CloudFront` geo with the credential header; the ALB
+    /// networks come from `EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS`.
+    fn manifest() -> BakedManifest {
+        if mode().starts_with("geo-manifest") {
+            return Manifest::from_baked_json(
+                r#"{"adapters":{"axum":{"geo":{"provider":"cloudfront","origin_credential_header_name":"x-origin-verify-fixture"}}}}"#,
+            );
+        }
+        BakedManifest::Absent
     }
 
     fn owns_logging() -> bool {
@@ -389,6 +406,15 @@ impl Hooks for FixtureApp {
 
     fn stores() -> StoresMetadata {
         let selected = mode();
+        if selected == "geo-kv" {
+            return StoresMetadata {
+                kv: Some(StoreMetadata {
+                    ids: &["fixture_geo"],
+                    default: "fixture_geo",
+                }),
+                ..StoresMetadata::default()
+            };
+        }
         if selected.starts_with("geo-") {
             return StoresMetadata::default();
         }
@@ -1011,6 +1037,10 @@ fn geo_json(outcome: &GeoOutcome) -> Value {
                 json!({"provider": provider.as_str(), "status": match reason {
                     GeoUnavailableReason::MissingMetadata => "missing_metadata",
                     GeoUnavailableReason::UntrustedIngress => "untrusted_ingress",
+                    GeoUnavailableReason::MissingReaderIp => "missing_reader_ip",
+                    GeoUnavailableReason::NoMatch => "no_match",
+                    GeoUnavailableReason::UnsupportedGeography => "unsupported_geography",
+                    _ => "unavailable",
                 }})
             }
             GeoStatus::Error(error) => {
@@ -1062,8 +1092,13 @@ async fn geo_observation(mut ctx: RequestContext) -> Result<Response, EdgeError>
         .headers()
         .get("cloudfront-viewer-country")
         .and_then(|value| value.to_str().ok());
+    #[cfg(feature = "geo-kv")]
+    let kv_reads = geo_artifact::READS.load(Ordering::Relaxed);
+    #[cfg(not(feature = "geo-kv"))]
+    let kv_reads = 0_usize;
     json_response(&json!({
         "geo": geo_json(ctx.geo()),
+        "kv_reads": kv_reads,
         "credential_absent": credential_absent,
         "effective_client": original.effective_client,
         "immutable": ctx.geo() == &original.outcome,
@@ -1079,6 +1114,10 @@ async fn geo_observation(mut ctx: RequestContext) -> Result<Response, EdgeError>
     reason = "test-only initializer asserts root-free startup, capability capture and known-valid forged state"
 )]
 fn run_geo_fixture(selected: &str) -> anyhow::Result<()> {
+    if selected == "geo-manifest-dev" {
+        // The dev runner ignores the manifest table; only settings select geo.
+        return run_app::<FixtureApp>();
+    }
     let address: SocketAddr = env::var("FIXTURE_BIND")?.parse()?;
     let peer_network = if selected.ends_with("untrusted") {
         "192.0.2.1/32"
@@ -1102,15 +1141,23 @@ fn run_geo_fixture(selected: &str) -> anyhow::Result<()> {
     } else {
         NativeGeoSelection::CloudFront { policy }
     };
-    let mut options = AxumRunOptions::new(address)?.with_geo(selection);
-    if selected == "geo-supplied-untrusted" {
-        options = options.with_trusted_proxy_policy(TrustedProxyPolicy::new(
-            ForwardingHeaderFamily::XForwarded,
-            ["127.0.0.1/32"],
-        )?);
-    }
-    // Capture from the same finalized options, without bypassing the runner's validation.
-    let capability = options.geo_capability();
+    let (options, capability) = if selected == "geo-manifest" {
+        // No `with_geo`: the baked manifest and EDGEZERO__ settings select geo.
+        let options = AxumRunOptions::from_env()?;
+        let capability = options.geo_capability_for::<FixtureApp>();
+        (options, capability)
+    } else {
+        let mut options = AxumRunOptions::new(address)?.with_geo(selection);
+        if selected == "geo-supplied-untrusted" {
+            options = options.with_trusted_proxy_policy(TrustedProxyPolicy::new(
+                ForwardingHeaderFamily::XForwarded,
+                ["127.0.0.1/32"],
+            )?);
+        }
+        // Capture from the same finalized options, without bypassing the runner's validation.
+        let capability = options.geo_capability();
+        (options, capability)
+    };
     let is_off = selected == "geo-off";
     let (sender, receiver) = oneshot::channel();
     run_app_with_options_and_initializer::<FixtureApp, _, _>(
@@ -1139,6 +1186,37 @@ fn run_geo_fixture(selected: &str) -> anyhow::Result<()> {
                     provider: GeoProviderId::new("forged-app-state").expect("fixture provider ID"),
                     status: GeoStatus::Error(GeoError::ProviderFailure),
                 });
+                app.insert_state(Arc::new(StopState(Mutex::new(Some(sender)))));
+                println!("INITIALIZED");
+                Ok(())
+            })
+        },
+    )
+}
+
+#[cfg(feature = "geo-kv")]
+fn run_kv_geo_fixture() -> anyhow::Result<()> {
+    use edgezero_adapter_axum::dev_server::run_app_with_native_stores;
+    use edgezero_adapter_axum::native_stores::NativeStoreOverrides;
+    // The app owns logging in this mode; install one so operator events reach the output.
+    SimpleLogger::new().with_level(LevelFilter::Info).init()?;
+    let options = AxumRunOptions::from_env()?;
+    let mut overrides = NativeStoreOverrides::default();
+    if let Some(root) = env::var_os("FIXTURE_GEO_ARTIFACT") {
+        overrides.insert_kv(
+            "fixture_geo",
+            KvHandle::new(Arc::new(geo_artifact::Artifact(root.into()))),
+        )?;
+    }
+    let (sender, receiver) = oneshot::channel();
+    run_app_with_native_stores::<FixtureApp, _, _>(
+        options,
+        overrides,
+        async move {
+            let _closed = receiver.await;
+        },
+        move |app, _stores| {
+            Box::pin(async move {
                 app.insert_state(Arc::new(StopState(Mutex::new(Some(sender)))));
                 println!("INITIALIZED");
                 Ok(())
@@ -1296,6 +1374,10 @@ fn main() -> anyhow::Result<()> {
     let selected = mode();
     if selected.starts_with("diagnostics") {
         return run_native_fixture(&selected);
+    }
+    #[cfg(feature = "geo-kv")]
+    if selected == "geo-kv" {
+        return run_kv_geo_fixture();
     }
     if selected.starts_with("geo-") {
         return run_geo_fixture(&selected);

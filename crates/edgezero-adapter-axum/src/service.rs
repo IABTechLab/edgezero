@@ -325,6 +325,10 @@ impl AxumServiceState {
             .await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ingress owner keeps sanitization, admission and Geo resolution in order"
+    )]
     async fn dispatch_scoped_request(
         &self,
         mut request: Request<AxumBody>,
@@ -425,7 +429,14 @@ impl AxumServiceState {
                 .await;
             }
         };
-        let geo = self.geo.resolve(geo_assertions);
+        let geo = self
+            .geo
+            .resolve_request(
+                remote_addr,
+                geo_assertions,
+                parts.extensions.get::<NativeIngressMetadata>(),
+            )
+            .await;
         Ok(self
             .dispatch_prepared(prepared, parts, native_body, connection, guard, geo)
             .await)

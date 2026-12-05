@@ -24,7 +24,7 @@ use crate::diagnostics::{NativeDiagnosticsHandle, NativeSession};
 use crate::outbound_executor::{AxumOutboundExecutor, AxumOutboundExecutorHandle};
 pub use crate::run_options::AxumRunOptions;
 use crate::run_options::{
-    JsonBodyLimit, config_path, failure, native_limit_setting, native_request_setting,
+    JsonBodyLimit, config_path, failure, geo_setting, native_limit_setting, native_request_setting,
     native_settings,
 };
 use crate::trusted_proxy::TrustedProxyPolicy;
@@ -48,6 +48,7 @@ use edgezero_core::config_store::{ConfigStoreError, ConfigStoreHandle, ConfigSto
 use edgezero_core::env_config::EnvConfig;
 use edgezero_core::key_value_store::{KvError, KvHandle};
 use edgezero_core::logging::{BOOT_LOG_LEVEL, BOOT_LOG_TARGET, resolve_logging_level};
+use edgezero_core::manifest::BakedManifest;
 #[cfg(test)]
 use edgezero_core::router::RouterService;
 use edgezero_core::secret_store::SecretHandle;
@@ -63,7 +64,7 @@ use tokio::time::{Instant as NativeInstant, sleep_until};
 use crate::config_store::AxumConfigStore;
 use crate::config_store_limits::ConfigStoreLimits;
 use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
-use crate::geo::NativeGeo;
+use crate::geo::{self, NativeGeo};
 use crate::ingress_config::AxumIngressConfig;
 use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
 use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeStoreSource};
@@ -1182,7 +1183,10 @@ where
     A: Hooks,
     F: FnOnce() -> anyhow::Result<()>,
 {
-    let (env, json_body_limit, native) = capture_dev_environment(vars_os())?;
+    let (env, json_body_limit, mut native) = capture_dev_environment(vars_os())?;
+    // The dev server ignores the manifest table: its deployment-only values are
+    // usually absent locally. Settings alone opt a dev run into geo.
+    let geo = geo::resolve(None, &env, &BakedManifest::Absent, &native.policy)?;
     if !A::owns_logging() {
         app_logger(&env)
             .init()
@@ -1215,6 +1219,8 @@ where
                 config: build_config_registry(metadata.config, &env, config_limits)?,
                 secrets: build_secret_registry(metadata.secrets, &env),
             };
+            let max_object_bytes = geo.max_object_bytes(None)?;
+            native.geo = geo.prepare(stores.kv(), max_object_bytes).await?;
             prepare_transport(app, stores, json_body_limit, native)
         },
     )
@@ -1236,8 +1242,11 @@ where
                 "not supported by the development runner; use run_generated_app or run_production_app",
             ));
         }
-        let setting = config_path(key, cfg!(windows))
-            .and_then(|path| native_limit_setting(&path).or_else(|| native_request_setting(&path)));
+        let setting = config_path(key, cfg!(windows)).and_then(|path| {
+            native_limit_setting(&path)
+                .or_else(|| native_request_setting(&path))
+                .or_else(|| geo_setting(&path))
+        });
         match (os_value.to_str(), setting) {
             (Some(value), _) => pairs.push((key.to_owned(), value.to_owned())),
             (None, Some(category)) => {
@@ -1432,12 +1441,12 @@ where
         &'startup PreparedStores,
     ) -> LocalStartupFuture<'startup>,
 {
-    let geo = options.native_geo()?;
-    let native = NativeHosting {
+    let geo = options.native_geo(&A::manifest())?;
+    let mut native = NativeHosting {
         diagnostics: options.diagnostics(),
         policy: options.trusted_proxy_policy(),
         request_records: options.request_records(),
-        geo,
+        geo: NativeGeo::default(),
     };
     let ingress = AxumIngressConfig::from_env(options.env_config())?;
     run_local(
@@ -1448,6 +1457,7 @@ where
         async move {
             let metadata = A::stores();
             let sources = NativeSourcePlan::validate(metadata, &options, overrides)?;
+            let max_object_bytes = geo.max_object_bytes(Some(&sources))?;
             if let RunMode::ProductionStandalone(grace) = mode {
                 init_logging::<A>(options.logging_level(), grace)?;
             }
@@ -1460,6 +1470,7 @@ where
                 app.record_store_requirements(),
             )
             .await?;
+            native.geo = geo.prepare(stores.kv(), max_object_bytes).await?;
             let transport = AxumOutboundClient::try_transport()
                 .map_err(|_error| failure("transport", "HTTP client", "initialization failed"))?;
             initialize(&mut app, &stores).await.map_err(|error| {

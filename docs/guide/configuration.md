@@ -561,6 +561,34 @@ implicitly applying manifest defaults or changing global state.
 All managed adapter loggers retain `edgezero::boot` errors and warnings at `Warn` even when
 ordinary runtime logging is `Off`. See [Logging Initialisation](/guide/adapters/overview#logging-initialisation).
 
+### Geo (Axum only)
+
+`[adapters.axum.geo]` selects native geo so `RequestContext::geo()` works without application
+code. Fastly and Cloudflare always report their platform's geo, and other adapters reject the
+table.
+
+```toml
+[adapters.axum.geo]
+provider = "cloudfront"
+origin_credential_header_name = "x-origin-verify-randomsuffix"
+# alb_peer_cidrs usually comes from EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS at deploy time
+```
+
+| Field                           | Runtime override                                        | Description                                                      |
+| ------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------- |
+| `provider`                      | `EDGEZERO__ADAPTER__GEO__PROVIDER`                      | `off`, `cloudfront` with `geo-cloudfront`, or `kv` with `geo-kv` |
+| `alb_peer_cidrs`                | `EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS` (comma list)   | CloudFront: ALB peer networks admitted as the source             |
+| `origin_credential_header_name` | `EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME` | CloudFront: header the ALB strips; never the credential          |
+| `store_id`                      | `EDGEZERO__ADAPTER__GEO__STORE_ID`                      | KV: declared logical store ID                                    |
+| `pin`                           | `EDGEZERO__ADAPTER__GEO__PIN`                           | KV: `<generation>@<manifest-sha256>`                             |
+| `reader_ip`                     | `EDGEZERO__ADAPTER__GEO__READER_IP`                     | KV: `direct-peer` or `forwarded-required`                        |
+| `lookup_timeout_ms`             | `EDGEZERO__ADAPTER__GEO__LOOKUP_TIMEOUT_MS`             | KV: positive per-lookup deadline in milliseconds                 |
+| `max_in_flight`                 | `EDGEZERO__ADAPTER__GEO__MAX_IN_FLIGHT`                 | KV: positive limit on concurrent lookups per instance            |
+
+Each runtime setting overrides its manifest key. See the native Geo guide for
+[precedence and validation](./native-geo.md#select-from-the-manifest-and-settings) and
+[KV serving requirements](./native-geo.md#serve-a-csv-backed-kv-index).
+
 ## Full Example
 
 ```toml
