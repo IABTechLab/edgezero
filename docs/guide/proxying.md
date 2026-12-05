@@ -136,6 +136,45 @@ boilerplate. A closed canonical scope never falls back to caller-owned work. Exi
 caps, source errors and provider-side cancellation guarantees are unchanged; hosted qualification
 remains separate.
 
+## Request-local cache metadata
+
+`OutboundCachePolicy::PlatformDefaultWithSurrogateKey(HeaderValue)` preserves Fastly
+surrogate-key purge metadata while leaving origin freshness unchanged. The value can contain
+space-separated keys, such as an all-scope key and a URL-specific key. It is SDK cache metadata,
+not an origin-visible `Surrogate-Key` request header.
+
+```rust
+use edgezero_core::http::HeaderValue;
+use edgezero_core::{OutboundCachePolicy, OutboundRequest};
+
+let request = OutboundRequest::get("https://origin.example.com/article")?
+    .cache_policy(OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
+        HeaderValue::from_static("example-all example-reader-0123"),
+    ));
+let policy = request.cache_policy_setting();
+```
+
+Fastly extends origin response surrogate keys without a TTL/stale override. Origin
+`private`/`no-store` remains origin policy; tags are not permission to cache a private response.
+A tag list must contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e`
+and are separated by ASCII spaces. A malformed or empty list returns `BadRequest` before
+body polling or provider I/O. No keys are filtered or deduplicated, and EdgeZero adds no size
+or count limit. Parse application strings into `HeaderValue` at their boundary, but note that
+a successful conversion does not validate the tag list. If the application requires purge
+tags, do not silently fall back to untagged default caching.
+
+The enum cannot combine a tag with `Bypass`, because Fastly's tag setter clears pass mode.
+Replacing a cache policy replaces that whole selection. The enum is `Clone`, not `Copy`;
+`cache_policy_setting()` borrows it and parts/redirect replay retain it explicitly.
+Axum and Spin accept valid tags without changing their transport. Cloudflare rejects tagged
+requests before Fetch because it cannot apply the tags. Untagged `PlatformDefault` still
+leaves Fetch caching unchanged, and `Bypass` still maps to `NoStore`.
+
+Image Optimizer still requires exactly `PlatformDefault`. SDK 0.13.3 overrides custom cache
+metadata on that path, so tagged-default plus optimizer is rejected before upload polling or
+provider I/O, not accepted with a silently discarded purge tag. Signed HEAD bypass and a
+separate signed optimized GET retain their independent existing policies.
+
 ## Following Redirects
 
 `HttpClient::follow` is an explicit per-call choice with a mandatory target policy and hop limit.

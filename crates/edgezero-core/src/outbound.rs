@@ -413,11 +413,22 @@ pub struct ResponseBodyPolicy {
 }
 
 /// Controls use of an adapter-managed intermediary cache for one request.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+///
+/// A surrogate key is mutually exclusive with bypass: Fastly's SDK setter clears
+/// pass mode. Tagging does not override origin freshness or make private responses
+/// cacheable. Cloudflare rejects tagged requests. Axum and Spin accept valid tags
+/// without changing transport behavior.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum OutboundCachePolicy {
     Bypass,
     #[default]
     PlatformDefault,
+    /// Fastly cache metadata, not an outbound `Surrogate-Key` request header.
+    ///
+    /// The value must contain at least one key. Keys contain only printable ASCII
+    /// bytes 0x21..=0x7e, separated by ASCII spaces. Preflight rejects an invalid list
+    /// before body polling or provider I/O. Image Optimizer rejects this variant.
+    PlatformDefaultWithSurrogateKey(HeaderValue),
 }
 
 #[derive(Clone)]
@@ -822,6 +833,15 @@ impl HttpClient {
             .start_batch_until(OutboundPreparedBatch::new(context, slots))
     }
 
+    /// Returns the provider's paired clock and timer factory without creating a
+    /// timer or starting an exchange. Waiting retains `OutboundTime`'s existing
+    /// deadline, failure and cancellation semantics.
+    #[must_use]
+    #[inline]
+    pub fn time(&self) -> OutboundTime {
+        self.inner.time()
+    }
+
     #[inline]
     pub fn with_client<Client>(client: Client) -> Self
     where
@@ -1104,6 +1124,13 @@ impl OutboundRequest {
     pub fn cache_policy(mut self, policy: OutboundCachePolicy) -> Self {
         self.cache_policy = policy;
         self
+    }
+
+    /// Borrows the request-local cache selection without cloning tag metadata.
+    #[must_use]
+    #[inline]
+    pub fn cache_policy_setting(&self) -> &OutboundCachePolicy {
+        &self.cache_policy
     }
 
     #[must_use]
@@ -1892,7 +1919,7 @@ pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU6
     .boxed_local()
 }
 
-/// Validates the adapter-independent outbound method, body, and response-policy contract.
+/// Validates the adapter-independent outbound method, body, cache, and response-policy contract.
 /// Adapter-specific supported-option checks must run first. Begin requires buffered
 /// uploads; Batch requires buffered uploads and responses. Validation never polls a body.
 ///
@@ -1919,6 +1946,7 @@ pub fn validate_for_dispatch(
         )));
     }
     image_optimizer::validate_options(request)?;
+    validate_surrogate_keys(request.cache_policy_setting())?;
     if !matches!(
         request.method,
         Method::GET
@@ -2001,6 +2029,22 @@ pub fn validate_for_dispatch(
             return Err(EdgeError::internal(anyhow::anyhow!(
                 "outbound batches require buffered responses; use send for a streamed response",
             )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_surrogate_keys(policy: &OutboundCachePolicy) -> Result<(), EdgeError> {
+    if let OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) = policy {
+        let keys = value.as_bytes();
+        if !keys
+            .iter()
+            .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
+            || !keys.iter().any(u8::is_ascii_graphic)
+        {
+            return Err(EdgeError::bad_request(
+                "surrogate keys must be a non-empty space-separated list of printable ASCII keys",
+            ));
         }
     }
     Ok(())
