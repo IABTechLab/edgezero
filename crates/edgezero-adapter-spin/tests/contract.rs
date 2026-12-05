@@ -55,6 +55,9 @@ mod tests {
     use edgezero_core::geo::{GeoError, GeoOutcome, GeoProviderId, GeoStatus};
     use edgezero_core::http::{Response, StatusCode, request_builder, response_builder};
     use edgezero_core::key_value_store::{KvError, KvHandle, KvPage, KvStore};
+    use edgezero_core::record_store::{
+        Record, RecordBinding, RecordPage, RecordPartition, RecordWrite, RecordWriteOutcome,
+    };
     use edgezero_core::router::RouterService;
     use edgezero_core::secret_store::{
         SecretError, SecretHandle, SecretStore, finish_bounded_secret_read,
@@ -180,6 +183,62 @@ mod tests {
             _ttl: Duration,
         ) -> Result<(), KvError> {
             Ok(())
+        }
+
+        fn record_binding(&self) -> Option<RecordBinding> {
+            None
+        }
+
+        async fn record_delete(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<(), KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_delete".to_owned(),
+            })
+        }
+
+        async fn record_exists_strong(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<bool, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_exists_strong".to_owned(),
+            })
+        }
+
+        async fn record_insert(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+            _write: RecordWrite<'_>,
+        ) -> Result<RecordWriteOutcome, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_insert".to_owned(),
+            })
+        }
+
+        async fn record_list_partition(
+            &self,
+            _partition: &RecordPartition,
+            _cursor: Option<&str>,
+            _limit: usize,
+        ) -> Result<RecordPage, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_list_partition".to_owned(),
+            })
+        }
+
+        async fn record_lookup(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<Option<Record>, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_lookup".to_owned(),
+            })
         }
     }
 
@@ -363,6 +422,54 @@ mod tests {
     #[test]
     fn deadline_body_releases_source_when_timeout_is_emitted() {
         assert!(deadline_body_releases_source());
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn unbound_record_requirement_answers_a_server_error() {
+        use edgezero_adapter_spin::outbound::test_support::dispatch_ingress_with;
+        use edgezero_core::RecordKeyLayout;
+        use edgezero_core::http::{Method, Uri};
+        use std::io::Error as IoError;
+
+        struct Layout;
+        impl RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "spin.record-contract"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        let mut app = build_test_app();
+        app.require_record_store("identity", Layout).unwrap();
+        // No record registry is wired, so every route answers 500 before routing.
+        let mut envelope = block_on(dispatch_ingress_with(
+            &app,
+            Method::GET,
+            Uri::from_static("/uri"),
+            || Ok(stream::empty::<Result<Bytes, IoError>>()),
+            Ok,
+        ))
+        .expect("response");
+        assert_eq!(
+            envelope.response_mut().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]

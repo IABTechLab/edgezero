@@ -105,7 +105,34 @@ fn build_target_app<A>() -> Result<App, EdgeError>
 where
     A: Hooks,
 {
-    App::build::<A>(FASTLY_PLATFORM)
+    let app = App::build::<A>(FASTLY_PLATFORM)?;
+    let metadata = A::stores().kv;
+    if app
+        .record_store_requirements()
+        .keys()
+        .any(|id| !metadata.is_some_and(|meta| meta.ids.contains(&id.as_str())))
+    {
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "record declaration uses an undeclared ID"
+        )));
+    }
+    Ok(app)
+}
+
+/// Builds an app for an entrypoint that wires no KV store, where a declared record store
+/// could never be served.
+#[cfg(any(feature = "fastly", test))]
+fn build_app_without_kv<A>() -> Result<App, EdgeError>
+where
+    A: Hooks,
+{
+    let app = build_target_app::<A>()?;
+    if !app.record_store_requirements().is_empty() {
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "run_app_with_config does not wire KV; use run_app for record stores"
+        )));
+    }
+    Ok(app)
 }
 
 #[cfg(feature = "fastly")]
@@ -258,6 +285,7 @@ where
 /// Dispatch with an explicitly wired config store. Its name comes from the caller,
 /// and its default key is `"default"`, not a manifest logical ID. KV is not
 /// automatically injected; use [`request::FastlyService`] for explicit bindings.
+/// An app that declares a record store fails assembly here; use [`run_app`].
 ///
 /// # Errors
 /// Returns logger setup, required-store, admission-abort or terminal-delivery errors.
@@ -276,7 +304,7 @@ where
     let req = fastly::Request::from_client();
     let clock = MonotonicClock::default();
     let request_start = clock.now();
-    let app = match build_target_app::<A>() {
+    let app = match build_app_without_kv::<A>() {
         Ok(app) => app,
         Err(error) => {
             return request::send_assembly_error(req, error, request_start, clock)
@@ -322,6 +350,88 @@ mod fastly_logging_tests {
         assert_eq!(logging.endpoint, None);
         assert!(!logging.use_fastly_logger);
         assert!(logging.echo_stdout);
+    }
+}
+
+#[cfg(test)]
+mod record_requirement_tests {
+    use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
+    use edgezero_core::key_value_store::KvError;
+    use edgezero_core::router::RouterService;
+    use edgezero_core::{EdgeError, RecordKeyLayout};
+
+    struct Layout;
+    impl RecordKeyLayout for Layout {
+        fn id(&self) -> &'static str {
+            "platform.record-test"
+        }
+
+        fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+            Ok("group/")
+        }
+
+        fn validate(&self) -> Result<(), KvError> {
+            Ok(())
+        }
+
+        fn validate_partition(&self, prefix: &str) -> Result<(), KvError> {
+            if prefix == "group/" {
+                Ok(())
+            } else {
+                Err(KvError::Validation("incomplete partition".to_owned()))
+            }
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+    }
+
+    struct Required<const DECLARED: bool>;
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "record startup fixture retains unrelated Hooks defaults"
+    )]
+    impl<const DECLARED: bool> Hooks for Required<DECLARED> {
+        fn configure(app: &mut App) -> Result<(), EdgeError> {
+            app.require_record_store("identity", Layout)?;
+            Ok(())
+        }
+        fn routes() -> Result<RouterService, EdgeError> {
+            Ok(RouterService::builder().build())
+        }
+        fn stores() -> StoresMetadata {
+            StoresMetadata {
+                kv: DECLARED.then_some(StoreMetadata {
+                    ids: &["identity"],
+                    default: "identity",
+                }),
+                ..StoresMetadata::default()
+            }
+        }
+    }
+
+    #[test]
+    fn record_layouts_must_name_declared_ids_without_opening_a_provider() {
+        super::build_target_app::<Required<true>>().unwrap();
+        let Err(error) = super::build_target_app::<Required<false>>() else {
+            panic!("an undeclared record store ID must prevent assembly");
+        };
+        assert_eq!(error.status().as_u16(), 500);
+        assert!(
+            error
+                .message()
+                .contains("record declaration uses an undeclared ID")
+        );
+    }
+
+    #[test]
+    fn entrypoints_without_kv_reject_record_declarations_at_assembly() {
+        let Err(error) = super::build_app_without_kv::<Required<true>>() else {
+            panic!("an entrypoint without KV must not assemble a record app");
+        };
+        assert_eq!(error.status().as_u16(), 500);
+        assert!(error.message().contains("use run_app for record stores"));
     }
 }
 

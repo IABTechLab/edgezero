@@ -206,6 +206,7 @@ impl AxumRunOptions {
         options.capture_selected_tokens(
             cfg!(feature = "aws-appconfig-agent"),
             cfg!(feature = "celld-kv"),
+            cfg!(feature = "celld-records"),
             |name| var_os(name),
         )?;
         Ok(options)
@@ -216,13 +217,14 @@ impl AxumRunOptions {
     where
         Lookup: FnMut(&str) -> Option<OsString>,
     {
-        self.capture_selected_tokens(true, true, lookup)
+        self.capture_selected_tokens(true, true, true, lookup)
     }
 
     fn capture_selected_tokens<Lookup>(
         &mut self,
         agent: bool,
         celld_kv: bool,
+        celld_records: bool,
         mut lookup: Lookup,
     ) -> anyhow::Result<()>
     where
@@ -241,9 +243,14 @@ impl AxumRunOptions {
             }
             if celld_kv {
                 for binding in document.kv().values() {
-                    if let NativeKvBinding::Celld(settings) = binding
-                        && let Some(name) = settings.access.token_env()
-                    {
+                    let selected = match binding {
+                        NativeKvBinding::Celld(settings) => Some(settings),
+                        NativeKvBinding::CelldRecords(settings) => {
+                            celld_records.then_some(settings)
+                        }
+                        NativeKvBinding::DynamoDb(_) | NativeKvBinding::DynamoDbRecords(_) => None,
+                    };
+                    if let Some(name) = selected.and_then(|settings| settings.access.token_env()) {
                         names.entry(name.to_owned()).or_default().1 = true;
                     }
                 }
@@ -867,9 +874,17 @@ mod tests {
     }
 
     #[test]
-    fn celld_capture_unions_kv_names_and_validates_shared_aws_use() {
+    fn celld_capture_unions_raw_and_record_names_and_validates_shared_aws_use() {
         for (input, expected) in [
             (CELLD.to_owned(), 1),
+            (
+                CELLD.replace("provider=\'celld-kv\'", "provider=\'celld-records\'"),
+                1,
+            ),
+            (
+                CELLD.replacen("provider=\'celld-kv\'", "provider=\'celld-records\'", 1),
+                1,
+            ),
             (
                 CELLD.replace(
                     "[kv.state.access]\nmode='authenticated'\ntoken_env='CELL_TOKEN'",
