@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Axum diagnostics and proxy trust
+
+- **Breaking:** Managed Axum hosting now removes raw `Forwarded` and every `X-Forwarded-*`
+  field before admission, under every proxy policy, including the default no-trust policy.
+  Use checked metadata in place of those headers. Invalid or unresolved assertions from a
+  trusted proxy leave the client unavailable; the socket peer is still available separately.
+- **Breaking:** On managed Axum, `edgezero_core::ForwardedHost` returns the trust-checked
+  public host and never reads raw `X-Forwarded-Host`. Without trusted proxy configuration
+  that is the direct `Host`, or `localhost` when there is none. Fastly, Cloudflare, Spin, and
+  the low-level `request::into_core_request` converter still return the raw,
+  client-controlled header.
+- **Breaking:** Managed framework path, query, and form parse errors return fixed text with
+  HTTP 400, and managed `Validated*` extractors return `validation failed` with HTTP 422. JSON
+  parse errors on bodies carrying the native buffering policy, including those from the
+  low-level converter, return `invalid JSON payload` without serde detail.
+
+See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration, readiness
+settings, and request records.
+
 ### Axum buffered JSON limits and body API
 
 - **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB

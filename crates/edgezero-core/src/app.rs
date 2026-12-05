@@ -1,3 +1,4 @@
+use std::panic::catch_unwind;
 use std::sync::Arc;
 
 use crate::body::Body;
@@ -16,18 +17,17 @@ use crate::ingress::{
 use crate::logging::BOOT_LOG_TARGET;
 use crate::manifest::{BakedManifest, ResolvedLoggingConfig};
 use crate::platform::PlatformMetadata;
-use crate::response::IntoResponse as _;
 use crate::response_egress::{
     DEFAULT_RESPONSE_WRITE_BUDGET, DetachedResponseEgressDecision,
     DetachedResponseEgressDecisionFactory, DetachedResponseEgressHead, ResponseEgressCompletion,
-    ResponseEgressDeadline, ResponseEgressEnvelope, ResponseEgressHead, ResponseEgressObserver,
-    ResponseEgressObserverHandle, ResponseEgressPolicy, ResponseEgressPolicyCallback,
-    ResponseEgressRequestMetadata, default_response_egress_policy,
+    ResponseEgressDeadline, ResponseEgressEnvelope, ResponseEgressFailureClassification,
+    ResponseEgressHead, ResponseEgressObserver, ResponseEgressObserverHandle, ResponseEgressPolicy,
+    ResponseEgressPolicyCallback, ResponseEgressRequestMetadata, default_response_egress_policy,
 };
 use crate::response_headers::{
     RequiredErrorResponseHeaders, SynthesizedResponseHeaders, SynthesizedResponseHeadersError,
 };
-use crate::router::{RouteMetadata, RouterService};
+use crate::router::{RouteErrorKind, RouteMetadata, RouterService};
 use crate::time::{MonotonicClock, MonotonicInstant};
 
 /// Canonical adapter name for the Axum adapter.
@@ -39,7 +39,21 @@ const DEFAULT_APP_NAME: &str = "EdgeZero App";
 pub const FASTLY_ADAPTER: &str = "fastly";
 /// Canonical adapter name for the Spin adapter.
 pub const SPIN_ADAPTER: &str = "spin";
-type ErrorResponseRenderer = Arc<dyn Fn(EdgeError) -> Response + Send + Sync + 'static>;
+enum ErrorResponseRenderer {
+    Custom(Arc<dyn Fn(EdgeError) -> Response + Send + Sync + 'static>),
+    Default,
+}
+
+/// Controls framework-generated routing and extraction error detail on a managed adapter path.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameworkErrorDetail {
+    /// Use fixed text for path, query and form parse errors, ordinary extractor validation
+    /// errors, and default routing responses.
+    CategoryOnly,
+    /// Retain the usual framework diagnostics.
+    Default,
+}
 
 /// Lightweight container around a `RouterService` that can be extended via hook implementations.
 pub struct App {
@@ -102,6 +116,7 @@ impl App {
         let request_start = prepared.request_start();
         let route = prepared.route_metadata().cloned();
         let (_resolved, _admitted, completion) = prepared.into_parts();
+        let failure = ResponseEgressFailureClassification::error(error.kind());
         self.response_egress_envelope(
             self.render_error_response(error),
             request_method,
@@ -110,6 +125,7 @@ impl App {
             completion,
         )
         .synthesized()
+        .with_failure(Some(failure))
     }
 
     /// Prepares canonical assembly-error egress without constructing or retaining an application.
@@ -226,6 +242,7 @@ impl App {
         request_method: Method,
         request_start: MonotonicInstant,
     ) -> IngressDispatchOutcome {
+        let failure = ResponseEgressFailureClassification::error(error.kind());
         let head = DetachedResponseEgressHead::new(
             &request_method,
             request_start,
@@ -249,7 +266,8 @@ impl App {
                         request_start,
                         completion,
                     )
-                    .synthesized(),
+                    .synthesized()
+                    .with_failure(Some(failure)),
                 ))
             }
         }
@@ -280,25 +298,56 @@ impl App {
         prepared: PreparedIngress,
         request: Request,
     ) -> ResponseEgressEnvelope {
+        self.dispatch_admitted_with_framework_error_detail(
+            prepared,
+            request,
+            FrameworkErrorDetail::Default,
+        )
+        .await
+    }
+
+    /// Dispatches with the requested framework error detail, preserving custom renderers.
+    #[doc(hidden)]
+    #[inline]
+    pub async fn dispatch_admitted_with_framework_error_detail(
+        &self,
+        prepared: PreparedIngress,
+        request: Request,
+        detail: FrameworkErrorDetail,
+    ) -> ResponseEgressEnvelope {
         let request_method = request.method().clone();
         let request_start = prepared.request_start();
         let route = prepared.route_metadata().cloned();
         let (resolved, admitted, completion) = prepared.into_parts();
-        let (response, synthesized) = match self
+        let (result, route_error, mut failure) = self
             .router
-            .dispatch_resolved(resolved, request, admitted)
+            .dispatch_resolved_outcome(resolved, request, admitted, detail)
             .await
-        {
-            Ok(response) => (response, false),
-            Err(error) => (self.render_error_response(error), route.is_none()),
+            .into_parts();
+        let synthesized = result.is_err() && route.is_none();
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                failure = Some(if route_error.is_some() {
+                    ResponseEgressFailureClassification::routing(error.kind())
+                } else {
+                    ResponseEgressFailureClassification::error(error.kind())
+                });
+                let fixed = if detail == FrameworkErrorDetail::CategoryOnly {
+                    match route_error {
+                        Some(RouteErrorKind::NotFound) => Some("route not found"),
+                        Some(RouteErrorKind::MethodNotAllowed) => Some("method not allowed"),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                self.render_error_response_with_message(error, fixed)
+            }
         };
-        let envelope = self.response_egress_envelope(
-            response,
-            request_method,
-            request_start,
-            route,
-            completion,
-        );
+        let envelope = self
+            .response_egress_envelope(response, request_method, request_start, route, completion)
+            .with_failure(failure);
         if synthesized {
             envelope.synthesized()
         } else {
@@ -442,13 +491,26 @@ impl App {
     }
 
     fn render_error_response(&self, error: EdgeError) -> Response {
+        self.render_error_response_with_message(error, None)
+    }
+
+    fn render_error_response_with_message(
+        &self,
+        error: EdgeError,
+        fixed: Option<&'static str>,
+    ) -> Response {
         let status = error.status();
         let overflow_origin = error.request_body_overflow_origin();
         let required_headers = match error.required_response_headers() {
             Ok(headers) => headers,
             Err(header_error) => return render_default_error_response(header_error),
         };
-        let mut response = (self.error_response_renderer)(error);
+        let mut response = match &self.error_response_renderer {
+            ErrorResponseRenderer::Default => {
+                render_default_error_response_with_message(error, fixed)
+            }
+            ErrorResponseRenderer::Custom(renderer) => renderer(error),
+        };
         *response.status_mut() = status;
         response.headers_mut().extend(required_headers.clone());
         response
@@ -541,7 +603,7 @@ impl App {
     where
         Renderer: Fn(EdgeError) -> Response + Send + Sync + 'static,
     {
-        self.error_response_renderer = Arc::new(renderer);
+        self.error_response_renderer = ErrorResponseRenderer::Custom(Arc::new(renderer));
     }
 
     /// Installs the synchronous body-blind ingress admission callback.
@@ -664,7 +726,7 @@ impl App {
                     deadline: head.write_deadline_after(DEFAULT_RESPONSE_WRITE_BUDGET),
                 }
             }),
-            error_response_renderer: Arc::new(render_default_error_response),
+            error_response_renderer: ErrorResponseRenderer::Default,
             ingress_head_limits: IngressHeadLimits::default(),
             ingress_policy: default_admission_policy(),
             monotonic_clock: MonotonicClock::default(),
@@ -801,10 +863,18 @@ pub trait Hooks {
 }
 
 fn render_default_error_response(error: EdgeError) -> Response {
-    match error.into_response() {
+    render_default_error_response_with_message(error, None)
+}
+
+fn render_default_error_response_with_message(
+    error: EdgeError,
+    fixed: Option<&'static str>,
+) -> Response {
+    match error.into_response_with_message(fixed) {
         Ok(response) => response,
-        Err(render_error) => {
-            log::error!("failed to render typed ingress error response: {render_error}");
+        Err(_render_error) => {
+            let _logged =
+                catch_unwind(|| log::error!("failed to render typed ingress error response"));
             // Keep the last-resort response independent of JSON serialization.
             let mut response = Response::new(Body::from(
                 r#"{"error":{"kind":"internal","message":"internal server error","status":500}}"#,
@@ -820,6 +890,233 @@ fn render_default_error_response(error: EdgeError) -> Response {
 
 #[cfg(test)]
 mod tests {
+    mod extraction_detail {
+        use super::*;
+        use crate::extractor::{
+            Form, Json, Path, Query, ValidatedForm, ValidatedFormWithin, ValidatedJson,
+            ValidatedJsonWithin, ValidatedPath, ValidatedQuery,
+        };
+        use serde::Deserialize;
+        use serde_json::json;
+        use std::num::NonZeroUsize;
+        use validator::Validate;
+
+        macro_rules! extraction_action {
+            ($name:ident, $input:ty) => {
+                #[crate::action]
+                async fn $name(_: $input) -> &'static str {
+                    "ok"
+                }
+            };
+        }
+
+        const SENTINEL: &str = "private-sentinel";
+
+        #[derive(Deserialize)]
+        enum Choice {
+            Allowed,
+        }
+
+        #[derive(Deserialize)]
+        struct ParseInput {
+            #[serde(rename = "value")]
+            _value: Choice,
+        }
+
+        #[derive(Deserialize, Validate)]
+        struct ValidateInput {
+            #[validate(length(max = 3_u64))]
+            value: String,
+        }
+
+        extraction_action!(parse_path, Path<ParseInput>);
+        extraction_action!(parse_query, Query<ParseInput>);
+        extraction_action!(parse_form, Form<ParseInput>);
+        extraction_action!(parse_json, Json<ParseInput>);
+        extraction_action!(validate_path, ValidatedPath<ValidateInput>);
+        extraction_action!(validate_query, ValidatedQuery<ValidateInput>);
+        extraction_action!(validate_form, ValidatedForm<ValidateInput>);
+        extraction_action!(validate_form_within, ValidatedFormWithin<ValidateInput, 32>);
+        extraction_action!(validate_json, ValidatedJson<ValidateInput>);
+        extraction_action!(validate_json_within, ValidatedJsonWithin<ValidateInput, 32>);
+
+        #[crate::action]
+        async fn application_validation_error() -> Result<&'static str, EdgeError> {
+            Err(EdgeError::validation(SENTINEL))
+        }
+
+        fn extraction_app() -> App {
+            App::new(
+                RouterService::builder()
+                    .post("/parse-path/{value}", parse_path)
+                    .post("/parse-query", parse_query)
+                    .post("/parse-form", parse_form)
+                    .post("/parse-json", parse_json)
+                    .post("/validate-path/{value}", validate_path)
+                    .post("/validate-query", validate_query)
+                    .post("/validate-form", validate_form)
+                    .post("/validate-form-within", validate_form_within)
+                    .post("/validate-json", validate_json)
+                    .post("/validate-json-within", validate_json_within)
+                    .post("/application-error", application_validation_error)
+                    .build(),
+            )
+        }
+
+        fn dispatch(app: &App, detail: FrameworkErrorDetail, path: &str, body: Body) -> Response {
+            let request = request_builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(body)
+                .expect("request");
+            let envelope = managed_dispatch_request(app, request, detail);
+            complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)))
+        }
+
+        #[test]
+        fn managed_extractor_errors_discard_input_before_rendering() {
+            let app = extraction_app();
+            let mut custom = extraction_app();
+            let seen = Arc::new(Mutex::new(None));
+            let renderer_seen = Arc::clone(&seen);
+            custom.set_error_response_renderer(move |error| {
+                *renderer_seen.lock().expect("seen") = Some(error.message());
+                let mut response = Response::new(Body::from("application-owned"));
+                response
+                    .headers_mut()
+                    .insert("x-renderer", HeaderValue::from_static("custom"));
+                response
+            });
+
+            let form = format!("value={SENTINEL}");
+            let json = json!({"value": SENTINEL}).to_string();
+            let parse_failures = [
+                (
+                    "/parse-path/private-sentinel",
+                    "",
+                    "invalid path parameters",
+                ),
+                (
+                    "/parse-query?value=private-sentinel",
+                    "",
+                    "invalid query string",
+                ),
+                ("/parse-form", form.as_str(), "invalid form payload"),
+            ]
+            .map(|(path, body, fixed)| (path, body, StatusCode::BAD_REQUEST, fixed));
+            let validation_failures = [
+                ("/validate-path/private-sentinel", ""),
+                ("/validate-query?value=private-sentinel", ""),
+                ("/validate-form", form.as_str()),
+                ("/validate-form-within", form.as_str()),
+                ("/validate-json", json.as_str()),
+                ("/validate-json-within", json.as_str()),
+            ]
+            .map(|(path, body)| {
+                (
+                    path,
+                    body,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation failed",
+                )
+            });
+            for detail in [
+                FrameworkErrorDetail::CategoryOnly,
+                FrameworkErrorDetail::Default,
+            ] {
+                for (path, body, status, fixed) in parse_failures
+                    .into_iter()
+                    .chain(validation_failures)
+                    .chain([(
+                        "/application-error",
+                        "",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        SENTINEL,
+                    )])
+                {
+                    let response = dispatch(&custom, detail, path, Body::from(body.to_owned()));
+                    assert_eq!(response.status(), status, "{path}");
+                    assert_eq!(response.headers()["x-renderer"], "custom");
+                    assert_eq!(
+                        response.body().as_bytes().expect("body"),
+                        b"application-owned"
+                    );
+                    let renderer_input = seen.lock().expect("seen").take().expect("rendered error");
+
+                    let default_response =
+                        dispatch(&app, detail, path, Body::from(body.to_owned()));
+                    assert_eq!(default_response.status(), status, "{path}");
+                    for message in [renderer_input, error_message(&default_response)] {
+                        if detail == FrameworkErrorDetail::CategoryOnly
+                            || path == "/application-error"
+                        {
+                            assert_eq!(message, fixed, "{path}");
+                        } else if status == StatusCode::UNPROCESSABLE_ENTITY {
+                            assert_eq!(message, "value: failed `length` validation", "{path}");
+                        } else {
+                            assert!(message.contains(SENTINEL), "{path}: {message}");
+                        }
+                    }
+                }
+            }
+        }
+
+        fn error_message(response: &Response) -> String {
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("body")).expect("json");
+            payload["error"]["message"]
+                .as_str()
+                .expect("message")
+                .to_owned()
+        }
+
+        #[test]
+        fn managed_detail_keeps_body_caps_and_json_parse_policy() {
+            let app = extraction_app();
+            let json = json!({"value": SENTINEL}).to_string();
+            for detail in [
+                FrameworkErrorDetail::Default,
+                FrameworkErrorDetail::CategoryOnly,
+            ] {
+                for buffered in [false, true] {
+                    let raw_body = Body::from(json.clone());
+                    let body = if buffered {
+                        raw_body.with_buffered_json_policy(
+                            NonZeroUsize::new(32).expect("nonzero"),
+                            true,
+                        )
+                    } else {
+                        raw_body
+                    };
+                    let response = dispatch(&app, detail, "/parse-json", body);
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    let message = error_message(&response);
+                    if buffered {
+                        assert_eq!(message, "invalid JSON payload");
+                    } else {
+                        assert!(message.contains(SENTINEL), "{message}");
+                    }
+                }
+
+                for (path, body) in [
+                    ("/validate-form-within", Body::from("x".repeat(33))),
+                    ("/validate-json-within", Body::from("x".repeat(33))),
+                    (
+                        "/parse-json",
+                        Body::from(json.clone()).with_buffered_json_policy(
+                            NonZeroUsize::new(8).expect("nonzero"),
+                            true,
+                        ),
+                    ),
+                ] {
+                    let response = dispatch(&app, detail, path, body);
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+                }
+            }
+        }
+    }
+
+    use crate::response::IntoResponse as _;
     use crate::response_egress_framing::ResponseEgressFramingMode;
     use crate::response_egress_framing::prepare_response_egress;
     use std::num::NonZeroU32;
@@ -2591,6 +2888,149 @@ mod tests {
             response.headers().get("allow").expect("Allow header"),
             "GET"
         );
+    }
+
+    fn managed_dispatch(
+        app: &App,
+        method: Method,
+        path: &str,
+        detail: FrameworkErrorDetail,
+    ) -> ResponseEgressEnvelope {
+        let request = request_builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .expect("request");
+        managed_dispatch_request(app, request, detail)
+    }
+
+    fn managed_dispatch_request(
+        app: &App,
+        request: Request,
+        detail: FrameworkErrorDetail,
+    ) -> ResponseEgressEnvelope {
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) = app
+            .begin_ingress(head, app.monotonic_now())
+            .expect("admission")
+        else {
+            panic!("admission");
+        };
+        block_on(app.dispatch_admitted_with_framework_error_detail(prepared, request, detail))
+    }
+
+    #[test]
+    fn native_default_routing_errors_do_not_reflect_path_or_custom_method() {
+        let app = App::new(
+            RouterService::builder()
+                .get("/known", |_ctx: RequestContext| async {
+                    Ok::<_, EdgeError>("ok")
+                })
+                .build(),
+        );
+        for (method, path, status, fixed) in [
+            (
+                Method::GET,
+                "/private-sentinel",
+                StatusCode::NOT_FOUND,
+                "route not found",
+            ),
+            (
+                Method::from_bytes(b"PRIVATE-SENTINEL").expect("method"),
+                "/known",
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed",
+            ),
+        ] {
+            let envelope = managed_dispatch(&app, method, path, FrameworkErrorDetail::CategoryOnly);
+            let failure = envelope.failure_classification().expect("routing category");
+            assert!(failure.is_framework_route_error());
+            let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)));
+            assert_eq!(response.status(), status);
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                assert_eq!(response.headers()["allow"], "GET");
+            }
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("body")).expect("json");
+            assert_eq!(payload["error"]["message"], fixed);
+            assert!(
+                !str::from_utf8(response.body().as_bytes().expect("body"))
+                    .expect("utf8")
+                    .to_ascii_lowercase()
+                    .contains("sentinel")
+            );
+        }
+        let legacy = managed_dispatch(
+            &app,
+            Method::GET,
+            "/private-sentinel",
+            FrameworkErrorDetail::Default,
+        );
+        let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(legacy)));
+        assert!(
+            str::from_utf8(response.body().as_bytes().expect("body"))
+                .expect("utf8")
+                .contains("private-sentinel")
+        );
+    }
+
+    #[test]
+    fn native_routing_detail_preserves_custom_renderer_input_and_handler_errors() {
+        let mut app = App::new(
+            RouterService::builder()
+                .get("/handler", |_ctx: RequestContext| async {
+                    Err::<&'static str, _>(EdgeError::not_found("handler-sentinel"))
+                })
+                .build(),
+        );
+        let handler = managed_dispatch(
+            &app,
+            Method::GET,
+            "/handler",
+            FrameworkErrorDetail::CategoryOnly,
+        );
+        assert!(
+            !handler
+                .failure_classification()
+                .expect("handler error")
+                .is_framework_route_error()
+        );
+        let handler_response =
+            complete_dispatch(IngressDispatchOutcome::Response(Box::new(handler)));
+        assert!(
+            str::from_utf8(handler_response.body().as_bytes().expect("body"))
+                .expect("utf8")
+                .contains("handler-sentinel")
+        );
+        let seen = Arc::new(Mutex::new(String::new()));
+        let renderer_seen = Arc::clone(&seen);
+        app.set_error_response_renderer(move |error| {
+            *renderer_seen.lock().expect("seen") = error.to_string();
+            Response::new(Body::from("application-owned"))
+        });
+        let envelope = managed_dispatch(
+            &app,
+            Method::GET,
+            "/route-sentinel",
+            FrameworkErrorDetail::CategoryOnly,
+        );
+        assert!(
+            envelope
+                .failure_classification()
+                .expect("routing error")
+                .is_framework_route_error()
+        );
+        let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.body().as_bytes().expect("body"),
+            b"application-owned"
+        );
+        assert!(seen.lock().expect("seen").contains("route-sentinel"));
     }
 
     #[test]

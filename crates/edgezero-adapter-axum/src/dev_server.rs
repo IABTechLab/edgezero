@@ -12,15 +12,20 @@ use std::io;
 #[cfg(test)]
 use std::iter;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::diagnostics::{NativeDiagnosticsHandle, NativeSession};
 use crate::outbound_executor::{AxumOutboundExecutor, AxumOutboundExecutorHandle};
 pub use crate::run_options::AxumRunOptions;
-use crate::run_options::{JsonBodyLimit, config_path, failure, native_limit_setting};
+use crate::run_options::{
+    JsonBodyLimit, config_path, failure, native_limit_setting, native_request_setting,
+    native_settings,
+};
+use crate::trusted_proxy::TrustedProxyPolicy;
 use anyhow::Context as _;
 use edgezero_core::probe::LifecyclePhase;
 use futures_util::FutureExt as _;
@@ -47,7 +52,7 @@ use edgezero_core::secret_store::SecretHandle;
 use edgezero_core::store_registry::{
     BoundSecretStore, ConfigRegistry, ConfigStoreBinding, KvRegistry, SecretRegistry, StoreRegistry,
 };
-use log::LevelFilter;
+use log::{Level, LevelFilter};
 use simple_logger::SimpleLogger;
 
 use std::collections::BTreeMap;
@@ -128,8 +133,7 @@ impl Default for AxumDevServerConfig {
 
 /// Optional store handles attached to every request processed by the dev server.
 ///
-/// Both single-handle fields and registry fields can be set; the service inserts
-/// whichever are present. Registries take precedence in `RequestContext`.
+/// A bare handle becomes the `default` binding unless its registry is supplied.
 #[derive(Default)]
 struct Stores {
     config_registry: Option<ConfigRegistry>,
@@ -145,6 +149,7 @@ pub struct AxumDevServer {
     app: App,
     config: AxumDevServerConfig,
     json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
     stores: Stores,
 }
 
@@ -163,6 +168,7 @@ impl AxumDevServer {
             app,
             config: AxumDevServerConfig::default(),
             json_body_limit: JsonBodyLimit::DEFAULT,
+            native: NativeHosting::default(),
             stores: Stores::default(),
         }
     }
@@ -176,6 +182,7 @@ impl AxumDevServer {
             config,
             stores,
             json_body_limit,
+            native,
         } = self;
         run_local(
             ListenerSource::Bind(config.addr),
@@ -184,7 +191,7 @@ impl AxumDevServer {
             },
             config.ingress,
             future::pending::<()>(),
-            async move { prepare_transport(app, stores.into(), json_body_limit) },
+            async move { prepare_transport(app, stores.into(), json_body_limit, native) },
         )
     }
 
@@ -211,6 +218,7 @@ impl AxumDevServer {
             config,
             stores,
             json_body_limit,
+            native,
         } = self;
         serve_with_stores(
             app,
@@ -219,6 +227,7 @@ impl AxumDevServer {
             config.ingress,
             stores,
             json_body_limit,
+            native,
             shutdown,
         )
         .await
@@ -231,6 +240,7 @@ impl AxumDevServer {
             app,
             config,
             json_body_limit: JsonBodyLimit::DEFAULT,
+            native: NativeHosting::default(),
             stores: Stores::default(),
         }
     }
@@ -246,6 +256,14 @@ impl AxumDevServer {
     #[inline]
     pub fn with_config_store(mut self, handle: ConfigStoreHandle) -> Self {
         self.stores.config_store = Some(handle);
+        self
+    }
+
+    /// Shares managed counters and the optional native observer with the runner.
+    #[must_use]
+    #[inline]
+    pub fn with_diagnostics(mut self, diagnostics: NativeDiagnosticsHandle) -> Self {
+        self.native.diagnostics = diagnostics;
         self
     }
 
@@ -278,6 +296,14 @@ impl AxumDevServer {
         self
     }
 
+    /// Controls only default request records, not observers or counters.
+    #[must_use]
+    #[inline]
+    pub fn with_request_records(mut self, enabled: bool) -> Self {
+        self.native.request_records = enabled;
+        self
+    }
+
     /// Attach a secret store to the dev server.
     ///
     /// The handle is shared across all requests, making the `Secrets` extractor
@@ -294,6 +320,14 @@ impl AxumDevServer {
     #[inline]
     pub fn with_secret_registry(mut self, registry: SecretRegistry) -> Self {
         self.stores.secret_registry = Some(registry);
+        self
+    }
+
+    /// Uses an explicit incoming-proxy policy, ignoring ambient proxy settings.
+    #[must_use]
+    #[inline]
+    pub fn with_trusted_proxy_policy(mut self, policy: TrustedProxyPolicy) -> Self {
+        self.native.policy = policy;
         self
     }
 }
@@ -330,7 +364,30 @@ impl From<Stores> for PreparedStores {
     }
 }
 
-type PreparedApp = (App, PreparedStores, Arc<reqwest::Client>, JsonBodyLimit);
+#[derive(Clone, Debug)]
+struct NativeHosting {
+    diagnostics: NativeDiagnosticsHandle,
+    policy: TrustedProxyPolicy,
+    request_records: bool,
+}
+
+impl Default for NativeHosting {
+    fn default() -> Self {
+        Self {
+            diagnostics: NativeDiagnosticsHandle::new(),
+            policy: TrustedProxyPolicy::no_trust(),
+            request_records: true,
+        }
+    }
+}
+
+type PreparedApp = (
+    App,
+    PreparedStores,
+    Arc<reqwest::Client>,
+    JsonBodyLimit,
+    NativeHosting,
+);
 type ConnectionResult = Result<Result<ConnectionExit, hyper::Error>, Box<dyn Any + Send>>;
 type Connections = FuturesUnordered<Pin<Box<dyn Future<Output = ConnectionResult>>>>;
 
@@ -344,6 +401,15 @@ enum RunMode {
     Development { ctrl_c: bool },
     ProductionEmbedded(Duration),
     ProductionStandalone(Duration),
+}
+
+impl RunMode {
+    const fn grace(self) -> Duration {
+        match self {
+            Self::Development { .. } => Duration::ZERO,
+            Self::ProductionEmbedded(grace) | Self::ProductionStandalone(grace) => grace,
+        }
+    }
 }
 
 struct Signals {
@@ -368,11 +434,11 @@ impl Signals {
         #[cfg(unix)]
         {
             let interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
-                .map_err(|_error| failure("signals", "SIGINT", "registration failed"))?;
+                .map_err(|_error| signal_registration_failure(mode, "SIGINT"))?;
             let terminate = if matches!(mode, RunMode::ProductionStandalone(_)) {
                 Some(
                     signal::unix::signal(signal::unix::SignalKind::terminate())
-                        .map_err(|_error| failure("signals", "SIGTERM", "registration failed"))?,
+                        .map_err(|_error| signal_registration_failure(mode, "SIGTERM"))?,
                 )
             } else {
                 None
@@ -492,6 +558,10 @@ fn kv_handle_from_path(kv_path: &Path) -> Result<KvHandle, KvOpenFailure> {
     Ok(KvHandle::new(kv_store))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "embedding transfers its exact app, stores, validated native policies and stop owner"
+)]
 async fn serve_with_stores(
     app: App,
     listener: TokioTcpListener,
@@ -499,6 +569,7 @@ async fn serve_with_stores(
     ingress: AxumIngressConfig,
     stores: Stores,
     json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
     shutdown: impl future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
     struct ShutdownOnDrop(Option<ShutdownSender<()>>);
@@ -528,6 +599,7 @@ async fn serve_with_stores(
             ingress,
             stores,
             json_body_limit,
+            native,
             shutdown_receiver,
         )
     });
@@ -542,6 +614,10 @@ async fn serve_with_stores(
     result.context("axum server thread failed")?
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the blocking bridge owns the same app, listener, stores, policies and stop source"
+)]
 fn serve_local(
     app: App,
     std_listener: StdTcpListener,
@@ -549,6 +625,7 @@ fn serve_local(
     ingress: AxumIngressConfig,
     stores: Stores,
     json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
     shutdown_receiver: ShutdownReceiver<()>,
 ) -> anyhow::Result<()> {
     run_local(
@@ -560,7 +637,7 @@ fn serve_local(
         async move {
             let _closed = shutdown_receiver.await;
         },
-        async move { prepare_transport(app, stores.into(), json_body_limit) },
+        async move { prepare_transport(app, stores.into(), json_body_limit, native) },
     )
 }
 
@@ -592,10 +669,22 @@ fn prepare_transport(
     app: App,
     stores: PreparedStores,
     json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
 ) -> anyhow::Result<PreparedApp> {
     let transport = AxumOutboundClient::try_transport()
         .map_err(|_error| failure("transport", "HTTP client", "initialization failed"))?;
-    Ok((app, stores, transport, json_body_limit))
+    Ok((app, stores, transport, json_body_limit, native))
+}
+
+#[cfg(unix)]
+fn signal_registration_failure(mode: RunMode, subject: &'static str) -> anyhow::Error {
+    log_native_lifecycle(
+        LifecyclePhase::Starting,
+        "signal_registration_failed",
+        mode.grace(),
+        true,
+    );
+    failure("signals", subject, "registration failed")
 }
 
 async fn next_signal(signals: &mut Option<Signals>) -> anyhow::Result<()> {
@@ -616,10 +705,19 @@ where
     Prepare: Future<Output = anyhow::Result<PreparedApp>>,
     Stop: Future<Output = ()>,
 {
+    let grace = mode.grace();
     let runtime = RuntimeBuilder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_error| failure("runtime", "local runner", "creation failed"))?;
+        .map_err(|_error| {
+            log_native_lifecycle(
+                LifecyclePhase::Starting,
+                "runtime_creation_failed",
+                grace,
+                true,
+            );
+            failure("runtime", "local runner", "creation failed")
+        })?;
     let mut executor = AxumOutboundExecutor::new();
     let executor_handle = executor.handle();
     runtime.block_on(executor.run_until(async move {
@@ -628,6 +726,7 @@ where
             RunMode::ProductionStandalone(_) => Signals::register(mode)?,
         };
         let (phase, reader) = watch::channel(LifecyclePhase::Starting);
+        log_native_lifecycle(LifecyclePhase::Starting, "starting", grace, false);
         let result = run_owned(
             listener,
             mode,
@@ -641,6 +740,16 @@ where
         )
         .await;
         phase.send_replace(LifecyclePhase::Stopped);
+        log_native_lifecycle(
+            LifecyclePhase::Stopped,
+            if result.is_ok() {
+                "stopped"
+            } else {
+                "runner_failed"
+            },
+            grace,
+            result.is_err(),
+        );
         result
     }))
 }
@@ -668,6 +777,7 @@ where
     Prepare: Future<Output = anyhow::Result<PreparedApp>>,
     Stop: Future<Output = ()>,
 {
+    let grace = mode.grace();
     let report_url = matches!(mode, RunMode::Development { .. })
         && matches!(listener_source, ListenerSource::Bind(_));
     tokio::pin!(stop);
@@ -677,26 +787,31 @@ where
         signal = next_signal(signals) => {
             signal?;
             phase.send_replace(LifecyclePhase::Draining);
+            log_native_lifecycle(LifecyclePhase::Draining, "signal_stop", grace, false);
             return Ok(());
         }
         () = &mut stop => {
             phase.send_replace(LifecyclePhase::Draining);
+            log_native_lifecycle(LifecyclePhase::Draining, "stop_requested", grace, false);
             return Ok(());
         }
-        prepared = &mut prepare => prepared?,
+        prepared = &mut prepare => prepared.inspect_err(|_error| log_native_lifecycle(LifecyclePhase::Starting, "startup_failed", grace, true))?,
     };
-    let service = prepare_service(prepared, ingress, reader.clone(), executor);
+    let service =
+        prepare_service(prepared, ingress, reader.clone(), executor).inspect_err(|_error| {
+            log_native_lifecycle(LifecyclePhase::Starting, "startup_failed", grace, true);
+        })?;
     // Give stop observation another poll before bind/adoption and readiness.
     let listener = tokio::select! {
         biased;
-        signal = next_signal(signals) => { signal?; phase.send_replace(LifecyclePhase::Draining); return Ok(()); }
-        () = &mut stop => { phase.send_replace(LifecyclePhase::Draining); return Ok(()); }
+        signal = next_signal(signals) => { signal?; phase.send_replace(LifecyclePhase::Draining); log_native_lifecycle(LifecyclePhase::Draining, "signal_stop", grace, false); return Ok(()); }
+        () = &mut stop => { phase.send_replace(LifecyclePhase::Draining); log_native_lifecycle(LifecyclePhase::Draining, "stop_requested", grace, false); return Ok(()); }
         result = async { yield_now().await; adopt_listener(listener_source) } => result?,
     };
     if matches!(mode, RunMode::Development { .. }) {
         *signals = Signals::register(mode)?;
     }
-    announce_ready(&listener, phase, report_url)?;
+    announce_ready(&listener, phase, report_url, grace)?;
     let mut tasks = Connections::new();
     let mut outcome = Ok(());
     {
@@ -720,9 +835,13 @@ where
                                 continue;
                             }
                             let responses = EgressConnection::default();
-                            let connection_service = service.for_connection(remote_addr, responses.clone());
+                            let (activity, connection_guard) = service.connection_activity();
+                            let connection_service = service.for_connection(remote_addr, responses.clone()).with_activity(activity);
                             let connection = serve_http1_with_shutdown(stream, connection_service, responses, Some(reader.clone()), ingress);
-                            tasks.push(Box::pin(AssertUnwindSafe(connection).catch_unwind()));
+                            tasks.push(Box::pin(async move {
+                                let _guard = connection_guard;
+                                AssertUnwindSafe(connection).catch_unwind().await
+                            }));
                         }
                         Err(_error) => {
                             outcome = Err(failure("runner", "listener", "accept failed"));
@@ -734,13 +853,23 @@ where
         }
     }
     phase.send_replace(LifecyclePhase::Draining);
+    log_native_lifecycle(
+        LifecyclePhase::Draining,
+        if outcome.is_ok() {
+            "drain_requested"
+        } else {
+            "runner_failed"
+        },
+        grace,
+        outcome.is_err(),
+    );
     drop(listener);
     let result = match mode {
         RunMode::Development { .. } => {
             tasks.clear();
             outcome
         }
-        RunMode::ProductionEmbedded(grace) | RunMode::ProductionStandalone(grace) => {
+        RunMode::ProductionEmbedded(_) | RunMode::ProductionStandalone(_) => {
             drain_tasks(&mut tasks, grace, signals, outcome).await
         }
     };
@@ -750,11 +879,11 @@ where
 }
 
 fn prepare_service(
-    (app, stores, transport, json_body_limit): PreparedApp,
+    (app, stores, transport, json_body_limit, native): PreparedApp,
     ingress: AxumIngressConfig,
     reader: watch::Receiver<LifecyclePhase>,
     executor: AxumOutboundExecutorHandle,
-) -> AxumServiceState {
+) -> anyhow::Result<AxumServiceState> {
     if app.ingress_head_limits().max_request_target_bytes()
         > u64::try_from(ingress.max_raw_head_bytes()).unwrap_or(u64::MAX)
         || app.ingress_head_limits().max_request_header_bytes()
@@ -764,8 +893,16 @@ fn prepare_service(
     {
         log::warn!(target: BOOT_LOG_TARGET, "application head limits exceed Axum raw ingress limits; the parser rejects first");
     }
-    let mut service = AxumServiceState::with_transport(app, transport, executor, json_body_limit)
-        .with_phase(reader);
+    let session = NativeSession::new(native.diagnostics, native.request_records)?;
+    let mut service = AxumServiceState::with_transport(
+        app,
+        transport,
+        executor,
+        json_body_limit,
+        session,
+        native.policy,
+    )
+    .with_phase(reader);
     if let Some(registry) = stores.config {
         service = service.with_config_registry(registry);
     }
@@ -775,24 +912,28 @@ fn prepare_service(
     if let Some(registry) = stores.secrets {
         service = service.with_secret_registry(registry);
     }
-    service
+    Ok(service)
 }
 
 fn announce_ready(
     listener: &TokioTcpListener,
     phase: &watch::Sender<LifecyclePhase>,
     report_url: bool,
+    grace: Duration,
 ) -> anyhow::Result<()> {
     let address = report_url
         .then(|| listener.local_addr())
         .transpose()
         .map_err(|_error| failure("bind", "listener", "local address unavailable"))?;
     phase.send_replace(LifecyclePhase::Ready);
-    if let Some(bound) = address {
-        log::info!("[edgezero] native server ready on http://{bound}");
-    } else {
-        log::info!("[edgezero] native server ready");
-    }
+    log_native_lifecycle(LifecyclePhase::Ready, "ready", grace, false);
+    let _logged = catch_unwind(|| {
+        if let Some(bound) = address {
+            log::info!("[edgezero] native server ready on http://{bound}");
+        } else {
+            log::info!("[edgezero] native server ready");
+        }
+    });
     Ok(())
 }
 
@@ -807,6 +948,12 @@ async fn drain_tasks(
     mut outcome: anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let Some(deadline) = NativeInstant::now().checked_add(grace) else {
+        log_native_lifecycle(
+            LifecyclePhase::Draining,
+            "unusable_grace_deadline",
+            grace,
+            true,
+        );
         tasks.clear();
         return Err(failure("shutdown", "budget", "unusable deadline"));
     };
@@ -814,10 +961,12 @@ async fn drain_tasks(
         tokio::select! {
             biased;
             signal = next_signal(signals) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "forced_stop", grace, true);
                 outcome = Err(signal.err().unwrap_or_else(|| failure("shutdown", "signal", "forced stop")));
                 break;
             }
             () = sleep_until(deadline) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "grace_exhausted", grace, true);
                 outcome = Err(failure("shutdown", "budget", "grace exhausted"));
                 break;
             }
@@ -897,6 +1046,20 @@ fn report_connection_exit(result: &ConnectionResult) {
     }
 }
 
+fn log_native_lifecycle(phase: LifecyclePhase, reason: &'static str, grace: Duration, fault: bool) {
+    // Callers are private owner branches and pass fixed categories, never returned errors.
+    let phase_name = match phase {
+        LifecyclePhase::Starting => "starting",
+        LifecyclePhase::Ready => "ready",
+        LifecyclePhase::Draining => "draining",
+        LifecyclePhase::Stopped => "stopped",
+    };
+    let level = if fault { Level::Error } else { Level::Info };
+    let _logged = catch_unwind(
+        || log::log!(target: "edgezero::native", level, "event=lifecycle phase={phase_name} reason={reason} grace_ms={}", grace.as_millis()),
+    );
+}
+
 /// Entry point for an Axum dev-server application.
 ///
 /// Portable store config is baked into `A` by the `app!` macro; adapter-specific
@@ -946,7 +1109,7 @@ where
     A: Hooks,
     F: FnOnce() -> anyhow::Result<()>,
 {
-    let (env, json_body_limit) = capture_dev_environment(vars_os())?;
+    let (env, json_body_limit, native) = capture_dev_environment(vars_os())?;
     if !A::owns_logging() {
         app_logger(&env)
             .init()
@@ -974,12 +1137,12 @@ where
                 config: build_config_registry(metadata.config, &env, config_limits)?,
                 secrets: build_secret_registry(metadata.secrets, &env),
             };
-            prepare_transport(app, stores, json_body_limit)
+            prepare_transport(app, stores, json_body_limit, native)
         },
     )
 }
 
-fn capture_dev_environment<I>(vars: I) -> anyhow::Result<(EnvConfig, JsonBodyLimit)>
+fn capture_dev_environment<I>(vars: I) -> anyhow::Result<(EnvConfig, JsonBodyLimit, NativeHosting)>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
@@ -988,7 +1151,8 @@ where
         let Some(key) = os_key.to_str() else {
             continue;
         };
-        let setting = config_path(key, cfg!(windows)).and_then(|path| native_limit_setting(&path));
+        let setting = config_path(key, cfg!(windows))
+            .and_then(|path| native_limit_setting(&path).or_else(|| native_request_setting(&path)));
         match (os_value.to_str(), setting) {
             (Some(value), _) => pairs.push((key.to_owned(), value.to_owned())),
             (None, Some(category)) => {
@@ -999,10 +1163,19 @@ where
     }
     let env = EnvConfig::from_vars(pairs);
     let limit = JsonBodyLimit::from_config(&env)?;
-    Ok((env, limit))
+    let (policy, request_records) = native_settings(&env)?;
+    Ok((
+        env,
+        limit,
+        NativeHosting {
+            policy,
+            request_records,
+            diagnostics: NativeDiagnosticsHandle::new(),
+        },
+    ))
 }
 
-fn init_logging<A>(level: LevelFilter) -> anyhow::Result<()>
+fn init_logging<A>(level: LevelFilter, grace: Duration) -> anyhow::Result<()>
 where
     A: Hooks,
 {
@@ -1012,6 +1185,8 @@ where
             .with_module_level(BOOT_LOG_TARGET, BOOT_LOG_LEVEL)
             .init()
             .map_err(|_error| failure("logging", "application", "initialization failed"))?;
+        // The runtime's first Starting record ran before this logger was installed.
+        log_native_lifecycle(LifecyclePhase::Starting, "starting", grace, false);
     }
     Ok(())
 }
@@ -1120,8 +1295,8 @@ where
         async move {
             let metadata = A::stores();
             options.validate_stores(metadata)?;
-            if matches!(mode, RunMode::ProductionStandalone(_)) {
-                init_logging::<A>(options.logging_level())?;
+            if let RunMode::ProductionStandalone(grace) = mode {
+                init_logging::<A>(options.logging_level(), grace)?;
             }
             let mut app = App::build::<A>(crate::AXUM_PLATFORM)
                 .map_err(|_error| failure("configure", "application", "assembly failed"))?;
@@ -1135,7 +1310,17 @@ where
                 );
                 failure("initializer", "application", &category)
             })?;
-            Ok((app, stores, transport, options.json_body_limit()))
+            Ok((
+                app,
+                stores,
+                transport,
+                options.json_body_limit(),
+                NativeHosting {
+                    diagnostics: options.diagnostics(),
+                    policy: options.trusted_proxy_policy(),
+                    request_records: options.request_records(),
+                },
+            ))
         },
     )
 }
@@ -1942,7 +2127,7 @@ mod tests {
 
     #[test]
     fn json_limit_development_capture_and_explicit_router_builder() {
-        let (env, selected) = capture_dev_environment([
+        let (env, selected, _native) = capture_dev_environment([
             (
                 OsString::from("EDGEZERO__ADAPTER__HOST"),
                 OsString::from("invalid-host"),
@@ -1965,6 +2150,7 @@ mod tests {
             explicit.app,
             explicit.stores.into(),
             explicit.json_body_limit,
+            explicit.native,
         )
         .expect("prepared transport");
         assert_eq!(prepared.3.get().get(), 64);
@@ -1977,38 +2163,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn development_capture_skips_unrelated_binary_settings_but_rejects_binary_json_limit() {
+    fn development_capture_rejects_only_owned_binary_settings() {
         use std::os::unix::ffi::OsStringExt as _;
         let binary = OsString::from_vec(vec![0xff]);
-        let (env, selected) = capture_dev_environment([
+        let (env, selected, _native) = capture_dev_environment([
             (binary.clone(), OsString::from("ignored")),
             (OsString::from("UNRELATED"), binary.clone()),
             (OsString::from("EDGEZERO__ADAPTER__HOST"), binary.clone()),
             (
-                OsString::from("EDGEZERO__STORES__KV__DEFAULT__NAME"),
+                OsString::from("EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS"),
                 binary.clone(),
+            ),
+            (
+                OsString::from("EDGEZERO__STORES__KV__DEFAULT__NAME"),
+                binary,
             ),
         ])
         .expect("unrelated omissions");
         assert_eq!(selected.get().get(), 2 * 1024 * 1024);
         assert!(env.adapter_host().is_none());
         assert_eq!(env.store_name("kv", "default"), "default");
-        let error = capture_dev_environment([(
-            OsString::from("EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES"),
-            binary,
-        )])
-        .expect_err("recognized binary setting");
-        assert!(error.to_string().contains("JSON_BODY_LIMIT_BYTES"));
-        assert_eq!(error.chain().count(), 1);
         for (path, category) in [
-            ("INGRESS__MAX_CONNECTIONS", "INGRESS"),
-            ("CONFIG_STORE__MAX_FILE_BYTES", "CONFIG_STORE"),
+            ("ADAPTER__INGRESS__MAX_CONNECTIONS", "INGRESS"),
+            ("ADAPTER__CONFIG_STORE__MAX_FILE_BYTES", "CONFIG_STORE"),
+            ("ADAPTER__JSON_BODY_LIMIT_BYTES", "JSON_BODY_LIMIT_BYTES"),
+            ("ADAPTER__TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"),
+            (
+                "ADAPTER__FORWARDING_HEADER_FAMILY",
+                "FORWARDING_HEADER_FAMILY",
+            ),
+            ("LOGGING__REQUEST_RECORDS", "LOGGING__REQUEST_RECORDS"),
         ] {
             let owned_error = capture_dev_environment([(
-                OsString::from(format!("EDGEZERO__ADAPTER__{path}")),
+                OsString::from(format!("EDGEZERO__{path}")),
                 OsString::from_vec(b"PRIVATE_SENTINEL\xff".to_vec()),
             )])
-            .expect_err("owned binary limit must fail");
+            .expect_err("owned binary setting must fail");
             assert!(owned_error.to_string().contains(category));
             assert!(!format!("{owned_error:?}").contains("PRIVATE_SENTINEL"));
             assert_eq!(owned_error.chain().count(), 1);
@@ -2665,6 +2855,7 @@ mod bounded_ingress_tests {
                 .expect("ingress"),
                 super::Stores::default(),
                 super::JsonBodyLimit::DEFAULT,
+                super::NativeHosting::default(),
                 pending(),
             ));
             if disconnect {
@@ -2829,6 +3020,10 @@ mod bounded_ingress_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture proves pending handler, body and completion cleanup together"
+    )]
     async fn shutdown_releases_pending_handler_stream_and_completion_resources() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2887,6 +3082,7 @@ mod bounded_ingress_tests {
             AxumIngressConfig::new(2, 8192, 100, Duration::from_secs(10)).unwrap(),
             super::Stores::default(),
             super::JsonBodyLimit::DEFAULT,
+            super::NativeHosting::default(),
             pending(),
         ));
         let mut handler = TcpStream::connect(address).await.unwrap();

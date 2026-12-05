@@ -468,6 +468,10 @@ async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
 }
 ```
 
+The Fastly adapter does not trust-check forwarded hosts. `ForwardedHost` returns the raw
+`X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
+choose the value. Only the managed Axum host checks it against trusted proxies.
+
 ## Streaming
 
 Fastly provides `stream_to_client`, but that API is incompatible with the standard

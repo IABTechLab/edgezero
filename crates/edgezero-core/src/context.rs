@@ -1,11 +1,14 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    env, mem,
+    env,
+    fmt::Display,
+    mem,
     rc::Rc,
     task::Poll,
 };
 
+use crate::app::FrameworkErrorDetail;
 use crate::body::{Body, BodyStream, BodyTransfer, BufferedJsonPolicy};
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::{
@@ -13,6 +16,7 @@ use crate::error::{
     StoreExtractionReason,
 };
 use crate::error_detail::ProviderFailureDetail;
+use crate::extractor::validation_failure;
 use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use crate::http::{
     Extensions, HeaderMap, HeaderValue, Method, Request, RequestParts, Uri, Version,
@@ -28,6 +32,7 @@ use crate::store_registry::{
 use crate::time::{Deadline, MonotonicClock, MonotonicInstant};
 use futures_util::{StreamExt as _, stream};
 use serde::de::DeserializeOwned;
+use validator::ValidationErrors;
 
 /// Default maximum body size for ordinary JSON extractors without an adapter ceiling (8 MiB).
 pub const DEFAULT_INBOUND_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -300,6 +305,7 @@ pub struct RequestContext {
     body: RefCell<BodyState>,
     body_policy: Option<BufferedJsonPolicy>,
     config_extraction_limits: ConfigExtractionLimits,
+    framework_error_detail: FrameworkErrorDetail,
     ingress_grant: RefCell<Option<IngressGrant>>,
     input_guard: Option<Rc<InputGuard>>,
     monotonic_clock: MonotonicClock,
@@ -588,7 +594,7 @@ impl RequestContext {
     {
         let bytes = self.body_bytes(max).await?;
         serde_urlencoded::from_bytes(bytes.as_ref())
-            .map_err(|err| EdgeError::bad_request(format!("invalid form payload: {err}")))
+            .map_err(|err| self.parse_error("invalid form payload", &err))
     }
 
     #[must_use]
@@ -653,14 +659,20 @@ impl RequestContext {
     ///
     /// # Errors
     /// Returns 413 on overflow, 400 on malformed input, and preserves body drain errors.
+    /// Managed JSON parse errors use fixed text rather than private serde details.
     #[inline]
     pub async fn json_within<T>(&self, max: usize) -> Result<T, EdgeError>
     where
         T: DeserializeOwned,
     {
         let bytes = self.buffered_bytes(max, true).await?;
-        serde_json::from_slice(bytes.as_ref())
-            .map_err(|err| EdgeError::bad_request(format!("invalid JSON payload: {err}")))
+        serde_json::from_slice(bytes.as_ref()).map_err(|err| {
+            if self.body_policy.is_some() {
+                EdgeError::bad_request("invalid JSON payload")
+            } else {
+                EdgeError::bad_request(format!("invalid JSON payload: {err}"))
+            }
+        })
     }
 
     /// Resolve the [`BoundKvStore`] for `id`. Strict lookup: when a
@@ -748,6 +760,7 @@ impl RequestContext {
             body: RefCell::new(BodyState::from_transfer(transfer)),
             body_policy,
             config_extraction_limits: ConfigExtractionLimits::default(),
+            framework_error_detail: FrameworkErrorDetail::Default,
             ingress_grant: RefCell::new(None),
             input_guard: None,
             monotonic_clock: MonotonicClock::default(),
@@ -783,6 +796,7 @@ impl RequestContext {
             body: RefCell::new(body),
             body_policy,
             config_extraction_limits: ConfigExtractionLimits::default(),
+            framework_error_detail: FrameworkErrorDetail::Default,
             ingress_grant: RefCell::new(None),
             input_guard: Some(guard),
             monotonic_clock: clock,
@@ -791,6 +805,13 @@ impl RequestContext {
             read_deadline: deadline,
             request_start,
             route_metadata: None,
+        }
+    }
+
+    fn parse_error(&self, message: &'static str, error: &impl Display) -> EdgeError {
+        match self.framework_error_detail {
+            FrameworkErrorDetail::CategoryOnly => EdgeError::bad_request(message),
+            FrameworkErrorDetail::Default => EdgeError::bad_request(format!("{message}: {error}")),
         }
     }
 
@@ -814,7 +835,7 @@ impl RequestContext {
     {
         self.path_params
             .deserialize()
-            .map_err(|err| EdgeError::bad_request(format!("invalid path parameters: {err}")))
+            .map_err(|err| self.parse_error("invalid path parameters", &err))
     }
 
     #[inline]
@@ -843,7 +864,7 @@ impl RequestContext {
     {
         let query = self.parts.uri.query().unwrap_or("");
         serde_urlencoded::from_str(query)
-            .map_err(|err| EdgeError::bad_request(format!("invalid query string: {err}")))
+            .map_err(|err| self.parse_error("invalid query string", &err))
     }
 
     /// Absolute deadline governing the admitted inbound body, if this context entered
@@ -974,6 +995,13 @@ impl RequestContext {
         &self.parts.uri
     }
 
+    pub(crate) fn validation_error(&self, error: &ValidationErrors) -> EdgeError {
+        match self.framework_error_detail {
+            FrameworkErrorDetail::CategoryOnly => EdgeError::validation("validation failed"),
+            FrameworkErrorDetail::Default => validation_failure(error),
+        }
+    }
+
     /// Reads a request-scoped variable, or the process environment when the adapter provides none.
     #[must_use]
     #[inline]
@@ -988,6 +1016,11 @@ impl RequestContext {
     #[inline]
     pub fn version(&self) -> Version {
         self.parts.version
+    }
+
+    pub(crate) fn with_framework_error_detail(mut self, detail: FrameworkErrorDetail) -> Self {
+        self.framework_error_detail = detail;
+        self
     }
 }
 
@@ -1257,6 +1290,27 @@ mod tests {
                     .status(),
                 StatusCode::BAD_REQUEST
             );
+        }
+
+        #[test]
+        fn managed_json_parse_errors_do_not_reflect_payload_but_unmanaged_errors_keep_detail() {
+            for native in [true, false] {
+                let payload = serde_json::to_string("PAYLOAD_SENTINEL").expect("payload");
+                let body = Body::from(payload);
+                let selected = if native {
+                    managed(body, 64, true)
+                } else {
+                    body
+                };
+                let context = ctx("/json", selected, PathParams::default());
+                let error = block_on(context.json_within::<u64>(64)).expect_err("wrong JSON type");
+                assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+                if native {
+                    assert_eq!(error.message(), "invalid JSON payload");
+                } else {
+                    assert!(error.message().contains("PAYLOAD_SENTINEL"));
+                }
+            }
         }
 
         fn managed(body: Body, cap: usize, is_json: bool) -> Body {

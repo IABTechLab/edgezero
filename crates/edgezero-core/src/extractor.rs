@@ -17,6 +17,7 @@ use crate::config_store::{ConfigExtractionLimits, ConfigStoreError, ConfigStoreH
 use crate::context::{DEFAULT_INBOUND_FORM_BYTES, RequestContext};
 use crate::error::{EdgeError, StoreExtractionReason};
 use crate::http::HeaderMap;
+use crate::ingress::CheckedEffectiveHost;
 use crate::secret_store::SecretError;
 use crate::store_registry::{
     BoundConfigStore, BoundKvStore, BoundSecretStore, ConfigRegistry, ConfigStoreBinding,
@@ -76,7 +77,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Json(value) = Json::<T>::from_request(ctx).await?;
-        value.validate().map_err(|err| validation_failure(&err))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedJson(value))
     }
 }
@@ -92,7 +93,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let value: T = ctx.json_within(MAX).await?;
-        value.validate().map_err(|err| validation_failure(&err))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(Self(value))
     }
 }
@@ -221,14 +222,21 @@ impl Host {
     }
 }
 
-/// Extracts the effective host from the request, checking forwarded headers first.
+/// Extracts the effective host from the request, preferring a forwarded host.
 ///
-/// Checks headers in this order:
-/// 1. `X-Forwarded-Host` - set by reverse proxies/load balancers
-/// 2. `Host` - standard HTTP host header
+/// Only the managed Axum host checks this value. It inserts [`CheckedEffectiveHost`], and this
+/// extractor returns its trust-checked authority, or "localhost" when that is unavailable,
+/// without reading raw forwarding headers.
+///
+/// Everywhere else, including Fastly, Cloudflare, Spin and Axum's low-level
+/// `request::into_core_request` converter, it reads raw request headers in this order:
+/// 1. `X-Forwarded-Host`
+/// 2. `Host`
 /// 3. Falls back to "localhost" if neither is present
 ///
-/// Use this extractor when your application is behind a reverse proxy or load balancer.
+/// There any client can set `X-Forwarded-Host`, so the value is client-controlled. Do not use it
+/// for redirects, cache keys or tenant routing unless a proxy you control sets or removes that
+/// header before the request reaches the application.
 ///
 /// # Example
 /// ```ignore
@@ -243,6 +251,10 @@ pub struct ForwardedHost(pub String);
 impl FromRequest for ForwardedHost {
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
+        if let Some(checked) = ctx.extensions().get::<CheckedEffectiveHost>() {
+            return Ok(Self(checked.authority().unwrap_or("localhost").to_owned()));
+        }
+        // Legacy unmanaged paths retain their existing raw-header behavior.
         let headers = ctx.headers();
         let host = headers
             .get("x-forwarded-host")
@@ -317,7 +329,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Query(value) = Query::<T>::from_request(ctx).await?;
-        value.validate().map_err(|err| validation_failure(&err))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedQuery(value))
     }
 }
@@ -391,7 +403,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Path(value) = Path::<T>::from_request(ctx).await?;
-        value.validate().map_err(|err| validation_failure(&err))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedPath(value))
     }
 }
@@ -465,7 +477,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let Form(value) = Form::<T>::from_request(ctx).await?;
-        value.validate().map_err(|err| validation_failure(&err))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(ValidatedForm(value))
     }
 }
@@ -504,7 +516,7 @@ where
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
         let value: T = ctx.form_within(MAX).await?;
-        value.validate().map_err(|err| validation_failure(&err))?;
+        value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(Self(value))
     }
 }
@@ -1689,7 +1701,7 @@ fn map_secret_error(
 
 /// Names the first violating field and its failing rule, never the rejected value: the message
 /// reaches the 422 body and the request log, and the validator's own `Display` echoes the value.
-fn validation_failure(errors: &validator::ValidationErrors) -> EdgeError {
+pub(crate) fn validation_failure(errors: &validator::ValidationErrors) -> EdgeError {
     match first_violation(errors) {
         Some((field, rule)) => {
             EdgeError::validation(format!("{field}: failed `{rule}` validation"))
@@ -2492,6 +2504,56 @@ mod tests {
     }
 
     // ForwardedHost extractor tests
+    #[test]
+    fn forwarded_host_checked_value_precedes_both_raw_headers() {
+        use crate::ingress::CheckedHostSource;
+        let mut request = request_builder()
+            .uri("/test")
+            .body(Body::empty())
+            .expect("request");
+        request
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("direct.example"));
+        request.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoofed.example"),
+        );
+        request
+            .extensions_mut()
+            .insert(CheckedEffectiveHost::from_ingress(
+                Some("verified.example:8443".parse().expect("authority")),
+                CheckedHostSource::TrustedForwarded,
+            ));
+        let ctx = RequestContext::new(request, PathParams::default());
+        let host = block_on(ForwardedHost::from_request(&ctx)).expect("host");
+        assert_eq!(host.0, "verified.example:8443");
+    }
+
+    #[test]
+    fn forwarded_host_checked_unavailable_never_falls_through_to_raw_headers() {
+        use crate::ingress::CheckedHostSource;
+        let mut request = request_builder()
+            .uri("/test")
+            .body(Body::empty())
+            .expect("request");
+        request
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("direct.example"));
+        request.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoofed.example"),
+        );
+        request
+            .extensions_mut()
+            .insert(CheckedEffectiveHost::from_ingress(
+                None,
+                CheckedHostSource::Unavailable,
+            ));
+        let ctx = RequestContext::new(request, PathParams::default());
+        let host = block_on(ForwardedHost::from_request(&ctx)).expect("host");
+        assert_eq!(host.0, "localhost");
+    }
+
     #[test]
     fn forwarded_host_extractor_uses_x_forwarded_host_first() {
         let mut request = request_builder()
