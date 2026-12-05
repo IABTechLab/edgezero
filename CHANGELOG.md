@@ -145,6 +145,22 @@ settings, and request records.
   rejects `credential_variable` in `[adapters.axum.geo]` and
   `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.
 
+### After-Response Tasks (#476)
+
+- Add `RequestContext::after_response(budget, task)` and the adapter-facing
+  `edgezero_core::after_response::{AfterResponseScheduler, AfterResponseHandle}`. A task becomes
+  eligible after the response attempt ends; its budget starts then, and the adapter cancels it
+  before its next poll once the budget expires. A request may register at most 64 tasks, each with
+  a budget of at most 30 s (`MAX_AFTER_RESPONSE_TASKS`, `MAX_AFTER_RESPONSE_BUDGET`). Adapters
+  without support return `501 Not Implemented` at registration.
+- Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
+  Cloudflare and Spin `Unsupported` (tracked in #478 and #483).
+- Axum production shutdown (`run_production_app*`, `run_app_with_options*`,
+  `run_app_with_native_stores`) now waits for registered after-response tasks within the existing
+  shutdown grace, after connections drain. Tasks still pending at the grace make shutdown fail with
+  `grace exhausted`. The development `run_app` and `AxumDevServer` paths cancel pending tasks and
+  log how many were abandoned.
+
 ### Portable client info
 
 - Add `RequestContext::client_info()` and `PreDispatchRequest::client_info()`. They return the

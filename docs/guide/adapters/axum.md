@@ -819,6 +819,24 @@ extensions, and body. Restarting the server creates a fresh app. Native Axum
 measurements are a useful ownership reference but do not establish WASM runtime
 performance or resource lifetimes.
 
+## After-response tasks
+
+`ctx.after_response(budget, task)` spawns the task on the server's executor. It starts when Hyper
+drops the response body, after the final frame is handed over or when the connection ends early. The
+budget starts at that drop, even when the executor reaches the task later, and the task is cancelled
+before its next poll once the budget expires. A request may register at most 64 tasks, each with a
+budget of at most 30 s. On SIGINT or Unix SIGTERM, the standalone production entrypoints
+(`run_production_app*`) first drain connections, then wait for registered tasks, all within one
+[shutdown grace](#production-shutdown). Tasks still pending at the grace are cancelled and the
+process exits non-zero with `grace exhausted`; a second signal still stops immediately. The
+embedded entrypoints (`run_app_with_options*`, `run_app_with_native_stores`) wait the same way when
+their stop future resolves and return the `grace exhausted` error to the host. The development
+`run_app`, `AxumDevServer::run` and `AxumDevServer::serve` cancel registered tasks at shutdown, like
+their in-flight connections, and log how many were abandoned.
+Tasks share the server's single-threaded executor with every connection. The budget cancels a
+task only at an await point, so a CPU-bound or blocking task overruns its budget and delays all
+request serving.
+
 ## Ingress provenance
 
 Conversion captures runtime URI parts and retains the original HeaderMap and

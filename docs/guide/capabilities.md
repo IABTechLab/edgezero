@@ -345,6 +345,41 @@ terminal report. The boundaries remain `BestEffort` because none proves end-clie
 Provider-owned buffering, SDK allocations, and bytes beyond each stated acceptance boundary are
 not included. These limitations block whole-response-lifetime certification.
 
+## After-Response Task Matrix
+
+| Capability             | Axum               | Cloudflare  | Fastly             | Spin        |
+| ---------------------- | ------------------ | ----------- | ------------------ | ----------- |
+| `after-response-tasks` | BoundedCooperative | Unsupported | BoundedCooperative | Unsupported |
+
+`ctx.after_response(budget, task)` registers a task while a request is handled. The task becomes
+eligible once the response attempt ends at the adapter's terminal egress boundary, whatever the
+outcome, and its budget starts at that point. That boundary is the one the response-egress cells
+describe, so it does not prove the client received the response. Once the budget expires, the
+adapter drops, and so cancels, the task before its next poll. Registration closes when the
+request's tasks are released, so a task cannot register more tasks. A request may register at most
+64 tasks (`MAX_AFTER_RESPONSE_TASKS`), each with a budget of at most 30 s
+(`MAX_AFTER_RESPONSE_BUDGET`); registration beyond either limit returns an internal error. Start
+outbound requests inside the task.
+
+Both supporting adapters are `BoundedCooperative`: the budget cannot interrupt a running poll, so
+CPU-bound or blocking work overruns it.
+
+- Axum spawns each task on the server's executor and releases it when Hyper drops the response body.
+  Production shutdown (`run_production_app*` on SIGINT or Unix SIGTERM, `run_app_with_options*` and
+  `run_app_with_native_stores` when their stop future resolves) waits for registered tasks after
+  connections drain, within the same grace (`EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS` or
+  `AxumRunOptions`). Tasks still pending at the grace are cancelled, and shutdown fails with the
+  existing `grace exhausted` error; in standalone production a second signal still stops
+  immediately. The development `run_app`, `AxumDevServer::run` and `AxumDevServer::serve` cancel
+  pending tasks at shutdown, like their in-flight connections, and log how many were abandoned.
+  Blocking work in a task also delays the shared executor.
+- Fastly drives the tasks after the response attempt ends, before the request callback returns,
+  inside the same outbound scope. The deadline is checked before every poll of a task; a blocked
+  hostcall cannot be preempted. The tasks delay the next request on a reused
+  `serve_app` instance, and a caller-sent native replacement after an uncommitted delivery.
+- Cloudflare and Spin install no scheduler, so registration returns `501 Not Implemented`. Cloudflare
+  `waitUntil` support is tracked in [#478](https://github.com/IABTechLab/edgezero/issues/478).
+
 ## Outbound Matrix
 
 | Capability                              | Axum                              | Cloudflare                        | Fastly                              | Spin                              |
