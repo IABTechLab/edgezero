@@ -72,6 +72,7 @@ jobs:
           cargo fetch --locked
           cargo fetch --locked --manifest-path examples/app-demo/Cargo.toml
           cargo fetch --locked --manifest-path examples/geo-kv-prototype/Cargo.toml
+          cargo fetch --locked --manifest-path examples/geo-spin-loader/Cargo.toml
           cargo fetch --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml
           cargo fetch --locked --manifest-path crates/edgezero-test-harness/Cargo.toml
           cargo fetch --locked --manifest-path crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml
@@ -260,6 +261,15 @@ jobs:
           scripts/run_test_nonzero.sh geo_kv_manifest_defaults_and_overrides_require_usable_forwarding cargo test --offline --locked -p edgezero-adapter-axum --features geo-kv --lib geo_kv_manifest_defaults_and_overrides_require_usable_forwarding
           cargo check --offline --locked -p edgezero-core --no-default-features --features geo-kv --target wasm32-unknown-unknown
           scripts/run_test_nonzero.sh kv_geo_listener_checks_reader_provenance_and_pinned_objects cargo test --offline --locked -p edgezero-adapter-axum --features geo-kv,geo-cloudfront,test-utils --test production_hosting kv_geo
+
+      - name: Spin KV operator loader
+        if: matrix.suite == 'workspace'
+        run: |
+          cargo fmt --manifest-path examples/geo-spin-loader/Cargo.toml -- --check
+          cargo clippy --offline --locked --manifest-path examples/geo-spin-loader/Cargo.toml --all-targets -- -D warnings
+          cargo test --offline --locked --manifest-path examples/geo-spin-loader/Cargo.toml
+          cargo check --offline --locked --manifest-path examples/geo-spin-loader/Cargo.toml --target wasm32-wasip2
+          python3 -m unittest discover -s examples/geo-spin-loader -p test_load.py
 
       - name: Native Geo public examples
         if: matrix.suite == 'workspace'

@@ -110,6 +110,40 @@ settings, and request records.
 - `kv` is reserved for the built-in provider. If an application uses `kv` as a supplied
   provider label, rename it to an application-specific value, such as `example.kv`.
 
+### Spin KV Geo and Cloudflare platform Geo
+
+- Spin can resolve `ctx.geo()` from a pinned KV dataset. Select it in `[adapters.spin.geo]`
+  with `provider = "kv"`, `store_id`, `pin`, `reader_ip = "authenticated-header"` and
+  `credential_variable`. `lookup_timeout_ms` defaults to 250 and accepts 1–30000. Off is still
+  the default, and each `EDGEZERO__ADAPTER__GEO__*` variable overrides its key;
+  `EDGEZERO__ADAPTER__GEO__PROVIDER=off` turns a baked selection off without a rebuild. See
+  [Geographic context from a pinned KV dataset](docs/guide/adapters/spin.md#geographic-context-from-a-pinned-kv-dataset).
+- The visitor IP is trusted only from an operator proxy that replaces `x-edgezero-geo-ip` and
+  sends `x-edgezero-geo-token`. The adapter compares the token in constant time with the Spin
+  variable named by `credential_variable`, which must hold 32–128 visible ASCII bytes. A missing
+  or wrong token, or an invalid or repeated IP, is `UntrustedIngress`; an authenticated request
+  without an IP is `MissingReaderIp`. `Forwarded`, `X-Forwarded-For` and `spin-client-addr` are
+  never used. Located results report provider `kv`, `GeoSource::Kv` and the new
+  `GeoTrustBasis::AuthenticatedIngressHeader`.
+- An invalid selection fails assembly, so every request gets a redacted 500. This covers
+  unknown `EDGEZERO__ADAPTER__GEO__*` keys, undeclared stores, malformed pins, out-of-range
+  timeouts, Axum-only fields and settings left beside `provider = "off"`.
+- A Spin KV lookup that fails for a deployment reason logs
+  `event=geo_lookup_failed reason=credential|binding|timeout|store` on the `edgezero::boot`
+  target, once per reason per component instance, without the visitor IP, token, keys or
+  error text. Spin keeps no state between instances, so it logs no `event=geo_lookup_recovered`.
+- Publish datasets with the operator-only loader in `examples/geo-spin-loader`. Serving performs
+  exact-key reads and never writes to KV.
+- The Cloudflare guide now documents platform geography through `run_app`, `dispatch_app` and
+  `CloudflareService`: country from `cf.country`, subdivision from `cf.regionCode`, and
+  `MissingMetadata` for a missing country or Cloudflare's `XX` and `T1`, with no `CF-IPCountry`
+  fallback.
+- `EnvConfig::keys_below` lists the keys under a settings prefix without their values.
+- Managed Spin dispatch now strips `x-edgezero-geo-ip` and `x-edgezero-geo-token` before admission, middleware
+  and handlers, even when geo is off. Rename application headers that use these names. Axum
+  rejects `credential_variable` in `[adapters.axum.geo]` and
+  `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.
+
 ### Axum buffered JSON limits and body API
 
 - **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB
