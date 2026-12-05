@@ -145,7 +145,11 @@ settings, and request records.
   rejects `credential_variable` in `[adapters.axum.geo]` and
   `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.
 
-### After-Response Tasks (#476)
+### After-Response Tasks (#476, #478)
+
+- Cloudflare runs gated `waitUntil` tasks after terminal response egress, with fresh
+  outbound scopes and budgets measured from release. Workers lifetime limits
+  still apply; tasks have no persistence or automatic retries.
 
 - Add `RequestContext::after_response(budget, task)` and the adapter-facing
   `edgezero_core::after_response::{AfterResponseScheduler, AfterResponseHandle}`. A task becomes
@@ -154,7 +158,7 @@ settings, and request records.
   a budget of at most 30 s (`MAX_AFTER_RESPONSE_TASKS`, `MAX_AFTER_RESPONSE_BUDGET`). Adapters
   without support return `501 Not Implemented` at registration.
 - Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
-  Cloudflare and Spin `Unsupported` (tracked in #478 and #483).
+  Cloudflare `BoundedCooperative` (#478), and Spin `Unsupported` (tracked in #483).
 - Axum production shutdown (`run_production_app*`, `run_app_with_options*`,
   `run_app_with_native_stores`) now waits for registered after-response tasks within the existing
   shutdown grace, after connections drain. Tasks still pending at the grace make shutdown fail with

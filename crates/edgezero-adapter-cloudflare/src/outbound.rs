@@ -1124,6 +1124,10 @@ mod worker_impl {
         .boxed_local()
     }
 
+    pub(crate) async fn yield_to_host() -> Result<(), EdgeError> {
+        HostEventYield::new().await
+    }
+
     pub(crate) fn native_time(clock: MonotonicClock) -> OutboundTime {
         OutboundTime::new(clock, |deadline, paired_clock| {
             Box::pin(HostEventYield::until(deadline, paired_clock))
@@ -3861,10 +3865,10 @@ mod worker_impl {
 pub use worker_impl::CloudflareOutboundClient;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32", feature = "test-utils"))]
 pub use worker_impl::deferred_clock_paths_hold_for_test;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub(crate) use worker_impl::native_time;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32", feature = "test-utils"))]
 pub use worker_impl::response_abort_lifecycle_holds_for_test;
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+pub(crate) use worker_impl::{native_time, yield_to_host};
 
 #[cfg(any(
     all(feature = "cloudflare", target_arch = "wasm32"),
