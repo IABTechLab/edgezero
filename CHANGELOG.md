@@ -110,6 +110,108 @@ settings, and request records.
 - `kv` is reserved for the built-in provider. If an application uses `kv` as a supplied
   provider label, rename it to an application-specific value, such as `example.kv`.
 
+### Spin KV Geo and Cloudflare platform Geo
+
+- Spin can resolve `ctx.geo()` from a pinned KV dataset. Select it in `[adapters.spin.geo]`
+  with `provider = "kv"`, `store_id`, `pin`, `reader_ip = "authenticated-header"` and
+  `credential_variable`. `lookup_timeout_ms` defaults to 250 and accepts 1–30000. Off is still
+  the default, and each `EDGEZERO__ADAPTER__GEO__*` variable overrides its key;
+  `EDGEZERO__ADAPTER__GEO__PROVIDER=off` turns a baked selection off without a rebuild. See
+  [Geographic context from a pinned KV dataset](docs/guide/adapters/spin.md#geographic-context-from-a-pinned-kv-dataset).
+- The visitor IP is trusted only from an operator proxy that replaces `x-edgezero-geo-ip` and
+  sends `x-edgezero-geo-token`. The adapter compares the token in constant time with the Spin
+  variable named by `credential_variable`, which must hold 32–128 visible ASCII bytes. A missing
+  or wrong token, or an invalid or repeated IP, is `UntrustedIngress`; an authenticated request
+  without an IP is `MissingReaderIp`. `Forwarded`, `X-Forwarded-For` and `spin-client-addr` are
+  never used. Located results report provider `kv`, `GeoSource::Kv` and the new
+  `GeoTrustBasis::AuthenticatedIngressHeader`.
+- An invalid selection fails assembly, so every request gets a redacted 500. This covers
+  unknown `EDGEZERO__ADAPTER__GEO__*` keys, undeclared stores, malformed pins, out-of-range
+  timeouts, Axum-only fields and settings left beside `provider = "off"`.
+- A Spin KV lookup that fails for a deployment reason logs
+  `event=geo_lookup_failed reason=credential|binding|timeout|store` on the `edgezero::boot`
+  target, once per reason per component instance, without the visitor IP, token, keys or
+  error text. Spin keeps no state between instances, so it logs no `event=geo_lookup_recovered`.
+- Publish datasets with the operator-only loader in `examples/geo-spin-loader`. Serving performs
+  exact-key reads and never writes to KV.
+- The Cloudflare guide now documents platform geography through `run_app` and `dispatch_app`
+  with `[adapters.cloudflare.client_info] direct_ingress = true`: country from `cf.country`,
+  subdivision from `cf.regionCode`, and `MissingMetadata` for a missing country or Cloudflare's
+  `XX` and `T1`, with no `CF-IPCountry` fallback. Without the declaration, and always through
+  `CloudflareService`, `ctx.geo()` reports `UntrustedIngress`; see Portable client info below.
+- `EnvConfig::keys_below` lists the keys under a settings prefix without their values.
+- Managed Spin dispatch now strips `x-edgezero-geo-ip` and `x-edgezero-geo-token` before admission, middleware
+  and handlers, even when geo is off. Rename application headers that use these names. Axum
+  rejects `credential_variable` in `[adapters.axum.geo]` and
+  `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.
+
+### Portable client info
+
+- Add `RequestContext::client_info()` and `PreDispatchRequest::client_info()`. They return the
+  adapter's `ClientInfo` snapshot: `direct_peer()`, `effective_client()` with its
+  `ClientIpSource`, `effective_client_ip()`, and the viewer's `tls_version()` and `tls_cipher()`.
+  Each field is a `Capture`: `Captured`, or `Unavailable` with `Missing`, `NotExposed` or
+  `Rejected`. `None` means the adapter made no claim. Header or extension changes by application
+  code do not alter the snapshot, and `Debug` output redacts addresses. See
+  [Client metadata](docs/guide/handlers.md#client-metadata).
+- Fastly reports its runtime client address, TLS protocol and OpenSSL cipher name. Axum reports
+  the listener's socket peer and the client accepted by its trusted proxy policy, or
+  `PeerFallback` when a trusted proxy names no usable client; viewer TLS is `NotExposed`.
+- Cloudflare and Spin expose nothing until the baked manifest declares a source.
+  `[adapters.cloudflare.client_info] direct_ingress = true` reads `CF-Connecting-IP`,
+  `cf.tlsVersion` and `cf.tlsCipher`. `[adapters.spin.client_info] direct_ingress = true` reads
+  the last `spin-client-addr`. A Spin authenticated-header KV Geo selection reports the same
+  visitor IP that `ctx.geo()` uses. Combining the two Spin sources fails assembly, so every
+  request gets a redacted 500. Spin viewer TLS is always `NotExposed`. `direct_ingress` has no
+  runtime override, and other adapters reject a `client_info` table. See
+  [Client info](docs/guide/configuration.md#client-info-cloudflare-and-spin).
+- Cloudflare `ctx.geo()` and `ctx.ja4()` now read `cf` only with `direct_ingress = true`, because
+  a service-binding caller can supply the whole `cf` object. Without it, geo reports
+  `GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress)` and JA4 reports
+  `Unavailable(NotExposed)`. `CloudflareService` has no manifest, so every dispatch through it
+  gets both outcomes, and the `into_core_request` converter now reports JA4 as `NotExposed`.
+  Declare direct ingress once Cloudflare routes only direct visitor traffic to the Worker, and
+  dispatch through `run_app` or `dispatch_app` to keep Cloudflare geo and JA4.
+- `SpinRequestContext`'s `client_addr` and `full_url` now come from the last `spin-client-addr`
+  and `spin-full-url` field. Spin appends its own copy after any the client sent.
+
+### JA4 request interface
+
+- Add `RequestContext::ja4()`, which returns the adapter's `CapturedJa4` for the request.
+  `Captured` holds a validated `Ja4Fingerprint` and its `Ja4Source` (`RuntimeTls` or
+  `TrustedProxyHeader`). `Unavailable` gives the reason: `Missing` when the provider exposes JA4
+  but supplied none for this request (an empty value counts as none), `Malformed` when the
+  provider's value failed validation and was discarded, or `NotExposed` when no trusted JA4
+  source exists. `None` means the adapter made no claim, as for a custom adapter or a
+  hand-built request. Adapters record the value with `RequestIngress::with_ja4`, and
+  pre-dispatch hooks can read it through `RequestIngress::ja4`. JA4 is read from a request
+  header only on Axum, and only from a configured trusted proxy or protected CloudFront peer.
+- Fastly captures JA4 from the runtime TLS accessor (`get_tls_ja4()`) and reports `Missing` for
+  plain HTTP, local development and tests. Cloudflare reads `cf.botManagement.ja4` only with
+  `[adapters.cloudflare.client_info] direct_ingress = true`, and then reports `Missing` on zones
+  without Enterprise Bot Management and in local development and tests; without the
+  declaration it reports `NotExposed`. Spin reports `NotExposed`.
+- Axum serves plain HTTP, so it reports `NotExposed` by default and ignores JA4 headers. To read
+  JA4 computed by a TLS-terminating proxy, set `EDGEZERO__ADAPTER__JA4_HEADER` and
+  `EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS` for `run_app`, or pass a `TrustedJa4Header` to
+  `AxumDevServer::with_trusted_ja4_header`. The header is read only when the direct peer is in
+  that allowlist, and the proxy must overwrite it on every request. Startup fails when only one
+  variable is set, or on an invalid entry, an empty list or a `/0` network. IPv4-mapped entries
+  such as `::ffff:192.0.2.7` are stored as IPv4, and an IPv6 entry spanning `::ffff:0:0/96` is
+  rejected because it would trust every IPv4 peer. Startup also fails, including through
+  `with_trusted_ja4_header`, when the header is `Forwarded` or an `X-Forwarded-*` name, because
+  the listener removes those before it reads JA4. See
+  [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
+- Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
+  `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.
+  Startup fails when Geo is off or uses KV, or when `EDGEZERO__ADAPTER__JA4_*` is also set.
+  Other adapters reject a `ja4` table. See
+  [JA4 from protected CloudFront](docs/guide/adapters/axum.md#ja4-from-protected-cloudfront).
+- `Ja4Fingerprint::parse` accepts only the 36-character `a_b_c` form. Its `Debug` output is
+  redacted, and it has no `Display` or `Serialize`.
+- Fastly applications that copy `get_tls_ja4()` into extensions through `run_app_with_hooks`
+  can read `ctx.ja4()` instead.
+
 ### Axum buffered JSON limits and body API
 
 - **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB

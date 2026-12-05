@@ -338,10 +338,15 @@ extensions, and caller-supplied `ConnectInfo` cannot admit protected CloudFront 
 Head preparation and admission run before Geo resolution. Header changes or extension insertion/removal by
 application code cannot replace the managed outcome. Response finalization never resolves it again.
 
-Managed Fastly and Cloudflare requests report `Selected` with platform geography or
-`MissingMetadata`. Spin, the unmanaged request converter, and legacy dispatch expose
-`NoSelection`. Returning a context to an ordinary request and constructing a new unmanaged
-context does not preserve its private Geo result.
+The unmanaged request converter, legacy dispatch, and unconfigured Spin applications expose
+`NoSelection`. Fastly and Cloudflare managed dispatch select their own platform geography
+automatically; absent platform geography yields `MissingMetadata`. Cloudflare reads it only with
+[direct ingress](./adapters/cloudflare.md#client-info) declared and otherwise reports
+`UntrustedIngress`. Unsupported well-formed countries such as `XK` currently yield
+`MissingMetadata` on Fastly/Cloudflare platform geo, `UnsupportedGeography` on KV geo,
+and `InvalidAssertion` on Axum CloudFront assertions. Applications that need a portable
+unsupported-region policy must account for these provider-specific outcomes. Returning a context to an
+ordinary request and constructing a new unmanaged context does not preserve its private Geo result.
 
 ## CloudFront assertion rules
 

@@ -564,7 +564,8 @@ ordinary runtime logging is `Off`. See [Logging Initialisation](/guide/adapters/
 ### Geo (Axum only)
 
 `[adapters.axum.geo]` selects native geo so `RequestContext::geo()` works without application
-code. Fastly and Cloudflare always report their platform's geo, and other adapters reject the
+code. Fastly always reports its platform's geo, Cloudflare does with
+[direct ingress](#client-info-cloudflare-and-spin) declared, and other adapters reject the
 table.
 
 ```toml
@@ -588,6 +589,43 @@ origin_credential_header_name = "x-origin-verify-randomsuffix"
 Each runtime setting overrides its manifest key. See the native Geo guide for
 [precedence and validation](./native-geo.md#select-from-the-manifest-and-settings) and
 [KV serving requirements](./native-geo.md#serve-a-csv-backed-kv-index).
+
+### Client info (Cloudflare and Spin)
+
+`[adapters.cloudflare.client_info]` and `[adapters.spin.client_info]` declare direct ingress
+for [`ctx.client_info()`](./handlers.md#client-metadata). Other adapters reject the table.
+
+```toml
+[adapters.cloudflare.client_info]
+direct_ingress = true
+```
+
+| Field            | Default | Description                                                                                                      |
+| ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------- |
+| `direct_ingress` | `false` | Visitors reach the entrypoint directly. Cloudflare: client IP, viewer TLS, geo and JA4. Spin: `spin-client-addr` |
+
+The setting is read from the baked manifest and has no runtime override. On Spin it cannot be
+combined with an authenticated-header Geo selection. See the
+[Cloudflare](./adapters/cloudflare.md#client-info) and [Spin](./adapters/spin.md#client-info)
+pages for what each declaration means.
+
+### JA4 (Axum only)
+
+`[adapters.axum.ja4]` selects protected CloudFront JA4. Without it, Axum keeps the
+`EDGEZERO__ADAPTER__JA4_*` trusted proxy settings.
+
+```toml
+[adapters.axum.ja4]
+source = "protected-cloudfront"
+```
+
+| Field    | Values                 | Description                                                                        |
+| -------- | ---------------------- | ---------------------------------------------------------------------------------- |
+| `source` | `protected-cloudfront` | Read `CloudFront-Viewer-JA4-Fingerprint` from peers the CloudFront Geo path admits |
+
+It requires a CloudFront or supplied `[adapters.axum.geo]` selection and cannot be combined
+with `EDGEZERO__ADAPTER__JA4_*`. See
+[JA4 from protected CloudFront](./adapters/axum.md#ja4-from-protected-cloudfront).
 
 ## Full Example
 
