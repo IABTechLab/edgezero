@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn ja4_proxy_mapped_entries_match_ipv4_and_mapped_peers() {
-        for (proxies, trusted, untrusted) in [
+        for (proxies, allowed_peer, denied_peer) in [
             ("::ffff:127.0.0.1", "127.0.0.1:1", "127.0.0.2:1"),
             (
                 "::ffff:127.0.0.1/128",
@@ -281,13 +281,13 @@ mod tests {
                 config.capture(Some(peer.parse().expect("peer")), &headers(&[FINGERPRINT]))
             };
             assert!(
-                matches!(capture(trusted), CapturedJa4::Captured { .. }),
-                "{proxies} should trust {trusted}"
+                matches!(capture(allowed_peer), CapturedJa4::Captured { .. }),
+                "{proxies} should trust {allowed_peer}"
             );
             assert_eq!(
-                capture(untrusted),
+                capture(denied_peer),
                 CapturedJa4::Unavailable(Ja4Unavailable::NotExposed),
-                "{proxies} should not trust {untrusted}"
+                "{proxies} should not trust {denied_peer}"
             );
         }
     }
