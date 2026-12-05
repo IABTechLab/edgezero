@@ -358,12 +358,14 @@ impl RequestContext {
     /// request's scope.
     ///
     /// # Errors
-    /// Returns [`EdgeError::NotImplemented`] when the adapter does not support after-response
-    /// tasks. Returns an internal error for a zero `budget`, a `budget` above
-    /// [`MAX_AFTER_RESPONSE_BUDGET`](crate::after_response::MAX_AFTER_RESPONSE_BUDGET), once the
+    /// Without an installed handle, returns [`EdgeError::NotImplemented`] for any budget.
+    /// An installed handle first returns an internal error for a zero `budget`, a `budget` above
+    /// [`MAX_AFTER_RESPONSE_BUDGET`](crate::after_response::MAX_AFTER_RESPONSE_BUDGET), or once the
     /// request registered
-    /// [`MAX_AFTER_RESPONSE_TASKS`](crate::after_response::MAX_AFTER_RESPONSE_TASKS) tasks, or
-    /// for the adapter's scheduling error. The task is dropped unpolled on error.
+    /// [`MAX_AFTER_RESPONSE_TASKS`](crate::after_response::MAX_AFTER_RESPONSE_TASKS) tasks. If those
+    /// checks pass, returns the adapter's scheduling error, including
+    /// [`EdgeError::NotImplemented`] from an unsupported scheduler. The task is dropped unpolled
+    /// on error.
     #[inline]
     pub fn after_response<F>(&self, budget: Duration, task: F) -> Result<(), EdgeError>
     where
