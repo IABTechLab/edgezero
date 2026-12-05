@@ -22,6 +22,7 @@ use bytes::Bytes;
 use crate::body::Body;
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::EdgeError;
+use crate::geo::GeoOutcome;
 use crate::http::{
     Authority, Extensions, HeaderMap, HeaderValue, Method, Request, RequestParts, Response,
     StatusCode, Uri, Version,
@@ -235,6 +236,7 @@ pub struct AdmittedIngress {
     head_limits: IngressHeadLimits,
     monotonic_clock: MonotonicClock,
     read_deadline: Deadline,
+    request_geo: GeoOutcome,
     request_start: MonotonicInstant,
 }
 
@@ -279,6 +281,7 @@ impl AdmittedIngress {
         IngressGrant,
         ConfigExtractionLimits,
         MonotonicClock,
+        GeoOutcome,
     ) {
         (
             self.request_start,
@@ -286,6 +289,7 @@ impl AdmittedIngress {
             self.grant,
             self.config_extraction_limits,
             self.monotonic_clock,
+            self.request_geo,
         )
     }
 
@@ -316,6 +320,11 @@ impl AdmittedIngress {
 
     pub(crate) fn with_config_extraction_limits(mut self, limits: ConfigExtractionLimits) -> Self {
         self.config_extraction_limits = limits;
+        self
+    }
+
+    pub(crate) fn with_geo(mut self, geo: GeoOutcome) -> Self {
+        self.request_geo = geo;
         self
     }
 
@@ -872,6 +881,7 @@ pub(crate) fn apply_admission_policy(
     Ok(IngressAdmissionOutcome::Admitted {
         completion,
         ingress: AdmittedIngress {
+            request_geo: GeoOutcome::NoSelection,
             config_extraction_limits: ConfigExtractionLimits::default(),
             dispatch_disposition,
             grant,

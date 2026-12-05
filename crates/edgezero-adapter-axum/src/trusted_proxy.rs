@@ -1,5 +1,8 @@
 //! Checked incoming-proxy assertions for the managed native socket boundary.
 
+#[cfg(test)]
+use crate::peer_networks::MAX_NETWORKS;
+use crate::peer_networks::{PeerNetworks, canonical_ip};
 use std::error::Error;
 use std::fmt;
 use std::iter::from_fn;
@@ -8,11 +11,9 @@ use std::str::from_utf8;
 
 use edgezero_core::http::{Authority, HeaderMap, HeaderName, RequestParts, header::HOST};
 use edgezero_core::ingress::{CheckedEffectiveHost, CheckedHostSource};
-use ipnet::{IpNet, Ipv4Net};
 
 const MAX_BYTES: usize = 0x4000;
 const MAX_CHAIN_SLOTS: usize = 64;
-const MAX_NETWORKS: usize = 256;
 const MAX_PARAMETER_SLOTS: usize = 16;
 const X_HEADERS: [&str; 3] = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"];
 
@@ -51,7 +52,7 @@ impl Error for ProxyTrustConfigError {}
 #[derive(Clone, Eq, PartialEq)]
 pub struct TrustedProxyPolicy {
     family: Option<ForwardingHeaderFamily>,
-    networks: Vec<IpNet>,
+    networks: PeerNetworks,
 }
 
 impl fmt::Debug for TrustedProxyPolicy {
@@ -99,7 +100,7 @@ impl TrustedProxyPolicy {
         if raw.trim_matches([' ', '\t']).is_empty() {
             return Ok(Self {
                 family: selected_family,
-                networks: Vec::new(),
+                networks: PeerNetworks::default(),
             });
         }
         Self::new(
@@ -121,42 +122,9 @@ impl TrustedProxyPolicy {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut normalized = Vec::new();
-        let mut bytes = 0_usize;
-        for (index, entry) in networks.into_iter().enumerate() {
-            if index >= MAX_NETWORKS {
-                return Err(ProxyTrustConfigError);
-            }
-            let raw = entry.as_ref();
-            bytes = bytes
-                .checked_add(raw.len())
-                .and_then(|size| size.checked_add(usize::from(index != 0)))
-                .filter(|size| *size <= MAX_BYTES)
-                .ok_or(ProxyTrustConfigError)?;
-            if raw
-                .bytes()
-                .any(|byte| byte.is_ascii_control() && byte != b'\t')
-            {
-                return Err(ProxyTrustConfigError);
-            }
-            let literal = raw.trim_matches([' ', '\t']);
-            let parsed = literal
-                .parse::<IpNet>()
-                .or_else(|_error| literal.parse::<IpAddr>().map(IpNet::from))
-                .map_err(|_error| ProxyTrustConfigError)?;
-            let network = normalize_network(parsed)?;
-            if !normalized.contains(&network) {
-                normalized.push(network);
-            }
-        }
-        // IPv6 cannot cover the whole family after `normalize_network` excludes
-        // the mapped IPv4 range. Check aggregate coverage on the IPv4 side.
-        if covers_ipv4(&normalized) {
-            return Err(ProxyTrustConfigError);
-        }
         Ok(Self {
             family: Some(family),
-            networks: normalized,
+            networks: PeerNetworks::new(networks)?,
         })
     }
 
@@ -165,15 +133,12 @@ impl TrustedProxyPolicy {
     pub fn no_trust() -> Self {
         Self {
             family: None,
-            networks: Vec::new(),
+            networks: PeerNetworks::default(),
         }
     }
 
     fn trusts(&self, address: IpAddr) -> bool {
-        let canonical = canonical_ip(address);
-        self.networks
-            .iter()
-            .any(|network| network.contains(&canonical))
+        self.networks.trusts(address)
     }
 }
 
@@ -316,66 +281,6 @@ impl WalkBudget {
             .ok_or(())?;
         Ok(())
     }
-}
-
-fn canonical_ip(address: IpAddr) -> IpAddr {
-    match address {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-fn normalize_network(network: IpNet) -> Result<IpNet, ProxyTrustConfigError> {
-    let truncated = network.trunc();
-    if truncated.prefix_len() == 0 {
-        return Err(ProxyTrustConfigError);
-    }
-    if let IpNet::V6(v6) = truncated {
-        let mapped_start = Ipv6Addr::from(0xffff_u128 << 32_u32);
-        if v6.prefix_len() < 96 && v6.contains(&mapped_start) {
-            // A shorter overlapping prefix contains every mapped IPv4 address.
-            return Err(ProxyTrustConfigError);
-        }
-        if let Some(v4) = v6.network().to_ipv4_mapped() {
-            let prefix = v6
-                .prefix_len()
-                .checked_sub(96)
-                .ok_or(ProxyTrustConfigError)?;
-            if prefix == 0 {
-                return Err(ProxyTrustConfigError);
-            }
-            return Ipv4Net::new(v4, prefix)
-                .map(IpNet::V4)
-                .map_err(|_error| ProxyTrustConfigError);
-        }
-    }
-    Ok(truncated)
-}
-
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "the maximum endpoint returns before end + 1"
-)]
-fn covers_ipv4(networks: &[IpNet]) -> bool {
-    let mut intervals: Vec<(u32, u32)> = networks
-        .iter()
-        .filter_map(|network| match network {
-            IpNet::V4(v4) => Some((u32::from(v4.network()), u32::from(v4.broadcast()))),
-            IpNet::V6(_) => None,
-        })
-        .collect();
-    intervals.sort_unstable();
-    let mut next = 0;
-    for (start, end) in intervals {
-        if start > next {
-            return false;
-        }
-        if end == u32::MAX {
-            return true;
-        }
-        next = next.max(end + 1);
-    }
-    false
 }
 
 pub(crate) fn normalize(
@@ -1171,10 +1076,6 @@ mod tests {
         ] {
             TrustedProxyPolicy::new(ForwardingHeaderFamily::Forwarded, entries).unwrap_err();
         }
-        assert!(!covers_ipv4(&[
-            "0.0.0.0/1".parse().unwrap(),
-            "192.0.0.0/2".parse().unwrap()
-        ]));
         TrustedProxyPolicy::new(
             ForwardingHeaderFamily::Forwarded,
             ["::fffd:0:0/96", "ffff::/16"],

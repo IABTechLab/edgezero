@@ -17,6 +17,7 @@ use crate::error::{
 };
 use crate::error_detail::ProviderFailureDetail;
 use crate::extractor::validation_failure;
+use crate::geo::GeoOutcome;
 use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use crate::http::{
     Extensions, HeaderMap, HeaderValue, Method, Request, RequestParts, Uri, Version,
@@ -306,6 +307,7 @@ pub struct RequestContext {
     body_policy: Option<BufferedJsonPolicy>,
     config_extraction_limits: ConfigExtractionLimits,
     framework_error_detail: FrameworkErrorDetail,
+    geo: GeoOutcome,
     ingress_grant: RefCell<Option<IngressGrant>>,
     input_guard: Option<Rc<InputGuard>>,
     monotonic_clock: MonotonicClock,
@@ -567,7 +569,8 @@ impl RequestContext {
         self.path_params = params;
         self.route_metadata = route_metadata;
         if let Some(admitted) = ingress {
-            let (request_start, read_deadline, grant, limits, clock) = admitted.into_parts();
+            let (request_start, read_deadline, grant, limits, clock, geo) = admitted.into_parts();
+            self.geo = geo;
             self.config_extraction_limits = limits;
             *self.ingress_grant.get_mut() = Some(grant);
             self.monotonic_clock = clock;
@@ -595,6 +598,13 @@ impl RequestContext {
         let bytes = self.body_bytes(max).await?;
         serde_urlencoded::from_bytes(bytes.as_ref())
             .map_err(|err| self.parse_error("invalid form payload", &err))
+    }
+
+    /// Returns this request's immutable geographic outcome. Public extensions do not replace it.
+    #[must_use]
+    #[inline]
+    pub fn geo(&self) -> &GeoOutcome {
+        &self.geo
     }
 
     #[must_use]
@@ -759,6 +769,7 @@ impl RequestContext {
         Self {
             body: RefCell::new(BodyState::from_transfer(transfer)),
             body_policy,
+            geo: GeoOutcome::NoSelection,
             config_extraction_limits: ConfigExtractionLimits::default(),
             framework_error_detail: FrameworkErrorDetail::Default,
             ingress_grant: RefCell::new(None),
@@ -800,6 +811,7 @@ impl RequestContext {
             ingress_grant: RefCell::new(None),
             input_guard: Some(guard),
             monotonic_clock: clock,
+            geo: GeoOutcome::NoSelection,
             parts,
             path_params: PathParams::default(),
             read_deadline: deadline,

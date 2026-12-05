@@ -389,9 +389,10 @@ impl RouterBuilder {
 
     /// Sets a body-blind preparation callback for structurally validated received heads.
     ///
-    /// Managed hosts call it before stripping forwarding fields or provider credentials.
-    /// Retain only application-authenticated facts in extensions, never credentials or an
-    /// unchecked header copy. It cannot change headers, route, read a body or return a response.
+    /// Managed hosts call it before stripping forwarding fields. Adapter-owned credentials and
+    /// assertions may already be removed. Retain only application-authenticated facts in
+    /// extensions, never credentials or an unchecked header copy. The callback cannot change
+    /// headers, route, read a body or return a response.
     /// Router clones share the callback. Setting it again replaces the previous callback.
     #[must_use]
     #[inline]
@@ -764,8 +765,9 @@ impl RouterService {
 
     /// Captures application-authenticated facts from a structurally validated head.
     ///
-    /// Managed hosts call this before stripping forwarding fields or provider credentials.
-    /// Preparation cannot change headers, poll a body, bypass admission or produce a response.
+    /// Managed hosts call this before stripping forwarding fields, but may already have removed
+    /// adapter-owned credentials and assertions. Preparation cannot change headers, poll a body,
+    /// bypass admission or produce a response.
     #[inline]
     pub fn prepare_received_head(&self, headers: &HeaderMap, extensions: &mut Extensions) {
         if let Some(prepare) = &self.inner.received_head_preparer {

@@ -37,6 +37,35 @@ settings, and request records.
   explicit file to guard local `config push` against AWS-bound config IDs. Push never
   publishes to AWS. See the [native AWS stores guide](docs/guide/native-aws-stores.md).
 
+### Native Geo providers
+
+- Add `RequestContext::geo()`, which returns the request's immutable `GeoOutcome`. It is
+  `NoSelection`, or `Selected` with the provider ID and a `GeoStatus`: `Located`,
+  `Unavailable` (`MissingMetadata` or `UntrustedIngress`), or `Error` (`InvalidAssertion` or
+  `ProviderFailure`). An outcome never sets an HTTP status or grants access, and request
+  extensions cannot replace it. Fastly, Cloudflare, Spin and unmanaged Axum dispatch report
+  `NoSelection`.
+- Add `edgezero_core::geo` with validated `CountryCode`, `SubdivisionCode`, `GeoLocation` and
+  `GeoProviderId` values, and the `GeoProvider` trait for synchronous, local-only providers.
+- Managed Axum hosting selects one provider with `AxumRunOptions::with_geo`. Geo is `Off` by
+  default, including for `from_env` and `from_vars`; there is no environment, CLI or manifest
+  selector. `NativeGeoSelection::CloudFront` reads `CloudFront-Viewer-Country` and
+  `CloudFront-Viewer-Country-Region` and needs the default-off `geo-cloudfront` feature;
+  selecting it without the feature fails at startup. `NativeGeoSelection::Supplied` plugs in an
+  application `GeoProvider` under its own ID, and `cloudfront` is reserved.
+  `AxumRunOptions::geo_capability()` validates the selection before the server listens.
+- Both selections require a `ProtectedCloudFrontAlb` policy: the ALB peer networks and the name
+  of a dedicated origin-credential header. Geo headers are read only when the socket peer
+  matches those networks; trusted-proxy settings do not admit them. EdgeZero stores only the
+  header name, never compares the credential value and does not configure AWS, so the ALB must
+  enforce the credential. See the
+  [native Geo guide](docs/guide/native-geo.md#protect-the-cloudfront-origin) for the required
+  ALB, network and caching controls.
+- Existing applications need no changes, and with Geo `Off` request headers are untouched.
+  Once Geo is selected, the runner removes the credential header and both `CloudFront-Viewer-*`
+  Geo headers before the received-head preparer, admission and middleware run. Read
+  `ctx.geo()` instead of those headers.
+
 ### Axum buffered JSON limits and body API
 
 - **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB
