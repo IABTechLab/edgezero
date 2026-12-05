@@ -43,6 +43,7 @@
 //! - The database file path acts as the namespace identifier, similar to
 //!   how Cloudflare uses bindings and Fastly uses store names.
 
+use std::io;
 use std::ops::Bound;
 use std::path::Path;
 use std::time::Duration;
@@ -50,7 +51,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use edgezero_core::key_value_store::{KvError, KvPage, KvStore};
-use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
+use redb::{
+    Database, DatabaseError, ReadableDatabase as _, ReadableTable as _, StorageError,
+    TableDefinition,
+};
 use std::time::SystemTime;
 
 /// Table definition for the KV store.
@@ -66,6 +70,65 @@ type KvTable<'txn> = redb::Table<'txn, &'static str, (&'static [u8], Option<u128
 /// TTL-expired entries are lazily evicted (checked on read/list).
 pub struct PersistentKvStore {
     db: Database,
+}
+
+#[derive(Debug)]
+pub(crate) enum KvOpenFailure {
+    Corrupted,
+    DirectoryUnavailable,
+    Initialize(KvError),
+    Locked,
+    PermissionDenied,
+    Unavailable,
+    UpgradeRequired,
+}
+
+impl KvOpenFailure {
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::Corrupted => "database corrupted",
+            Self::DirectoryUnavailable => "database directory unavailable",
+            Self::Initialize(_) => "database initialization failed",
+            Self::Locked => "locked by another owner",
+            Self::PermissionDenied => "permission denied",
+            Self::Unavailable => "database unavailable",
+            Self::UpgradeRequired => "file format upgrade required",
+        }
+    }
+
+    pub(crate) fn create_directory(kind: io::ErrorKind) -> Self {
+        if kind == io::ErrorKind::PermissionDenied {
+            Self::PermissionDenied
+        } else {
+            Self::DirectoryUnavailable
+        }
+    }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "unclassified and future redb errors share a redacted fallback"
+    )]
+    fn from_database(error: &DatabaseError) -> Self {
+        match error {
+            DatabaseError::DatabaseAlreadyOpen => Self::Locked,
+            DatabaseError::UpgradeRequired(_) => Self::UpgradeRequired,
+            DatabaseError::Storage(StorageError::Corrupted(_)) => Self::Corrupted,
+            DatabaseError::Storage(StorageError::Io(io_error))
+                if io_error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Self::PermissionDenied
+            }
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn into_kv_error(self) -> KvError {
+        if let Self::Initialize(error) = self {
+            error
+        } else {
+            KvError::Internal(anyhow::anyhow!(self.category()))
+        }
+    }
 }
 
 impl PersistentKvStore {
@@ -161,21 +224,17 @@ impl PersistentKvStore {
     where
         P: AsRef<Path>,
     {
-        let db_path = path.as_ref().display().to_string();
-        let db = Database::create(path).map_err(|err| {
-            KvError::Internal(anyhow::anyhow!(
-                "Failed to open KV database at {db_path}. If the file is corrupted or locked \
-                 by another process, try deleting it and restarting: {err}"
-            ))
-        })?;
+        Self::open(path.as_ref()).map_err(KvOpenFailure::into_kv_error)
+    }
 
-        // Initialize the table
+    pub(crate) fn open(path: &Path) -> Result<Self, KvOpenFailure> {
+        let db = Database::create(path).map_err(|error| KvOpenFailure::from_database(&error))?;
         let store = Self { db };
-        let write_txn = store.begin_write()?;
+        let write_txn = store.begin_write().map_err(KvOpenFailure::Initialize)?;
         {
-            let _table = Self::open_table(&write_txn)?;
+            let _table = Self::open_table(&write_txn).map_err(KvOpenFailure::Initialize)?;
         }
-        Self::commit(write_txn)?;
+        Self::commit(write_txn).map_err(KvOpenFailure::Initialize)?;
 
         Ok(store)
     }
