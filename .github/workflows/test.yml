@@ -199,6 +199,30 @@ jobs:
         if: matrix.suite == 'workspace'
         run: cargo test --workspace --all-targets
 
+      - name: Native store dependency isolation
+        if: matrix.suite == 'workspace'
+        run: bash scripts/check_native_store_dependency_contract.sh
+
+      - name: Native AWS provider and startup contracts (loopback only)
+        if: matrix.suite == 'workspace'
+        run: |
+          cargo test --offline --locked -p edgezero-store-aws --no-default-features --features appconfig-agent --lib
+          cargo test --offline --locked -p edgezero-store-aws --no-default-features --features secrets-manager --lib
+          cargo test --offline --locked -p edgezero-store-aws --no-default-features --features dynamodb-kv --lib
+          cargo test --offline --locked -p edgezero-store-aws --all-features --lib
+          scripts/run_test_nonzero.sh production_runner_loads_envelope_and_real_sdk_secret_before_serving_mixed_stores cargo test --offline --locked -p edgezero-adapter-axum --features aws-stores,test-utils --test native_aws_startup
+
+      - name: Axum native AWS store unit tests (loopback only)
+        if: matrix.suite == 'workspace'
+        run: |
+          scripts/run_test_nonzero.sh 'dynamodb_local_ready_and_non_send_deferred_sources_validate_without_polling
+          dynamodb_only_needs_no_local_root_and_checks_actual_feature
+          development_capture_refuses_binding_locator_without_consulting_its_value
+          strict_secret_selection_rejects_aliases_but_accepts_a_supplied_id
+          real_env_entrypoint_captures_named_tokens_and_rejects_non_unicode_inputs
+          secret_namespace_limits_are_checked_before_preparation' \
+            cargo test --offline --locked -p edgezero-adapter-axum --features aws-stores,aws-dynamodb --lib
+
       - name: Bundled demo logging and fallback TCP contracts
         if: matrix.suite == 'cli'
         run: |
@@ -245,6 +269,22 @@ jobs:
             bash scripts/check_adapter_feature_matrix.sh "${adapter}" native
           done
 
+      - name: Generated native AWS startup (loopback only)
+        if: matrix.suite == 'cli'
+        env:
+          EDGEZERO_GENERATED_TEST_TARGET_DIR: ${{ github.workspace }}/target
+        run: scripts/run_test_nonzero.sh --ignored generated_cli_build_features_and_native_aws_startup_are_proven_together cargo test --offline --locked -p edgezero-cli --test native_store_generated_proof
+
+      - name: Generated native DynamoDB KV (loopback only)
+        if: matrix.suite == 'cli'
+        env:
+          EDGEZERO_GENERATED_TEST_TARGET_DIR: ${{ github.workspace }}/target
+        run: scripts/run_test_nonzero.sh --ignored generated_cli_default_off_and_enabled_dynamodb_crud_list_ttl_restart cargo test --offline --locked -p edgezero-cli --test dynamodb_generated_proof
+
+      - name: Native AWS integration runner tests
+        if: matrix.suite == 'cli'
+        run: node --test scripts/native_aws_test_admin.test.mjs scripts/run_native_aws_integration.test.mjs
+
       - name: Verify generated project builds and fallback TCP policy
         if: matrix.suite == 'cli'
         run: scripts/run_test_nonzero.sh --ignored generated_workspace_compiles cargo test --offline --locked -p edgezero-cli --test generated_project_builds
@@ -271,6 +311,55 @@ jobs:
         env:
           HOST_TESTS_RESULT: ${{ needs.host-tests.result }}
         run: test "$HOST_TESTS_RESULT" = success
+
+  native-aws-emulator:
+    # Image pulls depend on external registries. Report failures separately from cargo-test.
+    name: Native AWS emulator contracts (advisory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-native-aws-emulator-${{ hashFiles('Cargo.lock', '.tool-versions') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-native-aws-emulator-
+
+      - name: Retrieve Rust version
+        id: rust-version
+        run: echo "rust-version=$(grep '^rust ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Set up Rust tool chain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: "false"
+          toolchain: ${{ steps.rust-version.outputs.rust-version }}
+
+      - name: Retrieve Node version
+        id: node-version
+        run: echo "node-version=$(grep '^nodejs ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node for the emulator runner
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.node-version.outputs.node-version }}
+
+      - name: Fetch dependencies (locked)
+        run: cargo fetch --locked
+
+      - name: Generated native AWS independent service contracts
+        env:
+          EDGEZERO_GENERATED_TEST_TARGET_DIR: ${{ github.workspace }}/target
+        run: node scripts/run_native_aws_integration.mjs
 
   adapter-wasm-tests:
     name: ${{ matrix.adapter }} wasm tests

@@ -21,6 +21,22 @@
 See the [Axum diagnostics guide](docs/guide/axum-diagnostics.md) for migration, readiness
 settings, and request records.
 
+### Native AWS stores on Axum
+
+- Opt into AppConfig Agent and Secrets Manager for read-only startup snapshots, or DynamoDB
+  for live KV. Select providers per logical store ID. All are off by default. `aws-stores`
+  enables the two snapshot providers; add `aws-dynamodb` for KV. The managed Axum logger caps
+  AWS SDK log targets at `INFO`, so `trace` logging does not emit SDK request or response bodies.
+- Generated Axum entrypoints preserve local development without a bindings file. With an
+  explicit `EDGEZERO__STORE_BINDINGS_FILE`, startup checks compiled features and prepares
+  the selected stores before listening. Legacy `run_app` and `run_app_with_preflight` reject
+  the locator. Strict startup and explicit bindings validation reject multiple implicit
+  environment-backed secret IDs, which otherwise share one namespace.
+- `config validate --adapter axum --store-bindings <absolute-path>` checks the manifest and
+  bindings structure without claiming provider availability. The typed CLI can use the same
+  explicit file to guard local `config push` against AWS-bound config IDs. Push never
+  publishes to AWS. See the [native AWS stores guide](docs/guide/native-aws-stores.md).
+
 ### Axum buffered JSON limits and body API
 
 - **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB

@@ -2,6 +2,8 @@ use edgezero_adapter::cli_support::validate_spin_outbound_host_contract;
 use edgezero_adapter::registry::{
     self as adapter_registry, AdapterAction, AdapterDeployContext, DeployOwnership,
 };
+#[cfg(feature = "edgezero-adapter-axum")]
+use edgezero_adapter_axum::native_build::{NativeCargoSelection, generated_axum_cargo_action};
 use edgezero_core::manifest::{
     CapabilitySupport, Manifest, ManifestContract, ManifestLoader, ResolvedEnvironment,
 };
@@ -119,6 +121,7 @@ pub fn execute(
         let root = loader.manifest().root().unwrap_or_else(|| Path::new("."));
         let env = loader.manifest().environment_for(adapter_name);
         let adapter_bind = adapter_bind_from_manifest(loader.manifest(), adapter_name);
+        let build_features = adapter_build_features(Some(loader.manifest()), adapter_name, action);
         return run_shell(
             command,
             root,
@@ -127,6 +130,7 @@ pub fn execute(
             Some(env),
             adapter_bind,
             adapter_args,
+            build_features,
         );
     }
 
@@ -215,7 +219,6 @@ pub fn deploy(
             command,
             root,
             adapter_name,
-            Action::Deploy,
             Some(env),
             adapter_bind,
             &command_args,
@@ -313,15 +316,23 @@ fn execute_after_gate(runtime: &ResolvedRuntime, adapter_args: &[String]) -> Res
         ResolvedAdapterTarget::Registered(_target) => {
             execute_registered_after_gate(runtime, adapter_args)
         }
-        ResolvedAdapterTarget::Shell(shell) => run_shell(
-            shell.command(),
-            shell.root(),
-            runtime.adapter_name(),
-            runtime.action(),
-            Some(shell.environment().clone()),
-            (shell.bind_host().map(str::to_owned), shell.bind_port()),
-            adapter_args,
-        ),
+        ResolvedAdapterTarget::Shell(shell) => {
+            let build_features = adapter_build_features(
+                runtime.manifest(),
+                runtime.adapter_name(),
+                runtime.action(),
+            );
+            run_shell(
+                shell.command(),
+                shell.root(),
+                runtime.adapter_name(),
+                runtime.action(),
+                Some(shell.environment().clone()),
+                (shell.bind_host().map(str::to_owned), shell.bind_port()),
+                adapter_args,
+                build_features,
+            )
+        }
     }
 }
 
@@ -351,11 +362,46 @@ fn execute_registered_after_gate(
         resolve_environment_defaults(&manifest.environment_for(runtime.adapter_name()))
     });
     let selected = target.clone().with_environment_defaults(defaults);
+    let normalized_args = normalize_registered_axum_args(runtime, adapter_args)?;
     adapter.execute_target(
         AdapterAction::from(runtime.action()),
         &selected,
-        adapter_args,
+        &normalized_args,
     )
+}
+
+#[cfg(feature = "edgezero-adapter-axum")]
+fn normalize_registered_axum_args(
+    runtime: &ResolvedRuntime,
+    adapter_args: &[String],
+) -> Result<Vec<String>, String> {
+    if !is_axum_build_or_serve(runtime.adapter_name(), runtime.action()) {
+        return Ok(adapter_args.to_vec());
+    }
+    let features =
+        adapter_build_features(runtime.manifest(), runtime.adapter_name(), runtime.action());
+    let selection = NativeCargoSelection::normalize_args(features, adapter_args)?;
+    if matches!(runtime.action(), Action::Build) && !selection.run_args.is_empty() {
+        return Err("Axum build does not accept runtime arguments after `--`".to_owned());
+    }
+    let mut normalized = selection.cargo_args();
+    if matches!(runtime.action(), Action::Serve) && !selection.run_args.is_empty() {
+        normalized.push("--".to_owned());
+        normalized.extend(selection.run_args);
+    }
+    Ok(normalized)
+}
+
+#[cfg(not(feature = "edgezero-adapter-axum"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "retain the common fallible dispatch boundary without the optional native adapter"
+)]
+fn normalize_registered_axum_args(
+    _runtime: &ResolvedRuntime,
+    adapter_args: &[String],
+) -> Result<Vec<String>, String> {
+    Ok(adapter_args.to_vec())
 }
 
 pub(crate) fn resolve_environment_defaults(
@@ -512,23 +558,40 @@ fn adapter_bind_from_manifest(
     (cfg.adapter.host.clone(), cfg.adapter.port)
 }
 
-/// Build the `sh -c <command>` child for a manifest-declared adapter
-/// command, with the manifest environment / bind hints applied. Shared
-/// by [`run_shell`] (inherited stdio) and [`run_shell_tee`] (piped +
-/// echoed stdio) so both dispatch paths apply identical env precedence.
+fn is_axum_build_or_serve(adapter_name: &str, action: Action) -> bool {
+    adapter_name.eq_ignore_ascii_case("axum") && matches!(action, Action::Build | Action::Serve)
+}
+
+fn adapter_build_features<'manifest>(
+    manifest: Option<&'manifest Manifest>,
+    adapter_name: &str,
+    action: Action,
+) -> &'manifest [String] {
+    if !is_axum_build_or_serve(adapter_name, action) {
+        return &[];
+    }
+    manifest
+        .and_then(|selected| selected.adapter_entry(adapter_name))
+        .map_or(&[], |(_name, config)| config.build.features.as_slice())
+}
+
+/// Build the child for a manifest command: direct Cargo for generated Axum
+/// commands, `sh -c` otherwise. Both stdio paths share the same environment
+/// and bind hint precedence.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps command, action, environment, bind, passthrough, and selected features explicit at the shared shell boundary"
+)]
 fn build_shell_command(
     command: &str,
     cwd: &Path,
     adapter_name: &str,
+    action: Action,
     environment: Option<ResolvedEnvironment>,
     adapter_bind: (Option<String>, Option<u16>),
     adapter_args: &[String],
+    manifest_features: &[String],
 ) -> Result<Command, String> {
-    let full_command = if adapter_args.is_empty() {
-        command.to_owned()
-    } else {
-        format!("{} {}", command, shell_join(adapter_args))
-    };
     // Log only the manifest-defined `command`, never the trailing
     // `adapter_args` — passthrough args from `edgezero build/deploy <adapter>
     // -- --token …` can carry deploy tokens, API keys, or other secrets that
@@ -540,8 +603,23 @@ fn build_shell_command(
         cwd.display()
     );
 
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(&full_command).current_dir(cwd);
+    let mut cmd = if let Some(native_command) = native_axum_cargo_command(
+        adapter_name,
+        action,
+        command,
+        cwd,
+        adapter_args,
+        manifest_features,
+    )? {
+        native_command
+    } else {
+        if !manifest_features.is_empty() && is_axum_build_or_serve(adapter_name, action) {
+            log::warn!(
+                "[edgezero] Axum shell `{action}` command ignores `[adapters.axum.build].features`; pass the features in the command itself"
+            );
+        }
+        shell_command(command, adapter_args, cwd)
+    };
 
     // Precedence (high to low) for `EDGEZERO__ADAPTER__HOST/PORT` on the
     // subprocess:
@@ -574,6 +652,71 @@ fn build_shell_command(
     Ok(cmd)
 }
 
+#[cfg(feature = "edgezero-adapter-axum")]
+fn native_axum_cargo_command(
+    adapter_name: &str,
+    action: Action,
+    command: &str,
+    cwd: &Path,
+    adapter_args: &[String],
+    manifest_features: &[String],
+) -> Result<Option<Command>, String> {
+    if !is_axum_build_or_serve(adapter_name, action) {
+        return Ok(None);
+    }
+    let Some((subcommand, package)) = generated_axum_cargo_action(command) else {
+        return Ok(None);
+    };
+    let selection = NativeCargoSelection::normalize_args(manifest_features, adapter_args)?;
+    if subcommand == "build" && !selection.run_args.is_empty() {
+        return Err(
+            "generated `cargo build` does not accept runtime arguments after `--`".to_owned(),
+        );
+    }
+    let mut cargo = Command::new("cargo");
+    cargo
+        .arg(subcommand)
+        .arg("-p")
+        .arg(package)
+        .args(selection.cargo_args())
+        .current_dir(cwd);
+    if subcommand == "run" && !selection.run_args.is_empty() {
+        cargo.arg("--").args(&selection.run_args);
+    }
+    Ok(Some(cargo))
+}
+
+#[cfg(not(feature = "edgezero-adapter-axum"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "retain the common fallible command boundary without the optional native adapter"
+)]
+fn native_axum_cargo_command(
+    _adapter_name: &str,
+    _action: Action,
+    _command: &str,
+    _cwd: &Path,
+    _adapter_args: &[String],
+    _manifest_features: &[String],
+) -> Result<Option<Command>, String> {
+    Ok(None)
+}
+
+fn shell_command(command: &str, adapter_args: &[String], cwd: &Path) -> Command {
+    let full_command = if adapter_args.is_empty() {
+        command.to_owned()
+    } else {
+        format!("{} {}", command, shell_join(adapter_args))
+    };
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(full_command).current_dir(cwd);
+    cmd
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps command, action, environment, bind, passthrough, and selected features explicit for inherited stdio"
+)]
 fn run_shell(
     command: &str,
     cwd: &Path,
@@ -582,14 +725,17 @@ fn run_shell(
     environment: Option<ResolvedEnvironment>,
     adapter_bind: (Option<String>, Option<u16>),
     adapter_args: &[String],
+    manifest_features: &[String],
 ) -> Result<(), String> {
     let mut cmd = build_shell_command(
         command,
         cwd,
         adapter_name,
+        action,
         environment,
         adapter_bind,
         adapter_args,
+        manifest_features,
     )?;
 
     let status = cmd
@@ -638,30 +784,28 @@ where
     captured
 }
 
-/// Same dispatch as [`run_shell`], but the child's stdout/stderr are
-/// piped, echoed through to our own stdout/stderr as they arrive, AND
-/// captured. Returns the captured `stdout + stderr` text so the caller
-/// can parse machine-readable lines (e.g. Fastly's activated
-/// `version=<N>`) out of a command it does not otherwise control.
+/// Run a manifest deploy command with stdout/stderr both echoed and captured
+/// so the caller can parse lines such as Fastly's activated `version=<N>`.
 fn run_shell_tee(
     command: &str,
     cwd: &Path,
     adapter_name: &str,
-    action: Action,
     environment: Option<ResolvedEnvironment>,
     adapter_bind: (Option<String>, Option<u16>),
     adapter_args: &[String],
 ) -> Result<String, String> {
+    let action = Action::Deploy;
     let mut cmd = build_shell_command(
         command,
         cwd,
         adapter_name,
+        action,
         environment,
         adapter_bind,
         adapter_args,
+        &[],
     )?;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed to run {action} command `{command}`: {err}"))?;
@@ -715,9 +859,11 @@ fn shell_join(args: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "edgezero-adapter-axum")]
+    use super::native_axum_cargo_command;
     use super::{
-        AdapterDeployContext, ResolvedEnvironment, apply_environment, deploy, deploy_runtime,
-        ensure_capabilities, execute_runtime,
+        AdapterDeployContext, ResolvedEnvironment, apply_environment, build_shell_command, deploy,
+        deploy_runtime, ensure_capabilities, execute_runtime,
     };
     use crate::adapter::Action;
     use crate::manifest_source::resolve_runtime_from;
@@ -810,6 +956,65 @@ mod tests {
 
     fn capability_manifest(section: &str) -> ManifestLoader {
         ManifestLoader::load_from_str(&format!("[capabilities]\n{section}\n[adapters.gate]\n"))
+    }
+
+    #[cfg(feature = "edgezero-adapter-axum")]
+    #[test]
+    fn generated_axum_cargo_intercept_is_build_and_serve_only() {
+        use std::path::Path;
+
+        for action in [Action::Deploy, Action::AuthLogin] {
+            assert!(
+                native_axum_cargo_command(
+                    "axum",
+                    action,
+                    "cargo build -p app",
+                    Path::new("."),
+                    &[],
+                    &[],
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        assert!(
+            native_axum_cargo_command(
+                "axum",
+                Action::Build,
+                "cargo build -p app",
+                Path::new("."),
+                &[],
+                &[],
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn custom_axum_build_and_serve_keep_the_shell_command_and_passthrough() {
+        use std::path::Path;
+
+        let features = ["aws-dynamodb".to_owned()];
+        let extra = ["--test-mode".to_owned()];
+        for action in [Action::Build, Action::Serve] {
+            let command = build_shell_command(
+                "./custom-axum",
+                Path::new("."),
+                "axum",
+                action,
+                None,
+                (None, None),
+                &extra,
+                &features,
+            )
+            .expect("custom shell command");
+            assert_eq!(command.get_program(), "sh");
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                ["-c", "./custom-axum --test-mode"],
+            );
+        }
     }
 
     #[test]

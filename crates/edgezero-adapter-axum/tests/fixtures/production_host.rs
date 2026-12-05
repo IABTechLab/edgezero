@@ -22,6 +22,7 @@ use edgezero_adapter_axum::context::AxumRequestContext;
 use edgezero_adapter_axum::dev_server::{
     AxumDevServer, AxumDevServerConfig, AxumRunOptions, run_app,
     run_app_with_options_and_initializer, run_production_app, run_production_app_with_initializer,
+    run_production_app_with_options_and_initializer,
 };
 use edgezero_adapter_axum::diagnostics::{
     IngressDisposition, NativeDiagnosticsHandle, NativeDiagnosticsSnapshot, NativeIngressMetadata,
@@ -880,6 +881,35 @@ async fn stop(State(state): State<Arc<StopState>>) -> Result<&'static str, EdgeE
     Ok("stopping")
 }
 
+fn run_explicit_initializer_fixture() -> anyhow::Result<()> {
+    let options = AxumRunOptions::new(env::var("FIXTURE_BIND")?.parse()?)?
+        .with_config_dir(env::var("FIXTURE_CONFIG_ROOT")?)?
+        .with_data_dir(env::var("FIXTURE_DATA_ROOT")?)?;
+    run_production_app_with_options_and_initializer::<FixtureApp, _>(options, |app, stores| {
+        Box::pin(async move {
+            let binding = stores
+                .config()
+                .and_then(|registry| registry.default_ref())
+                .ok_or_else(|| {
+                    EdgeError::service_unavailable("required fixture binding missing")
+                })?;
+            let config = AppConfig::<fixture::FixtureConfig>::from_binding(
+                binding,
+                None,
+                stores.secrets(),
+                app.config_extraction_limits(),
+                app.monotonic_clock(),
+            )
+            .await?;
+            app.insert_state(Arc::new(fixture::HostState {
+                greeting: config.greeting,
+            }));
+            println!("INITIALIZED");
+            Ok(())
+        })
+    })
+}
+
 fn legacy_server(mode: &str, addr: SocketAddr) -> anyhow::Result<()> {
     let config = AxumDevServerConfig {
         addr,
@@ -1018,6 +1048,9 @@ fn main() -> anyhow::Result<()> {
         "framework" | "bare" | "hook-error" | "managed-logging"
     ) {
         return run_production_app::<FixtureApp>();
+    }
+    if selected == "explicit-initializer" {
+        return run_explicit_initializer_fixture();
     }
     if selected == "starting" {
         return run_production_app_with_initializer::<FixtureApp, _>(|_app, _stores| {
