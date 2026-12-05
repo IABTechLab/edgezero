@@ -53,6 +53,31 @@ settings, and request records.
   even after header or extension edits. Raw payload handoff drops the policy and preserves
   exact egress ownership.
 
+### Native celld KV on Axum
+
+- Opt into live KV backed by celld with the default-off `celld-kv` feature. There is no celld
+  config provider. A `celld-kv` binding names an `endpoint` origin, a service `store` alias and an
+  access mode: `trusted-network`, where remote plain HTTP needs `allow_remote_http`, or
+  `authenticated`, which requires HTTPS and reads its token from `token_env`. AWS features and the
+  `aws-stores` alias are unchanged.
+- With `EDGEZERO__STORE_BINDINGS_FILE`, startup checks compiled features, captures tokens once and
+  builds each handle without contacting the service, so startup success does not prove
+  connectivity or grants. Set limits through `[limits.celld]` or `with_celld_preparation_limits`,
+  not both. Defaults: 1 MiB values, 2 MiB pages, 1,024 bindings, and 30 s preparation, 5 s
+  operation and 1 s connect timeouts. Startup fails above 128 distinct clients.
+- Deploy the EdgeZero store service in `services/celld-store` unmodified to an official celld
+  release (tested with v0.6.3). Its policy maps aliases to namespaces and holds grants or token
+  SHA-256 verifiers. Each namespace is one Durable Object that replies once a write is durable and
+  answers a repeated mutation ID with its first outcome. The client sends each mutation once, with
+  its remaining time budget. The service rejects a mutation that reaches its object after that
+  budget, counted from the service's receipt and capped at 10 s. A failed write can still land
+  after the error, and after a later write to the same key.
+- After a store reset, every call on a handle that saw the old instance fails until the app
+  restarts, and a write that fails this way may already have committed. Offline validation checks
+  structure only:
+  `config validate --adapter axum --store-bindings <path>`. See the
+  [native celld stores guide](docs/guide/native-celld-stores.md).
+
 ### Portable HTTP And Request Lifecycles (PR #275)
 
 The changes below cover [PR #275](https://github.com/IABTechLab/edgezero/pull/275), including its

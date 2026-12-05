@@ -563,6 +563,9 @@ local config store and an existing writable absolute `EDGEZERO__ADAPTER__DATA_DI
 remaining local KV store. Remote, ready, or deferred handles do not require the corresponding
 local root. Local `NAME` and `KEY` overrides cannot be used on an explicitly bound ID.
 
+The independent [native celld KV provider](../native-celld-stores.md) adds live KV
+through the EdgeZero store service, which runs on an official celld release.
+
 Programmatic applications can select bindings explicitly with `AxumRunOptions` and set the
 roots with `with_config_dir` and `with_data_dir`. Options constructed in code do not merge
 ambient EdgeZero settings. `run_app_with_native_stores` also accepts ready handles or deferred

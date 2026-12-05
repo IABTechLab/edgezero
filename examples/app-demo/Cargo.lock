@@ -1278,6 +1278,7 @@ dependencies = [
  "edgezero-adapter",
  "edgezero-core",
  "edgezero-store-aws",
+ "edgezero-store-celld",
  "futures",
  "futures-util",
  "getrandom 0.4.3",
@@ -1485,6 +1486,15 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "edgezero-store-celld"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
  "url",
 ]
 
