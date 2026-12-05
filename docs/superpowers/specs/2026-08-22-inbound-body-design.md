@@ -11,6 +11,28 @@
 > state machine. Outbound streaming proxy-forward consumes the resulting
 > `BodyCell`/`into_request()` contract but does not own it.
 
+## Native JSON policy addendum, issue #393
+
+The portable 8 MiB JSON default stays in place. The shared collector on the #275 baseline
+already reports overflow as typed `PayloadTooLarge`/413, including for generic non-JSON
+buffering. Older 400 overflow examples below predate that change.
+
+Axum-managed JSON buffering defaults to a configurable 2 MiB (2,097,152 bytes). JSON helpers
+always use the policy; generic buffering uses it on captured JSON or +json ingress. Explicit
+caller caps can tighten the ceiling. Ordinary Form retains its 1 MiB caller cap. Taken streams,
+fallback discard, forwarding, and manual collection do not acquire the native JSON ceiling.
+
+The existing `Body` struct carries private policy and initial/cache provenance. Reconstructing
+a request with the same body preserves them even if the head changes. Cached caller-cap checks
+do not poison the cache; on re-entry through protected dispatch the new input guard still
+accounts for the original bytes once. Raw `BodyPayload` handoff through `Body::into_parts` drops
+the metadata while preserving the exact optional egress owner. Admission and completion
+ownership are not part of the policy.
+
+See the [#393 spec](2026-10-06-axum-buffered-json-body-limit-design.md) and its implementation plan
+for configuration and required evidence. Re-audit the inherited paths and rerun affected checks
+once the prerequisite stack is accepted.
+
 ## 1. Scope
 
 The goal is to stop adapters from pre-buffering unbounded inbound bodies while preserving

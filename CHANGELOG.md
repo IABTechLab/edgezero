@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Axum buffered JSON limits and body API
+
+- **Breaking:** On Axum, ordinary `Json` and `ValidatedJson` now default to 2 MiB
+  (2,097,152 bytes) instead of 8 MiB. Explicit caps above the native ceiling are clamped
+  for JSON helpers and for generic buffered reads on JSON ingress, including form helpers and
+  pre-dispatch reads. To accept larger requests, set `EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES`
+  for standalone hosting or use the fallible `with_json_body_limit_bytes` builder on
+  `AxumRunOptions` or `AxumDevServer`. Overflow returns typed HTTP 413; malformed JSON
+  remains 400. Taken streams, forwarding, manual collection, and other providers' defaults
+  are unchanged.
+- `Body` still exposes the same struct and exhaustive `BodyPayload`. The private policy
+  field changes `Body`'s size and debug output, but there is no source migration for payload
+  consumers. Policy and cache provenance follow the original body through reconstruction,
+  even after header or extension edits. Raw payload handoff drops the policy and preserves
+  exact egress ownership.
+
 ### Portable HTTP And Request Lifecycles (PR #275)
 
 The changes below cover [PR #275](https://github.com/IABTechLab/edgezero/pull/275), including its
