@@ -1,12 +1,50 @@
 # Native Geo providers
 
 Native Axum hosting can resolve CloudFront country and subdivision assertions once per admitted
-request. Geo is off by default. There is no database, reader-IP lookup, remote call, fallback
-provider, CLI option, environment selector, or manifest selector.
+request. Geo is off by default. Select it from the manifest and `EDGEZERO__` settings, or in
+Rust. There is no database, reader-IP lookup, remote call, fallback provider, or CLI option.
 
 Geography is an estimate, not proof of residence, identity, consent, or permission. Applications
 own jurisdiction recognition and policy. A missing subdivision stays unknown, and a
 syntax-valid subdivision is not necessarily assigned or recognized.
+
+## Select from the manifest and settings
+
+`run_production_app` and the runners that take `AxumRunOptions` read `[adapters.axum.geo]` from
+the app's baked `edgezero.toml`, so an application reads `RequestContext::geo()` without its own
+startup code. The development runner does not; see below.
+
+```toml
+[adapters.axum.geo]
+provider = "cloudfront"
+origin_credential_header_name = "x-origin-verify-randomsuffix"
+```
+
+Each key is a default. The matching setting overrides it when the server starts, which keeps
+deployment-only values such as ALB networks out of the compiled manifest:
+
+```sh
+EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS=10.42.1.0/24,10.42.2.0/24
+# EDGEZERO__ADAPTER__GEO__PROVIDER=off turns a baked selection off for one deployment
+# EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME=x-origin-verify-other
+```
+
+Precedence, highest first: `AxumRunOptions::with_geo`, then the settings, then the manifest,
+then off. Settings come from the options the runner receives: `from_env` and
+`run_production_app` read them from the process, and options built with `new` carry none, but
+the manifest still applies. The development runner reads only the settings and ignores the
+manifest table, because its deployment-only values are usually absent locally. That runner is
+`run_app`, and also the scaffold's `run_generated_app` unless `EDGEZERO__STORE_BINDINGS_FILE` is
+set; call `run_production_app` to apply the table. When the app bakes a table, the development
+runner logs a warning that it is ignored and names it in any geo startup error.
+`geo_capability_for::<A>()` reports the selection the runner will use. `geo_capability()`
+reports only an explicit `with_geo` selection.
+
+The merged values pass the same validation as the Rust policy below, before the server listens.
+Misconfiguration never falls back to off. An unknown provider, network or header settings with
+no provider selected, settings-supplied policy fields with `provider = "off"`, and a CloudFront
+selection missing networks or a header all fail startup. In the manifest, `provider = "off"`
+with policy fields fails to load.
 
 ## Select a provider in Rust
 
@@ -24,8 +62,8 @@ or declared stores. Existing declared stores keep their own startup requirements
 
 ### Off
 
-Every options constructor defaults to `Off`, including `from_env` and `from_vars`. Selection
-is always programmatic, even when other hosting settings come from the environment.
+Without a manifest table or settings, every options constructor resolves to `Off`, including
+`from_env` and `from_vars`. An explicit `Off` here overrides both.
 
 ```rust
 use edgezero_adapter_axum::dev_server::AxumRunOptions;
@@ -204,9 +242,10 @@ extensions, and caller-supplied `ConnectInfo` cannot create Geo source admission
 and admission run before Geo resolution. Header changes or extension insertion/removal by
 application code cannot replace the managed outcome. Response finalization never resolves it again.
 
-The unmanaged request converter, legacy dispatch, Fastly, Cloudflare, and Spin expose
-`NoSelection`. Returning a context to an ordinary request and constructing a new unmanaged
-context does not preserve its private Geo result.
+The unmanaged request converter, legacy dispatch, and unconfigured Spin applications expose
+`NoSelection`. Fastly and Cloudflare managed dispatch select their own platform geography
+automatically; absent platform geography yields `MissingMetadata`. Returning a context to an
+ordinary request and constructing a new unmanaged context does not preserve its private Geo result.
 
 ## CloudFront assertion rules
 
@@ -234,6 +273,19 @@ not runtime downloads. Subdivision is one to three ASCII letters/digits, normali
 without a country prefix or separator. There is no subdivision catalogue. No trimming, decoding,
 truncation into validity, or guessed geography occurs. These rules apply to values exposed by
 the HTTP parser; upstream parser-stripped whitespace cannot be detected retroactively.
+
+## Subdivision level
+
+`GeoLocation::subdivision()` is the first-level ISO 3166-2 subdivision where the provider
+supplies one. CloudFront's `CloudFront-Viewer-Country-Region` and Cloudflare's `cf.regionCode`
+are both first level. Fastly supplies the more specific subdivision in countries with several
+levels: a visitor in Brighton and Hove is `GB` and `BNH` on Fastly, but `GB` and `ENG` (England)
+on CloudFront and Cloudflare. Spain, France and Italy split the same way. Single-level
+countries, such as US states, give the same code on every provider.
+
+A policy keyed on a first-level code does not match Fastly results in multi-level countries.
+EdgeZero has no subdivision catalogue to map one level to the other, so an application that
+runs on Fastly and another provider must recognize both levels itself.
 
 ## Protect the CloudFront origin
 

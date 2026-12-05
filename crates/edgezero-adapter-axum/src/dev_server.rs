@@ -24,7 +24,7 @@ use crate::diagnostics::{NativeDiagnosticsHandle, NativeSession};
 use crate::outbound_executor::{AxumOutboundExecutor, AxumOutboundExecutorHandle};
 pub use crate::run_options::AxumRunOptions;
 use crate::run_options::{
-    JsonBodyLimit, config_path, failure, native_limit_setting, native_request_setting,
+    JsonBodyLimit, config_path, failure, geo_setting, native_limit_setting, native_request_setting,
     native_settings,
 };
 use crate::trusted_proxy::TrustedProxyPolicy;
@@ -48,6 +48,7 @@ use edgezero_core::config_store::{ConfigStoreError, ConfigStoreHandle, ConfigSto
 use edgezero_core::env_config::EnvConfig;
 use edgezero_core::key_value_store::KvHandle;
 use edgezero_core::logging::{BOOT_LOG_LEVEL, BOOT_LOG_TARGET, resolve_logging_level};
+use edgezero_core::manifest::BakedManifest;
 #[cfg(test)]
 use edgezero_core::router::RouterService;
 use edgezero_core::secret_store::SecretHandle;
@@ -62,7 +63,7 @@ use tokio::time::{Instant as NativeInstant, sleep_until};
 use crate::config_store::AxumConfigStore;
 use crate::config_store_limits::ConfigStoreLimits;
 use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
-use crate::geo::NativeGeo;
+use crate::geo::{self, NativeGeo};
 use crate::ingress_config::AxumIngressConfig;
 use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
 use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeStoreSource};
@@ -1159,11 +1160,28 @@ where
     A: Hooks,
     F: FnOnce() -> anyhow::Result<()>,
 {
-    let (env, json_body_limit, native) = capture_dev_environment(vars_os())?;
+    /// Startup error context and warning when this runner skips a baked geo table.
+    const IGNORED_MANIFEST_GEO: &str = "the development runner (run_app, and run_generated_app \
+        without EDGEZERO__STORE_BINDINGS_FILE) ignores [adapters.axum.geo]; only \
+        EDGEZERO__ADAPTER__GEO__* settings select geo here, and run_production_app applies \
+        the table";
+    let (env, json_body_limit, mut native) = capture_dev_environment(vars_os())?;
+    // The dev server ignores the manifest table: its deployment-only values are
+    // usually absent locally. Settings alone opt a dev run into geo.
+    let ignores_manifest_geo = geo::has_manifest_geo(&A::manifest());
+    let resolved = geo::resolve(None, &env, &BakedManifest::Absent);
+    native.geo = if ignores_manifest_geo {
+        resolved.context(IGNORED_MANIFEST_GEO)?
+    } else {
+        resolved?
+    };
     if !A::owns_logging() {
         app_logger(&env)
             .init()
             .context("failed to initialize application logger")?;
+    }
+    if ignores_manifest_geo {
+        log::warn!(target: BOOT_LOG_TARGET, "{IGNORED_MANIFEST_GEO}");
     }
     let ingress = AxumIngressConfig::from_env(&env)?;
     let config_limits = ConfigStoreLimits::from_env(&env)?;
@@ -1208,8 +1226,11 @@ where
                 "not supported by the development runner; use run_generated_app or run_production_app",
             ));
         }
-        let setting = config_path(key, cfg!(windows))
-            .and_then(|path| native_limit_setting(&path).or_else(|| native_request_setting(&path)));
+        let setting = config_path(key, cfg!(windows)).and_then(|path| {
+            native_limit_setting(&path)
+                .or_else(|| native_request_setting(&path))
+                .or_else(|| geo_setting(&path))
+        });
         match (os_value.to_str(), setting) {
             (Some(value), _) => pairs.push((key.to_owned(), value.to_owned())),
             (None, Some(category)) => {
@@ -1404,7 +1425,7 @@ where
         &'startup PreparedStores,
     ) -> LocalStartupFuture<'startup>,
 {
-    let geo = options.native_geo()?;
+    let geo = options.native_geo(&A::manifest())?;
     let native = NativeHosting {
         diagnostics: options.diagnostics(),
         policy: options.trusted_proxy_policy(),
