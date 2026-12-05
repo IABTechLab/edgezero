@@ -5,12 +5,16 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 
 /// Accepts one connection and returns its stream in blocking mode.
 ///
+/// # Errors
+///
+/// Returns the listener accept error or an error restoring blocking mode.
+///
 /// Fixtures make the listener non-blocking so their accept loop can poll a deadline or stop
 /// flag. macOS `accept(2)` copies `O_NONBLOCK` to the accepted socket (Linux does not), so a
 /// read on the returned stream would otherwise fail with `WouldBlock` at once instead of
 /// honouring its read timeout. `WouldBlock` from `accept` itself is still returned to the caller.
 #[inline]
-pub(crate) fn accept_blocking(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+pub fn accept_blocking(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
     let (stream, peer) = listener.accept()?;
     stream.set_nonblocking(false)?;
     Ok((stream, peer))
