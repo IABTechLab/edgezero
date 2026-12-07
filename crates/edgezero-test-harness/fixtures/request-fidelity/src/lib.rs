@@ -60,6 +60,7 @@ use edgezero_core::body::Body;
 use edgezero_core::client_info::{Capture, UnavailableReason};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
+use edgezero_core::geo::{GeoOutcome, GeoStatus, GeoUnavailableReason, SubdivisionCode};
 use edgezero_core::http::{Response, response_builder};
 use edgezero_core::ingress::{CapturedTarget, Preservation, RequestIngress};
 use edgezero_core::ja4::{CapturedJa4, Ja4Unavailable};
@@ -98,6 +99,7 @@ impl Hooks for Fixture {
             }))
             .middleware(CountOrdinary(ordinary_calls))
             .get("/ordinary", ordinary)
+            .get("/geo", geo)
             .build())
     }
 }
@@ -118,6 +120,33 @@ impl Middleware for CountOrdinary {
 #[action]
 async fn ordinary() -> &'static str {
     r#"{"ordinary":true}"#
+}
+
+/// The framework geo outcome as fixed labels and validated ISO codes, never request values.
+async fn geo(ctx: RequestContext) -> Result<Response, EdgeError> {
+    let verdict = match ctx.geo() {
+        GeoOutcome::NoSelection => json!({"status": "no_selection"}),
+        GeoOutcome::Selected { provider, status } => {
+            let (label, location) = match status {
+                GeoStatus::Located { location, .. } => ("located", Some(location)),
+                GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata) => ("missing", None),
+                GeoStatus::Unavailable(_) => ("unavailable", None),
+                GeoStatus::Error(_) => ("error", None),
+            };
+            json!({
+                "provider": provider.as_str(),
+                "status": label,
+                "country": location.map(|location| location.country().as_str()),
+                "subdivision": location
+                    .and_then(|location| location.subdivision())
+                    .map(SubdivisionCode::as_str),
+            })
+        }
+    };
+    response_builder()
+        .header("content-type", "application/json")
+        .body(Body::text(verdict.to_string()))
+        .map_err(EdgeError::internal)
 }
 
 #[async_trait(?Send)]
@@ -141,7 +170,7 @@ impl PreDispatchHook for Probe {
             .get("x-fixture")
             .and_then(|value| value.to_str().ok())
             .unwrap_or("ready");
-        if case == "continue" {
+        if matches!(case, "continue" | "geo") {
             return Ok(None);
         }
         let expected_target = match case {
