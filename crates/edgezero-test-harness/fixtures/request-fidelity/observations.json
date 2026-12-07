@@ -711,6 +711,15 @@
         "transfer_encoding_count": 0
       }
     },
+    "geo": {
+      "status": 200,
+      "verdict": {
+        "country": "US",
+        "provider": "fastly",
+        "status": "located",
+        "subdivision": "CA"
+      }
+    },
     "high-byte": {
       "status": 200,
       "verdict": {
