@@ -29,7 +29,9 @@ uses its own target directory, an ephemeral loopback port, bounded readiness
 and an owned process group that is cleaned up on success, failure or interruption.
 No platform credentials or deployment are required.
 
-The runner sends 56 fixed raw HTTP cases across Fastly, Cloudflare and Spin.
+The runner sends 57 fixed raw HTTP cases across Fastly, Cloudflare and Spin.
+The Fastly-only `geo` case sends forged `CloudFront-Viewer-*` headers and expects
+`ctx.geo()` to report Viceroy's loopback geolocation: `fastly`, located, `US`/`CA`.
 The client and process orchestration live in `crates/edgezero-test-harness`,
 alongside the cross-adapter suites. They share one bounded process-group owner,
 without another async runtime or signal executor. Responses contain fixed

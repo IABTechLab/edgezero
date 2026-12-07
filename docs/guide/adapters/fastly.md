@@ -489,6 +489,30 @@ The Fastly adapter does not trust-check forwarded hosts. `ForwardedHost` returns
 `X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
 choose the value. Only the managed Axum host checks it against trusted proxies.
 
+## Geographic context
+
+Managed dispatch (`run_app`, `serve_app`, their `_with_hooks` variants, `run_app_with_config`,
+`FastlyService`, and `send_request_with_registries_and_hooks`) automatically exposes Fastly's
+geolocation for the client address through `ctx.geo()`. No geo setting or store is required.
+For `GeoOutcome::Selected` with `GeoStatus::Located`, read `location.country().as_str()` and
+`location.subdivision().map(|code| code.as_str())` using the types in `edgezero_core::geo`.
+The provider is `fastly`, source is `GeoSource::Fastly`, and trust basis is
+`GeoTrustBasis::PlatformMetadata`.
+
+Country comes from the SDK's `Geo::country_code()`; subdivision comes from `Geo::region()`,
+which is already the code without its country prefix (`CA`, not `US-CA`). In countries with
+several levels of subdivision, `Geo::region()` is the more specific one: a visitor in Brighton
+and Hove is `GB` and `BNH`, not `ENG` (England) as on CloudFront and Cloudflare. See
+[Subdivision level](../native-geo.md#subdivision-level). A valid country with an absent or
+unusable subdivision stays country-only. A missing client address, an address without
+geolocation data, or an unusable country yields selected `GeoUnavailableReason::MissingMetadata`.
+Public request extensions cannot replace the framework-owned outcome, and each request is
+looked up again, including on a retained application.
+
+Geography is an estimate, not proof of residence, identity, or consent. Local Viceroy tests use
+Viceroy's own geolocation data. They verify adapter wiring, not Fastly's live IP geolocation
+accuracy or an application's permission policy.
+
 ## Streaming
 
 Fastly provides `stream_to_client`, but that API is incompatible with the standard

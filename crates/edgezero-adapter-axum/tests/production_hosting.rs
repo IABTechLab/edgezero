@@ -2908,6 +2908,30 @@ mod tests {
     }
 
     #[test]
+    fn geo_hosting_dev_runner_names_ignored_manifest_table() {
+        // The documented split bakes the provider and header and supplies only the networks
+        // at deploy time. The dev runner ignores the table, so the error must say so.
+        let cwd = tempfile::tempdir().expect("unrelated cwd");
+        let (addr, _addr_held) = reserved_address();
+        let mut command = geo_command("geo-manifest-dev", &cwd, addr);
+        command
+            .env("EDGEZERO__ADAPTER__HOST", addr.ip().to_string())
+            .env("EDGEZERO__ADAPTER__PORT", addr.port().to_string())
+            .env("EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS", "127.0.0.1/32");
+        let mut server = Server::spawn(command, addr);
+        assert!(!server.wait().success());
+        let log = server.log();
+        assert!(
+            log.contains("native_geo: invalid provider selection"),
+            "{log}"
+        );
+        assert!(log.contains("ignores [adapters.axum.geo]"), "{log}");
+        assert!(!log.contains("127.0.0.1/32"), "{log}");
+        assert!(!log.contains("INITIALIZED"), "{log}");
+        assert_eq!(fs::read_dir(cwd.path()).expect("unrelated cwd").count(), 0);
+    }
+
+    #[test]
     #[cfg(not(feature = "geo-cloudfront"))]
     fn geo_hosting_rejects_unavailable_cloudfront() {
         let cwd = tempfile::tempdir().expect("unrelated cwd");

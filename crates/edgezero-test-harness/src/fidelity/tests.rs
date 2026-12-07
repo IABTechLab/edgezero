@@ -39,7 +39,7 @@ fn runtime_overrides_use_the_ci_selected_executables() {
 }
 
 #[test]
-fn baseline_retains_all_56_raw_observations() {
+fn baseline_retains_all_57_raw_observations() {
     let baseline: serde_json::Value = serde_json::from_slice(
         &std::fs::read(crate::fixture_root().join("../request-fidelity/observations.json"))
             .unwrap(),
@@ -49,7 +49,10 @@ fn baseline_retains_all_56_raw_observations() {
     assert_eq!(common.len(), 17);
     for (platform, extra) in [
         ("spin", vec![]),
-        ("fastly", vec!["snapshot-origin", "native", "native-dot"]),
+        (
+            "fastly",
+            vec!["snapshot-origin", "geo", "native", "native-dot"],
+        ),
         ("cloudflare", vec!["route-unicode", "route-backslash"]),
     ] {
         let mut expected = common.clone();
@@ -69,7 +72,7 @@ fn baseline_retains_all_56_raw_observations() {
             .values()
             .map(|cases| cases.as_object().unwrap().len())
             .sum::<usize>(),
-        56
+        57
     );
 }
 
