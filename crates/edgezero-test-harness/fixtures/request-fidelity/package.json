@@ -2,6 +2,6 @@
   "name": "request-fidelity-fixture",
   "private": true,
   "devDependencies": {
-    "wrangler": "4.83.0"
+    "wrangler": "4.171.1"
   }
 }
