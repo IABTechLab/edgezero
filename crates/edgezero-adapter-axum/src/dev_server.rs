@@ -1183,14 +1183,28 @@ where
     A: Hooks,
     F: FnOnce() -> anyhow::Result<()>,
 {
+    /// Startup error context and warning when this runner skips a baked geo table.
+    const IGNORED_MANIFEST_GEO: &str = "the development runner (run_app, and run_generated_app \
+        without EDGEZERO__STORE_BINDINGS_FILE) ignores [adapters.axum.geo]; only \
+        EDGEZERO__ADAPTER__GEO__* settings select geo here, and run_production_app applies \
+        the table";
     let (env, json_body_limit, mut native) = capture_dev_environment(vars_os())?;
     // The dev server ignores the manifest table: its deployment-only values are
     // usually absent locally. Settings alone opt a dev run into geo.
-    let geo = geo::resolve(None, &env, &BakedManifest::Absent, &native.policy)?;
+    let ignores_manifest_geo = geo::has_manifest_geo(&A::manifest());
+    let resolved = geo::resolve(None, &env, &BakedManifest::Absent, &native.policy);
+    let geo = if ignores_manifest_geo {
+        resolved.context(IGNORED_MANIFEST_GEO)?
+    } else {
+        resolved?
+    };
     if !A::owns_logging() {
         app_logger(&env)
             .init()
             .context("failed to initialize application logger")?;
+    }
+    if ignores_manifest_geo {
+        log::warn!(target: BOOT_LOG_TARGET, "{IGNORED_MANIFEST_GEO}");
     }
     let ingress = AxumIngressConfig::from_env(&env)?;
     let config_limits = ConfigStoreLimits::from_env(&env)?;
