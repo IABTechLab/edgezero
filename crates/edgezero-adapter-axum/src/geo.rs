@@ -146,7 +146,7 @@ use std::sync::Arc;
 use edgezero_core::env_config::EnvConfig;
 use edgezero_core::geo::{
     GeoAssertion, GeoInput, GeoOutcome, GeoProvider, GeoProviderId, GeoResolution, GeoSource,
-    GeoStatus, GeoTrustBasis, GeoUnavailableReason,
+    GeoStatus, GeoTrustBasis, GeoUnavailableReason, GeoValueError,
 };
 use edgezero_core::http::{HeaderMap, HeaderName};
 use edgezero_core::manifest::{BakedManifest, ManifestAdapterGeo, ManifestGeoProvider};
@@ -348,6 +348,11 @@ fn manifest_geo(baked: &BakedManifest) -> Option<&ManifestAdapterGeo> {
     adapter.geo.as_ref()
 }
 
+/// Whether the app bakes an `[adapters.axum.geo]` table; the development runner ignores it.
+pub(crate) fn has_manifest_geo(manifest: &BakedManifest) -> bool {
+    manifest_geo(manifest).is_some()
+}
+
 fn configured_selection(
     env: &EnvConfig,
     defaults: Option<&ManifestAdapterGeo>,
@@ -392,19 +397,19 @@ fn configured_selection(
             if manifest.is_some_and(ManifestAdapterGeo::has_kv_fields) {
                 return Err(NativeGeoConfigError::InvalidSelection);
             }
-            let networks: Vec<&str> = match env_networks {
-                Some(raw) => raw.split(',').map(str::trim).collect(),
-                None => manifest
-                    .and_then(|geo| geo.alb_peer_cidrs.as_deref())
-                    .unwrap_or_default()
-                    .iter()
-                    .map(String::as_str)
-                    .collect(),
-            };
             let header = env_header
                 .or_else(|| manifest?.origin_credential_header_name.as_deref())
                 .ok_or(NativeGeoConfigError::InvalidCredentialHeader)?;
-            let policy = ProtectedCloudFrontAlb::new(networks, header)?;
+            // Raw entries: the policy validator owns trimming and the byte and entry bounds.
+            let policy = match env_networks {
+                Some(raw) => ProtectedCloudFrontAlb::new(raw.split(','), header),
+                None => ProtectedCloudFrontAlb::new(
+                    manifest
+                        .and_then(|geo| geo.alb_peer_cidrs.as_deref())
+                        .unwrap_or_default(),
+                    header,
+                ),
+            }?;
             Ok(NativeGeoSelection::CloudFront { policy })
         }
         // Policy without a selected provider is a misconfiguration, not a silent
@@ -610,7 +615,9 @@ impl NativeGeo {
                 id,
                 provider,
             } => {
-                if id == &GeoProviderId::cloudfront() || id == &GeoProviderId::kv() {
+                // Every built-in or platform identity, even one taken from a platform
+                // outcome, fails the label check that owns the reserved list.
+                if GeoProviderId::new(id.as_str()) == Err(GeoValueError::ReservedProviderId) {
                     return Err(NativeGeoConfigError::ReservedProviderId);
                 }
                 Ok(Self::Selected {
@@ -880,6 +887,48 @@ mod tests {
             options.geo_capability_for::<NoGeo>(),
             Err(NativeGeoConfigError::InvalidSelection)
         );
+    }
+
+    #[test]
+    fn geo_manifest_table_detection_needs_a_baked_axum_geo_table() {
+        assert!(has_manifest_geo(&baked(
+            r#"{"provider":"cloudfront","alb_peer_cidrs":["10.0.0.0/24"],"origin_credential_header_name":"x-origin-verify"}"#
+        )));
+        assert!(has_manifest_geo(&baked(r#"{"provider":"off"}"#)));
+        assert!(!has_manifest_geo(&BakedManifest::Absent));
+        let without_geo = Manifest::from_baked_json(r#"{"adapters":{"axum":{}}}"#);
+        assert!(matches!(without_geo, BakedManifest::Present(_)));
+        assert!(!has_manifest_geo(&without_geo));
+    }
+
+    #[test]
+    fn geo_settings_networks_keep_the_policy_input_bounds() {
+        // The setting reaches the policy validator unmodified, so its control-character
+        // and 16,384-byte input checks apply exactly as they do to direct construction.
+        let oversized = format!("127.0.0.1/32{}", " ".repeat(0x4000));
+        for networks in ["127.0.0.1/32\n", oversized.as_str()] {
+            assert_eq!(
+                ProtectedCloudFrontAlb::new([networks], "x-origin-verify").err(),
+                Some(NativeGeoConfigError::InvalidProtectedPolicy)
+            );
+            assert_eq!(
+                resolved(
+                    None,
+                    &[
+                        ("EDGEZERO__ADAPTER__GEO__PROVIDER", "cloudfront"),
+                        ("EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS", networks),
+                        (
+                            "EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME",
+                            "x-origin-verify"
+                        ),
+                    ],
+                    &BakedManifest::Absent
+                ),
+                Err(NativeGeoConfigError::InvalidProtectedPolicy),
+                "{} input bytes",
+                networks.len()
+            );
+        }
     }
 
     #[test]
@@ -1183,20 +1232,37 @@ mod tests {
         {
         }
         assert_bounds::<AxumRunOptions>();
-        let error = NativeGeo::validate(&NativeGeoSelection::Supplied {
-            policy: policy(),
-            id: GeoProviderId::cloudfront(),
-            provider: Arc::new(CountingProvider {
-                calls: Arc::default(),
-                result: GeoResolution::Located(GeoLocation::new(
-                    CountryCode::new("US").unwrap(),
-                    None,
-                )),
-            }),
-        })
-        .err()
-        .unwrap();
-        assert_eq!(error, NativeGeoConfigError::ReservedProviderId);
+        // Platform outcomes hand out the other reserved identities.
+        let platform_id = |source| {
+            match GeoOutcome::platform(source, None, None) {
+                GeoOutcome::Selected { provider, .. } => Some(provider),
+                GeoOutcome::NoSelection => None,
+            }
+            .unwrap()
+        };
+        for id in [
+            GeoProviderId::cloudfront(),
+            platform_id(GeoSource::Fastly),
+            platform_id(GeoSource::Cloudflare),
+        ] {
+            let error = NativeGeo::validate(&NativeGeoSelection::Supplied {
+                policy: policy(),
+                id: id.clone(),
+                provider: Arc::new(CountingProvider {
+                    calls: Arc::default(),
+                    result: GeoResolution::Located(GeoLocation::new(
+                        CountryCode::new("US").unwrap(),
+                        None,
+                    )),
+                }),
+            })
+            .err();
+            assert_eq!(
+                error,
+                Some(NativeGeoConfigError::ReservedProviderId),
+                "{id:?}"
+            );
+        }
         let options = AxumRunOptions::new("127.0.0.1:8080".parse().unwrap()).unwrap();
         assert_eq!(options.geo_capability().unwrap(), NativeGeoCapability::Off);
         let supplied = NativeGeoSelection::Supplied {

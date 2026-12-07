@@ -1136,6 +1136,37 @@ fn probes(platform: &str, port: u16, cancelled: &Cancelled) -> io::Result<Value>
         )?;
         verify_observation(platform, case.name, status, &verdict)?;
         observed[case.name] = json!({"status": status, "verdict": verdict});
+        // Managed dispatch geolocates the runtime's client address. Viceroy maps loopback
+        // to US/CA; forged CloudFront geo headers must not change the outcome.
+        let case = Case {
+            name: "geo",
+            target: b"/geo",
+            headers: vec![
+                (b"CloudFront-Viewer-Country", b"GB"),
+                (b"CloudFront-Viewer-Country-Region", b"ENG"),
+            ],
+            ..ready_case()
+        };
+        let (status, verdict) = exchange(
+            port,
+            &case,
+            cancelled,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        require(
+            status == 200
+                && verdict
+                    == json!({
+                        "provider": "fastly",
+                        "status": "located",
+                        "country": "US",
+                        "subdivision": "CA",
+                    }),
+            platform,
+            case.name,
+            "ctx.geo() must report Fastly's lookup of the client address",
+        )?;
+        observed[case.name] = json!({"status": status, "verdict": verdict});
         for (name, target) in [
             ("native", b"/native".as_slice()),
             ("native-dot", b"/reserved/../native".as_slice()),
