@@ -188,6 +188,32 @@ settings, and request records.
   rejects `credential_variable` in `[adapters.axum.geo]` and
   `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.
 
+### After-Response Tasks (#476, #478)
+
+- Cloudflare runs gated `waitUntil` tasks after terminal response egress, with fresh
+  outbound scopes and budgets measured from release. Workers lifetime limits
+  still apply; tasks have no persistence or automatic retries.
+
+- Add `RequestContext::after_response(budget, task)` and the adapter-facing
+  `edgezero_core::after_response::{AfterResponseScheduler, AfterResponseHandle}`. A task becomes
+  eligible after the response attempt ends; its budget starts then, and the adapter cancels it
+  before its next poll once the budget expires. A request may register at most 64 tasks, each with
+  a budget of at most 30 s (`MAX_AFTER_RESPONSE_TASKS`, `MAX_AFTER_RESPONSE_BUDGET`). Adapters
+  without support return `501 Not Implemented` when no handle is installed or after an installed
+  handle's budget and task-limit checks pass.
+- Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
+  Cloudflare `BoundedCooperative` (#478), and Spin `Unsupported`.
+- Spin installs a rejecting after-response scheduler on every converted request. Registrations
+  that pass core's budget and task-limit checks receive a `501` naming the adapter
+  (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`), instead of core's generic message (#483).
+  A zero or over-limit budget on Spin now returns `500` before reaching the scheduler, instead
+  of the generic `501` returned when no handle was installed.
+- Axum production shutdown (`run_production_app*`, `run_app_with_options*`,
+  `run_app_with_native_stores`) now waits for registered after-response tasks within the existing
+  shutdown grace, after connections drain. Tasks still pending at the grace make shutdown fail with
+  `grace exhausted`. The development `run_app` and `AxumDevServer` paths cancel pending tasks and
+  log how many were abandoned.
+
 ### Portable client info
 
 - Add `RequestContext::client_info()` and `PreDispatchRequest::client_info()`. They return the

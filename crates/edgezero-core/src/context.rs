@@ -6,8 +6,10 @@ use std::{
     mem,
     rc::Rc,
     task::Poll,
+    time::Duration,
 };
 
+use crate::after_response::{AfterResponseHandle, schedule_with};
 use crate::app::FrameworkErrorDetail;
 use crate::body::{Body, BodyStream, BodyTransfer, BufferedJsonPolicy};
 use crate::client_info::ClientInfo;
@@ -355,6 +357,35 @@ impl Drop for DrainGuard<'_> {
 }
 
 impl RequestContext {
+    /// Registers `task` to run after this request's response leaves the adapter.
+    ///
+    /// The task becomes eligible once the response attempt ends at the adapter's terminal egress
+    /// boundary, whatever its outcome. The budget starts at that point. Once it expires, the
+    /// adapter cancels the task before its next poll; it cannot interrupt a running poll.
+    /// Start outbound requests inside `task`: a send future created beforehand belongs to the
+    /// request's scope.
+    ///
+    /// # Errors
+    /// Without an installed handle, returns [`EdgeError::NotImplemented`] for any budget.
+    /// An installed handle first returns an internal error for a zero `budget`, a `budget` above
+    /// [`MAX_AFTER_RESPONSE_BUDGET`](crate::after_response::MAX_AFTER_RESPONSE_BUDGET), or once the
+    /// request registered
+    /// [`MAX_AFTER_RESPONSE_TASKS`](crate::after_response::MAX_AFTER_RESPONSE_TASKS) tasks. If those
+    /// checks pass, returns the adapter's scheduling error, including
+    /// [`EdgeError::NotImplemented`] from an unsupported scheduler. The task is dropped unpolled
+    /// on error.
+    #[inline]
+    pub fn after_response<F>(&self, budget: Duration, task: F) -> Result<(), EdgeError>
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        schedule_with(
+            self.parts.extensions.get::<AfterResponseHandle>(),
+            budget,
+            task,
+        )
+    }
+
     /// Drains and caches the inbound body under the caller's byte cap. If the adapter
     /// classified the original ingress as JSON, its buffering ceiling can lower `max`.
     ///

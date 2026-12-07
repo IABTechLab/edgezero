@@ -14,6 +14,7 @@
 extern crate self as edgezero_core;
 
 pub mod addr;
+pub mod after_response;
 pub mod app;
 pub mod app_config;
 pub mod blob_envelope;
@@ -56,6 +57,9 @@ pub mod store_registry;
 /// module docs. Enable via the `test-utils` feature in `[dev-dependencies]`.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_env;
+/// Native socket helpers for cross-crate test fixtures.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-utils")))]
+pub mod test_net;
 pub mod time;
 
 pub use body::{Body, BodyPayload, BodyStream};

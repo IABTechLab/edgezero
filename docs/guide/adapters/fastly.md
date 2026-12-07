@@ -600,6 +600,18 @@ response-egress capabilities at BestEffort.
 See the [Streaming guide](/guide/streaming) and
 [capability matrix](/guide/capabilities#outbound-matrix) for the exact boundary.
 
+## After-Response Tasks
+
+`ctx.after_response(budget, task)` queues the task for the current request. After the response attempt
+ends and before the request callback returns, the adapter drives queued tasks in the same outbound
+scope, so outbound requests and timers work. Each budget starts when the attempt ends and is checked
+before every poll of the task; a running poll or a blocked hostcall cannot be preempted. A request
+may register at most 64 tasks, each with a budget of at most 30 s. Tasks delay the next request on
+a reused `serve_app` instance. When delivery did not commit and the caller may send its own native
+response, the tasks have already run by the time the lifecycle returns. Requests converted with the
+public `into_core_request` outside a lifecycle get no scheduler, so registration returns `501`.
+A handle retained from an earlier request is rejected rather than queued into a later one.
+
 ## Testing
 
 Run contract tests for the Fastly adapter:
