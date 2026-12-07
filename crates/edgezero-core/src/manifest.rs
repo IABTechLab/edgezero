@@ -719,7 +719,8 @@ pub struct ManifestAdapterGeo {
     /// Count of concurrent lookups allowed to start on this instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_in_flight: Option<usize>,
-    /// Header the ALB strips after checking the origin credential. Never the credential value.
+    /// Header carrying the origin credential that the ALB checks; `EdgeZero` removes it before
+    /// application code while geo is selected. Never the credential value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_credential_header_name: Option<String>,
     /// Atomic generation and manifest digest pin.
