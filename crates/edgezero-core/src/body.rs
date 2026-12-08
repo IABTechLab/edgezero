@@ -679,6 +679,7 @@ mod tests {
             .expect("attached owner");
             if manual {
                 let mut source = body.into_stream().expect("manual source");
+                // The synchronous poll boundary lets catch_unwind observe owner cleanup.
                 let failed_close = catch_unwind(AssertUnwindSafe(|| block_on(source.next())));
                 assert!(failed_close.is_err(), "fixture exercises cleanup unwind");
                 assert!(
@@ -697,12 +698,6 @@ mod tests {
                 assert_eq!(polls.get(), 0);
             }
         }
-    }
-
-    #[test]
-    fn as_bytes_returns_none_for_stream() {
-        let body = Body::stream(stream::iter(vec![Bytes::from_static(b"data")]));
-        assert!(body.as_bytes().is_none());
     }
 
     #[test]
@@ -784,8 +779,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn manual_stream_conversion_retains_owner_until_consumption() {
+    #[tokio::test]
+    async fn manual_stream_conversion_retains_owner_until_consumption() {
         let owner = OutboundScopeOwner::response_body();
         let scope = owner.scope();
         let body = Body::from_stream(stream::iter([Ok(Bytes::from_static(b"data"))]))
@@ -793,12 +788,9 @@ mod tests {
             .expect("attach");
         let mut source = body.into_stream().expect("stream");
         scope.check().expect("unpolled stream owns scope");
-        assert_eq!(
-            block_on(source.next()).expect("chunk").expect("bytes"),
-            "data"
-        );
+        assert_eq!(source.next().await.expect("chunk").expect("bytes"), "data");
         scope.check().expect("nonterminal chunk retains scope");
-        assert!(block_on(source.next()).is_none());
+        assert!(source.next().await.is_none());
         assert!(scope.check().is_err());
     }
 
@@ -854,8 +846,8 @@ mod tests {
         assert!(cleanup_closed.get());
     }
 
-    #[test]
-    fn manual_stream_error_and_abandonment_close_attached_scope() {
+    #[tokio::test]
+    async fn manual_stream_error_and_abandonment_close_attached_scope() {
         for fail in [false, true] {
             let owner = OutboundScopeOwner::response_body();
             let scope = owner.scope();
@@ -867,7 +859,7 @@ mod tests {
             let mut source = body.into_stream().expect("stream");
             if fail {
                 assert!(matches!(
-                    block_on(source.next()),
+                    source.next().await,
                     Some(Err(EdgeError::GatewayTimeout { .. }))
                 ));
                 assert!(scope.check().is_err());
@@ -877,40 +869,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collect_stream_body() {
-        let body = Body::stream(stream::iter(vec![
-            Bytes::from_static(b"a"),
-            Bytes::from_static(b"b"),
-        ]));
+    #[tokio::test]
+    async fn collect_stream_body() {
+        let make = || {
+            Body::stream(stream::iter([
+                Bytes::from_static(b"{"),
+                Bytes::from_static(b"}"),
+            ]))
+        };
+        let body = make();
         assert!(body.is_stream());
+        assert!(body.as_bytes().is_none());
+        assert!(make().into_bytes().is_none());
+        body.to_json::<serde_json::Value>()
+            .expect_err("streaming body is not directly deserializable");
         let mut stream = body.into_stream().expect("stream");
-        let collected = block_on(async {
-            let mut data = Vec::new();
-            while let Some(result) = stream.next().await {
-                let chunk = result.expect("chunk");
-                data.extend_from_slice(&chunk);
-            }
-            data
-        });
-        assert_eq!(collected, b"ab");
+        let mut collected = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            collected.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(collected, b"{}");
     }
 
     #[test]
-    fn debug_formats_both_body_variants() {
-        let buffered = Body::from("payload");
-        let buffered_debug = format!("{buffered:?}");
-        assert_eq!(
-            buffered_debug,
-            "Body { ingress_buffer: None, payload: Once { len: 7 }, egress_owner: false, forwarded_content_length: None }"
-        );
-
-        let stream = Body::stream(stream::iter(vec![Bytes::from_static(b"chunk")]));
-        let stream_debug = format!("{stream:?}");
-        assert_eq!(
-            stream_debug,
-            "Body { ingress_buffer: None, payload: Stream, egress_owner: false, forwarded_content_length: None }"
-        );
+    fn debug_omits_buffered_and_streaming_payloads() {
+        for (case, body, tag) in [
+            ("buffered secret", Body::from("buffered secret"), "Once"),
+            (
+                "streamed secret",
+                Body::stream(stream::iter([Bytes::from_static(b"streamed secret")])),
+                "Stream",
+            ),
+        ] {
+            let debug = format!("{body:?}");
+            assert!(debug.contains(tag), "{case}: missing body kind");
+            assert!(!debug.contains(case), "{case}: debug showed body contents");
+        }
     }
 
     #[test]
@@ -919,36 +913,34 @@ mod tests {
         assert!(body.as_bytes().expect("buffered").is_empty());
     }
 
-    #[test]
-    fn body_from_external_stream_maps_to_internal() {
+    #[tokio::test]
+    async fn body_from_external_stream_maps_to_internal() {
         let source = stream::iter(vec![
             Ok(Bytes::from_static(b"ok")),
             Err(io::Error::other("boom")),
         ]);
         let body = Body::from_external_stream(source);
         let mut chunks = body.into_stream().expect("stream");
-        let (first, second) = block_on(async {
+        let (first, second) = {
             let first = chunks.next().await.expect("first").expect("ok");
             let second = chunks.next().await.expect("second");
             (first, second)
-        });
+        };
         assert_eq!(first, Bytes::from_static(b"ok"));
         let err = second.expect_err("error");
         assert!(matches!(err, EdgeError::Internal { .. }));
         assert!(err.to_string().contains("boom"));
     }
 
-    #[test]
-    fn body_from_stream_preserves_edge_error() {
+    #[tokio::test]
+    async fn body_from_stream_preserves_edge_error() {
         let source = stream::iter([Err(EdgeError::response_too_large_with_reason(
             "encoded cap",
             ResponseLimitReason::EncodedBody,
         ))]);
         let body = Body::from_stream(source);
         let mut chunks = body.into_stream().expect("stream");
-        let error = block_on(chunks.next())
-            .expect("item")
-            .expect_err("typed error");
+        let error = chunks.next().await.expect("item").expect_err("typed error");
         assert!(matches!(
             error,
             EdgeError::ResponseTooLarge {
@@ -958,54 +950,65 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn body_into_bytes_bounded_preserves_edge_error() {
+    #[tokio::test]
+    async fn body_into_bytes_bounded_preserves_edge_error() {
         let source = stream::iter([Err(EdgeError::gateway_timeout("expired"))]);
-        let error =
-            block_on(Body::from_stream(source).into_bytes_bounded(100)).expect_err("typed error");
+        let error = Body::from_stream(source)
+            .into_bytes_bounded(100)
+            .await
+            .expect_err("typed error");
         assert!(matches!(error, EdgeError::GatewayTimeout { .. }));
     }
 
-    #[test]
-    fn body_stream_accepts_infallible_bytes() {
-        let body = Body::stream(stream::iter([
-            Bytes::from_static(b"one"),
-            Bytes::from_static(b"two"),
-        ]));
-        let bytes = block_on(body.into_bytes_bounded(6)).expect("body");
-        assert_eq!(bytes, Bytes::from_static(b"onetwo"));
-        assert_eq!(
-            Body::from(Bytes::from_static(b"bytes")).as_bytes(),
-            Some(b"bytes".as_slice())
-        );
-    }
+    #[tokio::test]
+    async fn bounded_body_overflow_has_a_distinct_413_category() {
+        let check = |case: &str, result: Result<Bytes, EdgeError>, expected: Option<&[u8]>| {
+            if let Some(value) = expected {
+                assert_eq!(result.expect(case).as_ref(), value, "{case}: complete body");
+            } else {
+                let error = result.expect_err(case);
+                assert_eq!(
+                    error.status(),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "{case}: status"
+                );
+                assert_eq!(error.kind(), "payload_too_large", "{case}: category");
+            }
+        };
 
-    #[test]
-    fn bounded_body_overflow_has_a_distinct_413_category() {
         for len in [7_usize, 8, 9] {
             for streamed in [false, true] {
                 let bytes = Bytes::from(vec![b'x'; len]);
+                let case = format!("length={len}, streamed={streamed}");
                 let body = if streamed {
-                    Body::stream(stream::iter([bytes]))
+                    Body::stream(stream::iter([bytes.clone()]))
                 } else {
-                    Body::from(bytes)
+                    let buffered = Body::from(bytes.clone());
+                    assert_eq!(
+                        buffered.as_bytes(),
+                        Some(bytes.as_ref()),
+                        "{case}: buffered bytes"
+                    );
+                    buffered
                 };
-                match block_on(body.into_bytes_bounded(8)) {
-                    Ok(collected) => {
-                        assert!(len <= 8, "overflow must not truncate into success");
-                        assert_eq!(collected.len(), len);
-                    }
-                    Err(error) => {
-                        assert_eq!(len, 9);
-                        assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
-                        assert_eq!(error.kind(), "payload_too_large");
-                    }
-                }
+                let expected = (len <= 8).then_some(bytes.as_ref());
+                check(&case, body.into_bytes_bounded(8).await, expected);
             }
+        }
+
+        for (case, cap, expected) in [
+            ("whole infallible stream", 6, Some(b"onetwo".as_slice())),
+            ("cumulative overflow on second chunk", 4, None),
+        ] {
+            let body = Body::stream(stream::iter([
+                Bytes::from_static(b"one"),
+                Bytes::from_static(b"two"),
+            ]));
+            check(case, body.into_bytes_bounded(cap).await, expected);
         }
     }
 
-    fn assert_scoped_terminal_drop_is_not_completion(errored: bool) {
+    async fn assert_scoped_terminal_drop_is_not_completion(case: &str, errored: bool) {
         let callback = Rc::new(OutboundScopeOwner::callback());
         let closing = Rc::clone(&callback);
         let drops = Rc::new(Cell::new(0_usize));
@@ -1021,29 +1024,26 @@ mod tests {
         });
         let body = Body::from_stream(raw)
             .bind_outbound_scope(&scope)
-            .expect("bound source");
-        let mut source = body.into_stream().expect("stream");
-        let terminal = block_on(source.next());
+            .expect(case);
+        let mut source = body.into_stream().expect(case);
+        let terminal = source.next().await;
         assert!(
             matches!(terminal, Some(Err(EdgeError::Internal { .. }))),
-            "terminal source cleanup must not hide scope closure"
+            "{case}: terminal source cleanup must not hide scope closure"
         );
-        assert!(block_on(source.next()).is_none());
-        assert_eq!(drops.get(), 1);
+        assert!(source.next().await.is_none(), "{case}: end of stream");
+        assert_eq!(drops.get(), 1, "{case}: cleanup once");
     }
 
-    #[test]
-    fn scoped_eof_cleanup_closure_is_reported_as_internal() {
-        assert_scoped_terminal_drop_is_not_completion(false);
+    #[tokio::test]
+    async fn scoped_terminal_cleanup_closure_is_reported_as_internal() {
+        for (case, errored) in [("EOF", false), ("source error", true)] {
+            assert_scoped_terminal_drop_is_not_completion(case, errored).await;
+        }
     }
 
-    #[test]
-    fn scoped_error_cleanup_closure_is_reported_as_internal() {
-        assert_scoped_terminal_drop_is_not_completion(true);
-    }
-
-    #[test]
-    fn body_bounded_checks_before_append() {
+    #[tokio::test]
+    async fn body_bounded_checks_before_append() {
         let polls = Rc::new(Cell::new(0_usize));
         let observed = Rc::clone(&polls);
         let source = stream::iter([
@@ -1051,8 +1051,10 @@ mod tests {
             Ok(Bytes::from_static(b"must-not-poll")),
         ])
         .inspect(move |_| observed.set(observed.get().saturating_add(1)));
-        let error =
-            block_on(Body::from_stream(source).into_bytes_bounded(3)).expect_err("over limit");
+        let error = Body::from_stream(source)
+            .into_bytes_bounded(3)
+            .await
+            .expect_err("over limit");
         assert!(matches!(
             error,
             EdgeError::PayloadTooLarge {
@@ -1069,52 +1071,13 @@ mod tests {
     }
 
     #[test]
-    fn into_bytes_bounded_buffered_ok() {
-        let body = Body::from("hello");
-        let result = block_on(body.into_bytes_bounded(100));
-        assert_eq!(result.unwrap(), Bytes::from("hello"));
-    }
+    fn into_stream_returns_original_buffered_body() {
+        let plain = Body::from("payload")
+            .into_stream()
+            .err()
+            .expect("unmanaged buffered body");
+        assert_eq!(plain.as_bytes(), Some(b"payload".as_slice()));
 
-    #[test]
-    fn into_bytes_bounded_buffered_too_large() {
-        let body = Body::from("hello");
-        block_on(body.into_bytes_bounded(3)).expect_err("body exceeds max_size");
-    }
-
-    #[test]
-    fn into_bytes_bounded_stream_ok() {
-        let body = Body::stream(stream::iter(vec![
-            Bytes::from_static(b"ab"),
-            Bytes::from_static(b"cd"),
-        ]));
-        let result = block_on(body.into_bytes_bounded(100));
-        assert_eq!(result.unwrap(), Bytes::from("abcd"));
-    }
-
-    #[test]
-    fn into_bytes_bounded_stream_too_large() {
-        let body = Body::stream(stream::iter(vec![
-            Bytes::from_static(b"ab"),
-            Bytes::from_static(b"cd"),
-        ]));
-        block_on(body.into_bytes_bounded(3)).expect_err("stream exceeds max_size");
-    }
-
-    #[test]
-    fn into_bytes_returns_none_for_stream() {
-        let body = Body::stream(stream::iter(vec![Bytes::from_static(b"data")]));
-        assert!(body.into_bytes().is_none());
-    }
-
-    #[test]
-    fn into_stream_returns_buffered_body() {
-        let body = Body::from("payload");
-        let returned_body = body.into_stream().err().expect("buffered body");
-        assert_eq!(returned_body.as_bytes(), Some(b"payload".as_slice()));
-    }
-
-    #[test]
-    fn into_stream_returns_original_managed_buffered_body() {
         for cached in [false, true] {
             let bytes = Bytes::from_static(b"payload");
             let original = Body::from(bytes.clone())
@@ -1146,21 +1109,5 @@ mod tests {
             drop(returned);
             assert!(scope.check().is_err());
         }
-    }
-
-    #[test]
-    fn is_stream_returns_false_for_buffered_body() {
-        let body = Body::from("payload");
-        assert!(!body.is_stream());
-    }
-
-    #[test]
-    fn to_json_fails_for_streaming_body() {
-        let body = Body::stream(stream::iter(vec![
-            Bytes::from_static(b"{"),
-            Bytes::from_static(b"}"),
-        ]));
-        body.to_json::<serde_json::Value>()
-            .expect_err("streaming body cannot deserialize as JSON");
     }
 }

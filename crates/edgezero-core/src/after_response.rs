@@ -194,7 +194,6 @@ mod tests {
     use crate::error::EdgeError;
     use crate::http::{Method, StatusCode, request_builder};
     use crate::{Body, params::PathParams};
-    use futures::executor::block_on;
     use futures_util::future::{LocalBoxFuture, pending, poll_fn};
     use futures_util::task::noop_waker_ref;
     use std::cell::{Cell, RefCell};
@@ -289,16 +288,39 @@ mod tests {
     }
 
     #[test]
-    fn zero_budget_is_rejected_before_the_scheduler() {
+    fn invalid_budgets_are_rejected_before_the_scheduler() {
         let recording = Arc::new(Recording::default());
         let ctx = context_with(Some(AfterResponseHandle::new(Arc::clone(&recording))));
-        let error = ctx.after_response(Duration::ZERO, async {}).unwrap_err();
-        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(recording.budgets.lock().unwrap().is_empty());
+        for (case, duration) in [
+            ("zero", Duration::ZERO),
+            (
+                "over maximum",
+                MAX_AFTER_RESPONSE_BUDGET + Duration::from_nanos(1),
+            ),
+        ] {
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
+            let error = ctx
+                .after_response(duration, async move { observed.set(true) })
+                .unwrap_err();
+            assert_eq!(
+                error.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: status"
+            );
+            assert!(
+                recording.budgets.lock().unwrap().is_empty(),
+                "{case}: no schedule"
+            );
+            assert!(!polled.get(), "{case}: task not polled");
+        }
+        ctx.after_response(MAX_AFTER_RESPONSE_BUDGET, async {})
+            .expect("maximum budget is accepted");
+        RECORDED.with(|recorded| recorded.borrow_mut().clear());
     }
 
-    #[test]
-    fn scheduler_receives_the_exact_budget_and_a_runnable_task() {
+    #[tokio::test]
+    async fn scheduler_receives_the_exact_budget_and_a_runnable_task() {
         let recording = Arc::new(Recording::default());
         let ctx = context_with(Some(AfterResponseHandle::new(Arc::clone(&recording))));
         let ran = Rc::new(Cell::new(false));
@@ -315,30 +337,20 @@ mod tests {
         let task = RECORDED
             .with(|recorded| recorded.borrow_mut().pop())
             .unwrap();
-        block_on(task);
+        task.await;
         assert!(ran.get());
     }
 
     #[test]
-    fn budget_over_the_limit_is_rejected_before_the_scheduler() {
-        let recording = Arc::new(Recording::default());
-        let ctx = context_with(Some(AfterResponseHandle::new(Arc::clone(&recording))));
-        let polled = Rc::new(Cell::new(false));
-        let observed = Rc::clone(&polled);
-        let over = MAX_AFTER_RESPONSE_BUDGET + Duration::from_nanos(1);
-        let error = ctx
-            .after_response(over, async move { observed.set(true) })
-            .unwrap_err();
-        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(recording.budgets.lock().unwrap().is_empty());
-        assert!(!polled.get());
-        ctx.after_response(MAX_AFTER_RESPONSE_BUDGET, async {})
-            .expect("the maximum budget itself is accepted");
-        RECORDED.with(|recorded| recorded.borrow_mut().clear());
-    }
-
-    #[test]
     fn a_request_accepts_at_most_the_task_limit_across_handle_clones() {
+        let refusing = AfterResponseHandle::new(Refusing);
+        for _ in 0..=MAX_AFTER_RESPONSE_TASKS {
+            let error = refusing
+                .schedule(Duration::from_secs(1), async {})
+                .unwrap_err();
+            assert_eq!(error.message(), "internal error: adapter refused");
+        }
+
         let recording = Arc::new(Recording::default());
         let handle = AfterResponseHandle::new(Arc::clone(&recording));
         let clone = handle.clone();
@@ -369,26 +381,12 @@ mod tests {
         RECORDED.with(|recorded| recorded.borrow_mut().clear());
     }
 
-    #[test]
-    fn a_refused_task_does_not_use_a_slot() {
-        let refusing = AfterResponseHandle::new(Refusing);
-        for _ in 0..=MAX_AFTER_RESPONSE_TASKS {
-            let error = refusing
-                .schedule(Duration::from_secs(1), async {})
-                .unwrap_err();
-            assert_eq!(error.message(), "internal error: adapter refused");
-        }
-    }
-
-    #[test]
-    fn a_task_is_never_polled_once_its_deadline_has_passed() {
+    #[tokio::test]
+    async fn a_task_is_never_polled_once_its_deadline_has_passed() {
         let polled = Rc::new(Cell::new(false));
         let observed = Rc::clone(&polled);
-        let outcome = block_on(run_within_budget(
-            async move { observed.set(true) },
-            pending::<()>(),
-            || true,
-        ));
+        let outcome =
+            run_within_budget(async move { observed.set(true) }, pending::<()>(), || true).await;
         assert_eq!(outcome, BudgetOutcome::DeadlinePassed);
         assert!(!polled.get());
     }
@@ -439,18 +437,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_task_completes_within_its_budget_and_a_timer_cancels_a_pending_one() {
+    #[tokio::test]
+    async fn a_task_completes_within_its_budget_and_a_timer_cancels_a_pending_one() {
         let ran = Rc::new(Cell::new(false));
         let observed = Rc::clone(&ran);
-        let completed = block_on(run_within_budget(
-            async move { observed.set(true) },
-            pending::<()>(),
-            || false,
-        ));
+        let completed =
+            run_within_budget(async move { observed.set(true) }, pending::<()>(), || false).await;
         assert_eq!(completed, BudgetOutcome::Completed);
         assert!(ran.get());
-        let cancelled = block_on(run_within_budget(pending::<()>(), async { 7_u8 }, || false));
+        let cancelled = run_within_budget(pending::<()>(), async { 7_u8 }, || false).await;
         assert_eq!(cancelled, BudgetOutcome::TimerFired(7));
     }
 }

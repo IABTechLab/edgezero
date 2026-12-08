@@ -377,7 +377,6 @@ mod tests {
     use std::task::Poll;
 
     use bytes::Bytes;
-    use futures::executor::block_on;
     use futures_util::StreamExt as _;
     use futures_util::stream::{self, poll_fn};
 
@@ -447,16 +446,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http2_settings_are_removed_before_response_conversion() {
-        let mut headers = HeaderMap::new();
-        headers.insert("http2-settings", HeaderValue::from_static("settings"));
-        super::strip_connection_fields(&mut headers).unwrap();
-        assert!(!headers.contains_key("http2-settings"));
-    }
-
-    #[test]
-    fn framing_transforms_preserve_exact_egress_owner() {
+    #[tokio::test]
+    async fn framing_transforms_preserve_exact_egress_owner() {
         for (streamed, suppressed) in [(false, false), (true, false), (true, true)] {
             let owner = OutboundScopeOwner::response_body();
             let scope = owner.scope();
@@ -506,14 +497,8 @@ mod tests {
                 }
                 BodyPayload::Stream(mut source) => {
                     assert!(streamed && !suppressed);
-                    assert_eq!(
-                        block_on(source.next())
-                            .expect("chunk")
-                            .expect("bytes")
-                            .len(),
-                        4
-                    );
-                    assert!(block_on(source.next()).is_none());
+                    assert_eq!(source.next().await.expect("chunk").expect("bytes").len(), 4);
+                    assert!(source.next().await.is_none());
                 }
             }
             scope
@@ -700,75 +685,68 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_duplicate_content_length_and_strips_connection_fields() {
-        let source_response = response_builder()
-            .status(StatusCode::OK)
-            .header("content-length", "5, 5")
-            .header("content-length", "5")
-            .header("connection", "x-private, keep-alive")
-            .header("x-private", "secret")
-            .header("keep-alive", "timeout=5")
-            .body(Body::from("hello"))
-            .expect("response");
-
-        let prepared = prepare_response_egress(
-            ResponseEgressFramingMode::ExplicitBufferedLength,
-            &Method::GET,
-            source_response,
-        )
-        .expect("prepared response");
-        assert!(prepared.transmits_body());
-        assert_eq!(prepared.declared_length(), Some(5));
-        let converted_response = prepared.into_response();
-        assert_eq!(
-            converted_response
-                .headers()
-                .get("content-length")
-                .expect("length"),
-            "5"
-        );
-        assert!(!converted_response.headers().contains_key("connection"));
-        assert!(!converted_response.headers().contains_key("x-private"));
-        assert!(!converted_response.headers().contains_key("keep-alive"));
-    }
-
-    #[test]
-    fn connection_nominated_content_length_is_not_reused_for_framing() {
-        for framing in [
-            ResponseEgressFramingMode::ExplicitBufferedLength,
-            ResponseEgressFramingMode::HostAutomatic,
+    fn normalizes_lengths_only_from_end_to_end_headers() {
+        use ResponseEgressFramingMode::{ExplicitBufferedLength, HostAutomatic};
+        let duplicates = &[
+            ("content-length", "5, 5"),
+            ("content-length", "5"),
+            ("connection", "x-private, keep-alive"),
+            ("x-private", "secret"),
+            ("keep-alive", "timeout=5"),
+        ][..];
+        let nominated = &[("connection", "content-length"), ("content-length", "999")][..];
+        for (case, framing, headers, length, wire) in [
+            (
+                "duplicate length",
+                ExplicitBufferedLength,
+                duplicates,
+                Some(5),
+                Some("5"),
+            ),
+            (
+                "nominated explicit",
+                ExplicitBufferedLength,
+                nominated,
+                Some(5),
+                Some("5"),
+            ),
+            ("nominated automatic", HostAutomatic, nominated, None, None),
         ] {
-            let source_response = response_builder()
-                .header("connection", "content-length")
-                .header("content-length", "999")
-                .body(Body::from("hello"))
-                .expect("response");
-            let prepared = prepare_response_egress(framing, &Method::GET, source_response)
-                .expect("prepared response");
-            if framing == ResponseEgressFramingMode::ExplicitBufferedLength {
-                assert_eq!(prepared.declared_length(), Some(5));
-                assert_eq!(prepared.into_response().headers()[CONTENT_LENGTH], "5");
-            } else {
-                assert_eq!(prepared.declared_length(), None);
+            let mut builder = response_builder();
+            for &(name, value) in headers {
+                builder = builder.header(name, value);
+            }
+            let prepared = prepare_response_egress(
+                framing,
+                &Method::GET,
+                builder.body(Body::from("hello")).expect(case),
+            )
+            .expect(case);
+            assert!(prepared.transmits_body(), "{case}: transmits body");
+            assert_eq!(prepared.declared_length(), length, "{case}: framing length");
+            let response = prepared.into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok()),
+                wire,
+                "{case}: header length"
+            );
+            for header in ["connection", "x-private", "keep-alive"] {
                 assert!(
-                    !prepared
-                        .into_response()
-                        .headers()
-                        .contains_key(CONTENT_LENGTH)
+                    !response.headers().contains_key(header),
+                    "{case}: leaked {header}"
                 );
             }
         }
+
         let response = response_builder()
             .header("content-length", "999")
             .body(Body::from("hello"))
             .expect("response");
         assert_eq!(
-            prepare_response_egress(
-                ResponseEgressFramingMode::ExplicitBufferedLength,
-                &Method::GET,
-                response
-            )
-            .err(),
+            prepare_response_egress(ExplicitBufferedLength, &Method::GET, response).err(),
             Some(ResponseEgressFramingError::ContentLengthMismatch)
         );
     }
@@ -833,6 +811,7 @@ mod tests {
             .header("te", "trailers")
             .header("transfer-encoding", "chunked")
             .header("upgrade", "websocket")
+            .header("http2-settings", "settings")
             .body(Body::from("body"))
             .expect("response");
 
@@ -854,6 +833,7 @@ mod tests {
             "te",
             "transfer-encoding",
             "upgrade",
+            "http2-settings",
         ] {
             assert!(
                 !converted_response.headers().contains_key(name),
@@ -893,8 +873,8 @@ mod tests {
         assert_eq!(error, ResponseEgressFramingError::ContentLengthMismatch);
     }
 
-    #[test]
-    fn exact_declared_stream_reaches_clean_eof() {
+    #[tokio::test]
+    async fn exact_declared_stream_reaches_clean_eof() {
         let response = response_builder()
             .status(StatusCode::OK)
             .header("content-length", "4")
@@ -914,11 +894,9 @@ mod tests {
         .into_stream()
         .expect("stream");
 
-        block_on(async {
-            assert_eq!(body.next().await.expect("first").expect("chunk"), "ab");
-            assert_eq!(body.next().await.expect("second").expect("chunk"), "cd");
-            assert!(body.next().await.is_none());
-        });
+        assert_eq!(body.next().await.expect("first").expect("chunk"), "ab");
+        assert_eq!(body.next().await.expect("second").expect("chunk"), "cd");
+        assert!(body.next().await.is_none());
     }
 
     #[test]
@@ -971,8 +949,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn declared_stream_length_rejects_overrun_and_early_eof() {
+    #[tokio::test]
+    async fn declared_stream_length_rejects_overrun_and_early_eof() {
         let overrun = response_builder()
             .status(StatusCode::OK)
             .header("content-length", "3")
@@ -991,26 +969,24 @@ mod tests {
         .into_body()
         .into_stream()
         .expect("stream body");
-        block_on(async {
-            assert_eq!(
-                overrun_stream
-                    .next()
-                    .await
-                    .expect("first item")
-                    .expect("first chunk"),
-                Bytes::from_static(b"ab")
-            );
-            let error = overrun_stream
+        assert_eq!(
+            overrun_stream
                 .next()
                 .await
-                .expect("overrun item")
-                .expect_err("overrun error");
-            assert_eq!(
-                response_egress_body_length_error(&error),
-                Some(ResponseEgressBodyLengthError::Exceeded)
-            );
-            assert!(overrun_stream.next().await.is_none());
-        });
+                .expect("first item")
+                .expect("first chunk"),
+            Bytes::from_static(b"ab")
+        );
+        let overrun_error = overrun_stream
+            .next()
+            .await
+            .expect("overrun item")
+            .expect_err("overrun error");
+        assert_eq!(
+            response_egress_body_length_error(&overrun_error),
+            Some(ResponseEgressBodyLengthError::Exceeded)
+        );
+        assert!(overrun_stream.next().await.is_none());
 
         let early_eof = response_builder()
             .status(StatusCode::OK)
@@ -1029,30 +1005,29 @@ mod tests {
         .into_body()
         .into_stream()
         .expect("stream body");
-        block_on(async {
-            assert_eq!(
-                early_eof_stream
-                    .next()
-                    .await
-                    .expect("chunk")
-                    .expect("valid first chunk"),
-                Bytes::from_static(b"ab")
-            );
-            let error = early_eof_stream
+
+        assert_eq!(
+            early_eof_stream
                 .next()
                 .await
-                .expect("early EOF item")
-                .expect_err("early EOF error");
-            assert_eq!(
-                response_egress_body_length_error(&error),
-                Some(ResponseEgressBodyLengthError::Incomplete)
-            );
-            assert!(early_eof_stream.next().await.is_none());
-        });
+                .expect("chunk")
+                .expect("valid first chunk"),
+            Bytes::from_static(b"ab")
+        );
+        let error = early_eof_stream
+            .next()
+            .await
+            .expect("early EOF item")
+            .expect_err("early EOF error");
+        assert_eq!(
+            response_egress_body_length_error(&error),
+            Some(ResponseEgressBodyLengthError::Incomplete)
+        );
+        assert!(early_eof_stream.next().await.is_none());
     }
 
-    #[test]
-    fn terminal_stream_error_releases_source_before_yield() {
+    #[tokio::test]
+    async fn terminal_stream_error_releases_source_before_yield() {
         let overrun_drops = Rc::new(Cell::new(0_usize));
         let overrun = response_builder()
             .status(StatusCode::OK)
@@ -1072,7 +1047,9 @@ mod tests {
         .into_body()
         .into_stream()
         .expect("stream body");
-        block_on(overrun_stream.next())
+        overrun_stream
+            .next()
+            .await
             .expect("overrun result")
             .expect_err("overrun error");
         assert_eq!(overrun_drops.get(), 1_usize);
@@ -1096,7 +1073,9 @@ mod tests {
         .into_body()
         .into_stream()
         .expect("stream body");
-        block_on(source_stream.next())
+        source_stream
+            .next()
+            .await
             .expect("source result")
             .expect_err("source error");
         assert_eq!(source_drops.get(), 1_usize);
@@ -1117,7 +1096,9 @@ mod tests {
         .into_body()
         .into_stream()
         .expect("stream body");
-        block_on(eof_stream.next())
+        eof_stream
+            .next()
+            .await
             .expect("early EOF result")
             .expect_err("early EOF error");
         assert_eq!(eof_drops.get(), 1_usize);
