@@ -1263,103 +1263,32 @@ git = "https://example.invalid/spin-sdk-test"
     }
 
     #[test]
-    fn build_tool_versions_pins_rust_only_with_no_adapters() {
-        // The scaffolder always picks at least axum in practice,
-        // but the empty case is the trust boundary: zero adapters
-        // produces a stable file containing exactly the
-        // rust-toolchain pin and a trailing newline.
-        let out = build_tool_versions(&[]);
-        assert_eq!(out, "rust 1.98.1\n");
-    }
-
-    #[test]
-    fn build_tool_versions_pins_nodejs_when_cloudflare_adapter_selected() {
-        // wrangler is a Node binary; pinning nodejs keeps the
-        // version we tested wrangler against (the same nodejs the
-        // repo's own `.tool-versions` pins).
-        let out = build_tool_versions(&["cloudflare".to_owned()]);
-        assert!(out.contains("nodejs 24.20.0"), "must pin nodejs: {out}");
-        assert!(out.contains("rust 1.98.1"), "always pin rust: {out}");
-        assert!(
-            !out.contains("fastly"),
-            "no fastly pin without fastly adapter: {out}"
-        );
-    }
-
-    #[test]
-    fn build_tool_versions_pins_fastly_and_viceroy_when_fastly_adapter_selected() {
-        // `fastly` for the CLI we shell out to in provision /
-        // config push; `viceroy` for `fastly compute serve`. Both
-        // pins are needed when the operator actually uses the
-        // fastly adapter; we pin them ONLY here so a CF-only
-        // project doesn't end up with a fastly-CLI install
-        // requirement.
-        let out = build_tool_versions(&["fastly".to_owned()]);
-        assert!(out.contains("fastly 17.2.0"), "must pin fastly: {out}");
-        assert!(out.contains("viceroy 0.22.0"), "must pin viceroy: {out}");
-        assert!(out.contains("rust 1.98.1"));
-        assert!(
-            !out.contains("nodejs"),
-            "no nodejs pin without cloudflare adapter: {out}"
-        );
-    }
-
-    #[test]
-    fn build_tool_versions_axum_only_does_not_add_extra_pins() {
-        // Axum runs on the host Rust toolchain, no extra binaries
-        // needed — same as the "no adapters" shape but exercised
-        // through the realistic axum-only case.
-        let out = build_tool_versions(&["axum".to_owned()]);
-        assert_eq!(out, "rust 1.98.1\n");
-    }
-
-    #[test]
-    fn build_tool_versions_pins_spin_runtime() {
-        let out = build_tool_versions(&["spin".to_owned()]);
-        assert!(out.contains("rust 1.98.1"));
-        assert!(
-            out.contains("spin 4.1.0"),
-            "must pin the verified Spin runtime: {out}"
-        );
-    }
-
-    #[test]
-    fn build_tool_versions_all_four_adapters_combines_pins_deterministically() {
-        // Composite case: the typical generated project has all
-        // four adapters. Output must list each pin exactly once
-        // (no duplicates from accidental double-insertion in the
-        // adapter loop), and be sort-stable so the file doesn't
-        // churn across regenerations.
-        let adapters = vec![
-            "cloudflare".to_owned(),
-            "fastly".to_owned(),
-            "spin".to_owned(),
-            "axum".to_owned(),
+    fn build_tool_versions_adapter_pin_cases() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("no adapters", &[], "rust 1.98.1\n"),
+            (
+                "Cloudflare",
+                &["cloudflare"],
+                "nodejs 24.20.0\nrust 1.98.1\n",
+            ),
+            (
+                "Fastly",
+                &["fastly"],
+                "fastly 17.2.0\nrust 1.98.1\nviceroy 0.22.0\n",
+            ),
+            ("Axum only", &["axum"], "rust 1.98.1\n"),
+            ("Spin", &["spin"], "rust 1.98.1\nspin 4.1.0\n"),
+            (
+                "all four adapters",
+                &["cloudflare", "fastly", "spin", "axum"],
+                // Every pin appears once, in sorted order.
+                "fastly 17.2.0\nnodejs 24.20.0\nrust 1.98.1\nspin 4.1.0\nviceroy 0.22.0\n",
+            ),
         ];
-        let out = build_tool_versions(&adapters);
-        // Each pin appears exactly once.
-        for pin in [
-            "nodejs 24.20.0",
-            "fastly 17.2.0",
-            "spin 4.1.0",
-            "viceroy 0.22.0",
-            "rust 1.98.1",
-        ] {
-            assert_eq!(
-                out.matches(pin).count(),
-                1,
-                "`{pin}` must appear exactly once in: {out}"
-            );
+        for &(label, ids, expected) in cases {
+            let adapters: Vec<_> = ids.iter().copied().map(str::to_owned).collect();
+            assert_eq!(build_tool_versions(&adapters), expected, "{label}");
         }
-        // Stable order (alphabetical).
-        let pin_block = out.split("\n\n").next().expect("pin block").to_owned();
-        let lines: Vec<&str> = pin_block.lines().collect();
-        let mut sorted = lines.clone();
-        sorted.sort_unstable();
-        assert_eq!(
-            lines, sorted,
-            "pin lines must be sorted so the file is regen-stable: {pin_block}"
-        );
     }
 
     #[test]
