@@ -2608,14 +2608,14 @@ mod tests {
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
-    async fn framing_observer_preserves_each_typed_reason() {
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn framing_observer_preserves_each_typed_reason() {
         use edgezero_core::response_egress_framing::test_support::{
             FRAMING_RULES, framing_fixture, has_full_synthesized_fixture_headers,
         };
         for reason in FRAMING_RULES {
             for detached in [false, true] {
-                let fixture = framing_fixture(reason, detached).await.expect("fixture");
+                let fixture = block_on(framing_fixture(reason, detached)).expect("fixture");
                 let method = fixture.envelope.request_method().clone();
                 let Err(failure) = fixture
                     .envelope
@@ -2694,93 +2694,94 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn provider_diagnostics_reach_response_observer_before_deadline_arbitration() {
-        use edgezero_core::error::BadGatewayReason;
-        use edgezero_core::error_detail::{
-            CloudflareFailureCause, ProviderFailureDetail, ProviderFailurePhase,
-        };
-        use std::sync::atomic::{AtomicBool, Ordering};
+    #[test]
+    fn provider_diagnostics_reach_response_observer_before_deadline_arbitration() {
+        block_on(async {
+            use edgezero_core::error::BadGatewayReason;
+            use edgezero_core::error_detail::{
+                CloudflareFailureCause, ProviderFailureDetail, ProviderFailurePhase,
+            };
+            use std::sync::atomic::{AtomicBool, Ordering};
 
-        let detail = ProviderFailureDetail::Cloudflare {
-            phase: ProviderFailurePhase::ResponseBodyRead,
-            cause: CloudflareFailureCause::TypeError,
-        };
-        for with_detail in [false, true] {
-            for late in [false, true] {
-                let now = MonotonicInstant::now();
-                let deadline = now.checked_add(Duration::from_secs(10)).expect("deadline");
-                let expired = Arc::new(AtomicBool::new(false));
-                let clock_expired = Arc::clone(&expired);
-                let clock = MonotonicClock::new(move || {
-                    if clock_expired.load(Ordering::SeqCst) {
-                        deadline
+            let detail = ProviderFailureDetail::Cloudflare {
+                phase: ProviderFailurePhase::ResponseBodyRead,
+                cause: CloudflareFailureCause::TypeError,
+            };
+            for with_detail in [false, true] {
+                for late in [false, true] {
+                    let now = MonotonicInstant::now();
+                    let deadline = now.checked_add(Duration::from_secs(10)).expect("deadline");
+                    let expired = Arc::new(AtomicBool::new(false));
+                    let clock_expired = Arc::clone(&expired);
+                    let clock = MonotonicClock::new(move || {
+                        if clock_expired.load(Ordering::SeqCst) {
+                            deadline
+                        } else {
+                            now
+                        }
+                    });
+                    let error = if with_detail {
+                        EdgeError::bad_gateway_with_detail(
+                            "provider-secret-token",
+                            BadGatewayReason::Transport,
+                            detail,
+                        )
                     } else {
-                        now
-                    }
-                });
-                let error = if with_detail {
-                    EdgeError::bad_gateway_with_detail(
-                        "provider-secret-token",
-                        BadGatewayReason::Transport,
-                        detail,
+                        EdgeError::bad_gateway_with_reason(
+                            "provider-secret-token",
+                            BadGatewayReason::Transport,
+                        )
+                    };
+                    let body = Body::from_stream(stream::once(async move {
+                        expired.store(late, Ordering::SeqCst);
+                        Err(error)
+                    }));
+                    let observer = RecordingObserver::default();
+                    let mut attempt = attempt(&observer, now);
+                    assert!(attempt.begin_writing());
+                    let (committer, state) = MockCommitter::new();
+                    let io = MockIo {
+                        close_error: None,
+                        preflight_error: None,
+                        state: Rc::clone(&state),
+                        writes: committer.writes,
+                    };
+                    let result = transmit_committed(
+                        body,
+                        policy(deadline),
+                        attempt,
+                        clock,
+                        EgressKind::Application,
+                        io,
                     )
-                } else {
-                    EdgeError::bad_gateway_with_reason(
-                        "provider-secret-token",
-                        BadGatewayReason::Transport,
-                    )
-                };
-                let body = Body::from_stream(stream::once(async move {
-                    expired.store(late, Ordering::SeqCst);
-                    Err(error)
-                }));
-                let observer = RecordingObserver::default();
-                let mut attempt = attempt(&observer, now);
-                assert!(attempt.begin_writing());
-                let (committer, state) = MockCommitter::new();
-                let io = MockIo {
-                    close_error: None,
-                    preflight_error: None,
-                    state: Rc::clone(&state),
-                    writes: committer.writes,
-                };
-                let result = transmit_committed(
-                    body,
-                    policy(deadline),
-                    attempt,
-                    clock,
-                    EgressKind::Application,
-                    io,
-                )
-                .await;
-                assert!(result.is_err());
-                let reports = observer.reports();
-                assert_eq!(reports.len(), 1);
-                assert_eq!(
-                    reports[0].outcome,
-                    if late {
-                        ResponseEgressOutcome::DeadlineExceeded
-                    } else {
-                        ResponseEgressOutcome::SourceError
-                    }
-                );
-                let failure = reports[0]
-                    .source_failure
-                    .as_ref()
-                    .expect("source observation");
-                assert_eq!(reports[0].framing_failures.application(), None);
-                assert_eq!(reports[0].framing_failures.fallback(), None);
-                assert_eq!(failure.category(), "bad_gateway_transport");
-                assert_eq!(
-                    failure.provider_failure_detail(),
-                    with_detail.then_some(&detail)
-                );
-                assert!(!format!("{failure:?}").contains("secret"));
-                assert_eq!(state.borrow().aborts, 1);
+                    .await;
+                    assert!(result.is_err());
+                    let reports = observer.reports();
+                    assert_eq!(reports.len(), 1);
+                    assert_eq!(
+                        reports[0].outcome,
+                        if late {
+                            ResponseEgressOutcome::DeadlineExceeded
+                        } else {
+                            ResponseEgressOutcome::SourceError
+                        }
+                    );
+                    let failure = reports[0]
+                        .source_failure
+                        .as_ref()
+                        .expect("source observation");
+                    assert_eq!(reports[0].framing_failures.application(), None);
+                    assert_eq!(reports[0].framing_failures.fallback(), None);
+                    assert_eq!(failure.category(), "bad_gateway_transport");
+                    assert_eq!(
+                        failure.provider_failure_detail(),
+                        with_detail.then_some(&detail)
+                    );
+                    assert!(!format!("{failure:?}").contains("secret"));
+                    assert_eq!(state.borrow().aborts, 1);
+                }
             }
-        }
+        });
     }
 
     #[test]
@@ -2910,9 +2911,8 @@ mod tests {
         assert_eq!(observer.reports()[0].outcome, cause);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn owned_headers_and_overflow_retry_precedence() {
+    #[test]
+    fn owned_headers_and_overflow_retry_precedence() {
         use edgezero_core::RequestBodyOverflowOrigin;
         use edgezero_core::response_egress_framing::test_support::{
             ordinary_413_fixture, synthesized_error_fixture,
@@ -2952,7 +2952,7 @@ mod tests {
                 .is_some_and(|value| value.status() == StatusCode::METHOD_NOT_ALLOWED);
             let envelope = match error {
                 Some(value) => synthesized_error_fixture(value).expect("fixture"),
-                None => ordinary_413_fixture().await.expect("ordinary response"),
+                None => block_on(ordinary_413_fixture()).expect("ordinary response"),
             };
             let Ok((prepared, policy, attempt, clock)) =
                 envelope.begin(ResponseEgressFramingMode::ExplicitBufferedLength)

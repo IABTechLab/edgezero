@@ -426,7 +426,6 @@ mod tests {
     use futures::executor::block_on;
     use futures::future::pending;
     use futures_util::FutureExt as _;
-    #[cfg(not(target_arch = "wasm32"))]
     use {
         super::run_bounded, edgezero_core::after_response::MAX_AFTER_RESPONSE_BUDGET,
         edgezero_core::error::EdgeError, edgezero_core::outbound::OutboundTime,
@@ -474,180 +473,186 @@ mod tests {
         assert!(second.0.check_current().is_err());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn registration_errors_explain_ownership_and_handling_window() {
-        const EXPECTED: &str = "internal error: after-response tasks can only be registered by their own request while it is handled";
-        let release = ReleaseGuard::new(MonotonicClock::default());
-        let gate = Arc::clone(&release.0);
-        let outside = gate.check_current().expect_err("no active dispatch");
-        assert!(
-            outside.message() == EXPECTED,
-            "explain the owning request and handling window"
-        );
-        let mut waiter = None;
-        release
-            .identity()
-            .run(async {
-                gate.check_current().expect("own dispatch can register");
-                waiter = Some(gate.register().expect("open gate"));
-            })
-            .await;
-        drop(release);
-        assert!(
-            waiter.expect("accepted registration").await.is_ok(),
-            "accepted registration is released"
-        );
-        let closed = gate.register().expect_err("closed gate");
-        assert!(
-            closed.message() == EXPECTED,
-            "explain the closed handling window"
-        );
-        let late = gate.check_current().expect_err("dispatch ended");
-        assert!(
-            late.message() == EXPECTED,
-            "late registration explains the handling window"
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn release_uses_one_clock_snapshot_for_all_waiters() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let samples = Arc::new(AtomicU64::new(0));
-        let observed = Arc::clone(&samples);
-        let start = MonotonicClock::default().now();
-        let clock = MonotonicClock::new(move || {
-            start
-                .checked_add(Duration::from_secs(observed.fetch_add(1, Ordering::SeqCst)))
-                .unwrap()
+    #[test]
+    fn registration_errors_explain_ownership_and_handling_window() {
+        block_on(async {
+            const EXPECTED: &str = "internal error: after-response tasks can only be registered by their own request while it is handled";
+            let release = ReleaseGuard::new(MonotonicClock::default());
+            let gate = Arc::clone(&release.0);
+            let outside = gate.check_current().expect_err("no active dispatch");
+            assert!(
+                outside.message() == EXPECTED,
+                "explain the owning request and handling window"
+            );
+            let mut waiter = None;
+            release
+                .identity()
+                .run(async {
+                    gate.check_current().expect("own dispatch can register");
+                    waiter = Some(gate.register().expect("open gate"));
+                })
+                .await;
+            drop(release);
+            assert!(
+                waiter.expect("accepted registration").await.is_ok(),
+                "accepted registration is released"
+            );
+            let closed = gate.register().expect_err("closed gate");
+            assert!(
+                closed.message() == EXPECTED,
+                "explain the closed handling window"
+            );
+            let late = gate.check_current().expect_err("dispatch ended");
+            assert!(
+                late.message() == EXPECTED,
+                "late registration explains the handling window"
+            );
         });
-        let release = ReleaseGuard::new(clock);
-        let first = release.0.register().unwrap();
-        let second = release.0.register().unwrap();
-        drop(release);
-        assert_eq!(first.await.unwrap(), start);
-        assert_eq!(second.await.unwrap(), start);
-        assert_eq!(samples.load(Ordering::SeqCst), 1);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn release_is_request_local_and_closes_registration() {
-        let first = ReleaseGuard::new(MonotonicClock::default());
-        let second = ReleaseGuard::new(MonotonicClock::default());
-        let retained = Arc::clone(&first.0);
-        let first_receiver = first.0.register().unwrap();
-        let second_receiver = first.0.register().unwrap();
-        let mut other = second.0.register().unwrap();
-        assert!(other.try_recv().unwrap().is_none());
-        drop(first);
-        let released_at = first_receiver.await.unwrap();
-        assert_eq!(second_receiver.await, Ok(released_at));
-        retained.register().unwrap_err();
-        assert!(other.try_recv().unwrap().is_none());
-        drop(second);
-        other.await.unwrap();
+    #[test]
+    fn release_uses_one_clock_snapshot_for_all_waiters() {
+        block_on(async {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            let samples = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&samples);
+            let start = MonotonicClock::default().now();
+            let clock = MonotonicClock::new(move || {
+                start
+                    .checked_add(Duration::from_secs(observed.fetch_add(1, Ordering::SeqCst)))
+                    .unwrap()
+            });
+            let release = ReleaseGuard::new(clock);
+            let first = release.0.register().unwrap();
+            let second = release.0.register().unwrap();
+            drop(release);
+            assert_eq!(first.await.unwrap(), start);
+            assert_eq!(second.await.unwrap(), start);
+            assert_eq!(samples.load(Ordering::SeqCst), 1);
+        });
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn panicking_task_does_not_prevent_a_sibling_from_running() {
-        let ran = Rc::new(Cell::new(false));
-        let observed = Rc::clone(&ran);
-        let time = || OutboundTime::new(MonotonicClock::default(), |_, _| Box::pin(pending()));
-        let tasks = [
-            run_bounded(
-                async { panic!("task failure") }.boxed_local(),
-                Duration::from_secs(1),
-                MonotonicClock::default().now(),
-                time(),
-            ),
+    #[test]
+    fn release_is_request_local_and_closes_registration() {
+        block_on(async {
+            let first = ReleaseGuard::new(MonotonicClock::default());
+            let second = ReleaseGuard::new(MonotonicClock::default());
+            let retained = Arc::clone(&first.0);
+            let first_receiver = first.0.register().unwrap();
+            let second_receiver = first.0.register().unwrap();
+            let mut other = second.0.register().unwrap();
+            assert!(other.try_recv().unwrap().is_none());
+            drop(first);
+            let released_at = first_receiver.await.unwrap();
+            assert_eq!(second_receiver.await, Ok(released_at));
+            retained.register().unwrap_err();
+            assert!(other.try_recv().unwrap().is_none());
+            drop(second);
+            other.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn panicking_task_does_not_prevent_a_sibling_from_running() {
+        block_on(async {
+            let ran = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&ran);
+            let time = || OutboundTime::new(MonotonicClock::default(), |_, _| Box::pin(pending()));
+            let tasks = [
+                run_bounded(
+                    async { panic!("task failure") }.boxed_local(),
+                    Duration::from_secs(1),
+                    MonotonicClock::default().now(),
+                    time(),
+                ),
+                run_bounded(
+                    async move {
+                        observed.set(true);
+                    }
+                    .boxed_local(),
+                    Duration::from_secs(1),
+                    MonotonicClock::default().now(),
+                    time(),
+                ),
+            ];
+            join_all(tasks).await;
+            assert!(ran.get());
+        });
+    }
+
+    #[test]
+    fn expired_release_budget_neither_polls_task_nor_arms_a_timer() {
+        block_on(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let start = MonotonicClock::default().now();
+            let expired = start.checked_add(Duration::from_secs(1)).unwrap();
+            let timer_arms = Arc::new(AtomicUsize::new(0));
+            let recorded_arms = Arc::clone(&timer_arms);
+            let time = OutboundTime::new(MonotonicClock::new(move || expired), move |_, _| {
+                recorded_arms.fetch_add(1, Ordering::SeqCst);
+                Box::pin(pending())
+            });
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
             run_bounded(
                 async move {
                     observed.set(true);
                 }
                 .boxed_local(),
-                Duration::from_secs(1),
-                MonotonicClock::default().now(),
-                time(),
-            ),
-        ];
-        join_all(tasks).await;
-        assert!(ran.get());
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn expired_release_budget_neither_polls_task_nor_arms_a_timer() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let start = MonotonicClock::default().now();
-        let expired = start.checked_add(Duration::from_secs(1)).unwrap();
-        let timer_arms = Arc::new(AtomicUsize::new(0));
-        let recorded_arms = Arc::clone(&timer_arms);
-        let time = OutboundTime::new(MonotonicClock::new(move || expired), move |_, _| {
-            recorded_arms.fetch_add(1, Ordering::SeqCst);
-            Box::pin(pending())
+                Duration::from_millis(5),
+                start,
+                time,
+            )
+            .await;
+            assert!(!polled.get());
+            assert_eq!(
+                timer_arms.load(Ordering::SeqCst),
+                0,
+                "an expired budget must not arm a timer"
+            );
         });
-        let polled = Rc::new(Cell::new(false));
-        let observed = Rc::clone(&polled);
-        run_bounded(
-            async move {
-                observed.set(true);
-            }
-            .boxed_local(),
-            Duration::from_millis(5),
-            start,
-            time,
-        )
-        .await;
-        assert!(!polled.get());
-        assert_eq!(
-            timer_arms.load(Ordering::SeqCst),
-            0,
-            "an expired budget must not arm a timer"
-        );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn timer_failure_drops_local_task_unpolled() {
-        struct Probe(Rc<Cell<bool>>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                self.0.set(true);
+    #[test]
+    fn timer_failure_drops_local_task_unpolled() {
+        block_on(async {
+            struct Probe(Rc<Cell<bool>>);
+            #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
+            impl Drop for Probe {
+                fn drop(&mut self) {
+                    self.0.set(true);
+                }
             }
-        }
-        let dropped = Rc::new(Cell::new(false));
-        let polled = Rc::new(Cell::new(false));
-        let observed = Rc::clone(&polled);
-        let probe = Probe(Rc::clone(&dropped));
-        let clock = MonotonicClock::default();
-        let start = clock.now();
-        let time = OutboundTime::new(
-            MonotonicClock::new(move || start),
-            move |deadline, paired_clock| {
-                assert_eq!(
-                    deadline.remaining_at(paired_clock.now()),
-                    Some(MAX_AFTER_RESPONSE_BUDGET)
-                );
-                Box::pin(async { Err(EdgeError::internal(anyhow::anyhow!("timer failure"))) })
-            },
-        );
-        run_bounded(
-            async move {
-                let _probe = probe;
-                observed.set(true);
-                pending::<()>().await;
-            }
-            .boxed_local(),
-            MAX_AFTER_RESPONSE_BUDGET,
-            start,
-            time,
-        )
-        .await;
-        assert!(dropped.get());
-        assert!(!polled.get());
+            let dropped = Rc::new(Cell::new(false));
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
+            let probe = Probe(Rc::clone(&dropped));
+            let clock = MonotonicClock::default();
+            let start = clock.now();
+            let time = OutboundTime::new(
+                MonotonicClock::new(move || start),
+                move |deadline, paired_clock| {
+                    assert_eq!(
+                        deadline.remaining_at(paired_clock.now()),
+                        Some(MAX_AFTER_RESPONSE_BUDGET)
+                    );
+                    Box::pin(async { Err(EdgeError::internal(anyhow::anyhow!("timer failure"))) })
+                },
+            );
+            run_bounded(
+                async move {
+                    let _probe = probe;
+                    observed.set(true);
+                    pending::<()>().await;
+                }
+                .boxed_local(),
+                MAX_AFTER_RESPONSE_BUDGET,
+                start,
+                time,
+            )
+            .await;
+            assert!(dropped.get());
+            assert!(!polled.get());
+        });
     }
 }

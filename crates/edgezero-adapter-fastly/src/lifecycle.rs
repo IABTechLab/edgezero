@@ -803,6 +803,12 @@ mod tests {
         assert_eq!(released.load(Ordering::SeqCst), 1, "release exactly once");
     }
 
+    #[test]
+    fn owned_delivery_retains_terminal_error_without_synthetic_send() {
+        let result = DeliveryResult(Err::<(), _>("post-commit error"));
+        assert_eq!(result.0, Err("post-commit error"));
+    }
+
     #[cfg(feature = "fastly")]
     #[test]
     fn sdk_delivery_result_returns_terminal_error_without_synthetic_send() {

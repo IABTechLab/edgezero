@@ -3455,9 +3455,10 @@ serve = "echo"
             let (_dir, manifest, _) = setup_project(case.manifest, &case.app_config);
             let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
                 .expect_err(&format!("{}: typed validation must fail", case.label));
+            // Report the case, not the error text: validation errors can carry secret values.
             assert!(
                 (case.matches_error)(&err),
-                "{}: unexpected error: {err}",
+                "{}: unexpected typed validation error",
                 case.label
             );
         }

@@ -65,6 +65,7 @@ mod tests {
         BoundSecretStore, ConfigRegistry, ConfigStoreBinding, KvRegistry, SecretRegistry,
     };
     use edgezero_core::time::{Deadline, MonotonicClock};
+    #[cfg(feature = "test-utils")]
     use futures::executor::block_on;
     use futures::stream;
     use std::sync::Arc;
