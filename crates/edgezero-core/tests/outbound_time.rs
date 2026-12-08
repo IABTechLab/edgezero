@@ -12,7 +12,6 @@ mod tests {
         OutboundPending, OutboundPreparedBatch, OutboundProgressRuntime, OutboundRequest,
         OutboundSendMode, OutboundTime,
     };
-    use futures::executor::block_on;
     use futures_util::future::{poll_fn, ready};
 
     struct Client(OutboundTime);
@@ -95,8 +94,8 @@ mod tests {
         assert!(samples.load(Ordering::SeqCst) > 1);
     }
 
-    #[test]
-    fn facade_time_preserves_timer_error_and_expired_wait_behavior() {
+    #[tokio::test]
+    async fn facade_time_preserves_timer_error_and_expired_wait_behavior() {
         let start = MonotonicInstant::now();
         let calls = Arc::new(AtomicUsize::new(0));
         let captured = Arc::clone(&calls);
@@ -107,10 +106,12 @@ mod tests {
         let client = HttpClient::with_client(Client(time));
         let pair = client.time();
         let expired = edgezero_core::Deadline::at_instant(start);
-        block_on(pair.wait_until(expired)).expect("already expired wait");
+        pair.wait_until(expired)
+            .await
+            .expect("already expired wait");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let future = pair.clock().deadline_after(Duration::from_secs(1));
-        let error = block_on(pair.wait_until(future)).expect_err("timer error");
+        let error = pair.wait_until(future).await.expect_err("timer error");
         assert_eq!(error.message(), "fixture timer failure");
         assert_eq!(error.status().as_u16(), 400);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
