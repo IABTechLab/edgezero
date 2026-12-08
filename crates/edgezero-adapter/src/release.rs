@@ -623,6 +623,24 @@ mod tests {
         );
         assert_eq!(verified.package_sha256.len(), 64);
         assert_eq!(verified.source_revision, "a".repeat(40));
+
+        for member in [
+            "cli/app-cli.tar.gz",
+            "pkg/app.tar.gz",
+            "edgezero.toml",
+            "adapter/synthetic.toml",
+        ] {
+            let path = fixture.root.path().join(member);
+            let original = fs::read(&path).expect(member);
+            fs::write(&path, b"tampered").expect(member);
+            let error = fixture.verify().expect_err(member);
+            assert!(error.contains("digest"), "{member}: {error}");
+            assert!(
+                !error.contains("tampered"),
+                "{member}: file contents leaked: {error}"
+            );
+            fs::write(&path, original).expect(member);
+        }
     }
 
     #[test]
@@ -837,22 +855,6 @@ mod tests {
         let extra_fixture = ReleaseFixture::new();
         fs::write(extra_fixture.root.path().join("extra.txt"), b"extra").unwrap();
         assert!(extra_fixture.verify().unwrap_err().contains("extra"));
-    }
-
-    #[test]
-    fn application_release_rejects_each_digest_mismatch() {
-        for member in [
-            "cli/app-cli.tar.gz",
-            "pkg/app.tar.gz",
-            "edgezero.toml",
-            "adapter/synthetic.toml",
-        ] {
-            let fixture = ReleaseFixture::new();
-            fs::write(fixture.root.path().join(member), b"tampered").unwrap();
-            let error = fixture.verify().unwrap_err();
-            assert!(error.contains("digest"), "{member}: {error}");
-            assert!(!error.contains("tampered"), "file contents leaked: {error}");
-        }
     }
 
     #[test]

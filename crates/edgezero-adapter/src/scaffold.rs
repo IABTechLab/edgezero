@@ -182,6 +182,15 @@ mod tests {
         template_registrations: &[SECOND_TEMPLATE],
     };
 
+    static REPLACEMENT_ALPHA: AdapterBlueprint = AdapterBlueprint {
+        files: &[AdapterFileSpec {
+            output: "Cargo.toml",
+            template: "second",
+        }],
+        template_registrations: &[SECOND_TEMPLATE],
+        ..BLUEPRINT_ALPHA
+    };
+
     static FIRST_TEMPLATE: TemplateRegistration = TemplateRegistration {
         contents: "a",
         name: "first",
@@ -199,10 +208,13 @@ mod tests {
         let _guard = TEST_LOCK.lock().expect("lock");
         super::BLUEPRINT_REGISTRY.write().expect("lock").clear();
         register_adapter_blueprint(&BLUEPRINT_ALPHA);
-        register_adapter_blueprint(&BLUEPRINT_ALPHA);
+        assert_eq!(registered_blueprints()[0].files[0].template, "first");
+
+        register_adapter_blueprint(&REPLACEMENT_ALPHA);
         let blueprints = registered_blueprints();
         assert_eq!(blueprints.len(), 1);
         assert_eq!(blueprints[0].id, "alpha");
+        assert_eq!(blueprints[0].files[0].template, "second");
     }
 
     #[test]
