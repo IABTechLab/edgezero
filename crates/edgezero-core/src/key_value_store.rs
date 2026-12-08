@@ -96,6 +96,7 @@ macro_rules! key_value_store_contract_tests {
             use bytes::Bytes;
             use $crate::key_value_store::KvStore;
 
+            // Keep this executor runtime-neutral: native contract stores can own a Tokio runtime.
             fn run<Fut>(future: Fut) -> Fut::Output
             where
                 Fut: std::future::Future,
@@ -107,59 +108,23 @@ macro_rules! key_value_store_contract_tests {
             fn contract_put_and_get() {
                 let store = $factory;
                 run(async {
+                    assert_eq!(store.get_bytes("missing").await.unwrap(), None);
+                    assert!(!store.exists("k").await.unwrap());
                     store.put_bytes("k", Bytes::from("v")).await.unwrap();
                     assert_eq!(store.get_bytes("k").await.unwrap(), Some(Bytes::from("v")));
-                });
-            }
-
-            #[test]
-            fn contract_get_missing_returns_none() {
-                let store = $factory;
-                run(async {
-                    assert_eq!(store.get_bytes("missing").await.unwrap(), None);
-                });
-            }
-
-            #[test]
-            fn contract_put_overwrites() {
-                let store = $factory;
-                run(async {
-                    store.put_bytes("k", Bytes::from("first")).await.unwrap();
+                    assert!(store.exists("k").await.unwrap());
                     store.put_bytes("k", Bytes::from("second")).await.unwrap();
                     assert_eq!(
                         store.get_bytes("k").await.unwrap(),
                         Some(Bytes::from("second"))
                     );
-                });
-            }
-
-            #[test]
-            fn contract_delete_removes_key() {
-                let store = $factory;
-                run(async {
-                    store.put_bytes("k", Bytes::from("v")).await.unwrap();
                     store.delete("k").await.unwrap();
                     assert_eq!(store.get_bytes("k").await.unwrap(), None);
-                });
-            }
-
-            #[test]
-            fn contract_delete_nonexistent_ok() {
-                let store = $factory;
-                run(async {
-                    store.delete("nope").await.unwrap();
-                });
-            }
-
-            #[test]
-            fn contract_exists() {
-                let store = $factory;
-                run(async {
                     assert!(!store.exists("k").await.unwrap());
-                    store.put_bytes("k", Bytes::from("v")).await.unwrap();
-                    assert!(store.exists("k").await.unwrap());
-                    store.delete("k").await.unwrap();
-                    assert!(!store.exists("k").await.unwrap());
+                    store
+                        .delete("k")
+                        .await
+                        .expect("deleting a missing key is idempotent");
                 });
             }
 
@@ -204,96 +169,68 @@ macro_rules! key_value_store_contract_tests {
                         )
                         .await
                         .unwrap();
-                    // Allow the TTL to elapse. 200ms gives the OS scheduler
-                    // enough headroom on busy CI runners.
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    assert_eq!(store.get_bytes("ephemeral").await.unwrap(), None);
+                    let started = std::time::Instant::now();
+                    while store.get_bytes("ephemeral").await.unwrap().is_some() {
+                        assert!(
+                            started.elapsed() < std::time::Duration::from_secs(2),
+                            "expired key is still visible",
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                 });
             }
 
             #[test]
             fn contract_list_keys_page_is_paginated() {
+                use std::collections::HashSet;
+
                 let store = $factory;
                 run(async {
-                    let expected = vec![
-                        "app/one".to_owned(),
-                        "app/two".to_owned(),
-                        "other/three".to_owned(),
-                    ];
-                    for key in &expected {
+                    for key in ["app/one", "app/two", "other/three"] {
                         store
-                            .put_bytes(key, Bytes::from(key.clone()))
+                            .put_bytes(key, Bytes::from_static(key.as_bytes()))
                             .await
-                            .unwrap();
+                            .expect(key);
                     }
 
-                    let mut cursor = None;
-                    let mut seen = std::collections::HashSet::new();
-                    let mut seen_cursors = std::collections::HashSet::new();
-                    let mut collected = Vec::new();
+                    for (prefix, expected) in [
+                        ("", &["app/one", "app/two", "other/three"][..]),
+                        ("app/", &["app/one", "app/two"][..]),
+                    ] {
+                        let mut cursor = None;
+                        let mut seen = HashSet::new();
+                        let mut seen_cursors = HashSet::new();
+                        let mut collected = Vec::new();
+                        let mut first = true;
+                        loop {
+                            let page = store
+                                .list_keys_page(prefix, cursor.as_deref(), 1)
+                                .await
+                                .expect(prefix);
+                            assert!(page.keys.len() <= 1, "{prefix:?}: page limit");
+                            if first && !prefix.is_empty() {
+                                assert_eq!(page.keys.len(), 1, "{prefix:?}: nonempty first page");
+                            }
+                            first = false;
+                            for key in page.keys {
+                                assert!(key.starts_with(prefix), "{prefix:?}: wrong prefix: {key}");
+                                assert!(
+                                    seen.insert(key.clone()),
+                                    "{prefix:?}: duplicate key: {key}"
+                                );
+                                collected.push(key);
+                            }
 
-                    loop {
-                        let page = store
-                            .list_keys_page("", cursor.as_deref(), 1)
-                            .await
-                            .unwrap();
-                        assert!(page.keys.len() <= 1);
-                        for key in &page.keys {
+                            cursor = page.cursor;
+                            let Some(next_cursor) = &cursor else { break };
                             assert!(
-                                seen.insert(key.clone()),
-                                "duplicate key in pagination: {key}"
+                                seen_cursors.insert(next_cursor.clone()),
+                                "{prefix:?}: repeated continuation"
                             );
-                            collected.push(key.clone());
                         }
-
-                        cursor = page.cursor;
-                        let Some(next_cursor) = &cursor else { break };
-                        assert!(
-                            seen_cursors.insert(next_cursor.clone()),
-                            "repeated continuation in pagination"
-                        );
+                        collected.sort();
+                        assert_eq!(collected, expected, "{prefix:?}: keys across all pages");
                     }
-
-                    collected.sort();
-                    let mut expected_sorted = expected.clone();
-                    expected_sorted.sort();
-                    assert_eq!(collected, expected_sorted);
-                });
-            }
-
-            #[test]
-            fn contract_list_keys_page_respects_prefix() {
-                let store = $factory;
-                run(async {
-                    store
-                        .put_bytes("prefix/a", Bytes::from_static(b"a"))
-                        .await
-                        .unwrap();
-                    store
-                        .put_bytes("prefix/b", Bytes::from_static(b"b"))
-                        .await
-                        .unwrap();
-                    store
-                        .put_bytes("other/c", Bytes::from_static(b"c"))
-                        .await
-                        .unwrap();
-
-                    let first = store.list_keys_page("prefix/", None, 1).await.unwrap();
-                    assert_eq!(first.keys.len(), 1);
-                    assert!(first.keys[0].starts_with("prefix/"));
-
-                    let second = store
-                        .list_keys_page("prefix/", first.cursor.as_deref(), 1)
-                        .await
-                        .unwrap();
-                    assert!(second.keys.iter().all(|key| key.starts_with("prefix/")));
-                    assert!(
-                        first
-                            .keys
-                            .iter()
-                            .chain(second.keys.iter())
-                            .all(|key| key.starts_with("prefix/"))
-                    );
                 });
             }
         }
@@ -1131,7 +1068,6 @@ mod tests {
 
     use super::*;
     use crate::http::StatusCode;
-    use futures::executor::block_on;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::SystemTime;
@@ -1273,117 +1209,116 @@ mod tests {
         KvHandle::new(Arc::new(MockStore::new()))
     }
 
-    #[test]
-    fn declared_kv_open_failure_retains_binding_and_recovers() {
+    #[tokio::test]
+    async fn declared_kv_open_failure_retains_binding_and_recovers() {
         use crate::response::IntoResponse as _;
         use crate::store_registry::KvRegistry;
 
-        block_on(async {
-            for (reason, status) in [
-                (
-                    KvStoreOpenFailure::MissingBinding,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                ),
-                (
-                    KvStoreOpenFailure::InvalidConfiguration,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                ),
-                (
-                    KvStoreOpenFailure::Unavailable,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ),
-            ] {
-                let registry = KvRegistry::single_id(
-                    "credential-bearing-store-token".to_owned(),
-                    KvHandle::new(Arc::new(Failed(reason))),
-                );
-                assert!(registry.named("undeclared").is_none());
-                let handle = registry.default().expect("declared binding retained");
-                for error in [
-                    handle.get_bytes("key").await.unwrap_err(),
-                    handle.get::<serde_json::Value>("key").await.unwrap_err(),
-                    handle.exists("key").await.unwrap_err(),
-                    handle
-                        .put_bytes("key", Bytes::from_static(b"value"))
-                        .await
-                        .unwrap_err(),
-                    handle
-                        .put("key", &serde_json::json!({"value":1_i32}))
-                        .await
-                        .unwrap_err(),
-                    handle
-                        .put_bytes_with_ttl(
-                            "key",
-                            Bytes::from_static(b"value"),
-                            Duration::from_mins(1),
-                        )
-                        .await
-                        .unwrap_err(),
-                    handle.delete("key").await.unwrap_err(),
-                    handle.list_keys_page("", None, 1).await.unwrap_err(),
-                ] {
-                    assert!(
-                        matches!(error, KvError::OpenFailed { reason: actual } if actual == reason)
-                    );
-                    assert!(!error.to_string().contains("credential-bearing-store-token"));
-                    let edge = EdgeError::from(error);
-                    assert_eq!(edge.status(), status);
-                    let response = edge.into_response().unwrap();
-                    let wire = response.into_body().into_bytes_bounded(1024).await.unwrap();
-                    assert!(
-                        !String::from_utf8_lossy(&wire).contains("credential-bearing-store-token")
-                    );
-                }
-                // A fresh request gets a fresh binding, not an availability verdict retained by id.
-                let restored = KvRegistry::single_id(
-                    "credential-bearing-store-token".to_owned(),
-                    KvHandle::new(Arc::new(MockStore::new())),
-                );
-                let recovered = restored.default().unwrap();
-                recovered
-                    .put_bytes("key", Bytes::from_static(b"restored"))
+        for (reason, status) in [
+            (
+                KvStoreOpenFailure::MissingBinding,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                KvStoreOpenFailure::InvalidConfiguration,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                KvStoreOpenFailure::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let registry = KvRegistry::single_id(
+                "credential-bearing-store-token".to_owned(),
+                KvHandle::new(Arc::new(Failed(reason))),
+            );
+            assert!(registry.named("undeclared").is_none());
+            let handle = registry.default().expect("declared binding retained");
+            for error in [
+                handle.get_bytes("key").await.unwrap_err(),
+                handle.get::<serde_json::Value>("key").await.unwrap_err(),
+                handle.exists("key").await.unwrap_err(),
+                handle
+                    .put_bytes("key", Bytes::from_static(b"value"))
                     .await
-                    .unwrap();
-                assert_eq!(
-                    recovered.get_bytes("key").await.unwrap(),
-                    Some(Bytes::from_static(b"restored"))
+                    .unwrap_err(),
+                handle
+                    .put("key", &serde_json::json!({"value":1_i32}))
+                    .await
+                    .unwrap_err(),
+                handle
+                    .put_bytes_with_ttl("key", Bytes::from_static(b"value"), Duration::from_mins(1))
+                    .await
+                    .unwrap_err(),
+                handle.delete("key").await.unwrap_err(),
+                handle.list_keys_page("", None, 1).await.unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, KvError::OpenFailed { reason: actual } if actual == reason)
                 );
-                assert_eq!(
-                    recovered.list_keys_page("", None, 1).await.unwrap().keys,
-                    ["key"]
-                );
-                recovered.delete("key").await.unwrap();
-                assert!(!recovered.exists("key").await.unwrap());
+                assert!(!error.to_string().contains("credential-bearing-store-token"));
+                let edge = EdgeError::from(error);
+                assert_eq!(edge.status(), status);
+                let response = edge.into_response().unwrap();
+                let wire = response.into_body().into_bytes_bounded(1024).await.unwrap();
+                assert!(!String::from_utf8_lossy(&wire).contains("credential-bearing-store-token"));
             }
-        });
+            // A fresh request gets a fresh binding, not an availability verdict retained by id.
+            let restored = KvRegistry::single_id(
+                "credential-bearing-store-token".to_owned(),
+                KvHandle::new(Arc::new(MockStore::new())),
+            );
+            let recovered = restored.default().unwrap();
+            recovered
+                .put_bytes("key", Bytes::from_static(b"restored"))
+                .await
+                .unwrap();
+            assert_eq!(
+                recovered.get_bytes("key").await.unwrap(),
+                Some(Bytes::from_static(b"restored"))
+            );
+            assert_eq!(
+                recovered.list_keys_page("", None, 1).await.unwrap().keys,
+                ["key"]
+            );
+            recovered.delete("key").await.unwrap();
+            assert!(!recovered.exists("key").await.unwrap());
+        }
     }
 
-    #[test]
-    fn delete_missing_key_is_ok() {
+    #[tokio::test]
+    async fn deleting_a_key_removes_value_and_existence_across_handles() {
         let kv = handle();
-        block_on(async {
-            kv.delete("nope").await.unwrap();
-        });
+        let clone = kv.clone();
+        assert!(!kv.exists("k").await.unwrap());
+        clone.put("k", &42_i32).await.unwrap();
+        assert_eq!(kv.get_or("k", 0_i32).await.unwrap(), 42_i32);
+        assert!(kv.exists("k").await.unwrap());
+        kv.delete("k").await.unwrap();
+        assert_eq!(kv.get_bytes("k").await.unwrap(), None);
+        assert!(!kv.exists("k").await.unwrap());
+        kv.delete("k")
+            .await
+            .expect("deleting a missing key is idempotent");
     }
 
-    #[test]
-    fn delete_removes_key() {
+    #[tokio::test]
+    async fn invalid_keys_are_rejected_with_their_category() {
         let kv = handle();
-        block_on(async {
-            kv.put_bytes("k", Bytes::from("v")).await.unwrap();
-            kv.delete("k").await.unwrap();
-            assert_eq!(kv.get_bytes("k").await.unwrap(), None);
-        });
-    }
-
-    #[test]
-    fn empty_key_rejected() {
-        let kv = handle();
-        block_on(async {
-            let err = kv.put("", &"empty key").await.unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("cannot be empty"));
-        });
+        let long_key = "a".repeat(KvHandle::MAX_KEY_SIZE + 1);
+        for (case, key, diagnostic) in [
+            ("control", "key\nwith\nnewline", "control characters"),
+            ("dot", ".", "cannot be exactly"),
+            ("double dot", "..", "cannot be exactly"),
+            ("too long", long_key.as_str(), "key length"),
+        ] {
+            let error = kv.get::<i32>(key).await.expect_err(case);
+            assert!(matches!(error, KvError::Validation(_)), "{case}: category");
+            assert!(error.to_string().contains(diagnostic), "{case}: {error}");
+        }
+        let empty = kv.put("", &"empty key").await.expect_err("empty write key");
+        assert!(matches!(empty, KvError::Validation(_)));
+        assert!(empty.to_string().contains("cannot be empty"));
     }
 
     #[test]
@@ -1405,128 +1340,62 @@ mod tests {
     }
 
     #[test]
-    fn exists_returns_false_after_delete() {
+    fn kv_errors_preserve_status_and_category() {
+        let json_error = serde_json::from_str::<i32>("not json").unwrap_err();
+        for (case, source, status, diagnostic) in [
+            (
+                "provider failure",
+                KvError::Internal(anyhow::anyhow!("boom")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("boom"),
+            ),
+            (
+                "missing key",
+                KvError::NotFound { key: "test".into() },
+                StatusCode::NOT_FOUND,
+                Some("kv key"),
+            ),
+            (
+                "serialization",
+                KvError::Serialization(json_error),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("serialization"),
+            ),
+            (
+                "unavailable",
+                KvError::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+            ),
+            (
+                "unsupported",
+                KvError::Unsupported {
+                    operation: "put_bytes_with_ttl".to_owned(),
+                },
+                StatusCode::NOT_IMPLEMENTED,
+                Some("put_bytes_with_ttl"),
+            ),
+            (
+                "limit",
+                KvError::LimitExceeded {
+                    message: "max_list_keys=1000 exceeded".to_owned(),
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("max_list_keys"),
+            ),
+        ] {
+            let error: EdgeError = source.into();
+            assert_eq!(error.status(), status, "{case}: status");
+            if let Some(fragment) = diagnostic {
+                assert!(error.message().contains(fragment), "{case}: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_keys_page_roundtrip() {
         let kv = handle();
-        block_on(async {
-            kv.put_bytes("ephemeral", Bytes::from("v")).await.unwrap();
-            assert!(kv.exists("ephemeral").await.unwrap());
-            kv.delete("ephemeral").await.unwrap();
-            assert!(!kv.exists("ephemeral").await.unwrap());
-        });
-    }
-
-    #[test]
-    fn exists_returns_false_for_missing() {
-        let kv = handle();
-        block_on(async {
-            assert!(!kv.exists("nope").await.unwrap());
-        });
-    }
-
-    #[test]
-    fn exists_returns_true_for_present() {
-        let kv = handle();
-        block_on(async {
-            kv.put_bytes("k", Bytes::from("v")).await.unwrap();
-            assert!(kv.exists("k").await.unwrap());
-        });
-    }
-
-    #[test]
-    fn get_or_with_complex_default() {
-        let kv = handle();
-        block_on(async {
-            let default = Counter { count: 100_i32 };
-            let val: Counter = kv.get_or("missing_struct", default).await.unwrap();
-            assert_eq!(val.count, 100_i32);
-        });
-    }
-
-    #[test]
-    fn handle_is_cloneable_and_shares_state() {
-        let h1 = handle();
-        let h2 = h1.clone();
-        block_on(async {
-            h1.put("shared", &42_i32).await.unwrap();
-            let val: i32 = h2.get_or("shared", 0_i32).await.unwrap();
-            assert_eq!(val, 42_i32);
-        });
-    }
-
-    #[test]
-    fn kv_error_internal_converts_to_internal() {
-        let kv_err = KvError::Internal(anyhow::anyhow!("boom"));
-        let edge_err: EdgeError = kv_err.into();
-        assert_eq!(edge_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(edge_err.message().contains("boom"));
-    }
-
-    #[test]
-    fn kv_error_not_found_converts_to_not_found() {
-        let kv_err = KvError::NotFound { key: "test".into() };
-        let edge_err: EdgeError = kv_err.into();
-        assert_eq!(edge_err.status(), StatusCode::NOT_FOUND);
-        assert!(edge_err.message().contains("kv key"));
-    }
-
-    #[test]
-    fn kv_error_serialization_converts_to_internal() {
-        let json_err: serde_json::Error = serde_json::from_str::<i32>("not json").unwrap_err();
-        let kv_err = KvError::Serialization(json_err);
-        let edge_err: EdgeError = kv_err.into();
-        assert_eq!(edge_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(edge_err.message().contains("serialization"));
-    }
-
-    #[test]
-    fn kv_error_unavailable_converts_to_service_unavailable() {
-        let kv_err = KvError::Unavailable;
-        let edge_err: EdgeError = kv_err.into();
-        assert_eq!(edge_err.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[test]
-    fn kv_error_unsupported_converts_to_not_implemented() {
-        let kv_err = KvError::Unsupported {
-            operation: "put_bytes_with_ttl".to_owned(),
-        };
-        let edge_err: EdgeError = kv_err.into();
-        assert_eq!(edge_err.status(), StatusCode::NOT_IMPLEMENTED);
-        assert!(edge_err.message().contains("put_bytes_with_ttl"));
-    }
-
-    #[test]
-    fn kv_error_limit_exceeded_converts_to_service_unavailable() {
-        let kv_err = KvError::LimitExceeded {
-            message: "max_list_keys=1000 exceeded".to_owned(),
-        };
-        let edge_err: EdgeError = kv_err.into();
-        assert_eq!(edge_err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(edge_err.message().contains("max_list_keys"));
-    }
-
-    #[test]
-    fn kv_handle_debug_output() {
-        let kv = handle();
-        let debug = format!("{kv:?}");
-        assert!(debug.contains("KvHandle"));
-    }
-
-    #[test]
-    fn large_value_roundtrip() {
-        let kv = handle();
-        block_on(async {
-            let large = "x".repeat(1_000_000); // 1MB string
-            kv.put("big", &large).await.unwrap();
-            let val: Option<String> = kv.get("big").await.unwrap();
-            assert_eq!(val.as_deref(), Some(large.as_str()));
-        });
-    }
-
-    #[test]
-    fn list_keys_page_roundtrip() {
-        let kv = handle();
-        block_on(async {
+        {
             kv.put("app/a", &1_i32).await.unwrap();
             kv.put("app/b", &2_i32).await.unwrap();
             kv.put("app/c", &3_i32).await.unwrap();
@@ -1543,74 +1412,45 @@ mod tests {
                 .unwrap();
             assert_eq!(second.keys, vec!["app/c".to_owned()]);
             assert_eq!(second.cursor, None);
-        });
+        };
     }
 
-    #[test]
-    fn put_overwrite_changes_type() {
+    #[tokio::test]
+    async fn typed_ttl_writes_round_trip_both_scalars_and_objects() {
         let kv = handle();
-        block_on(async {
-            kv.put("flex", &42_i32).await.unwrap();
-            let int_val: i32 = kv.get_or("flex", 0_i32).await.unwrap();
-            assert_eq!(int_val, 42_i32);
-
-            // Overwrite with a different type
-            kv.put("flex", &"now a string").await.unwrap();
-            let str_val: String = kv.get_or("flex", String::new()).await.unwrap();
-            assert_eq!(str_val, "now a string");
-        });
+        kv.put_with_ttl("session", &"token123", Duration::from_mins(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            kv.get::<String>("session").await.unwrap().as_deref(),
+            Some("token123")
+        );
+        kv.put_with_ttl("ttl_key", &Counter { count: 7 }, Duration::from_mins(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            kv.get::<Counter>("ttl_key").await.unwrap(),
+            Some(Counter { count: 7 })
+        );
     }
 
-    #[test]
-    fn put_with_ttl_stores_value() {
+    #[tokio::test]
+    async fn raw_bytes_roundtrip() {
         let kv = handle();
-        block_on(async {
-            kv.put_with_ttl("session", &"token123", Duration::from_mins(1))
-                .await
-                .unwrap();
-            let val: Option<String> = kv.get("session").await.unwrap();
-            assert_eq!(val, Some("token123".to_owned()));
-        });
-    }
-
-    #[test]
-    fn put_with_ttl_typed_helper() {
-        let kv = handle();
-        block_on(async {
-            let data = Counter { count: 7_i32 };
-            kv.put_with_ttl("ttl_key", &data, Duration::from_mins(10))
-                .await
-                .unwrap();
-            let val: Option<Counter> = kv.get("ttl_key").await.unwrap();
-            assert_eq!(val, Some(Counter { count: 7_i32 }));
-        });
-    }
-
-    #[test]
-    fn raw_bytes_missing_key_returns_none() {
-        let kv = handle();
-        block_on(async {
-            assert_eq!(kv.get_bytes("missing").await.unwrap(), None);
-        });
-    }
-
-    #[test]
-    fn raw_bytes_overwrite() {
-        let kv = handle();
-        block_on(async {
-            kv.put_bytes("k", Bytes::from("a")).await.unwrap();
-            kv.put_bytes("k", Bytes::from("b")).await.unwrap();
-            assert_eq!(kv.get_bytes("k").await.unwrap(), Some(Bytes::from("b")));
-        });
-    }
-
-    #[test]
-    fn raw_bytes_roundtrip() {
-        let kv = handle();
-        block_on(async {
-            kv.put_bytes("k", Bytes::from("hello")).await.unwrap();
-            assert_eq!(kv.get_bytes("k").await.unwrap(), Some(Bytes::from("hello")));
-        });
+        assert_eq!(kv.get_bytes("missing").await.unwrap(), None);
+        kv.put_bytes("k", Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        assert_eq!(
+            kv.get_bytes("k").await.unwrap(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        kv.put_bytes("k", Bytes::from_static(b"b")).await.unwrap();
+        assert_eq!(
+            kv.get_bytes("k").await.unwrap(),
+            Some(Bytes::from_static(b"b"))
+        );
+        assert!(format!("{kv:?}").contains("KvHandle"));
     }
 
     #[test]
@@ -1650,190 +1490,132 @@ mod tests {
         );
     }
 
-    #[test]
-    fn typed_get_bad_json_returns_serialization_error() {
+    #[tokio::test]
+    async fn typed_get_bad_json_returns_serialization_error() {
         let kv = handle();
-        block_on(async {
+        {
             kv.put_bytes("bad", Bytes::from("not json")).await.unwrap();
             let err = kv.get::<Counter>("bad").await.unwrap_err();
             assert!(matches!(err, KvError::Serialization(_)));
-        });
+        };
     }
 
-    #[test]
-    fn typed_get_missing_returns_none() {
+    #[tokio::test]
+    async fn get_or_uses_the_default_only_when_absent() {
         let kv = handle();
-        block_on(async {
-            let out: Option<Counter> = kv.get("nope").await.unwrap();
-            assert_eq!(out, None);
-        });
+        assert_eq!(kv.get_or("visits", 0_i32).await.unwrap(), 0_i32);
+        kv.put("visits", &99_i32).await.unwrap();
+        assert_eq!(kv.get_or("visits", 0_i32).await.unwrap(), 99_i32);
+        assert_eq!(
+            kv.get_or("missing_struct", Counter { count: 100 })
+                .await
+                .unwrap()
+                .count,
+            100_i32
+        );
     }
 
-    #[test]
-    fn typed_get_or_returns_default() {
-        let kv = handle();
-        block_on(async {
-            let count: i32 = kv.get_or("visits", 0_i32).await.unwrap();
-            assert_eq!(count, 0_i32);
-        });
-    }
-
-    #[test]
-    fn typed_get_or_returns_existing() {
-        let kv = handle();
-        block_on(async {
-            kv.put("visits", &99_i32).await.unwrap();
-            let count: i32 = kv.get_or("visits", 0_i32).await.unwrap();
-            assert_eq!(count, 99_i32);
-        });
-    }
-
-    #[test]
-    fn typed_get_put_roundtrip() {
-        let kv = handle();
-        block_on(async {
-            let data = Counter { count: 42 };
-            kv.put("counter", &data).await.unwrap();
-            let out: Option<Counter> = kv.get("counter").await.unwrap();
-            assert_eq!(out, Some(data));
-        });
-    }
-
-    #[test]
-    fn unicode_key_roundtrip() {
-        // "日本語キー" — the literal is written as Unicode escapes so the source
-        // file stays ASCII-only. The runtime bytes are identical.
+    #[tokio::test]
+    async fn typed_get_put_roundtrip() {
         const JAPANESE_KEY: &str = "\u{65E5}\u{672C}\u{8A9E}\u{30AD}\u{30FC}";
+
         let kv = handle();
-        block_on(async {
-            kv.put(JAPANESE_KEY, &"value").await.unwrap();
-            let val: Option<String> = kv.get(JAPANESE_KEY).await.unwrap();
-            assert_eq!(val, Some("value".to_owned()));
-        });
+        assert_eq!(kv.get::<Counter>("nope").await.unwrap(), None);
+        let data = Counter { count: 42 };
+        kv.put("counter", &data).await.unwrap();
+        assert_eq!(kv.get::<Counter>("counter").await.unwrap(), Some(data));
+
+        let large = "x".repeat(1_000_000);
+        for (case, key, value) in [
+            ("large typed value", "big", large.as_str()),
+            ("Unicode key", JAPANESE_KEY, "value"),
+        ] {
+            kv.put(key, &value).await.expect(case);
+            assert_eq!(
+                kv.get::<String>(key).await.expect(case).as_deref(),
+                Some(value),
+                "{case}: typed value"
+            );
+        }
+
+        kv.put("flex", &42_i32).await.unwrap();
+        assert_eq!(kv.get_or("flex", 0_i32).await.unwrap(), 42_i32);
+        kv.put("flex", &"now a string").await.unwrap();
+        assert_eq!(
+            kv.get_or("flex", String::new()).await.unwrap(),
+            "now a string"
+        );
     }
 
-    #[test]
-    fn update_increments_counter() {
+    #[tokio::test]
+    async fn update_increments_counter() {
         let kv = handle();
-        block_on(async {
-            kv.put("c", &0_i32).await.unwrap();
-            let after_first = kv
+        kv.put("c", &0_i32).await.unwrap();
+        for expected in [1_i32, 2_i32] {
+            let after = kv
                 .read_modify_write("c", 0_i32, |num| num + 1_i32)
                 .await
                 .unwrap();
-            assert_eq!(after_first, 1_i32);
-            let after_second = kv
-                .read_modify_write("c", 0_i32, |num| num + 1_i32)
-                .await
-                .unwrap();
-            assert_eq!(after_second, 2_i32);
-        });
-    }
-
-    #[test]
-    fn update_uses_default_when_missing() {
-        let kv = handle();
-        block_on(async {
-            let val = kv
-                .read_modify_write("new", 10_i32, |num| num * 2_i32)
-                .await
-                .unwrap();
-            assert_eq!(val, 20_i32);
-        });
-    }
-
-    #[test]
-    fn update_with_struct() {
-        let kv = handle();
-        block_on(async {
-            let after_first = kv
-                .read_modify_write("counter_struct", Counter { count: 0_i32 }, |mut counter| {
-                    counter.count += 10_i32;
+            assert_eq!(after, expected, "scalar update to {expected}");
+        }
+        let initial = kv
+            .read_modify_write("new", 10_i32, |num| num * 2_i32)
+            .await
+            .unwrap();
+        assert_eq!(initial, 20_i32);
+        for (increment, expected) in [(10_i32, 10_i32), (5_i32, 15_i32)] {
+            let updated = kv
+                .read_modify_write("counter_struct", Counter { count: 0 }, |mut counter| {
+                    counter.count += increment;
                     counter
                 })
                 .await
                 .unwrap();
-            assert_eq!(after_first.count, 10_i32);
+            assert_eq!(updated.count, expected, "struct update by {increment}");
+        }
+    }
 
-            let after_second = kv
-                .read_modify_write("counter_struct", Counter { count: 0_i32 }, |mut counter| {
-                    counter.count += 5_i32;
-                    counter
-                })
+    #[tokio::test]
+    async fn validation_rejects_invalid_prefixes_page_limits_and_cursors() {
+        let kv = handle();
+        kv.put("app/a", &1_i32).await.unwrap();
+        kv.put("app/b", &2_i32).await.unwrap();
+        let page = kv.list_keys_page("app/", None, 1).await.unwrap();
+        let long = "a".repeat(KvHandle::MAX_KEY_SIZE + 1);
+
+        for (case, prefix, cursor, limit, diagnostic) in [
+            ("control", "bad\nprefix", None, 1, "control characters"),
+            ("long prefix", long.as_str(), None, 1, "prefix length"),
+            (
+                "wrong cursor prefix",
+                "other/",
+                page.cursor.as_deref(),
+                1,
+                "requested prefix",
+            ),
+            ("malformed cursor", "app/", Some("not-json"), 1, "cursor"),
+            (
+                "limit too large",
+                "",
+                None,
+                KvHandle::MAX_LIST_PAGE_SIZE + 1,
+                "list limit",
+            ),
+            ("zero limit", "", None, 0, "greater than zero"),
+        ] {
+            let error = kv
+                .list_keys_page(prefix, cursor, limit)
                 .await
-                .unwrap();
-            assert_eq!(after_second.count, 15_i32);
-        });
+                .expect_err(case);
+            assert!(matches!(error, KvError::Validation(_)), "{case}: category");
+            assert!(error.to_string().contains(diagnostic), "{case}: {error}");
+        }
     }
 
-    #[test]
-    fn validation_rejects_control_chars() {
+    #[tokio::test]
+    async fn validation_rejects_large_values() {
         let kv = handle();
-        block_on(async {
-            let err = kv.get::<i32>("key\nwith\nnewline").await.unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("control characters"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_control_chars_in_prefix() {
-        let kv = handle();
-        block_on(async {
-            let err = kv.list_keys_page("bad\nprefix", None, 1).await.unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("control characters"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_cursor_for_different_prefix() {
-        let kv = handle();
-        block_on(async {
-            kv.put("app/a", &1_i32).await.unwrap();
-            kv.put("app/b", &2_i32).await.unwrap();
-
-            let page = kv.list_keys_page("app/", None, 1).await.unwrap();
-            let err = kv
-                .list_keys_page("other/", page.cursor.as_deref(), 1)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("requested prefix"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_dot_keys() {
-        let kv = handle();
-        block_on(async {
-            let single_dot_err = kv.get::<i32>(".").await.unwrap_err();
-            assert!(matches!(single_dot_err, KvError::Validation(_)));
-            assert!(format!("{single_dot_err}").contains("cannot be exactly"));
-
-            let double_dot_err = kv.get::<i32>("..").await.unwrap_err();
-            assert!(matches!(double_dot_err, KvError::Validation(_)));
-            assert!(format!("{double_dot_err}").contains("cannot be exactly"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_large_list_limit() {
-        let kv = handle();
-        block_on(async {
-            let err = kv
-                .list_keys_page("", None, KvHandle::MAX_LIST_PAGE_SIZE + 1)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("list limit"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_large_values() {
-        let kv = handle();
-        block_on(async {
+        {
             let large_val = vec![0_u8; KvHandle::MAX_VALUE_SIZE + 1];
             let err = kv
                 .put_bytes("large", Bytes::from(large_val))
@@ -1841,77 +1623,23 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, KvError::Validation(_)));
             assert!(format!("{err}").contains("value size"));
-        });
+        };
     }
 
-    #[test]
-    fn validation_rejects_long_keys() {
+    #[tokio::test]
+    async fn validation_rejects_short_and_long_ttls() {
         let kv = handle();
-        block_on(async {
-            let long_key = "a".repeat(KvHandle::MAX_KEY_SIZE + 1);
-            let err = kv.get::<i32>(&long_key).await.unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("key length"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_long_prefix() {
-        let kv = handle();
-        block_on(async {
-            let prefix = "a".repeat(KvHandle::MAX_KEY_SIZE + 1);
-            let err = kv.list_keys_page(&prefix, None, 1).await.unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("prefix length"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_long_ttl() {
-        let kv = handle();
-        block_on(async {
-            let err = kv
-                .put_with_ttl("long", &"val", KvHandle::MAX_TTL + Duration::from_secs(1))
-                .await
-                .unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("exceeds maximum"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_malformed_list_cursor() {
-        let kv = handle();
-        block_on(async {
-            let err = kv
-                .list_keys_page("app/", Some("not-json"), 1)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("cursor"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_short_ttl() {
-        let kv = handle();
-        block_on(async {
-            let err = kv
-                .put_with_ttl("short", &"val", Duration::from_secs(10))
-                .await
-                .unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("at least 60 seconds"));
-        });
-    }
-
-    #[test]
-    fn validation_rejects_zero_list_limit() {
-        let kv = handle();
-        block_on(async {
-            let err = kv.list_keys_page("", None, 0).await.unwrap_err();
-            assert!(matches!(err, KvError::Validation(_)));
-            assert!(format!("{err}").contains("greater than zero"));
-        });
+        for (case, ttl, diagnostic) in [
+            (
+                "too long",
+                KvHandle::MAX_TTL + Duration::from_secs(1),
+                "exceeds maximum",
+            ),
+            ("too short", Duration::from_secs(10), "at least 60 seconds"),
+        ] {
+            let error = kv.put_with_ttl("key", &"val", ttl).await.expect_err(case);
+            assert!(matches!(error, KvError::Validation(_)), "{case}: category");
+            assert!(error.to_string().contains(diagnostic), "{case}: {error}");
+        }
     }
 }
