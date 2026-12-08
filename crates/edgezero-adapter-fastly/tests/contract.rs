@@ -66,6 +66,7 @@ mod tests {
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
     use fastly::Request as FastlyRequest;
     use fastly::http::Method as FastlyMethod;
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::{executor::block_on, stream};
     use futures_util::future::LocalBoxFuture;
 
@@ -2211,6 +2212,7 @@ mod outbound_contract_tests {
         use edgezero_core::HttpClient;
         use edgezero_core::error::EdgeError;
         use edgezero_core::time::Deadline;
+        // Exercise provider preflight without a Tokio runtime.
         use futures::executor::block_on;
 
         use super::*;

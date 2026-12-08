@@ -1144,6 +1144,7 @@ mod tests {
         BadGatewayReason, BudgetSource, Deadline, FastlyFailureCause, ProviderFailureDetail,
         ProviderFailurePhase,
     };
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::future::{join, pending};
     use futures_util::task::{AtomicWaker, noop_waker_ref};

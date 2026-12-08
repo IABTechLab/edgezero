@@ -7252,26 +7252,15 @@ mod tests {
 
     #[test]
     fn arg_value_reads_flag_value() {
-        let args = vec![
-            "--service-id".to_owned(),
-            "SVC1".to_owned(),
-            "--version".to_owned(),
-            "42".to_owned(),
-        ];
-        assert_eq!(arg_value(&args, "--service-id"), Some("SVC1"));
-        assert_eq!(arg_value(&args, "--version"), Some("42"));
-        assert_eq!(arg_value(&args, "--missing"), None);
-    }
-
-    #[test]
-    fn arg_value_none_when_flag_is_last() {
-        let args = vec!["--version".to_owned()];
-        assert_eq!(arg_value(&args, "--version"), None);
-    }
-
-    #[test]
-    fn arg_flag_detects_presence() {
-        let args = vec!["--staging".to_owned()];
+        let args = owned(&["--service-id", "SVC1", "--version", "42", "--staging"]);
+        for (flag, value) in [
+            ("--service-id", Some("SVC1")),
+            ("--version", Some("42")),
+            ("--staging", None),
+            ("--missing", None),
+        ] {
+            assert_eq!(arg_value(&args, flag), value, "{flag}");
+        }
         assert!(arg_flag(&args, "--staging"));
         assert!(!arg_flag(&args, "--nope"));
     }
@@ -7763,45 +7752,26 @@ mod tests {
 
     #[test]
     fn build_compute_deploy_args_is_non_interactive() {
-        // Without this a production deploy can block on an interactive
-        // prompt in CI.
-        let argv = build_compute_deploy_args(&owned(&["--service-id", "SVC1"]));
-        assert_eq!(
-            argv,
-            owned(&[
-                "compute",
-                "deploy",
-                "--service-id",
-                "SVC1",
-                "--non-interactive"
-            ])
-        );
-    }
-
-    #[test]
-    fn build_compute_deploy_args_does_not_duplicate_caller_flag() {
-        // The Fastly CLI rejects a repeated `non-interactive` flag, in any spelling.
-        for flag in [
-            "--non-interactive",
-            "-i",
-            "-vqi",
-            "-yi",
-            "--non-interactive=true",
-            "--non-interactive=false",
+        for (args, needs_flag) in [
+            (&["--service-id", "SVC1"][..], true),
+            (&["--non-interactive"][..], false),
+            (&["-i"][..], false),
+            (&["-vqi"][..], false),
+            (&["-yi"][..], false),
+            (&["--non-interactive=true"][..], false),
+            (&["--non-interactive=false"][..], false),
+            (&["-vq"][..], true),
+            (&["-tidy"][..], true),
         ] {
-            let argv = build_compute_deploy_args(&owned(&[flag]));
+            let mut expected = owned(&["compute", "deploy"]);
+            expected.extend(owned(args));
+            if needs_flag {
+                expected.push("--non-interactive".to_owned());
+            }
             assert_eq!(
-                argv,
-                owned(&["compute", "deploy", flag]),
-                "must not pass the non-interactive switch twice ({flag})"
-            );
-        }
-        for flag in ["-vq", "-tidy"] {
-            let argv = build_compute_deploy_args(&owned(&[flag]));
-            assert_eq!(
-                argv,
-                owned(&["compute", "deploy", flag, "--non-interactive"]),
-                "only a group of boolean short flags can carry the switch ({flag})"
+                build_compute_deploy_args(&owned(args)),
+                expected,
+                "{args:?}"
             );
         }
     }
@@ -7918,27 +7888,23 @@ mod tests {
 
     #[test]
     fn curl_quote_escapes_quotes_and_backslashes() {
-        assert_eq!(curl_quote("plain"), "\"plain\"");
-        assert_eq!(curl_quote("a\"b"), "\"a\\\"b\"");
-        assert_eq!(curl_quote("a\\b"), "\"a\\\\b\"");
-    }
-
-    #[test]
-    fn curl_quote_never_emits_raw_control_characters() {
-        // A token carrying a `"` and a newline must not be able to
-        // terminate its quoted value and inject a second `url = "..."`
-        // directive. The `"` is escaped and the newline is folded to a
-        // `\n` escape so NO raw newline reaches the curl config file.
-        let token = "tok\"en\nurl = \"https://evil.example\"";
-        let quoted = curl_quote(token);
-        assert!(quoted.starts_with('"') && quoted.ends_with('"'));
-        assert!(!quoted.contains('\n'), "no raw newline: {quoted}");
-        assert!(!quoted.contains('\r'));
-        // The only unescaped `"` are the wrapping pair; every interior
-        // quote is preceded by a backslash.
-        assert_eq!(quoted, "\"tok\\\"en\\nurl = \\\"https://evil.example\\\"\"");
-        // A tab folds too.
-        assert_eq!(curl_quote("a\tb"), "\"a\\tb\"");
+        for (case, input, expected) in [
+            ("plain", "plain", "\"plain\""),
+            ("quote", "a\"b", "\"a\\\"b\""),
+            ("backslash", "a\\b", "\"a\\\\b\""),
+            (
+                "second URL directive",
+                "tok\"en\nurl = \"https://evil.example\"",
+                "\"tok\\\"en\\nurl = \\\"https://evil.example\\\"\"",
+            ),
+            ("tab", "a\tb", "\"a\\tb\""),
+        ] {
+            let quoted = curl_quote(input);
+            assert_eq!(quoted, expected, "{case}");
+            assert!(quoted.starts_with('"') && quoted.ends_with('"'), "{case}");
+            assert!(!quoted.contains('\n'), "{case}: raw newline");
+            assert!(!quoted.contains('\r'), "{case}: raw carriage return");
+        }
     }
 
     #[test]
@@ -8202,60 +8168,49 @@ mod tests {
 
     #[test]
     fn parse_fastly_version_handles_the_shapes_fastly_emits() {
-        // The Fastly CLI's own success lines. Go format strings:
-        //   "Updated package (service %s, version %v)"  (compute update)
-        //   "Deployed package (service %s, version %v)" (compute deploy)
-        assert_eq!(
-            parse_fastly_version("SUCCESS: Deployed package (service abc, version 7)"),
-            Some(7)
-        );
-        assert_eq!(
-            parse_fastly_version("\nSUCCESS: Updated package (service SU1Z0, version 42)\n"),
-            Some(42)
-        );
-        // Our canonical contract line.
-        assert_eq!(parse_fastly_version("version=12"), Some(12));
-        // The --autoclone notice, when no success line is present.
-        assert_eq!(
-            parse_fastly_version(
-                "Service version 3 is not editable, so it was automatically cloned because \
-                 --autoclone is enabled. Now operating on version 4."
+        for (case, line, expected) in [
+            (
+                "deploy success",
+                "SUCCESS: Deployed package (service abc, version 7)",
+                Some(7),
             ),
-            Some(4)
-        );
-        // Full autoclone + success output: the SUCCESS line wins, and the
-        // PRE-clone version (3) never does — even though stdout/stderr are
-        // concatenated and their relative order is not guaranteed.
-        let combined = "SUCCESS: \nUpdated package (service abc, version 4)\n\
-             Service version 3 is not editable, so it was automatically cloned. \
-             Now operating on version 4.";
-        assert_eq!(parse_fastly_version(combined), Some(4));
-        assert_eq!(parse_fastly_version("no numbers here"), None);
-    }
-
-    #[test]
-    fn parse_fastly_version_rejects_confusable_lines() {
-        // The old parser took ANY digits after the word "version", so each
-        // of these silently produced a WRONG service version. They must now
-        // all be `None`, which makes managed deployment fail closed.
-        assert_eq!(
-            parse_fastly_version("Uploaded package to service 12345, version unchanged"),
-            None
-        );
-        // The CLI's own semver must not be mistaken for a service version.
-        assert_eq!(parse_fastly_version("Fastly CLI version 15.2.0"), None);
-        assert_eq!(
-            parse_fastly_version("Checking version compatibility for service 99"),
-            None
-        );
-        // A bare `version <N>` mention with no success-line context is not
-        // trusted either.
-        assert_eq!(parse_fastly_version("cloning version 3"), None);
-        // `--version=active` echoed in a command line is not a contract line.
-        assert_eq!(
-            parse_fastly_version("running: fastly compute update --version=active"),
-            None
-        );
+            (
+                "update success",
+                "\nSUCCESS: Updated package (service SU1Z0, version 42)\n",
+                Some(42),
+            ),
+            ("canonical version", "version=12", Some(12)),
+            (
+                "autoclone only",
+                "Service version 3 is not editable, so it was automatically cloned because --autoclone is enabled. Now operating on version 4.",
+                Some(4),
+            ),
+            (
+                "update plus autoclone",
+                "SUCCESS: \nUpdated package (service abc, version 4)\nService version 3 is not editable, so it was automatically cloned. Now operating on version 4.",
+                Some(4),
+            ),
+            ("no version", "no numbers here", None),
+            (
+                "unchanged version",
+                "Uploaded package to service 12345, version unchanged",
+                None,
+            ),
+            ("CLI semver", "Fastly CLI version 15.2.0", None),
+            (
+                "compatibility notice",
+                "Checking version compatibility for service 99",
+                None,
+            ),
+            ("clone notice without result", "cloning version 3", None),
+            (
+                "echoed flags",
+                "running: fastly compute update --version=active",
+                None,
+            ),
+        ] {
+            assert_eq!(parse_fastly_version(line), expected, "{case}");
+        }
     }
 
     #[test]
@@ -9428,86 +9383,91 @@ mod tests {
     // ---------- looks_like_already_exists ----------
 
     #[test]
-    fn looks_like_already_exists_recognises_common_phrasings() {
-        // Real-shaped fastly CLI error strings (paraphrased; the
-        // CLI varies across versions). Each must be detected so
-        // create_fastly_store can treat it as idempotent success.
-        assert!(looks_like_already_exists(
-            "Error: a kv-store with that name already exists",
-            "kv",
-        ));
-        assert!(looks_like_already_exists(
-            "ERROR: Conflict (409): duplicate kv_store name",
-            "kv",
-        ));
-        assert!(looks_like_already_exists(
-            "A config-store with this name already exists",
-            "config",
-        ));
-        // Spaced form: some fastly CLI versions emit prose
-        // ("kv store"); accept it alongside the punctuated forms.
-        assert!(looks_like_already_exists(
-            "Error: kv store conflict: name already in use",
-            "kv",
-        ));
-    }
-
-    #[test]
-    fn looks_like_already_exists_rejects_unrelated_errors() {
-        assert!(!looks_like_already_exists(
-            "Error: unauthenticated; run `fastly profile create`",
-            "kv",
-        ));
-        assert!(!looks_like_already_exists(
-            "Error: network unreachable",
-            "kv",
-        ));
-        assert!(!looks_like_already_exists("", "kv"));
-    }
-
-    #[test]
-    fn looks_like_already_exists_rejects_unrelated_conflict_errors() {
-        // The earlier wider heuristic swallowed ANY stderr
-        // containing "conflict" or "already exists", which would
-        // misread an unrelated 409 from a different fastly
-        // subcommand (e.g. a service version conflict during a
-        // parallel deploy) as idempotent store-create success.
-        // Now we require the kind context too, so unrelated
-        // conflicts surface as failures.
-        assert!(
-            !looks_like_already_exists(
+    fn looks_like_already_exists_requires_a_matching_store_conflict() {
+        for (stderr, kind, expected) in [
+            (
+                "Error: a kv-store with that name already exists",
+                "kv",
+                true,
+            ),
+            ("ERROR: Conflict (409): duplicate kv_store name", "kv", true),
+            (
+                "A config-store with this name already exists",
+                "config",
+                true,
+            ),
+            ("Error: kv store conflict: name already in use", "kv", true),
+            (
+                "Error: unauthenticated; run `fastly profile create`",
+                "kv",
+                false,
+            ),
+            ("Error: network unreachable", "kv", false),
+            ("", "kv", false),
+            (
                 "Error: 409 Conflict on /service/abc/version/42 -- already exists",
                 "kv",
+                false,
             ),
-            "service version conflict must NOT be misread as kv-store idempotency"
-        );
-        assert!(
-            !looks_like_already_exists(
+            (
                 "Error: invalid duplicate request; check name resolution",
                 "kv",
+                false,
             ),
-            "unrelated `duplicate ... name` AND-match must NOT trigger"
-        );
-        // And the kind must match: a config-store conflict must
-        // not look-like-already-exists for a kv-store create call.
-        assert!(
-            !looks_like_already_exists("Error: a config-store with that name already exists", "kv",),
-            "wrong-kind conflict must NOT trigger"
-        );
+            (
+                "Error: a config-store with that name already exists",
+                "kv",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                looks_like_already_exists(stderr, kind),
+                expected,
+                "{kind}: {stderr:?}"
+            );
+        }
     }
 
     // ---------- setup_block_present ----------
 
     #[test]
-    fn setup_block_present_true_when_table_exists() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("fastly.toml");
-        fs::write(
-            &path,
-            "name = \"demo\"\n[setup.kv_stores.sessions]\n[local_server.kv_stores.sessions]\n",
-        )
-        .expect("write");
-        assert!(setup_block_present(&path, "kv", TEST_KV_ID).expect("probe"));
+    fn setup_block_present_requires_the_requested_setup_binding() {
+        for (case, input, expected) in [
+            (
+                "setup and local",
+                Some(
+                    "name = \"demo\"\n[setup.kv_stores.sessions]\n[local_server.kv_stores.sessions]\n",
+                ),
+                true,
+            ),
+            (
+                "different ID",
+                Some("name = \"demo\"\n[setup.kv_stores.other]\n"),
+                false,
+            ),
+            ("missing manifest", None, false),
+            (
+                "setup only",
+                Some("name = \"demo\"\n[setup.kv_stores.sessions]\n"),
+                true,
+            ),
+            (
+                "local only",
+                Some("name = \"demo\"\n[local_server.kv_stores.sessions]\n"),
+                false,
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = dir.path().join("fastly.toml");
+            if let Some(config) = input {
+                fs::write(&path, config).expect(case);
+            }
+            assert_eq!(
+                setup_block_present(&path, "kv", TEST_KV_ID).expect(case),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     /// The three provisioning parsers must NOT echo a malformed fastly.toml's
@@ -9535,52 +9495,6 @@ mod tests {
                 "error should say it redacted: {err}"
             );
         }
-    }
-
-    #[test]
-    fn setup_block_present_false_when_id_missing() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("fastly.toml");
-        fs::write(&path, "name = \"demo\"\n[setup.kv_stores.other]\n").expect("write");
-        assert!(!setup_block_present(&path, "kv", TEST_KV_ID).expect("probe"));
-    }
-
-    #[test]
-    fn setup_block_present_false_for_missing_file() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("does-not-exist.toml");
-        assert!(!setup_block_present(&path, "kv", TEST_KV_ID).expect("probe"));
-    }
-
-    #[test]
-    fn setup_block_present_true_when_only_setup_exists() {
-        // `setup_block_present` only
-        // checks `[setup.<kind>_stores.<id>]`. The pre-fix check
-        // ALSO required `[local_server.<kind>_stores.<id>]`, but
-        // writing an empty `[local_server.*]` table didn't match
-        // fastly's local-server schema (config-stores need
-        // `format` + contents, kv/secret stores need a JSON file
-        // or `{key, data}` entries). Local-server seeding moved
-        // to `config push --adapter fastly --local`, so probe
-        // only cares about `[setup]` now.
-        let dir = tempdir().expect("tempdir");
-        let only_setup = dir.path().join("only_setup.toml");
-        fs::write(&only_setup, "name = \"demo\"\n[setup.kv_stores.sessions]\n").expect("write");
-        assert!(
-            setup_block_present(&only_setup, "kv", TEST_KV_ID).expect("probe"),
-            "[setup.*] alone is now sufficient: {only_setup:?}"
-        );
-
-        let only_local = dir.path().join("only_local.toml");
-        fs::write(
-            &only_local,
-            "name = \"demo\"\n[local_server.kv_stores.sessions]\n",
-        )
-        .expect("write");
-        assert!(
-            !setup_block_present(&only_local, "kv", TEST_KV_ID).expect("probe"),
-            "[local_server.*] alone is NOT a provisioned-setup signal"
-        );
     }
 
     // ---------- append_fastly_setup ----------
@@ -10139,179 +10053,94 @@ build = \"cargo build --release\"
     // ---------- find_config_store_id ----------
 
     #[test]
-    fn find_config_store_id_matches_bare_array_by_name() {
-        let stdout = serde_json::json!([
-            {"id": "abc123", "name": TEST_CONFIG_ID},
-            {"id": "def456", "name": "other_store"},
-        ])
-        .to_string();
-        match find_config_store_id(&stdout, TEST_CONFIG_ID) {
-            ConfigStoreLookup::Found(id) => assert_eq!(id, "abc123"),
-            ConfigStoreLookup::NotFound => panic!("expected Found, got NotFound"),
-            ConfigStoreLookup::SchemaDrift(detail) => {
-                panic!("expected Found, got SchemaDrift({detail})")
+    fn find_config_store_id_distinguishes_matches_misses_and_schema_drift() {
+        use serde_json::json;
+
+        for (case, payload, name, expected) in [
+            (
+                "bare array",
+                json!([{"id": "abc123", "name": TEST_CONFIG_ID}, {"id": "def456", "name": "other_store"}]),
+                TEST_CONFIG_ID,
+                Some("abc123"),
+            ),
+            (
+                "items envelope",
+                json!({"items": [{"id": "xyz789", "name": TEST_CONFIG_ID}]}),
+                TEST_CONFIG_ID,
+                Some("xyz789"),
+            ),
+            (
+                "well-formed listing without a match",
+                json!([{"id": "abc", "name": "other"}]),
+                "missing",
+                None,
+            ),
+            ("empty listing", json!([]), "any", None),
+        ] {
+            let lookup = find_config_store_id(&payload.to_string(), name);
+            match (expected, lookup) {
+                (Some(expected_id), ConfigStoreLookup::Found(id)) => {
+                    assert_eq!(id, expected_id, "{case}");
+                }
+                (None, ConfigStoreLookup::NotFound) => {}
+                (_, unexpected) => panic!("{case}: {unexpected:?}"),
             }
         }
-    }
 
-    #[test]
-    fn find_config_store_id_tolerates_items_envelope() {
-        let stdout =
-            serde_json::json!({"items": [{"id": "xyz789", "name": TEST_CONFIG_ID}]}).to_string();
-        match find_config_store_id(&stdout, TEST_CONFIG_ID) {
-            ConfigStoreLookup::Found(id) => assert_eq!(id, "xyz789"),
-            ConfigStoreLookup::NotFound => panic!("expected Found, got NotFound"),
-            ConfigStoreLookup::SchemaDrift(detail) => {
-                panic!("expected Found, got SchemaDrift({detail})")
-            }
-        }
-    }
-
-    #[test]
-    fn find_config_store_id_distinguishes_not_found_from_match_failure() {
-        // JSON parses cleanly, entries are well-formed
-        // (`name` + `id` strings present), but no entry matches
-        // → NotFound. Operator likely needs to run `provision`.
-        let stdout = &serde_json::json!([{"id": "abc", "name": "other"}]).to_string();
-        assert!(matches!(
-            find_config_store_id(stdout, "missing"),
-            ConfigStoreLookup::NotFound
-        ));
-    }
-
-    #[test]
-    fn find_config_store_id_flags_schema_drift_on_malformed_json() {
-        // Unparseable bytes are NOT a "store not found" — they're
-        // a "fastly CLI output format changed" signal. Operator
-        // needs different recovery (file a bug, pin CLI version)
-        // than for the "store doesn't exist yet" case.
-        let drift = find_config_store_id("not json", "anything");
-        assert!(
-            matches!(drift, ConfigStoreLookup::SchemaDrift(_)),
-            "non-JSON stdout must be schema drift, got {drift:?}"
-        );
-        let empty = find_config_store_id("", "anything");
-        assert!(
-            matches!(empty, ConfigStoreLookup::SchemaDrift(_)),
-            "empty stdout must be schema drift, got {empty:?}"
-        );
-    }
-
-    #[test]
-    fn find_config_store_id_flags_schema_drift_when_shape_unexpected() {
-        // JSON parses but the top-level is neither a bare array
-        // nor an `{items: [...]}` envelope.
-        let stdout = &serde_json::json!({"namespace": "fastly", "list": []}).to_string();
-        match find_config_store_id(stdout, "any") {
-            ConfigStoreLookup::SchemaDrift(detail) => {
+        // Any malformed entry is schema drift, even after a matching row.
+        for (case, stdout, name, require_shape_hint) in [
+            ("not JSON", "not json".to_owned(), "anything", false),
+            ("empty stdout", String::new(), "anything", false),
+            (
+                "unexpected top-level shape",
+                json!({"namespace": "fastly", "list": []}).to_string(),
+                "any",
+                true,
+            ),
+            (
+                "renamed fields",
+                json!([{"title": TEST_CONFIG_ID, "uid": "abc"}]).to_string(),
+                TEST_CONFIG_ID,
+                false,
+            ),
+            (
+                "empty name",
+                json!([{"name": "", "id": "abc"}, {"name": TEST_CONFIG_ID, "id": "store-1"}])
+                    .to_string(),
+                "some-other-store",
+                false,
+            ),
+            (
+                "duplicate names",
+                json!([{"name": TEST_CONFIG_ID, "id": "a"}, {"name": TEST_CONFIG_ID, "id": "b"}])
+                    .to_string(),
+                TEST_CONFIG_ID,
+                false,
+            ),
+            (
+                "malformed row after nonmatch",
+                json!([{"id": "abc123", "name": "some_other_store"}, {"id": "def456"}]).to_string(),
+                "app_config",
+                false,
+            ),
+            (
+                "malformed row after match",
+                json!([{"id": "abc123", "name": "app_config"}, {"name": "broken"}]).to_string(),
+                "app_config",
+                false,
+            ),
+        ] {
+            let lookup = find_config_store_id(&stdout, name);
+            let ConfigStoreLookup::SchemaDrift(detail) = lookup else {
+                panic!("{case}: {lookup:?}");
+            };
+            if require_shape_hint {
                 assert!(
                     detail.contains("bare array") || detail.contains("items"),
-                    "schema-drift detail names the expected shapes: {detail}"
+                    "{case}: {detail}"
                 );
             }
-            ConfigStoreLookup::Found(id) => panic!("expected SchemaDrift, got Found({id})"),
-            ConfigStoreLookup::NotFound => panic!("expected SchemaDrift, got NotFound"),
         }
-    }
-
-    #[test]
-    fn find_config_store_id_flags_schema_drift_when_entries_lack_name_id() {
-        // Array of objects but none have BOTH string `name` and
-        // string `id` fields — suggests schema rename (e.g.
-        // fastly renamed `name` → `title`).
-        let stdout = serde_json::json!([{"title": TEST_CONFIG_ID, "uid": "abc"}]).to_string();
-        let drift = find_config_store_id(&stdout, TEST_CONFIG_ID);
-        assert!(
-            matches!(drift, ConfigStoreLookup::SchemaDrift(_)),
-            "entries lacking name/id must be schema drift, got {drift:?}"
-        );
-    }
-
-    #[test]
-    fn find_config_store_id_fails_closed_on_a_malformed_row() {
-        // A row that lacks a non-empty `name`/`id` could BE the requested store
-        // (its unreadable name might have matched). Treating the listing as a
-        // definite NotFound would authorise an overwrite of a store that exists,
-        // so a malformed row must be SchemaDrift (a hard error), not NotFound --
-        // even when another row is well-formed.
-        let stdout = serde_json::json!([
-            {"name": "", "id": "abc"},
-            {"name": TEST_CONFIG_ID, "id": "store-1"},
-        ])
-        .to_string();
-        let drift = find_config_store_id(&stdout, "some-other-store");
-        assert!(
-            matches!(drift, ConfigStoreLookup::SchemaDrift(_)),
-            "an empty-name row must fail closed, got {drift:?}"
-        );
-    }
-
-    #[test]
-    fn find_config_store_id_rejects_duplicate_names() {
-        // A duplicate name means we are not reading one consistent view of the
-        // store, so resolving an id off it is ambiguous -> fail closed.
-        let stdout = serde_json::json!([
-            {"name": TEST_CONFIG_ID, "id": "a"},
-            {"name": TEST_CONFIG_ID, "id": "b"},
-        ])
-        .to_string();
-        let drift = find_config_store_id(&stdout, TEST_CONFIG_ID);
-        assert!(
-            matches!(drift, ConfigStoreLookup::SchemaDrift(_)),
-            "a duplicate name must fail closed, got {drift:?}"
-        );
-    }
-
-    #[test]
-    fn find_config_store_id_returns_not_found_for_empty_array() {
-        // Empty array IS a valid "store doesn't exist yet" signal,
-        // not schema drift — fastly CLI legitimately returns `[]`
-        // when no config-stores exist.
-        let drift = find_config_store_id(&serde_json::json!([]).to_string(), "any");
-        assert!(
-            matches!(drift, ConfigStoreLookup::NotFound),
-            "empty array must be NotFound, got {drift:?}"
-        );
-    }
-
-    #[test]
-    fn find_config_store_id_flags_schema_drift_when_any_entry_is_malformed() {
-        // A well-formed, non-matching entry must NOT mask a malformed one: the
-        // malformed entry could be the store we're looking for (hidden behind a
-        // missing name/id). Deciding NotFound here would fail OPEN — staging
-        // would then mirror no production overrides. Any malformed entry is drift.
-        let stdout =
-            &serde_json::json!([{"id": "abc123", "name": "some_other_store"}, {"id": "def456"}])
-                .to_string();
-        let drift = find_config_store_id(stdout, "app_config");
-        assert!(
-            matches!(drift, ConfigStoreLookup::SchemaDrift(_)),
-            "a malformed entry alongside a well-formed one must be schema drift, got {drift:?}"
-        );
-    }
-
-    #[test]
-    fn find_config_store_id_scans_past_a_match() {
-        // The full list is scanned: a malformed entry AFTER the match must still
-        // be caught (no short-circuit on the first Found).
-        let stdout =
-            &serde_json::json!([{"id": "abc123", "name": "app_config"}, {"name": "broken"}])
-                .to_string();
-        let drift = find_config_store_id(stdout, "app_config");
-        assert!(
-            matches!(drift, ConfigStoreLookup::SchemaDrift(_)),
-            "a malformed entry after the match must be schema drift, got {drift:?}"
-        );
-    }
-
-    #[test]
-    fn find_config_store_id_flags_duplicate_names_as_ambiguous() {
-        let stdout = &serde_json::json!([{"id": "abc123", "name": "app_config"}, {"id": "def456", "name": "app_config"}]).to_string();
-        let drift = find_config_store_id(stdout, "app_config");
-        assert!(
-            matches!(drift, ConfigStoreLookup::SchemaDrift(_)),
-            "two stores with the same name must be ambiguous drift, got {drift:?}"
-        );
     }
 
     #[test]
@@ -15675,26 +15504,29 @@ echo 'unexpected' >&2; exit 1
     }
 
     #[test]
-    fn expand_root_direct_value_has_single_entry() {
+    fn expand_root_tracks_direct_and_chunked_root_entries() {
         use crate::chunked_config::FASTLY_CONFIG_ENTRY_LIMIT;
-        let envelope = make_test_envelope(FASTLY_CONFIG_ENTRY_LIMIT);
-        let (expanded, new_keys, new_root_value) = expand_root(TEST_CONFIG_ID, &envelope).unwrap();
-        assert_eq!(expanded.len(), 1);
-        assert_eq!(new_root_value, envelope);
-        assert!(new_keys.contains(TEST_CONFIG_ID));
-        assert_eq!(new_keys.len(), 1);
-    }
-
-    #[test]
-    fn expand_root_chunked_value_carries_pointer_as_root_value() {
-        use crate::chunked_config::FASTLY_CONFIG_ENTRY_LIMIT;
-        let envelope = make_test_envelope(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1));
-        let (expanded, new_keys, new_root_value) = expand_root(TEST_CONFIG_ID, &envelope).unwrap();
-        assert!(expanded.len() >= 2, "chunks + pointer");
-        let (last_key, last_value) = expanded.last().unwrap();
-        assert_eq!(last_key, TEST_CONFIG_ID);
-        assert_eq!(&new_root_value, last_value);
-        assert!(new_keys.contains(TEST_CONFIG_ID));
-        assert_eq!(new_keys.len(), expanded.len());
+        for (case, size, chunked) in [
+            ("direct", FASTLY_CONFIG_ENTRY_LIMIT, false),
+            ("chunked", FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1), true),
+        ] {
+            let envelope = make_test_envelope(size);
+            let (expanded, new_keys, new_root_value) =
+                expand_root(TEST_CONFIG_ID, &envelope).expect(case);
+            assert!(
+                new_keys.contains(TEST_CONFIG_ID),
+                "{case}: missing root key"
+            );
+            assert_eq!(new_keys.len(), expanded.len(), "{case}: key count");
+            if chunked {
+                assert!(expanded.len() >= 2, "{case}: expected chunks and pointer");
+                let (last_key, last_value) = expanded.last().expect(case);
+                assert_eq!(last_key, TEST_CONFIG_ID, "{case}: root is not last");
+                assert_eq!(&new_root_value, last_value, "{case}: pointer value");
+            } else {
+                assert_eq!(expanded.len(), 1, "{case}: entry count");
+                assert_eq!(new_root_value, envelope, "{case}: direct value");
+            }
+        }
     }
 }

@@ -320,6 +320,7 @@ mod tests {
 
     use edgezero_core::logging::ManagedLoggerError;
     use edgezero_core::{EdgeError, OutboundBatch, OutboundBatchDriverEvent};
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::stream::poll_fn;
     use std::task::Poll;
@@ -800,12 +801,6 @@ mod tests {
         let failure = block_on(batch.collect()).expect_err("closed callback scope");
         assert!(matches!(failure.error(), EdgeError::Internal { .. }));
         assert_eq!(released.load(Ordering::SeqCst), 1, "release exactly once");
-    }
-
-    #[test]
-    fn owned_delivery_retains_terminal_error_without_synthetic_send() {
-        let result = DeliveryResult(Err::<(), _>("post-commit error"));
-        assert_eq!(result.0, Err("post-commit error"));
     }
 
     #[cfg(feature = "fastly")]
