@@ -161,7 +161,8 @@ impl Adapter for SpinCliAdapter {
             | Capability::ResponseEgressCompletion
             | Capability::ResponseWriteDeadlines
             | Capability::StreamedUploadDeadlines => CapabilitySupport::BestEffort,
-            Capability::ConfigReadAllocationBounds
+            Capability::AfterResponseTasks
+            | Capability::ConfigReadAllocationBounds
             | Capability::OutboundAuthorityOverride
             | Capability::OutboundCompleteResourceAccounting
             | Capability::RawIngressFramingValidation
@@ -1411,6 +1412,10 @@ mod tests {
     fn adapter_capability_matrix_matches_contracts() {
         for (capability, support) in [
             (
+                Capability::AfterResponseTasks,
+                CapabilitySupport::Unsupported,
+            ),
+            (
                 Capability::ConfigReadAllocationBounds,
                 CapabilitySupport::Unsupported,
             ),
@@ -1498,6 +1503,10 @@ mod tests {
                 CapabilitySupport::Native,
             ),
             (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundClientIdentity,
+                CapabilitySupport::Unsupported,
+            ),
             (
                 Capability::OutboundImageOptimizer,
                 CapabilitySupport::Unsupported,

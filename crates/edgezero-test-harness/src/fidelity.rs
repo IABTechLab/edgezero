@@ -744,6 +744,11 @@ fn cases() -> Vec<Case> {
                     (b"Forwarded", b"proto=https;host=spoof.example.com"),
                     (b"spin-full-url", b"https://spoof.example.com/reserved"),
                     (b"spin-client-addr", b"192.0.2.1:1"),
+                    (b"ja4", b"t13d1516h2_8daaf6152771_e5627efa2ab1"),
+                    (
+                        b"cloudfront-viewer-ja4-fingerprint",
+                        b"t13d1516h2_8daaf6152771_e5627efa2ab1",
+                    ),
                 ]
             }
             "length-identical" | "length-conflict" => {
@@ -818,6 +823,35 @@ fn verify_observation(platform: &str, case: &str, status: u16, verdict: &Value) 
             platform,
             case,
             "order capability and origin provenance must remain explicit",
+        )?;
+        // Local runtimes serve plain HTTP: Fastly exposes JA4 but has none to
+        // report. Spin never exposes it, and Cloudflare reads `cf` only with a
+        // direct-ingress declaration, which this fixture does not make. Spoofed
+        // JA4 headers in the `spoof` case must not change this.
+        let expected_ja4_state = if platform == "fastly" {
+            "missing"
+        } else {
+            "not_exposed"
+        };
+        require(
+            verdict["ja4_state"] == expected_ja4_state,
+            platform,
+            case,
+            "JA4 must come only from the runtime TLS API",
+        )?;
+        // Fastly reports its runtime client address. Cloudflare has no direct-ingress
+        // declaration here, so nothing is exposed. Spin declares direct ingress and must
+        // keep its own appended `spin-client-addr` even when the `spoof` case sends one first.
+        let expected_client_state = if platform == "cloudflare" {
+            "not_exposed"
+        } else {
+            "runtime"
+        };
+        require(
+            verdict["client_state"] == expected_client_state,
+            platform,
+            case,
+            "client address must come only from the runtime",
         )?;
         require(
             verdict["target_available"] == (platform != "fastly"),
@@ -1101,6 +1135,37 @@ fn probes(platform: &str, port: u16, cancelled: &Cancelled) -> io::Result<Value>
             Instant::now() + Duration::from_secs(5),
         )?;
         verify_observation(platform, case.name, status, &verdict)?;
+        observed[case.name] = json!({"status": status, "verdict": verdict});
+        // Managed dispatch geolocates the runtime's client address. Viceroy maps loopback
+        // to US/CA; forged CloudFront geo headers must not change the outcome.
+        let case = Case {
+            name: "geo",
+            target: b"/geo",
+            headers: vec![
+                (b"CloudFront-Viewer-Country", b"GB"),
+                (b"CloudFront-Viewer-Country-Region", b"ENG"),
+            ],
+            ..ready_case()
+        };
+        let (status, verdict) = exchange(
+            port,
+            &case,
+            cancelled,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        require(
+            status == 200
+                && verdict
+                    == json!({
+                        "provider": "fastly",
+                        "status": "located",
+                        "country": "US",
+                        "subdivision": "CA",
+                    }),
+            platform,
+            case.name,
+            "ctx.geo() must report Fastly's lookup of the client address",
+        )?;
         observed[case.name] = json!({"status": status, "verdict": verdict});
         for (name, target) in [
             ("native", b"/native".as_slice()),

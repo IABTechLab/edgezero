@@ -7,19 +7,46 @@ use async_trait::async_trait;
 use matchit::Router as PathRouter;
 use tower_service::Service;
 
+use crate::app::FrameworkErrorDetail;
 use crate::context::FallbackDrainOutcome;
 use crate::error::EdgeError;
 use crate::handler::{BoxHandler, IntoHandler, IntrospectionNeeds};
-use crate::http::{Extensions, HandlerFuture, Method, Request, Response};
+use crate::http::{Extensions, HandlerFuture, HeaderMap, Method, Request, Response};
 use crate::ingress::{AdmittedIngress, IngressHeadLimits, validate_normalized_ingress_parts};
 use crate::introspection::{ManifestJson, RouteTable};
 use crate::middleware::{BoxMiddleware, Middleware, Next};
 use crate::params::PathParams;
 use crate::pre_dispatch::PreDispatchRequest;
 use crate::response::IntoResponse as _;
+use crate::response_egress::{ResponseEgressFailureClassification, ResponseEgressFailureKind};
+
+pub(crate) enum RouteErrorKind {
+    MethodNotAllowed,
+    NotFound,
+}
+
+pub(crate) struct DispatchOutcome {
+    failure: Option<ResponseEgressFailureClassification>,
+    response: Result<Response, EdgeError>,
+    route_error: Option<RouteErrorKind>,
+}
+
+impl DispatchOutcome {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Result<Response, EdgeError>,
+        Option<RouteErrorKind>,
+        Option<ResponseEgressFailureClassification>,
+    ) {
+        (self.response, self.route_error, self.failure)
+    }
+}
 
 /// Shared optional interception performed before router lookup and state injection.
 pub type BoxPreDispatchHook = Arc<dyn PreDispatchHook>;
+
+type ReceivedHeadPreparer = Arc<dyn Fn(&HeaderMap, &mut Extensions) + Send + Sync + 'static>;
 
 /// Inspect or terminate an admitted request before handler dispatch and route middleware.
 ///
@@ -212,6 +239,7 @@ pub struct RouterBuilder {
     manifest_json: Option<Arc<str>>,
     middlewares: Vec<BoxMiddleware>,
     pre_dispatch_hook: Option<BoxPreDispatchHook>,
+    received_head_preparer: Option<ReceivedHeadPreparer>,
     route_info: Vec<RouteInfo>,
     routes: HashMap<Method, PathRouter<RouteEntry>>,
     /// App state registered via [`RouterBuilder::with_state`], keyed by type.
@@ -265,6 +293,7 @@ impl RouterBuilder {
             self.manifest_json,
             self.state_extensions,
             self.pre_dispatch_hook,
+            self.received_head_preparer,
         )
     }
 
@@ -358,6 +387,23 @@ impl RouterBuilder {
         self.route(path, Method::PUT, handler)
     }
 
+    /// Sets a body-blind preparation callback for structurally validated received heads.
+    ///
+    /// Managed hosts call it before stripping forwarding fields. Adapter-owned credentials and
+    /// assertions may already be removed. Retain only application-authenticated facts in
+    /// extensions, never credentials or an unchecked header copy. The callback cannot change
+    /// headers, route, read a body or return a response.
+    /// Router clones share the callback. Setting it again replaces the previous callback.
+    #[must_use]
+    #[inline]
+    pub fn received_head_preparer<F>(mut self, prepare: F) -> Self
+    where
+        F: Fn(&HeaderMap, &mut Extensions) + Send + Sync + 'static,
+    {
+        self.received_head_preparer = Some(Arc::new(prepare));
+        self
+    }
+
     #[must_use]
     #[inline]
     pub fn route<H>(mut self, path: &str, method: Method, handler: H) -> Self
@@ -416,10 +462,12 @@ impl RouterBuilder {
     }
 }
 
+#[derive(Clone)]
 struct RouterInner {
     manifest_json: Option<Arc<str>>,
     middlewares: Vec<BoxMiddleware>,
     pre_dispatch_hook: Option<BoxPreDispatchHook>,
+    received_head_preparer: Option<ReceivedHeadPreparer>,
     route_index: Arc<[RouteInfo]>,
     routes: HashMap<Method, PathRouter<RouteEntry>>,
     state_extensions: Extensions,
@@ -439,7 +487,8 @@ impl RouterInner {
 
         match self.find_route(&method, &path) {
             RouteMatch::Found(entry, params) => {
-                self.dispatch_found(request, entry, params, None).await
+                self.dispatch_found(request, entry, params, None, FrameworkErrorDetail::Default)
+                    .await
             }
             RouteMatch::MethodNotAllowed(allowed) => {
                 let methods = allowed
@@ -458,6 +507,7 @@ impl RouterInner {
         entry: &RouteEntry,
         params: PathParams,
         ingress: Option<AdmittedIngress>,
+        detail: FrameworkErrorDetail,
     ) -> Result<Response, EdgeError> {
         // Inject only the introspection payloads this route asked for —
         // nothing for the vast majority of routes that need none.
@@ -480,7 +530,9 @@ impl RouterInner {
             .extensions_mut()
             .extend(self.state_extensions.clone());
         let metadata = ingress.as_ref().map(|_| entry.metadata.clone());
-        let ctx = request.into_context(params, metadata, ingress);
+        let ctx = request
+            .into_context(params, metadata, ingress)
+            .with_framework_error_detail(detail);
         let next = Next::new(&self.middlewares, entry.handler.as_ref());
         next.run(ctx).await
     }
@@ -582,57 +634,99 @@ impl RouterService {
         incoming: Request,
         ingress: AdmittedIngress,
     ) -> Result<Response, EdgeError> {
-        if !Arc::ptr_eq(&self.inner, &resolved.owner) {
-            return Err(EdgeError::internal(anyhow::anyhow!(
-                "resolved dispatch token belongs to another router"
-            )));
-        }
-        if incoming.method() != resolved.method || incoming.uri().path() != resolved.path {
-            return Err(EdgeError::internal(anyhow::anyhow!(
-                "request method or path changed after ingress route resolution"
-            )));
-        }
-        let mut request = PreDispatchRequest::new(incoming, Some(&ingress));
-        let hook_result = self
-            .inner
-            .pre_dispatch(&mut request, ingress.head_limits())
-            .await;
-        if let Some(outcome) = request.fixed_outcome() {
-            return fallback_response_for_outcome(ingress, outcome)
-                .ok_or_else(|| EdgeError::request_timeout("inbound body read deadline exceeded"));
-        }
-        if let Some(response) = hook_result? {
-            return Ok(response);
-        }
+        self.dispatch_resolved_outcome(resolved, incoming, ingress, FrameworkErrorDetail::Default)
+            .await
+            .response
+    }
 
-        match resolved.target {
-            ResolvedTarget::Found(entry, params) => {
-                if ingress.is_fallback() {
-                    return Err(EdgeError::internal(anyhow::anyhow!(
-                        "fallback body policy cannot dispatch a matched route"
-                    )));
-                }
-                self.inner
-                    .dispatch_found(request, &entry, params, Some(ingress))
-                    .await
+    pub(crate) async fn dispatch_resolved_outcome(
+        &self,
+        resolved: ResolvedDispatch,
+        incoming: Request,
+        ingress: AdmittedIngress,
+        detail: FrameworkErrorDetail,
+    ) -> DispatchOutcome {
+        let mut route_error = None;
+        let mut failure = None;
+        let response = async {
+            if !Arc::ptr_eq(&self.inner, &resolved.owner) {
+                return Err(EdgeError::internal(anyhow::anyhow!(
+                    "resolved dispatch token belongs to another router"
+                )));
             }
-            ResolvedTarget::MethodNotAllowed(allowed) => {
-                if let Some(response) = fallback_terminal_response(request, ingress).await? {
-                    return Ok(response);
-                }
-                let methods = allowed
-                    .iter()
-                    .map(|metadata| metadata.method().clone())
-                    .collect::<Vec<_>>();
-                Err(EdgeError::method_not_allowed(&resolved.method, &methods))
+            if incoming.method() != resolved.method || incoming.uri().path() != resolved.path {
+                return Err(EdgeError::internal(anyhow::anyhow!(
+                    "request method or path changed after ingress route resolution"
+                )));
             }
-            ResolvedTarget::NotFound => {
-                if let Some(response) = fallback_terminal_response(request, ingress).await? {
-                    return Ok(response);
+            let mut request = PreDispatchRequest::new(incoming, Some(&ingress));
+            let hook_result = self
+                .inner
+                .pre_dispatch(&mut request, ingress.head_limits())
+                .await;
+            if let Some(outcome) = request.fixed_outcome() {
+                let (response, classification) = fallback_response_for_outcome(ingress, outcome)
+                    .ok_or_else(|| {
+                        EdgeError::request_timeout("inbound body read deadline exceeded")
+                    })?;
+                failure = Some(classification);
+                return Ok(response);
+            }
+            if let Some(response) = hook_result? {
+                return Ok(response);
+            }
+            match resolved.target {
+                ResolvedTarget::Found(entry, params) => {
+                    if ingress.is_fallback() {
+                        return Err(EdgeError::internal(anyhow::anyhow!(
+                            "fallback body policy cannot dispatch a matched route"
+                        )));
+                    }
+                    self.inner
+                        .dispatch_found(request, &entry, params, Some(ingress), detail)
+                        .await
                 }
-                Err(EdgeError::not_found(resolved.path))
+                ResolvedTarget::MethodNotAllowed(allowed) => {
+                    if let Some((response, category)) =
+                        fallback_terminal_response(request, ingress).await?
+                    {
+                        failure = Some(category);
+                        return Ok(response);
+                    }
+                    let methods = allowed
+                        .iter()
+                        .map(|metadata| metadata.method().clone())
+                        .collect::<Vec<_>>();
+                    route_error = Some(RouteErrorKind::MethodNotAllowed);
+                    Err(EdgeError::method_not_allowed(&resolved.method, &methods))
+                }
+                ResolvedTarget::NotFound => {
+                    if let Some((response, category)) =
+                        fallback_terminal_response(request, ingress).await?
+                    {
+                        failure = Some(category);
+                        return Ok(response);
+                    }
+                    route_error = Some(RouteErrorKind::NotFound);
+                    Err(EdgeError::not_found(resolved.path))
+                }
             }
         }
+        .await;
+        DispatchOutcome {
+            failure,
+            response,
+            route_error,
+        }
+    }
+
+    pub(crate) fn insert_state<T>(&mut self, value: T)
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        Arc::make_mut(&mut self.inner)
+            .state_extensions
+            .insert(value);
     }
 
     fn new(
@@ -642,12 +736,14 @@ impl RouterService {
         manifest_json: Option<Arc<str>>,
         state_extensions: Extensions,
         pre_dispatch_hook: Option<BoxPreDispatchHook>,
+        received_head_preparer: Option<ReceivedHeadPreparer>,
     ) -> Self {
         Self {
             inner: Arc::new(RouterInner {
                 manifest_json,
                 middlewares,
                 pre_dispatch_hook,
+                received_head_preparer,
                 route_index,
                 routes,
                 state_extensions,
@@ -664,6 +760,18 @@ impl RouterService {
         match service.call(request).await {
             Ok(response) => Ok(response),
             Err(err) => err.into_response(),
+        }
+    }
+
+    /// Captures application-authenticated facts from a structurally validated head.
+    ///
+    /// Managed hosts call this before stripping forwarding fields, but may already have removed
+    /// adapter-owned credentials and assertions. Preparation cannot change headers, poll a body,
+    /// bypass admission or produce a response.
+    #[inline]
+    pub fn prepare_received_head(&self, headers: &HeaderMap, extensions: &mut Extensions) {
+        if let Some(prepare) = &self.inner.received_head_preparer {
+            prepare(headers, extensions);
         }
     }
 
@@ -714,7 +822,7 @@ impl RouterService {
 async fn fallback_terminal_response(
     request: PreDispatchRequest,
     ingress: AdmittedIngress,
-) -> Result<Option<Response>, EdgeError> {
+) -> Result<Option<(Response, ResponseEgressFailureClassification)>, EdgeError> {
     if !ingress.is_fallback() {
         return Ok(None);
     }
@@ -725,13 +833,23 @@ async fn fallback_terminal_response(
 fn fallback_response_for_outcome(
     ingress: AdmittedIngress,
     outcome: FallbackDrainOutcome,
-) -> Option<Response> {
+) -> Option<(Response, ResponseEgressFailureClassification)> {
     let (grant, on_exceeded, on_timeout) = ingress.into_fallback()?;
     drop(grant);
     match outcome {
         FallbackDrainOutcome::Complete => None,
-        FallbackDrainOutcome::Exceeded => Some(on_exceeded.into_response()),
-        FallbackDrainOutcome::TimedOut => Some(on_timeout.into_response()),
+        FallbackDrainOutcome::Exceeded => Some((
+            on_exceeded.into_response(),
+            ResponseEgressFailureClassification::fallback(
+                ResponseEgressFailureKind::FallbackBodyExceeded,
+            ),
+        )),
+        FallbackDrainOutcome::TimedOut => Some((
+            on_timeout.into_response(),
+            ResponseEgressFailureClassification::fallback(
+                ResponseEgressFailureKind::FallbackReadTimedOut,
+            ),
+        )),
     }
 }
 
@@ -1843,7 +1961,8 @@ mod pre_dispatch_tests {
             IngressHeadLimits, IngressHeadParts,
         };
         use crate::response_egress::{
-            ResponseEgressCompletion, ResponseEgressEnvelope, ResponseEgressOutcome,
+            ResponseEgressCompletion, ResponseEgressEnvelope, ResponseEgressFailureClassification,
+            ResponseEgressFailureKind, ResponseEgressOutcome,
         };
         use crate::response_egress_framing::ResponseEgressFramingMode;
 
@@ -1963,7 +2082,7 @@ mod pre_dispatch_tests {
         }
 
         #[test]
-        fn continued_hook_cannot_swallow_original_fallback_overflow() {
+        fn continued_hook_cannot_swallow_fixed_fallback_outcomes() {
             let mut app = App::new(
                 RouterService::builder()
                     .pre_dispatch_hook(PolicyMutationHook(PolicyMutation::SwallowBody))
@@ -1983,16 +2102,30 @@ mod pre_dispatch_tests {
                     "input timed out\n",
                 ),
             });
-            let body = Body::from_stream(stream::iter([Ok(Bytes::from_static(b"hello"))]));
-            let response = complete(envelope(dispatch(
-                &app,
-                input(Method::GET, "/missing", body),
-            )));
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(
-                response.body().as_bytes(),
-                Some(b"input exceeded\n".as_slice())
-            );
+            for (chunk, kind, status, message) in [
+                (
+                    Ok(Bytes::from_static(b"hello")),
+                    ResponseEgressFailureKind::FallbackBodyExceeded,
+                    StatusCode::BAD_REQUEST,
+                    "input exceeded\n",
+                ),
+                (
+                    Err(EdgeError::request_timeout("adapter read deadline")),
+                    ResponseEgressFailureKind::FallbackReadTimedOut,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "input timed out\n",
+                ),
+            ] {
+                let body = Body::from_stream(stream::iter([chunk]));
+                let envelope = envelope(dispatch(&app, input(Method::GET, "/missing", body)));
+                assert_eq!(
+                    envelope.failure_classification(),
+                    Some(ResponseEgressFailureClassification::fallback(kind))
+                );
+                let response = complete(envelope);
+                assert_eq!(response.status(), status);
+                assert_eq!(response.body().as_bytes(), Some(message.as_bytes()));
+            }
         }
 
         fn complete(envelope: ResponseEgressEnvelope) -> Response {

@@ -10,17 +10,21 @@
 pub(crate) mod test_support;
 
 use crate::SpinResponse;
+use crate::after_response::unsupported_handle;
 use crate::config_store::SpinConfigStore;
-use crate::context::{SpinRequestContext, parse_client_addr};
+use crate::context::{SpinRequestContext, context_from_headers, direct_ingress_client_info};
+use crate::geo::{SpinClientSource, ingress::capture_inputs};
 use crate::ingress::capture_request_ingress;
 use crate::key_value_store::{DEFAULT_MAX_LIST_KEYS, SpinKvStore};
 use crate::response::from_egress_response;
 use crate::secret_store::SpinSecretStore;
-use edgezero_core::app::{App, StoreMetadata};
+use edgezero_core::app::{App, FrameworkErrorDetail, StoreMetadata};
 use edgezero_core::body::Body;
+use edgezero_core::client_info::ClientInfo;
 use edgezero_core::config_store::ConfigStoreHandle;
 use edgezero_core::env_config::EnvConfig;
 use edgezero_core::error::EdgeError;
+use edgezero_core::geo::GeoOutcome;
 #[cfg(test)]
 use edgezero_core::http::request_builder;
 use edgezero_core::http::{HeaderMap, Method, Request, RequestParts};
@@ -28,10 +32,10 @@ use edgezero_core::ingress::{
     IngressBeginOutcome, IngressDispatchOutcome, IngressFraming, IngressHeadAccounting,
     IngressHeadParts, PreparedIngress,
 };
-use edgezero_core::key_value_store::KvHandle;
+use edgezero_core::key_value_store::{KvError, KvHandle};
 use edgezero_core::outbound::HttpClient;
 use edgezero_core::response_egress::ResponseEgressEnvelope;
-use edgezero_core::secret_store::SecretHandle;
+use edgezero_core::secret_store::{SecretHandle, SecretStore};
 use edgezero_core::store_registry::{
     BoundSecretStore, ConfigRegistry, ConfigStoreBinding, KvRegistry, SecretRegistry, StoreRegistry,
 };
@@ -57,6 +61,7 @@ use crate::outbound::{SpinOutboundClient, native_time};
 /// private and the field-scoped-visibility lint does not fire.
 #[derive(Default)]
 pub(crate) struct Stores {
+    client_source: SpinClientSource,
     config_registry: Option<ConfigRegistry>,
     config_store: Option<ConfigStoreHandle>,
     kv: Option<KvHandle>,
@@ -138,30 +143,16 @@ pub fn send_assembly_error(
 
 fn into_core_request_head(parts: RequestParts, outbound_clock: MonotonicClock) -> Request {
     let ingress = capture_request_ingress(&parts.uri);
-    let client_addr = parts
-        .headers
-        .get("spin-client-addr")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_client_addr);
-    let full_url = parts
-        .headers
-        .get("spin-full-url")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let context = context_from_headers(&parts.headers);
 
     let mut request = Request::from_parts(parts, Body::empty());
 
     request.extensions_mut().insert(ingress);
-    SpinRequestContext::insert(
-        &mut request,
-        SpinRequestContext {
-            client_addr,
-            full_url,
-        },
-    );
+    SpinRequestContext::insert(&mut request, context);
     request
         .extensions_mut()
         .insert(outbound_client(outbound_clock));
+    request.extensions_mut().insert(unsupported_handle());
 
     request
 }
@@ -353,10 +344,15 @@ where
         make_source,
         sleep,
         deliver,
+        &SpinSecretStore::new(),
     )
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inject the credential backend independently of source construction, timing and delivery"
+)]
 async fn dispatch_ingress_stream_with_timer_and<
     Source,
     SourceError,
@@ -373,6 +369,7 @@ async fn dispatch_ingress_stream_with_timer_and<
     make_source: MakeSource,
     make_timer: MakeTimer,
     deliver: Deliver,
+    geo_secrets: &dyn SecretStore,
 ) -> anyhow::Result<Output>
 where
     Source: futures_util::Stream<Item = Result<bytes::Bytes, SourceError>> + 'static,
@@ -387,15 +384,24 @@ where
             .extensions_mut()
             .insert(outbound_client(app.monotonic_clock()));
         let request_method = head_request.method().clone();
+        // Account the original credential bytes, but never retain them in the
+        // cloned head that admission callbacks inspect.
+        let head_validation = IngressHeadParts::from_request(
+            &head_request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        )
+        .validate_normalized(app.ingress_head_limits());
+        let geo_input = capture_inputs(head_request.headers_mut());
+        if let Err(error) = head_validation {
+            let egress = detached_error_envelope(app, error, request_method, request_start)?;
+            return Ok(deliver(egress)?);
+        }
         let head_parts = IngressHeadParts::from_request(
             &head_request,
             IngressHeadAccounting::HostManaged,
             IngressFraming::HostManaged,
         );
-        if let Err(error) = head_parts.validate_normalized(app.ingress_head_limits()) {
-            let egress = detached_error_envelope(app, error, request_method, request_start)?;
-            return Ok(deliver(egress)?);
-        }
         let prepared = match app.begin_ingress(head_parts, request_start) {
             Ok(outcome) => match outcome {
                 IngressBeginOutcome::Admitted(prepared) => prepared,
@@ -422,6 +428,25 @@ where
                 return Ok(deliver(egress)?);
             }
         };
+        let (geo, client_info) = match &stores.client_source {
+            SpinClientSource::AuthenticatedGeo(selection) => {
+                let clock = prepared.monotonic_clock();
+                let deadline = prepared.read_deadline();
+                let admission = selection
+                    .authenticate(geo_input, &clock, deadline, geo_secrets)
+                    .await;
+                let handle = selection.handle(stores.kv_registry.as_ref());
+                let geo = selection
+                    .lookup(admission, &clock, deadline, handle, make_timer.clone())
+                    .await;
+                (geo, admission.client_info())
+            }
+            SpinClientSource::DirectIngress => (
+                GeoOutcome::NoSelection,
+                direct_ingress_client_info(head_request.headers()),
+            ),
+            SpinClientSource::Off => (GeoOutcome::NoSelection, ClientInfo::not_exposed()),
+        };
         if !explicit_empty_body(head_request.headers()) {
             let source = match make_source() {
                 Ok(source) => source,
@@ -434,7 +459,15 @@ where
                 make_timer,
             );
         }
-        dispatch_core_request(app, head_request, stores, prepared, deliver).await
+        dispatch_core_request(
+            app,
+            head_request,
+            stores,
+            prepared,
+            (geo, client_info),
+            deliver,
+        )
+        .await
     })
     .await
 }
@@ -444,6 +477,7 @@ async fn dispatch_core_request<Output, Deliver>(
     mut core_request: Request,
     stores: Stores,
     prepared: PreparedIngress,
+    (geo, client_info): (GeoOutcome, ClientInfo),
     deliver: Deliver,
 ) -> anyhow::Result<Output>
 where
@@ -454,6 +488,25 @@ where
     // legacy bare handles are synthesised into a one-id registry
     // at the dispatch boundary.
     let (config_registry, kv_registry, secret_registry) = synthesise_store_registries(stores);
+    if !app.record_store_requirements().is_empty() {
+        let validation = kv_registry
+            .as_ref()
+            .ok_or_else(|| KvError::Validation("required record registry missing".to_owned()))
+            .and_then(|registry| {
+                registry.validate_record_requirements(app.record_store_requirements())
+            });
+        if let Err(error) = validation {
+            // A missing or mismatched record binding is a deployment fault, not a client error.
+            let response_error = if matches!(error, KvError::Unsupported { .. }) {
+                EdgeError::from(error)
+            } else {
+                EdgeError::internal(error)
+            };
+            return Ok(deliver(
+                app.admitted_error_egress(prepared, response_error),
+            )?);
+        }
+    }
     if let Some(registry) = config_registry {
         core_request.extensions_mut().insert(registry);
     }
@@ -463,7 +516,14 @@ where
     if let Some(registry) = secret_registry {
         core_request.extensions_mut().insert(registry);
     }
-    let response = app.dispatch_admitted(prepared, core_request).await;
+    let response = Box::pin(app.dispatch_admitted_with_client_info(
+        prepared,
+        core_request,
+        FrameworkErrorDetail::Default,
+        geo,
+        client_info,
+    ))
+    .await;
     Ok(deliver(response)?)
 }
 
@@ -486,6 +546,7 @@ pub(crate) async fn dispatch_with_registries(
     kv_meta: Option<StoreMetadata>,
     secret_meta: Option<StoreMetadata>,
     env: &EnvConfig,
+    client_source: SpinClientSource,
 ) -> anyhow::Result<SpinResponse> {
     let request_start = app.monotonic_now();
     let kv_registry = build_kv_registry(kv_meta, env);
@@ -495,6 +556,7 @@ pub(crate) async fn dispatch_with_registries(
         app,
         req,
         Stores {
+            client_source,
             config_registry,
             kv_registry,
             secret_registry,
@@ -785,10 +847,72 @@ mod synthesis_tests {
                 },
                 |_| -> Pending<()> { panic!("expired read must not construct a timer") },
                 Ok,
+                &test_support::GeoSecret::missing(),
             ))
             .expect("response");
             assert_eq!(envelope.response_mut().status().as_u16(), status);
             assert_eq!(constructed.get(), constructions);
+        }
+    }
+
+    #[test]
+    fn unbound_record_requirements_answer_server_errors_on_every_route() {
+        struct Layout;
+        impl edgezero_core::RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "spin.record-dispatch"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        // A missing registry or an unregistered ID is a deployment fault, while an
+        // ordinary-only binding keeps the unsupported-records answer.
+        for (id, kv, status) in [
+            ("identity", None, 500),
+            ("identity", Some(kv_handle()), 500),
+            ("default", Some(kv_handle()), 501),
+        ] {
+            let mut app = App::new(
+                RouterService::builder()
+                    .get("/plain", |_ctx: RequestContext| async {
+                        Ok::<_, EdgeError>("plain")
+                    })
+                    .build(),
+            );
+            app.require_record_store(id, Layout).unwrap();
+            let mut envelope = block_on(dispatch_ingress_stream_with_timer_and(
+                &app,
+                request_builder()
+                    .uri("/plain")
+                    .body(Body::empty())
+                    .expect("head"),
+                Stores {
+                    kv,
+                    ..Default::default()
+                },
+                app.monotonic_now(),
+                || Ok(iter(Vec::<Result<Bytes, IoError>>::new())),
+                |_| pending_timer::<()>(),
+                Ok,
+                &test_support::GeoSecret::missing(),
+            ))
+            .expect("response");
+            assert_eq!(envelope.response_mut().status().as_u16(), status, "{id}");
         }
     }
 

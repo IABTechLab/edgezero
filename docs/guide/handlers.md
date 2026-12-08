@@ -97,6 +97,35 @@ async fn login(Json(body): Json<LoginRequest>) -> Text<String> {
 }
 ```
 
+#### Buffered body limits
+
+Portable ordinary JSON extraction defaults to 8 MiB. On Axum, ordinary `Json` and
+`ValidatedJson` instead use the native ceiling, which defaults to 2 MiB, exactly 2,097,152 bytes.
+See [Axum body-limit configuration](./adapters/axum.md#buffered-json-body-limits).
+
+`json_within(max)` and `ValidatedJsonWithin<T, MAX>` use the lower of the caller cap and the
+Axum ceiling, even without a JSON Content-Type. Generic buffered reads do the same only on
+original `application/json` or `application/*+json` ingress. That includes `body_bytes`,
+`form_within`, the Form family, and pre-dispatch buffered reads. Ordinary Form still asks for
+at most 1 MiB. Other generic reads keep their existing caps. Size overflow returns typed
+HTTP 413; malformed JSON within the limit remains 400.
+
+The original ceiling and classification survive `into_request` followed by fresh or routed
+context construction with the same `Body`, even after headers or extensions change. Successful
+cached reconstruction reuses the bytes. A tighter size check does not poison that cache, but
+a failure during the initial drain stays sticky.
+
+If middleware extracts raw bytes or a stream and constructs a new body, it discards that policy.
+Ordinary JSON extraction on the replacement body uses the portable 8 MiB default. For protected
+pre-dispatch rewrites, use `PreDispatchRequest::map_body` or `PreDispatchRequest::transform_body`
+to keep the policy for subsequent buffered reads.
+
+`take_body` and stream forwarding remain incremental without a new total-size cap. Low-level
+manual collection uses only its supplied cap and retains typed 413 overflow behavior.
+`Body` remains a struct and `BodyPayload` is still exhaustive. Raw transport splitting with
+`Body::into_parts` removes ingress metadata while retaining the exact optional egress owner,
+which the transport must keep through terminal response egress.
+
 ### Validated Extractors
 
 Use `validator` crate integration for input validation:
@@ -172,13 +201,19 @@ async fn check_host(Host(host): Host) -> Text<String> {
     Text::new(format!("Host: {}", host))
 }
 
-// Extract from X-Forwarded-Host first, then Host header
-// Use this when behind a reverse proxy or load balancer
+// Managed Axum: the trust-checked public host (configure EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS
+// and FORWARDING_HEADER_FAMILY). Without trust it is the direct Host.
+// Fastly, Cloudflare, Spin and the low-level Axum converter: raw, client-controlled
+// X-Forwarded-Host, then Host. Do not use it for redirects, cache keys or tenant routing
+// unless a proxy you control sets or strips it.
 #[action]
 async fn check_forwarded(ForwardedHost(host): ForwardedHost) -> Text<String> {
     Text::new(format!("Effective host: {}", host))
 }
 ```
+
+On managed Axum, see
+[Migrate applications from raw headers](/guide/axum-diagnostics#migrate-applications-from-raw-headers).
 
 ### Request Context
 
@@ -209,20 +244,132 @@ async fn inspect(ctx: RequestContext) -> Result<Text<String>, EdgeError> {
 explicit validated-extractor limits. For unvalidated data, use
 `ctx.json_within::<T>(max).await` or `ctx.form_within::<T>(max).await`.
 
-| Method                        | Returns                                                      |
-| ----------------------------- | ------------------------------------------------------------ |
-| `method()`                    | `&Method` - request method                                   |
-| `uri()`                       | `&Uri` - request URI                                         |
-| `headers()`                   | `&HeaderMap` - request headers                               |
-| `path_params()`               | `&PathParams` - raw path parameters                          |
-| `path::<T>()`                 | Deserialize path params to `T`                               |
-| `query::<T>()`                | Deserialize query string to `T`                              |
-| `json_within::<T>(max).await` | Bounded JSON deserialization as `Result<T, EdgeError>`       |
-| `form_within::<T>(max).await` | Bounded form deserialization as `Result<T, EdgeError>`       |
-| `body_bytes(max).await`       | `Result<Bytes, EdgeError>` - bounded, cached body read       |
-| `take_body()`                 | `Result<Body, EdgeError>` - transfer body ownership          |
-| `into_request()`              | `Result<Request, EdgeError>` - consume context, take request |
-| `http_client()`               | `Option<HttpClient>` - adapter outbound HTTP client          |
+| Method                         | Returns                                                      |
+| ------------------------------ | ------------------------------------------------------------ |
+| `method()`                     | `&Method` - request method                                   |
+| `uri()`                        | `&Uri` - request URI                                         |
+| `headers()`                    | `&HeaderMap` - request headers                               |
+| `path_params()`                | `&PathParams` - raw path parameters                          |
+| `path::<T>()`                  | Deserialize path params to `T`                               |
+| `query::<T>()`                 | Deserialize query string to `T`                              |
+| `json_within::<T>(max).await`  | Bounded JSON deserialization as `Result<T, EdgeError>`       |
+| `form_within::<T>(max).await`  | Bounded form deserialization as `Result<T, EdgeError>`       |
+| `body_bytes(max).await`        | `Result<Bytes, EdgeError>` - bounded, cached body read       |
+| `take_body()`                  | `Result<Body, EdgeError>` - transfer body ownership          |
+| `into_request()`               | `Result<Request, EdgeError>` - consume context, take request |
+| `http_client()`                | `Option<HttpClient>` - adapter outbound HTTP client          |
+| `client_info()`                | `Option<&ClientInfo>` - client address and viewer TLS facts  |
+| `geo()`                        | `&GeoOutcome` - geography for this request                   |
+| `ja4()`                        | `Option<&CapturedJa4>` - client TLS fingerprint              |
+| `after_response(budget, task)` | `Result<(), EdgeError>` - run `task` after the response      |
+
+### Client metadata
+
+A handler reads three kinds of client facts without importing an adapter crate:
+
+- `ctx.client_info()`: the client address and the viewer's negotiated TLS protocol and cipher.
+- [`ctx.geo()`](./native-geo.md): estimated country and subdivision.
+- [`ctx.ja4()`](./adapters/overview.md#client-tls-fingerprint-ja4): the client's JA4 fingerprint.
+
+The managed adapter captures all three once at ingress. `client_info()` and `geo()` are a
+private snapshot: headers or extensions that middleware, pre-dispatch hooks or handlers
+change do not alter them. Pre-dispatch hooks read the same `ClientInfo` through
+`PreDispatchRequest::client_info()`. `ja4()` reads the public `RequestIngress` request
+extension, so application code that replaces or removes that extension changes what later
+code sees; see [Client TLS fingerprint (JA4)](./adapters/overview.md#client-tls-fingerprint-ja4).
+
+```rust
+use edgezero_core::client_info::{Capture, ClientIpSource};
+use edgezero_core::context::RequestContext;
+
+fn visitor_ip(ctx: &RequestContext) -> Option<std::net::IpAddr> {
+    // `None` for an unmanaged request, an unavailable address, or a `PeerFallback` proxy address.
+    ctx.client_info()?.effective_client_ip()
+}
+
+fn describe(ctx: &RequestContext) -> &'static str {
+    let Some(info) = ctx.client_info() else {
+        return "no adapter snapshot";
+    };
+    match info.effective_client() {
+        Capture::Captured(address) if address.source() == ClientIpSource::DirectPeer => {
+            "socket peer"
+        }
+        Capture::Captured(_) => "provider or trusted proxy",
+        Capture::Unavailable(_) => "unavailable",
+        _ => "unknown",
+    }
+}
+```
+
+`client_info()` returns `None` only when no adapter attached a snapshot, for example on a
+request a test or custom adapter built by hand. Every managed Fastly, Axum, Cloudflare and Spin
+request has one. Each field is either captured with its source or unavailable with a reason:
+
+| Reason       | Meaning                                                                             |
+| ------------ | ----------------------------------------------------------------------------------- |
+| `NotExposed` | The adapter, or the way it is configured, cannot supply this field                  |
+| `Missing`    | A supported source supplied no value for this request                               |
+| `Rejected`   | A value was present but could not be accepted, for example because it was malformed |
+
+`direct_peer()` is the transport peer, when the adapter can see one. `effective_client()` is
+the address the adapter accepted as the client, with a `ClientIpSource`.
+`effective_client_ip()` returns it unless the source is `PeerFallback`, which means the peer is
+a trusted proxy and no client behind it could be resolved. `DirectPeer` assumes the peer is the
+visitor, not a proxy missing from the adapter's trusted proxy configuration; on Axum, see
+[Client info](./adapters/axum.md#client-info). Check the source when that matters.
+
+`tls_version()` and `tls_cipher()` keep provider strings exactly as reported. Fastly reports
+OpenSSL cipher names such as `ECDHE-RSA-AES128-GCM-SHA256`; Cloudflare reports names such as
+`AEAD-AES128-GCM-SHA256`, so the same cipher can have different names. They describe the
+viewer's connection, never the connection from a proxy to the origin.
+
+`Debug` output for the snapshot shows sources and reasons but never addresses or TLS values.
+The [capability matrix](./capabilities.md#client-metadata-matrix) lists what each adapter
+supplies.
+
+### After-Response Tasks
+
+Work that must not delay the response, such as a follow-up store write or a sync request, can run
+after it. The task becomes eligible once the response attempt ends, and its budget starts then. Once
+the budget expires, the adapter cancels the task before its next poll. A request may register at
+most 64 tasks, each with a budget of at most 30 s:
+
+```rust
+use std::time::Duration;
+use edgezero_core::context::RequestContext;
+use edgezero_core::outbound::OutboundRequest;
+use edgezero_core::EdgeError;
+
+async fn page(ctx: RequestContext) -> Result<&'static str, EdgeError> {
+    if let Some(client) = ctx.http_client() {
+        let registered = ctx.after_response(Duration::from_secs(2), async move {
+            // Build and send the request inside the task, not before it.
+            let sent = match OutboundRequest::get("https://sync.example.com/ping") {
+                Ok(request) => client.send(request).await.map(|_response| ()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = sent {
+                log::warn!("after-response sync failed: {error}");
+            }
+        });
+        // Optional work must not fail the page on an adapter without support.
+        if let Err(error) = registered {
+            log::warn!("after-response sync not scheduled: {error}");
+        }
+    }
+    Ok("ok")
+}
+```
+
+Without an installed handle, registration returns `501 Not Implemented` for any budget. An
+installed handle checks the budget and task limit first, returning `500` for invalid limits;
+unsupported schedulers return `501` after those checks pass. See the
+[after-response task matrix](./capabilities.md#after-response-task-matrix). Declare
+`after-response-tasks` as a required capability when the work is not optional. Tasks return `()`, so
+handle and log their own failures. A task cannot register further tasks. On Cloudflare the shared
+Workers lifetime may end tasks sooner than their budget; use durable platform queues when
+completion and retries must survive an invocation.
 
 ### Store Extractors
 

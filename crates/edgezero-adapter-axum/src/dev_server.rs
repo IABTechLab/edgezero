@@ -1,17 +1,36 @@
+#![expect(
+    clippy::pub_use,
+    reason = "validated options retain the existing dev_server API location"
+)]
+
 use std::any::Any;
+use std::collections::BTreeMap;
+use std::env::vars_os;
+use std::ffi::OsString;
 use std::fs;
-use std::future;
+use std::future::{self, Future};
 use std::io::{self, ErrorKind};
 #[cfg(test)]
 use std::iter;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::outbound_executor::AxumOutboundExecutor;
+use crate::after_response::AfterResponseTracker;
+use crate::diagnostics::{NativeDiagnosticsHandle, NativeSession};
+use crate::outbound_executor::{AxumOutboundExecutor, AxumOutboundExecutorHandle};
+pub use crate::run_options::AxumRunOptions;
+use crate::run_options::{
+    JsonBodyLimit, config_path, failure, geo_setting, native_limit_setting, native_request_setting,
+    native_settings,
+};
+use crate::trusted_proxy::TrustedProxyPolicy;
 use anyhow::Context as _;
+use edgezero_core::probe::LifecyclePhase;
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::future::{Either, select};
@@ -20,6 +39,7 @@ use tokio::net::TcpListener as TokioTcpListener;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::signal;
 use tokio::sync::oneshot::{Receiver as ShutdownReceiver, Sender as ShutdownSender, channel};
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
@@ -27,25 +47,66 @@ use edgezero_core::addr;
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::config_store::{ConfigStoreError, ConfigStoreHandle, ConfigStoreOpenFailure};
 use edgezero_core::env_config::EnvConfig;
-use edgezero_core::key_value_store::KvHandle;
+use edgezero_core::key_value_store::{KvError, KvHandle};
 use edgezero_core::logging::{BOOT_LOG_LEVEL, BOOT_LOG_TARGET, resolve_logging_level};
+use edgezero_core::manifest::BakedManifest;
 #[cfg(test)]
 use edgezero_core::router::RouterService;
 use edgezero_core::secret_store::SecretHandle;
 use edgezero_core::store_registry::{
     BoundSecretStore, ConfigRegistry, ConfigStoreBinding, KvRegistry, SecretRegistry, StoreRegistry,
 };
+use edgezero_core::{RecordLayout, RecordStoreRequirements};
+use log::{Level, LevelFilter};
 use simple_logger::SimpleLogger;
-use std::collections::BTreeMap;
+use tokio::task::yield_now;
+use tokio::time::{Instant as NativeInstant, sleep_until};
 
 use crate::config_store::AxumConfigStore;
 use crate::config_store_limits::ConfigStoreLimits;
-use crate::connection::{ConnectionExit, serve_http1};
+use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
+use crate::geo::{self, NativeGeo};
 use crate::ingress_config::AxumIngressConfig;
-use crate::key_value_store::PersistentKvStore;
+use crate::ja4::{Ja4Selection, TrustedJa4Header};
+use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
+use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeStoreSource};
+use crate::outbound::AxumOutboundClient;
 use crate::response::EgressConnection;
 use crate::secret_store::EnvSecretStore;
 use crate::service::AxumServiceState;
+
+/// Local application-owned startup work, borrowing the unshared App and prepared stores.
+pub type LocalStartupFuture<'startup> =
+    Pin<Box<dyn Future<Output = Result<(), edgezero_core::EdgeError>> + 'startup>>;
+
+/// The exact registries prepared for requests. Handles may be cloned by the application;
+/// retained KV clones must be released by their owners before reopening or backing up.
+#[derive(Default)]
+pub struct PreparedStores {
+    config: Option<ConfigRegistry>,
+    kv: Option<KvRegistry>,
+    secrets: Option<SecretRegistry>,
+}
+
+impl PreparedStores {
+    #[must_use]
+    #[inline]
+    pub fn config(&self) -> Option<&ConfigRegistry> {
+        self.config.as_ref()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn kv(&self) -> Option<&KvRegistry> {
+        self.kv.as_ref()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn secrets(&self) -> Option<&SecretRegistry> {
+        self.secrets.as_ref()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KvInitRequirement {
@@ -53,12 +114,11 @@ enum KvInitRequirement {
     Required,
 }
 
-type ConnectionResult = Result<Result<ConnectionExit, hyper::Error>, Box<dyn Any + Send>>;
-
 /// Configuration used when running the dev server embedding `EdgeZero` into Axum.
 #[derive(Clone)]
 pub struct AxumDevServerConfig {
     pub addr: SocketAddr,
+    /// Handle SIGINT by cancelling owned connections. Does not register SIGTERM.
     pub enable_ctrl_c: bool,
     /// Validated listener, parser and idle-plus-header limits.
     pub ingress: AxumIngressConfig,
@@ -77,8 +137,7 @@ impl Default for AxumDevServerConfig {
 
 /// Optional store handles attached to every request processed by the dev server.
 ///
-/// Both single-handle fields and registry fields can be set; the service inserts
-/// whichever are present. Registries take precedence in `RequestContext`.
+/// A bare handle becomes the `default` binding unless its registry is supplied.
 #[derive(Default)]
 struct Stores {
     config_registry: Option<ConfigRegistry>,
@@ -93,10 +152,13 @@ struct Stores {
 pub struct AxumDevServer {
     app: App,
     config: AxumDevServerConfig,
+    json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
     stores: Stores,
 }
 
 impl AxumDevServer {
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) async fn bind_listener(&self) -> anyhow::Result<TokioTcpListener> {
         TokioTcpListener::bind(self.config.addr)
             .await
@@ -109,6 +171,8 @@ impl AxumDevServer {
         Self {
             app,
             config: AxumDevServerConfig::default(),
+            json_body_limit: JsonBodyLimit::DEFAULT,
+            native: NativeHosting::default(),
             stores: Stores::default(),
         }
     }
@@ -117,17 +181,22 @@ impl AxumDevServer {
     /// Returns an error if the dev server fails to bind, the Tokio runtime fails to start, or the underlying request loop returns an error.
     #[inline]
     pub fn run(self) -> anyhow::Result<()> {
-        let runtime = RuntimeBuilder::new_multi_thread()
-            .enable_all()
-            .build()
-            .context("failed to build tokio runtime")?;
-
-        runtime.block_on(async move { self.run_async().await })
-    }
-
-    async fn run_async(self) -> anyhow::Result<()> {
-        let listener = self.bind_listener().await?;
-        self.serve(listener, future::pending()).await
+        let Self {
+            app,
+            config,
+            stores,
+            json_body_limit,
+            native,
+        } = self;
+        run_local(
+            ListenerSource::Bind(config.addr),
+            RunMode::Development {
+                ctrl_c: config.enable_ctrl_c,
+            },
+            config.ingress,
+            future::pending::<()>(),
+            async move { prepare_transport(app, stores.into(), json_body_limit, native) },
+        )
     }
 
     /// Serves this assembled application through the bounded HTTP/1 listener and local executor.
@@ -152,6 +221,8 @@ impl AxumDevServer {
             app,
             config,
             stores,
+            json_body_limit,
+            native,
         } = self;
         serve_with_stores(
             app,
@@ -159,6 +230,8 @@ impl AxumDevServer {
             config.enable_ctrl_c,
             config.ingress,
             stores,
+            json_body_limit,
+            native,
             shutdown,
         )
         .await
@@ -170,6 +243,8 @@ impl AxumDevServer {
         Self {
             app,
             config,
+            json_body_limit: JsonBodyLimit::DEFAULT,
+            native: NativeHosting::default(),
             stores: Stores::default(),
         }
     }
@@ -186,6 +261,24 @@ impl AxumDevServer {
     pub fn with_config_store(mut self, handle: ConfigStoreHandle) -> Self {
         self.stores.config_store = Some(handle);
         self
+    }
+
+    /// Shares managed counters and the optional native observer with the runner.
+    #[must_use]
+    #[inline]
+    pub fn with_diagnostics(mut self, diagnostics: NativeDiagnosticsHandle) -> Self {
+        self.native.diagnostics = diagnostics;
+        self
+    }
+
+    /// Selects the ceiling for framework-managed JSON buffering, in bytes.
+    ///
+    /// # Errors
+    /// Rejects zero and values above the collector's representable capacity.
+    #[inline]
+    pub fn with_json_body_limit_bytes(mut self, limit: usize) -> anyhow::Result<Self> {
+        self.json_body_limit = JsonBodyLimit::new(limit)?;
+        Ok(self)
     }
 
     /// Attach a KV store to the dev server.
@@ -207,6 +300,14 @@ impl AxumDevServer {
         self
     }
 
+    /// Controls only default request records, not observers or counters.
+    #[must_use]
+    #[inline]
+    pub fn with_request_records(mut self, enabled: bool) -> Self {
+        self.native.request_records = enabled;
+        self
+    }
+
     /// Attach a secret store to the dev server.
     ///
     /// The handle is shared across all requests, making the `Secrets` extractor
@@ -225,6 +326,177 @@ impl AxumDevServer {
         self.stores.secret_registry = Some(registry);
         self
     }
+
+    /// Reads the client's JA4 from a trusted TLS-terminating proxy's header.
+    ///
+    /// [`Self::run`] and [`Self::serve`] fail before listening when the header is `Forwarded`
+    /// or an `X-Forwarded-*` name, because the listener strips those before it reads JA4.
+    #[must_use]
+    #[inline]
+    pub fn with_trusted_ja4_header(mut self, config: TrustedJa4Header) -> Self {
+        self.native.ja4 = Some(Ja4Selection::Generic(config));
+        self
+    }
+
+    /// Uses an explicit incoming-proxy policy, ignoring ambient proxy settings.
+    #[must_use]
+    #[inline]
+    pub fn with_trusted_proxy_policy(mut self, policy: TrustedProxyPolicy) -> Self {
+        self.native.policy = policy;
+        self
+    }
+}
+
+impl From<Stores> for PreparedStores {
+    #[inline]
+    fn from(stores: Stores) -> Self {
+        Self {
+            config: stores.config_registry.or_else(|| {
+                stores.config_store.map(|handle| {
+                    ConfigRegistry::single_id(
+                        "default".to_owned(),
+                        ConfigStoreBinding {
+                            handle,
+                            default_key: "default".to_owned(),
+                        },
+                    )
+                })
+            }),
+            kv: stores.kv_registry.or_else(|| {
+                stores
+                    .kv
+                    .map(|handle| KvRegistry::single_id("default".to_owned(), handle))
+            }),
+            secrets: stores.secret_registry.or_else(|| {
+                stores.secrets.map(|handle| {
+                    SecretRegistry::single_id(
+                        "default".to_owned(),
+                        BoundSecretStore::new(handle, "default".to_owned()),
+                    )
+                })
+            }),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NativeHosting {
+    diagnostics: NativeDiagnosticsHandle,
+    geo: NativeGeo,
+    ja4: Option<Ja4Selection>,
+    policy: TrustedProxyPolicy,
+    request_records: bool,
+}
+
+impl Default for NativeHosting {
+    fn default() -> Self {
+        Self {
+            diagnostics: NativeDiagnosticsHandle::new(),
+            geo: NativeGeo::default(),
+            ja4: None,
+            policy: TrustedProxyPolicy::no_trust(),
+            request_records: true,
+        }
+    }
+}
+
+type PreparedApp = (
+    App,
+    PreparedStores,
+    Arc<reqwest::Client>,
+    JsonBodyLimit,
+    NativeHosting,
+);
+type ConnectionResult = Result<Result<ConnectionExit, hyper::Error>, Box<dyn Any + Send>>;
+type Connections = FuturesUnordered<Pin<Box<dyn Future<Output = ConnectionResult>>>>;
+
+enum ListenerSource {
+    Bind(SocketAddr),
+    Prebound(StdTcpListener),
+}
+
+#[derive(Clone, Copy)]
+enum RunMode {
+    Development { ctrl_c: bool },
+    ProductionEmbedded(Duration),
+    ProductionStandalone(Duration),
+}
+
+impl RunMode {
+    const fn grace(self) -> Duration {
+        match self {
+            Self::Development { .. } => Duration::ZERO,
+            Self::ProductionEmbedded(grace) | Self::ProductionStandalone(grace) => grace,
+        }
+    }
+}
+
+struct Signals {
+    #[cfg(unix)]
+    interrupt: signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: Option<signal::unix::Signal>,
+}
+
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "registration precedes observation in this lifecycle owner"
+)]
+impl Signals {
+    fn register(mode: RunMode) -> anyhow::Result<Option<Self>> {
+        if matches!(
+            mode,
+            RunMode::Development { ctrl_c: false } | RunMode::ProductionEmbedded(_)
+        ) {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            let interrupt = signal::unix::signal(signal::unix::SignalKind::interrupt())
+                .map_err(|_error| signal_registration_failure(mode, "SIGINT"))?;
+            let terminate = if matches!(mode, RunMode::ProductionStandalone(_)) {
+                Some(
+                    signal::unix::signal(signal::unix::SignalKind::terminate())
+                        .map_err(|_error| signal_registration_failure(mode, "SIGTERM"))?,
+                )
+            } else {
+                None
+            };
+            Ok(Some(Self {
+                interrupt,
+                terminate,
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Some(Self {}))
+        }
+    }
+
+    #[expect(
+        clippy::integer_division_remainder_used,
+        reason = "tokio select branch arithmetic"
+    )]
+    async fn next(&mut self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            let received = if let Some(terminate) = &mut self.terminate {
+                tokio::select! {
+                    received = self.interrupt.recv() => received,
+                    received = terminate.recv() => received,
+                }
+            } else {
+                self.interrupt.recv().await
+            };
+            received.ok_or_else(|| failure("signals", "termination", "observation closed"))
+        }
+        #[cfg(not(unix))]
+        {
+            signal::ctrl_c()
+                .await
+                .map_err(|_error| failure("signals", "SIGINT", "registration failed"))
+        }
+    }
 }
 
 fn kv_init_requirement(stores: StoresMetadata) -> KvInitRequirement {
@@ -235,18 +507,16 @@ fn kv_init_requirement(stores: StoresMetadata) -> KvInitRequirement {
     }
 }
 
-fn kv_store_path(store_name: &str) -> PathBuf {
-    // Every declared id gets its own slug-based filename. The
-    // pre-rewrite hard-coded `.edgezero/kv.redb` shortcut for
-    // store_name == "EDGEZERO_KV" is gone -- the runtime no longer
-    // hands out a default name; if you reach here you have a real
-    // declared id and the slug encoding handles every shape
-    // uniformly.
-    PathBuf::from(".edgezero").join(format!(
+fn kv_store_file_name(store_name: &str) -> String {
+    format!(
         "kv-{}-{:016x}.redb",
         store_name_slug(store_name),
         stable_store_name_hash(store_name)
-    ))
+    )
+}
+
+fn kv_store_path(store_name: &str) -> PathBuf {
+    PathBuf::from(".edgezero").join(kv_store_file_name(store_name))
 }
 
 fn store_name_slug(store_name: &str) -> String {
@@ -297,21 +567,50 @@ fn stable_store_name_hash(store_name: &str) -> u64 {
     hash
 }
 
-fn kv_handle_from_path(kv_path: &Path) -> anyhow::Result<KvHandle> {
+#[cfg(test)]
+fn kv_handle_from_path(kv_path: &Path) -> Result<KvHandle, KvOpenFailure> {
+    kv_handle_from_path_with_records(kv_path, None)
+}
+
+fn kv_handle_from_path_with_records(
+    kv_path: &Path,
+    layout: Option<&RecordLayout>,
+) -> Result<KvHandle, KvOpenFailure> {
     if let Some(parent) = kv_path.parent() {
-        fs::create_dir_all(parent).context("failed to create KV store directory")?;
+        fs::create_dir_all(parent)
+            .map_err(|error| KvOpenFailure::create_directory(error.kind()))?;
     }
-    let kv_store = Arc::new(PersistentKvStore::new(kv_path).context("failed to create KV store")?);
+    let store = match layout {
+        Some(declared_layout) => PersistentKvStore::new_records(kv_path, declared_layout.clone())
+            .map_err(record_open_failure)?,
+        None => PersistentKvStore::open(kv_path)?,
+    };
+    let kv_store = Arc::new(store);
     log::info!("KV store: {}", kv_path.display());
     Ok(KvHandle::new(kv_store))
 }
 
+/// Keeps a record-bound open's unavailable storage distinct from its format checks.
+fn record_open_failure(error: KvError) -> KvOpenFailure {
+    if matches!(error, KvError::Unavailable) {
+        KvOpenFailure::Unavailable
+    } else {
+        KvOpenFailure::Initialize(error)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "embedding transfers its exact app, stores, validated native policies and stop owner"
+)]
 async fn serve_with_stores(
     app: App,
     listener: TokioTcpListener,
     enable_ctrl_c: bool,
     ingress: AxumIngressConfig,
     stores: Stores,
+    json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
     shutdown: impl future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
     struct ShutdownOnDrop(Option<ShutdownSender<()>>);
@@ -340,6 +639,8 @@ async fn serve_with_stores(
             enable_ctrl_c,
             ingress,
             stores,
+            json_body_limit,
+            native,
             shutdown_receiver,
         )
     });
@@ -354,14 +655,284 @@ async fn serve_with_stores(
     result.context("axum server thread failed")?
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the blocking bridge owns the same app, listener, stores, policies and stop source"
+)]
 fn serve_local(
     app: App,
     std_listener: StdTcpListener,
     enable_ctrl_c: bool,
     ingress: AxumIngressConfig,
     stores: Stores,
+    json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
     shutdown_receiver: ShutdownReceiver<()>,
 ) -> anyhow::Result<()> {
+    run_local(
+        ListenerSource::Prebound(std_listener),
+        RunMode::Development {
+            ctrl_c: enable_ctrl_c,
+        },
+        ingress,
+        async move {
+            let _closed = shutdown_receiver.await;
+        },
+        async move { prepare_transport(app, stores.into(), json_body_limit, native) },
+    )
+}
+
+fn adopt_listener(source: ListenerSource) -> anyhow::Result<TokioTcpListener> {
+    let listener = match source {
+        ListenerSource::Bind(addr) => StdTcpListener::bind(addr).map_err(|error| {
+            let kind = error.kind();
+            let category = if kind == ErrorKind::AddrInUse {
+                "address in use"
+            } else if kind == ErrorKind::AddrNotAvailable {
+                "address not available"
+            } else if kind == ErrorKind::PermissionDenied {
+                "permission denied"
+            } else {
+                "bind failed"
+            };
+            failure("bind", "listener", category)
+        })?,
+        ListenerSource::Prebound(listener) => listener,
+    };
+    listener
+        .set_nonblocking(true)
+        .map_err(|_error| failure("bind", "listener", "nonblocking setup failed"))?;
+    TokioTcpListener::from_std(listener)
+        .map_err(|_error| failure("bind", "listener", "runtime adoption failed"))
+}
+
+fn prepare_transport(
+    app: App,
+    stores: PreparedStores,
+    json_body_limit: JsonBodyLimit,
+    native: NativeHosting,
+) -> anyhow::Result<PreparedApp> {
+    let transport = AxumOutboundClient::try_transport()
+        .map_err(|_error| failure("transport", "HTTP client", "initialization failed"))?;
+    Ok((app, stores, transport, json_body_limit, native))
+}
+
+#[cfg(unix)]
+fn signal_registration_failure(mode: RunMode, subject: &'static str) -> anyhow::Error {
+    log_native_lifecycle(
+        LifecyclePhase::Starting,
+        "signal_registration_failed",
+        mode.grace(),
+        true,
+    );
+    failure("signals", subject, "registration failed")
+}
+
+async fn next_signal(signals: &mut Option<Signals>) -> anyhow::Result<()> {
+    match signals {
+        Some(source) => source.next().await,
+        None => future::pending().await,
+    }
+}
+
+fn run_local<Prepare, Stop>(
+    listener: ListenerSource,
+    mode: RunMode,
+    ingress: AxumIngressConfig,
+    stop: Stop,
+    prepare: Prepare,
+) -> anyhow::Result<()>
+where
+    Prepare: Future<Output = anyhow::Result<PreparedApp>>,
+    Stop: Future<Output = ()>,
+{
+    let grace = mode.grace();
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_error| {
+            log_native_lifecycle(
+                LifecyclePhase::Starting,
+                "runtime_creation_failed",
+                grace,
+                true,
+            );
+            failure("runtime", "local runner", "creation failed")
+        })?;
+    let mut executor = AxumOutboundExecutor::new();
+    let executor_handle = executor.handle();
+    runtime.block_on(executor.run_until(async move {
+        let mut signals = match mode {
+            RunMode::Development { .. } | RunMode::ProductionEmbedded(_) => None,
+            RunMode::ProductionStandalone(_) => Signals::register(mode)?,
+        };
+        let (phase, reader) = watch::channel(LifecyclePhase::Starting);
+        log_native_lifecycle(LifecyclePhase::Starting, "starting", grace, false);
+        let result = run_owned(
+            listener,
+            mode,
+            ingress,
+            stop,
+            prepare,
+            &mut signals,
+            &phase,
+            reader,
+            executor_handle,
+        )
+        .await;
+        phase.send_replace(LifecyclePhase::Stopped);
+        log_native_lifecycle(
+            LifecyclePhase::Stopped,
+            if result.is_ok() {
+                "stopped"
+            } else {
+                "runner_failed"
+            },
+            grace,
+            result.is_err(),
+        );
+        result
+    }))
+}
+
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "tokio select branch arithmetic"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one lifecycle owner carries the validated ingress policy and stop sources"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one lifecycle owner keeps startup, admission, bounded accepts and draining in order"
+)]
+async fn run_owned<Prepare, Stop>(
+    listener_source: ListenerSource,
+    mode: RunMode,
+    ingress: AxumIngressConfig,
+    stop: Stop,
+    prepare: Prepare,
+    signals: &mut Option<Signals>,
+    phase: &watch::Sender<LifecyclePhase>,
+    reader: watch::Receiver<LifecyclePhase>,
+    executor: AxumOutboundExecutorHandle,
+) -> anyhow::Result<()>
+where
+    Prepare: Future<Output = anyhow::Result<PreparedApp>>,
+    Stop: Future<Output = ()>,
+{
+    let grace = mode.grace();
+    let report_url = matches!(mode, RunMode::Development { .. })
+        && matches!(listener_source, ListenerSource::Bind(_));
+    tokio::pin!(stop);
+    tokio::pin!(prepare);
+    let prepared = tokio::select! {
+        biased;
+        signal = next_signal(signals) => {
+            signal?;
+            phase.send_replace(LifecyclePhase::Draining);
+            log_native_lifecycle(LifecyclePhase::Draining, "signal_stop", grace, false);
+            return Ok(());
+        }
+        () = &mut stop => {
+            phase.send_replace(LifecyclePhase::Draining);
+            log_native_lifecycle(LifecyclePhase::Draining, "stop_requested", grace, false);
+            return Ok(());
+        }
+        prepared = &mut prepare => prepared.inspect_err(|_error| log_native_lifecycle(LifecyclePhase::Starting, "startup_failed", grace, true))?,
+    };
+    let after_response = AfterResponseTracker::default();
+    let service = prepare_service(prepared, ingress, reader.clone(), executor)
+        .inspect_err(|_error| {
+            log_native_lifecycle(LifecyclePhase::Starting, "startup_failed", grace, true);
+        })?
+        .with_after_response_tracker(after_response.clone());
+    // Give stop observation another poll before bind/adoption and readiness.
+    let listener = tokio::select! {
+        biased;
+        signal = next_signal(signals) => { signal?; phase.send_replace(LifecyclePhase::Draining); log_native_lifecycle(LifecyclePhase::Draining, "signal_stop", grace, false); return Ok(()); }
+        () = &mut stop => { phase.send_replace(LifecyclePhase::Draining); log_native_lifecycle(LifecyclePhase::Draining, "stop_requested", grace, false); return Ok(()); }
+        result = async { yield_now().await; adopt_listener(listener_source) } => result?,
+    };
+    if matches!(mode, RunMode::Development { .. }) {
+        *signals = Signals::register(mode)?;
+    }
+    announce_ready(&listener, phase, report_url, grace)?;
+    let mut tasks = Connections::new();
+    let mut outcome = Ok(());
+    {
+        let accept_next = || listener.accept();
+        let accepted = accept_with_retry(accept_next);
+        tokio::pin!(accepted);
+        loop {
+            tokio::select! {
+                biased;
+                signal = next_signal(signals) => { outcome = signal; break; }
+                () = &mut stop => break,
+                Some(result) = tasks.next(), if !tasks.is_empty() => {
+                    report_connection_exit(&result);
+                }
+                result = &mut accepted => {
+                    accepted.set(accept_with_retry(accept_next));
+                    match result {
+                        Ok((stream, remote_addr)) => {
+                            if tasks.len() >= ingress.max_connections() {
+                                drop(stream);
+                                continue;
+                            }
+                            let responses = EgressConnection::default();
+                            let (activity, connection_guard) = service.connection_activity();
+                            let connection_service = service.for_connection(remote_addr, responses.clone()).with_activity(activity);
+                            let connection = serve_http1_with_shutdown(stream, connection_service, responses, Some(reader.clone()), ingress);
+                            tasks.push(Box::pin(async move {
+                                let _guard = connection_guard;
+                                AssertUnwindSafe(connection).catch_unwind().await
+                            }));
+                        }
+                        Err(_error) => {
+                            outcome = Err(failure("runner", "listener", "accept failed"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    phase.send_replace(LifecyclePhase::Draining);
+    log_native_lifecycle(
+        LifecyclePhase::Draining,
+        if outcome.is_ok() {
+            "drain_requested"
+        } else {
+            "runner_failed"
+        },
+        grace,
+        outcome.is_err(),
+    );
+    drop(listener);
+    let result = match mode {
+        RunMode::Development { .. } => {
+            tasks.clear();
+            outcome
+        }
+        RunMode::ProductionEmbedded(_) | RunMode::ProductionStandalone(_) => {
+            drain_tasks(&mut tasks, &after_response, grace, signals, outcome).await
+        }
+    };
+    // Pending tasks are cancelled when the executor drops, whichever way shutdown ended.
+    after_response.warn_abandoned();
+    // Service/registry clones are dropped only after every owned connection settles.
+    drop(service);
+    result
+}
+
+fn prepare_service(
+    (app, stores, transport, json_body_limit, native): PreparedApp,
+    ingress: AxumIngressConfig,
+    reader: watch::Receiver<LifecyclePhase>,
+    executor: AxumOutboundExecutorHandle,
+) -> anyhow::Result<AxumServiceState> {
     if app.ingress_head_limits().max_request_target_bytes()
         > u64::try_from(ingress.max_raw_head_bytes()).unwrap_or(u64::MAX)
         || app.ingress_head_limits().max_request_header_bytes()
@@ -371,82 +942,112 @@ fn serve_local(
     {
         log::warn!(target: BOOT_LOG_TARGET, "application head limits exceed Axum raw ingress limits; the parser rejects first");
     }
-    let runtime = RuntimeBuilder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to build axum connection runtime")?;
-    let mut executor = AxumOutboundExecutor::new();
-    let mut service = AxumServiceState::from_app(app, executor.handle());
-    if let Some(registry) = stores.config_registry {
+    let session = NativeSession::new(native.diagnostics, native.request_records)?;
+    let mut service = AxumServiceState::with_native_transport(
+        app,
+        transport,
+        executor,
+        json_body_limit,
+        session,
+        native.policy,
+        native.geo,
+    )
+    .with_phase(reader);
+    if let Some(selection) = native.ja4 {
+        selection.check_managed()?;
+        service = service.with_ja4_selection(selection);
+    }
+    if let Some(registry) = stores.config {
         service = service.with_config_registry(registry);
     }
-    if let Some(handle) = stores.config_store {
-        service = service.with_config_store_handle(handle);
-    }
-    if let Some(registry) = stores.kv_registry {
+    if let Some(registry) = stores.kv {
         service = service.with_kv_registry(registry);
     }
-    if let Some(handle) = stores.kv {
-        service = service.with_kv_handle(handle);
-    }
-    if let Some(registry) = stores.secret_registry {
+    if let Some(registry) = stores.secrets {
         service = service.with_secret_registry(registry);
     }
-    if let Some(handle) = stores.secrets {
-        service = service.with_secret_handle(handle);
-    }
+    Ok(service)
+}
 
-    #[expect(
-        clippy::integer_division_remainder_used,
-        reason = "tokio::select! expands to internal randomized branch selection arithmetic"
-    )]
-    let serve = async move {
-        let listener = TokioTcpListener::from_std(std_listener)
-            .context("failed to adopt listener on axum connection runtime")?;
-        let shutdown = async move {
-            let _closed = shutdown_receiver.await;
-        };
-        let ctrl_c = async move {
-            if enable_ctrl_c {
-                let _signal = signal::ctrl_c().await;
-            } else {
-                future::pending::<()>().await;
+fn announce_ready(
+    listener: &TokioTcpListener,
+    phase: &watch::Sender<LifecyclePhase>,
+    report_url: bool,
+    grace: Duration,
+) -> anyhow::Result<()> {
+    let address = report_url
+        .then(|| listener.local_addr())
+        .transpose()
+        .map_err(|_error| failure("bind", "listener", "local address unavailable"))?;
+    phase.send_replace(LifecyclePhase::Ready);
+    log_native_lifecycle(LifecyclePhase::Ready, "ready", grace, false);
+    let _logged = catch_unwind(|| {
+        if let Some(bound) = address {
+            log::info!("[edgezero] native server ready on http://{bound}");
+        } else {
+            log::info!("[edgezero] native server ready");
+        }
+    });
+    Ok(())
+}
+
+#[expect(
+    clippy::integer_division_remainder_used,
+    reason = "tokio select branch arithmetic"
+)]
+async fn drain_tasks(
+    tasks: &mut Connections,
+    after_response: &AfterResponseTracker,
+    grace: Duration,
+    signals: &mut Option<Signals>,
+    mut outcome: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let Some(deadline) = NativeInstant::now().checked_add(grace) else {
+        log_native_lifecycle(
+            LifecyclePhase::Draining,
+            "unusable_grace_deadline",
+            grace,
+            true,
+        );
+        tasks.clear();
+        return Err(failure("shutdown", "budget", "unusable deadline"));
+    };
+    while !tasks.is_empty() {
+        tokio::select! {
+            biased;
+            signal = next_signal(signals) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "forced_stop", grace, true);
+                outcome = Err(signal.err().unwrap_or_else(|| failure("shutdown", "signal", "forced stop")));
+                break;
             }
-        };
-        tokio::pin!(shutdown);
-        tokio::pin!(ctrl_c);
-        let mut connections = FuturesUnordered::new();
-        let accept_next = || listener.accept();
-        let accepted = accept_with_retry(accept_next);
-        tokio::pin!(accepted);
-
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => break,
-                () = &mut ctrl_c => break,
-                Some(result) = connections.next(), if !connections.is_empty() => {
-                    report_connection_exit(&result);
-                }
-                result = &mut accepted => {
-                    let (stream, remote_addr) = result.context("axum listener accept failed")?;
-                    accepted.set(accept_with_retry(accept_next));
-                    // One transient accepted socket; no parser, task or waiter on refusal.
-                    if connections.len() >= ingress.max_connections() {
-                        drop(stream);
-                        continue;
-                    }
-                    let responses = EgressConnection::default();
-                    let connection_service = service.for_connection(remote_addr, responses.clone());
-                    connections.push(AssertUnwindSafe(serve_http1(stream, connection_service, responses, ingress)).catch_unwind());
-                }
+            () = sleep_until(deadline) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "grace_exhausted", grace, true);
+                outcome = Err(failure("shutdown", "budget", "grace exhausted"));
+                break;
+            }
+            Some(result) = tasks.next() => {
+                report_connection_exit(&result);
             }
         }
-        // Dropping the bounded owner releases sockets, parser buffers and egress attempts.
-        drop(connections);
-        Ok(())
-    };
-    runtime.block_on(executor.run_until(serve))
+    }
+    tasks.clear();
+    // Every connection has settled, so no handler can register more work. Tasks share the grace.
+    // An idle tracker wins over a deadline that passed while the select was being set up.
+    if outcome.is_ok() {
+        tokio::select! {
+            biased;
+            signal = next_signal(signals) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "forced_stop", grace, true);
+                outcome = Err(signal.err().unwrap_or_else(|| failure("shutdown", "signal", "forced stop")));
+            }
+            () = after_response.wait_idle() => {}
+            () = sleep_until(deadline) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "grace_exhausted", grace, true);
+                outcome = Err(failure("shutdown", "budget", "grace exhausted"));
+            }
+        }
+    }
+    outcome
 }
 
 async fn accept_with_retry<Accepted, AcceptFuture>(
@@ -516,6 +1117,20 @@ fn report_connection_exit(result: &ConnectionResult) {
     }
 }
 
+fn log_native_lifecycle(phase: LifecyclePhase, reason: &'static str, grace: Duration, fault: bool) {
+    // Callers are private owner branches and pass fixed categories, never returned errors.
+    let phase_name = match phase {
+        LifecyclePhase::Starting => "starting",
+        LifecyclePhase::Ready => "ready",
+        LifecyclePhase::Draining => "draining",
+        LifecyclePhase::Stopped => "stopped",
+    };
+    let level = if fault { Level::Error } else { Level::Info };
+    let _logged = catch_unwind(
+        || log::log!(target: "edgezero::native", level, "event=lifecycle phase={phase_name} reason={reason} grace_ms={}", grace.as_millis()),
+    );
+}
+
 /// Entry point for an Axum dev-server application.
 ///
 /// Portable store config is baked into `A` by the `app!` macro; adapter-specific
@@ -537,12 +1152,59 @@ where
 }
 
 fn app_logger(env: &EnvConfig) -> SimpleLogger {
-    SimpleLogger::new()
-        .with_level(resolve_logging_level(env))
-        .with_module_level(BOOT_LOG_TARGET, BOOT_LOG_LEVEL)
+    managed_logger(resolve_logging_level(env))
 }
 
-/// Runs an application with the Axum development server.
+fn managed_logger(level: LevelFilter) -> SimpleLogger {
+    // AWS SDK DEBUG/TRACE records can include request and response bodies, such as
+    // `DynamoDB` keys and values, so AWS targets never log below INFO.
+    [
+        "aws_config",
+        "aws_runtime",
+        "aws_sdk",
+        "aws_sigv4",
+        "aws_smithy",
+    ]
+    .into_iter()
+    .fold(
+        SimpleLogger::new()
+            .with_level(level)
+            .with_module_level(BOOT_LOG_TARGET, BOOT_LOG_LEVEL),
+        |logger, target| logger.with_module_level(target, level.min(LevelFilter::Info)),
+    )
+}
+
+/// Generated application entrypoint: retain the development runner unless an
+/// explicit native bindings file is selected. A selected file always enters
+/// strict production startup, where a provider compiled out of the binary fails
+/// closed instead of falling back to local stores.
+///
+/// # Errors
+/// Returns startup or listener errors from the selected runner.
+#[inline]
+pub fn run_generated_app<A>() -> anyhow::Result<()>
+where
+    A: Hooks,
+{
+    let bindings_selected =
+        vars_os().any(|(key, _value)| key.to_str().is_some_and(is_store_bindings_locator_key));
+    if bindings_selected {
+        // `run_production_app` captures all bootstrap settings and the selected
+        // bindings document once, then rejects unavailable compiled providers.
+        run_production_app::<A>()
+    } else {
+        // Preserve existing generated local-development behavior exactly when
+        // no native bindings locator was selected.
+        run_app::<A>()
+    }
+}
+
+fn is_store_bindings_locator_key(key: &str) -> bool {
+    config_path(key, cfg!(windows)).is_some_and(|path| path == ["store_bindings_file"])
+}
+
+/// Runs an application with the Axum development server. Use [`run_generated_app`]
+/// or [`run_production_app`] for an environment-selected native bindings file.
 ///
 /// # Errors
 /// Returns an error if logger setup, application configuration, runtime setup, store initialization, listener
@@ -555,60 +1217,550 @@ where
     run_app_with_preflight::<A, _>(|| Ok(()))
 }
 
-/// Run a startup check after logger initialization and before application configuration.
-///
-/// Useful for capability validation in embedded runners. Applications that own logging
-/// must install their backend and filters before calling this function.
+/// Runs a startup check after logging and policy validation, before app configuration.
 ///
 /// # Errors
-/// Returns an error if logger setup, `preflight`, application configuration, runtime setup,
-/// store initialization, listener binding, or connection serving fails.
+/// Returns an error for logging, preflight, configuration, stores, or serving failure.
 #[inline]
 pub fn run_app_with_preflight<A, F>(preflight: F) -> anyhow::Result<()>
 where
     A: Hooks,
     F: FnOnce() -> anyhow::Result<()>,
 {
-    let env = EnvConfig::from_env();
+    /// Startup error context and warning when this runner skips a baked geo table.
+    const IGNORED_MANIFEST_GEO: &str = "the development runner (run_app, and run_generated_app \
+        without EDGEZERO__STORE_BINDINGS_FILE) ignores [adapters.axum.geo]; only \
+        EDGEZERO__ADAPTER__GEO__* settings select geo here, and run_production_app applies \
+        the table";
+    let (env, json_body_limit, mut native) = capture_dev_environment(vars_os())?;
+    // The dev server ignores the manifest table: its deployment-only values are
+    // usually absent locally. Settings alone opt a dev run into geo.
+    let ignores_manifest_geo = geo::has_manifest_geo(&A::manifest());
+    let resolved = geo::resolve(None, &env, &BakedManifest::Absent, &native.policy);
+    let geo = if ignores_manifest_geo {
+        resolved.context(IGNORED_MANIFEST_GEO)?
+    } else {
+        resolved?
+    };
     if !A::owns_logging() {
         app_logger(&env)
             .init()
             .context("failed to initialize application logger")?;
+    }
+    if ignores_manifest_geo {
+        log::warn!(target: BOOT_LOG_TARGET, "{IGNORED_MANIFEST_GEO}");
     }
     let ingress = AxumIngressConfig::from_env(&env)?;
     let config_limits = ConfigStoreLimits::from_env(&env)?;
     log::info!("[edgezero] axum HTTP/1 ingress limits: {ingress:?}");
     log::info!("[edgezero] axum config snapshot limits: {config_limits:?}");
     preflight()?;
-    let app = build_app_for_dispatch::<A>()?;
-    let stores = A::stores();
-    let kv_init_requirement = kv_init_requirement(stores);
-    let kv_registry = build_kv_registry(stores.kv, &env, kv_init_requirement)?;
-    let config_registry = build_config_registry(stores.config, &env, config_limits)?;
-    let secret_registry = build_secret_registry(stores.secrets, &env);
-
     let resolution = resolve_addr(&env);
-    for warning in &resolution.warnings {
-        log::warn!(target: BOOT_LOG_TARGET, "{warning}");
-    }
-    let addr = resolution.addr;
-    log::info!("[edgezero] starting axum server on http://{addr}");
+    run_local(
+        ListenerSource::Bind(resolution.addr),
+        RunMode::Development { ctrl_c: true },
+        ingress,
+        future::pending::<()>(),
+        async move {
+            let app = build_app_for_dispatch::<A>()?;
+            let metadata = A::stores();
+            for warning in &resolution.warnings {
+                log::warn!(target: BOOT_LOG_TARGET, "{warning}");
+            }
+            let stores = PreparedStores {
+                kv: build_kv_registry(
+                    metadata.kv,
+                    &env,
+                    kv_init_requirement(metadata),
+                    app.record_store_requirements(),
+                )?,
+                config: build_config_registry(metadata.config, &env, config_limits)?,
+                secrets: build_secret_registry(metadata.secrets, &env),
+            };
+            let max_object_bytes = geo.max_object_bytes(None)?;
+            native.geo = geo.prepare(stores.kv(), max_object_bytes).await?;
+            prepare_transport(app, stores, json_body_limit, native)
+        },
+    )
+}
 
-    AxumDevServer {
-        app,
-        config: AxumDevServerConfig {
-            addr,
-            enable_ctrl_c: true,
-            ingress,
-        },
-        stores: Stores {
-            config_registry,
-            kv_registry,
-            secret_registry,
-            ..Stores::default()
-        },
+fn capture_dev_environment<I>(vars: I) -> anyhow::Result<(EnvConfig, JsonBodyLimit, NativeHosting)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut pairs = Vec::new();
+    for (os_key, os_value) in vars {
+        let Some(key) = os_key.to_str() else {
+            continue;
+        };
+        if is_store_bindings_locator_key(key) {
+            return Err(failure(
+                "settings",
+                "STORE_BINDINGS_FILE",
+                "not supported by the development runner; use run_generated_app or run_production_app",
+            ));
+        }
+        let setting = config_path(key, cfg!(windows)).and_then(|path| {
+            native_limit_setting(&path)
+                .or_else(|| native_request_setting(&path))
+                .or_else(|| geo_setting(&path))
+        });
+        match (os_value.to_str(), setting) {
+            (Some(value), _) => pairs.push((key.to_owned(), value.to_owned())),
+            (None, Some(category)) => {
+                return Err(failure("settings", category, "non-Unicode value"));
+            }
+            (None, None) => {}
+        }
     }
-    .run()
+    let env = EnvConfig::from_vars(pairs);
+    let limit = JsonBodyLimit::from_config(&env)?;
+    let (policy, request_records) = native_settings(&env)?;
+    let ja4 = TrustedJa4Header::from_env(&env)?.map(Ja4Selection::Generic);
+    if let Some(selection) = &ja4 {
+        selection.check_managed()?;
+    }
+    Ok((
+        env,
+        limit,
+        NativeHosting {
+            policy,
+            request_records,
+            diagnostics: NativeDiagnosticsHandle::new(),
+            geo: NativeGeo::default(),
+            ja4,
+        },
+    ))
+}
+
+fn init_logging<A>(level: LevelFilter, grace: Duration) -> anyhow::Result<()>
+where
+    A: Hooks,
+{
+    if !A::owns_logging() {
+        managed_logger(level)
+            .init()
+            .map_err(|_error| failure("logging", "application", "initialization failed"))?;
+        // The runtime's first Starting record ran before this logger was installed.
+        log_native_lifecycle(LifecyclePhase::Starting, "starting", grace, false);
+    }
+    Ok(())
+}
+
+fn no_initialize<'startup>(
+    _app: &'startup mut App,
+    _stores: &'startup PreparedStores,
+) -> LocalStartupFuture<'startup> {
+    Box::pin(future::ready(Ok(())))
+}
+
+/// Runs strict framework startup with SIGINT and Unix SIGTERM. No callback is
+/// required. Ready does not claim application-specific schema/bootstrap checks.
+///
+/// # Errors
+/// Returns classified startup/runner errors or non-success for forced shutdown.
+#[inline]
+pub fn run_production_app<A>() -> anyhow::Result<()>
+where
+    A: Hooks,
+{
+    run_production_app_with_initializer::<A, _>(no_initialize)
+}
+
+/// Runs strict startup plus exactly one application-owned local initializer.
+/// Pass an inline `|app, stores| Box::pin(async move { ... })` or a boxed function
+/// so Rust can infer the higher-ranked borrow lifetime. Futures need not be Send.
+///
+/// # Errors
+/// Returns safe classified errors; callback/provider source chains are discarded.
+#[inline]
+pub fn run_production_app_with_initializer<A, Initialize>(
+    initialize: Initialize,
+) -> anyhow::Result<()>
+where
+    A: Hooks,
+    Initialize: for<'startup> FnOnce(
+        &'startup mut App,
+        &'startup PreparedStores,
+    ) -> LocalStartupFuture<'startup>,
+{
+    let options = AxumRunOptions::from_env()?;
+    let mode = RunMode::ProductionStandalone(options.shutdown_grace());
+    run_production_selected::<A, _, _>(
+        options,
+        NativeStoreOverrides::default(),
+        mode,
+        future::pending::<()>(),
+        initialize,
+    )
+}
+
+/// Runs strict startup with explicit options and an application-owned local initializer.
+/// Installs SIGINT and Unix SIGTERM without merging ambient hosting/store settings.
+///
+/// # Errors
+/// Returns classified startup/runner errors or non-success for forced shutdown.
+#[inline]
+pub fn run_production_app_with_options_and_initializer<A, Initialize>(
+    options: AxumRunOptions,
+    initialize: Initialize,
+) -> anyhow::Result<()>
+where
+    A: Hooks,
+    Initialize: for<'startup> FnOnce(
+        &'startup mut App,
+        &'startup PreparedStores,
+    ) -> LocalStartupFuture<'startup>,
+{
+    let mode = RunMode::ProductionStandalone(options.shutdown_grace());
+    run_production_selected::<A, _, _>(
+        options,
+        NativeStoreOverrides::default(),
+        mode,
+        future::pending::<()>(),
+        initialize,
+    )
+}
+
+/// Runs production with explicit options and caller-owned stop. The host owns
+/// the process logger and signal handlers; no ambient hosting/store settings are merged.
+///
+/// # Errors
+/// Returns classified startup/runner errors or grace exhaustion.
+#[inline]
+pub fn run_app_with_options<A, Stop>(options: AxumRunOptions, stop: Stop) -> anyhow::Result<()>
+where
+    A: Hooks,
+    Stop: Future<Output = ()>,
+{
+    run_app_with_options_and_initializer::<A, _, _>(options, stop, no_initialize)
+}
+
+/// Runs production embedding with app-selected startup checks before acceptance.
+/// The host owns the process logger and signal handlers. Retained cloned KV handles
+/// remain the caller's responsibility after return.
+///
+/// # Errors
+/// Returns classified startup/runner errors or grace exhaustion.
+#[inline]
+pub fn run_app_with_options_and_initializer<A, Initialize, Stop>(
+    options: AxumRunOptions,
+    stop: Stop,
+    initialize: Initialize,
+) -> anyhow::Result<()>
+where
+    A: Hooks,
+    Stop: Future<Output = ()>,
+    Initialize: for<'startup> FnOnce(
+        &'startup mut App,
+        &'startup PreparedStores,
+    ) -> LocalStartupFuture<'startup>,
+{
+    run_app_with_native_stores::<A, _, _>(
+        options,
+        NativeStoreOverrides::default(),
+        stop,
+        initialize,
+    )
+}
+
+/// Runs explicit native bindings and app-owned checks before accepting requests.
+/// Setup futures are polled sequentially on the existing current-thread runtime.
+///
+/// # Errors
+/// Rejects invalid sources before opening local providers or polling deferred setup.
+/// Preparation failures discard all staged handles and skip initializer/readiness.
+#[inline]
+pub fn run_app_with_native_stores<A, Initialize, Stop>(
+    options: AxumRunOptions,
+    overrides: NativeStoreOverrides,
+    stop: Stop,
+    initialize: Initialize,
+) -> anyhow::Result<()>
+where
+    A: Hooks,
+    Stop: Future<Output = ()>,
+    Initialize: for<'startup> FnOnce(
+        &'startup mut App,
+        &'startup PreparedStores,
+    ) -> LocalStartupFuture<'startup>,
+{
+    let mode = RunMode::ProductionEmbedded(options.shutdown_grace());
+    run_production_selected::<A, _, _>(options, overrides, mode, stop, initialize)
+}
+
+fn run_production_selected<A, Initialize, Stop>(
+    options: AxumRunOptions,
+    overrides: NativeStoreOverrides,
+    mode: RunMode,
+    stop: Stop,
+    initialize: Initialize,
+) -> anyhow::Result<()>
+where
+    A: Hooks,
+    Stop: Future<Output = ()>,
+    Initialize: for<'startup> FnOnce(
+        &'startup mut App,
+        &'startup PreparedStores,
+    ) -> LocalStartupFuture<'startup>,
+{
+    let geo = options.native_geo(&A::manifest())?;
+    let mut native = NativeHosting {
+        diagnostics: options.diagnostics(),
+        policy: options.trusted_proxy_policy(),
+        request_records: options.request_records(),
+        geo: NativeGeo::default(),
+        ja4: Ja4Selection::resolve(
+            &A::manifest(),
+            geo.protected_path(),
+            TrustedJa4Header::from_env(options.env_config())?,
+        )?,
+    };
+    let ingress = AxumIngressConfig::from_env(options.env_config())?;
+    run_local(
+        ListenerSource::Bind(options.addr()),
+        mode,
+        ingress,
+        stop,
+        async move {
+            let metadata = A::stores();
+            let sources = NativeSourcePlan::validate(metadata, &options, overrides)?;
+            let max_object_bytes = geo.max_object_bytes(Some(&sources))?;
+            if let RunMode::ProductionStandalone(grace) = mode {
+                init_logging::<A>(options.logging_level(), grace)?;
+            }
+            let mut app = App::build::<A>(crate::AXUM_PLATFORM)
+                .map_err(|_error| failure("configure", "application", "assembly failed"))?;
+            let stores = build_production_stores_with_records(
+                metadata,
+                &options,
+                sources,
+                app.record_store_requirements(),
+            )
+            .await?;
+            native.geo = geo.prepare(stores.kv(), max_object_bytes).await?;
+            let transport = AxumOutboundClient::try_transport()
+                .map_err(|_error| failure("transport", "HTTP client", "initialization failed"))?;
+            initialize(&mut app, &stores).await.map_err(|error| {
+                let category = error.store_extraction_reason().map_or_else(
+                    || "application checks failed".to_owned(),
+                    |reason| format!("{reason:?}"),
+                );
+                failure("initializer", "application", &category)
+            })?;
+            Ok((app, stores, transport, options.json_body_limit(), native))
+        },
+    )
+}
+
+fn check_data_write_access(root: &Path) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _attempt in 0..8_u8 {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(
+            ".edgezero-write-check-{}-{sequence}",
+            process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                fs::remove_file(path).map_err(|_error| {
+                    failure("stores", "DATA_DIR", "write-probe cleanup failed")
+                })?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(_error) => return Err(failure("stores", "DATA_DIR", "directory is not writable")),
+        }
+    }
+    Err(failure("stores", "DATA_DIR", "write-probe unavailable"))
+}
+
+#[cfg(test)]
+async fn build_production_stores(
+    metadata: StoresMetadata,
+    options: &AxumRunOptions,
+    sources: NativeSourcePlan,
+) -> anyhow::Result<PreparedStores> {
+    build_production_stores_with_records(
+        metadata,
+        options,
+        sources,
+        &RecordStoreRequirements::new(),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep all sequential staging in one ownership scope before atomic publication"
+)]
+async fn build_production_stores_with_records(
+    metadata: StoresMetadata,
+    options: &AxumRunOptions,
+    sources: NativeSourcePlan,
+    requirements: &RecordStoreRequirements,
+) -> anyhow::Result<PreparedStores> {
+    sources.validate_record_requirements(requirements, options)?;
+    let mut config = BTreeMap::new();
+    let mut kv = BTreeMap::new();
+    let mut secrets = BTreeMap::new();
+    let mut resident = 0_usize;
+    let mut sessions = sources.sessions()?;
+    for (id, source) in sources.config {
+        let binding = match source {
+            NativeStoreSource::BuiltIn(builtin) => sessions.prepare_config(builtin, id).await?,
+            local @ (NativeStoreSource::Local
+            | NativeStoreSource::Ready(_)
+            | NativeStoreSource::Prepare(_)) => {
+                native_stores::prepare(local, "config", id, || {
+                    let root = options
+                        .config_dir()
+                        .ok_or_else(|| failure("settings", "CONFIG_DIR", "required"))?;
+                    let store = AxumConfigStore::load_required_at_startup(
+                        &root.join(format!("local-config-{id}.json")),
+                        sources.config_limits,
+                        resident,
+                    )
+                    .map_err(|error| failure("config", id, error.category()))?;
+                    resident = resident
+                        .checked_add(store.resident_allocation_bytes())
+                        .ok_or_else(|| failure("config", id, "snapshot allocation limit"))?;
+                    Ok(ConfigStoreBinding {
+                        handle: ConfigStoreHandle::new(Arc::new(store)),
+                        default_key: options.env_config().store_key("config", id),
+                    })
+                })
+                .await?
+            }
+        };
+        config.insert(id.to_owned(), binding);
+    }
+    let mut handles: BTreeMap<String, KvHandle> = BTreeMap::new();
+    if sources
+        .kv
+        .values()
+        .any(|source| matches!(source, NativeStoreSource::Local))
+    {
+        check_data_write_access(
+            options
+                .data_dir()
+                .ok_or_else(|| failure("settings", "DATA_DIR", "required"))?,
+        )?;
+    }
+    for (id, source) in sources.kv {
+        let handle = match source {
+            NativeStoreSource::BuiltIn(builtin) => {
+                sessions
+                    .prepare_kv(builtin, id, requirements.get(id))
+                    .await?
+            }
+            local @ (NativeStoreSource::Local
+            | NativeStoreSource::Ready(_)
+            | NativeStoreSource::Prepare(_)) => {
+                native_stores::prepare(local, "kv", id, || {
+                    let root = options
+                        .data_dir()
+                        .ok_or_else(|| failure("settings", "DATA_DIR", "required"))?;
+                    let name = options.env_config().store_name("kv", id);
+                    if let Some(handle) = handles.get(&name) {
+                        return Ok(handle.clone());
+                    }
+                    let path = root.join(kv_store_file_name(&name));
+                    let store = match requirements.get(id) {
+                        Some(layout) => PersistentKvStore::new_records(path, layout.clone())
+                            .map_err(record_open_failure),
+                        None => PersistentKvStore::open(&path),
+                    }
+                    .map_err(|error| failure("KV", id, error.category()))?;
+                    let handle = KvHandle::new(Arc::new(store));
+                    handles.insert(name, handle.clone());
+                    Ok(handle)
+                })
+                .await?
+            }
+        };
+        kv.insert(id.to_owned(), handle);
+    }
+    validate_prepared_record_bindings(&kv, requirements)?;
+    let environment_secrets = SecretHandle::new(Arc::new(EnvSecretStore::new()));
+    for (id, source) in sources.secrets {
+        let binding = match source {
+            NativeStoreSource::BuiltIn(builtin) => sessions.prepare_secrets(builtin, id).await?,
+            local @ (NativeStoreSource::Local
+            | NativeStoreSource::Ready(_)
+            | NativeStoreSource::Prepare(_)) => {
+                native_stores::prepare(local, "secrets", id, || {
+                    Ok(BoundSecretStore::new(
+                        environment_secrets.clone(),
+                        options.env_config().store_name("secrets", id),
+                    ))
+                })
+                .await?
+            }
+        };
+        secrets.insert(id.to_owned(), binding);
+    }
+    Ok(PreparedStores {
+        config: finish_registry(metadata.config, config, "config")?,
+        kv: finish_registry(metadata.kv, kv, "kv")?,
+        secrets: finish_registry(metadata.secrets, secrets, "secrets")?,
+    })
+}
+
+fn validate_prepared_record_bindings(
+    handles: &BTreeMap<String, KvHandle>,
+    requirements: &RecordStoreRequirements,
+) -> anyhow::Result<()> {
+    for (id, layout) in requirements {
+        let records = handles
+            .get(id)
+            .ok_or_else(|| failure("kv", id, "required record binding missing"))?
+            .require_records()
+            .map_err(|error| failure("kv", id, native_stores::record_capability_failure(&error)))?;
+        if records.binding().layout != *layout {
+            return Err(failure("kv", id, "supplied record layout mismatch"));
+        }
+    }
+    let mut scopes = BTreeMap::new();
+    for (id, handle) in handles {
+        if let Ok(records) = handle.require_records() {
+            let binding = records.binding();
+            let scope = (binding.scope.clone(), binding.format.clone());
+            if scopes
+                .insert(scope, binding.layout.clone())
+                .is_some_and(|previous| previous != binding.layout)
+            {
+                return Err(failure(
+                    "kv",
+                    id,
+                    "shared backing store has conflicting record layouts",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish_registry<H>(
+    metadata: Option<StoreMetadata>,
+    handles: BTreeMap<String, H>,
+    kind: &str,
+) -> anyhow::Result<Option<StoreRegistry<H>>>
+where
+    H: Clone,
+{
+    metadata
+        .map(|meta| {
+            StoreRegistry::from_parts(handles, meta.default.to_owned())
+                .ok_or_else(|| failure(kind, meta.default, "invalid declared default binding"))
+        })
+        .transpose()
 }
 
 /// Build the per-request KV registry from baked store metadata.
@@ -620,39 +1772,36 @@ fn build_kv_registry(
     kv_meta: Option<StoreMetadata>,
     env: &EnvConfig,
     init: KvInitRequirement,
+    requirements: &RecordStoreRequirements,
 ) -> anyhow::Result<Option<KvRegistry>> {
+    validate_local_record_declarations(kv_meta, env, requirements)?;
     let Some(meta) = kv_meta else {
         return Ok(None);
     };
 
     let mut by_id: BTreeMap<String, KvHandle> = BTreeMap::new();
+    let mut handles: BTreeMap<String, KvHandle> = BTreeMap::new();
     for id in meta.ids {
         let store_name = env.store_name("kv", id);
+        if let Some(handle) = handles.get(&store_name) {
+            by_id.insert((*id).to_owned(), handle.clone());
+            continue;
+        }
         let kv_path = kv_store_path(&store_name);
-        let handle = match kv_handle_from_path(&kv_path) {
+        let layout = requirements.get(*id);
+        let handle = match kv_handle_from_path_with_records(&kv_path, layout) {
             Ok(handle) => handle,
-            Err(err) => match init {
-                KvInitRequirement::Optional => {
-                    log::warn!(
-                        target: BOOT_LOG_TARGET,
-                        "KV store '{}' (id `{}`) could not be initialized at {}: {}",
-                        store_name,
-                        id,
-                        kv_path.display(),
-                        err
-                    );
+            Err(error) => match init {
+                KvInitRequirement::Optional if layout.is_none() => {
+                    log::warn!(target: BOOT_LOG_TARGET, "KV store id `{id}`: {}; omitting optional binding", error.category());
                     continue;
                 }
-                KvInitRequirement::Required => {
-                    return Err(err.context(format!(
-                        "KV store '{}' (id `{}`) is explicitly configured for axum but could not be initialized at {}",
-                        store_name,
-                        id,
-                        kv_path.display()
-                    )));
+                KvInitRequirement::Required | KvInitRequirement::Optional => {
+                    return Err(failure("KV", id, error.category()));
                 }
             },
         };
+        handles.insert(store_name, handle.clone());
         by_id.insert((*id).to_owned(), handle);
     }
 
@@ -665,6 +1814,41 @@ fn build_kv_registry(
         );
     }
     Ok(StoreRegistry::from_parts(by_id, default_id))
+}
+
+fn validate_local_record_declarations(
+    metadata: Option<StoreMetadata>,
+    env: &EnvConfig,
+    requirements: &RecordStoreRequirements,
+) -> anyhow::Result<()> {
+    for id in requirements.keys() {
+        if !metadata.is_some_and(|meta| meta.ids.contains(&id.as_str())) {
+            return Err(failure(
+                "kv",
+                id,
+                "record declaration uses an undeclared ID",
+            ));
+        }
+    }
+    // None requests the ordinary table, not an inherited record format. Mixing
+    // it with a declared layout would silently redirect one alias's value rows.
+    let mut layouts = BTreeMap::new();
+    if let Some(meta) = metadata {
+        for id in meta.ids {
+            let layout = requirements.get(*id);
+            if layouts
+                .insert(env.store_name("kv", id), layout)
+                .is_some_and(|previous| previous != layout)
+            {
+                return Err(failure(
+                    "kv",
+                    id,
+                    "shared backing store has conflicting record layouts",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build the per-request config registry from the per-id local-file stores.
@@ -746,8 +1930,8 @@ fn build_config_registry_at(
     Ok(StoreRegistry::from_parts(by_id, default_id))
 }
 
-/// Build the per-request secret registry. Axum is `Single` for secrets — every
-/// declared id maps to the same env-backed [`EnvSecretStore`]. Each binding
+/// Build the per-request local secret registry. Every declared ID maps to the
+/// shared env-backed [`EnvSecretStore`], without limiting the number of IDs. Each binding
 /// captures the platform store name resolved from
 /// `EDGEZERO__STORES__SECRETS__<ID>__NAME` (defaulting to the logical id);
 /// the axum env-secret backend ignores the name on lookup, so the binding
@@ -827,6 +2011,7 @@ mod tests {
             log::info!(target: edgezero_core::BOOT_LOG_TARGET, "boot-info-probe");
             log::warn!("runtime-warning-probe");
             log::debug!("runtime-debug-probe");
+            aws_sdk_log_probes();
             Err(EdgeError::service_unavailable("stop before listening"))
         }
 
@@ -868,6 +2053,119 @@ mod tests {
 
         fn routes() -> Result<RouterService, EdgeError> {
             Ok(RouterService::builder().build())
+        }
+    }
+
+    #[test]
+    fn generated_entry_selects_native_mode_only_for_bindings_locator() {
+        assert!(is_store_bindings_locator_key(
+            "EDGEZERO__STORE_BINDINGS_FILE"
+        ));
+        assert!(is_store_bindings_locator_key(
+            "EDGEZERO__store_bindings_file"
+        ));
+        assert!(!is_store_bindings_locator_key(
+            "EDGEZERO__ADAPTER__DATA_DIR"
+        ));
+        assert!(!is_store_bindings_locator_key(
+            "EDGEZERO_STORE_BINDINGS_FILE"
+        ));
+        for key in [
+            "edgezero__store_bindings_file",
+            "EdGeZeRo__STORE_BINDINGS_FILE",
+        ] {
+            assert_eq!(is_store_bindings_locator_key(key), cfg!(windows));
+        }
+    }
+
+    #[test]
+    fn development_capture_refuses_binding_locator_without_consulting_its_value() {
+        let Err(error) = capture_dev_environment([(
+            "EDGEZERO__STORE_BINDINGS_FILE".into(),
+            "BINDINGS_PATH_SENTINEL".into(),
+        )]) else {
+            panic!("a development runner must not ignore an explicit store selection");
+        };
+        assert_eq!(error.chain().count(), 1);
+        assert!(error.to_string().contains("use run_generated_app"));
+        assert!(!format!("{error:?}").contains("BINDINGS_PATH_SENTINEL"));
+        capture_dev_environment([]).expect("local development still works without a locator");
+    }
+
+    #[test]
+    fn generated_bindings_locator_child() {
+        let Ok(expected) = env::var("EDGEZERO_TEST_BINDINGS_ERROR") else {
+            return;
+        };
+        // This hook fails construction even if dispatch incorrectly selects local defaults.
+        let error = run_generated_app::<FailingConfiguration>().expect_err("startup failure");
+        assert_eq!(error.to_string(), expected);
+        // Strict native capture is category-only; the unchanged dev entry retains its source.
+        assert_eq!(
+            error.chain().count(),
+            if expected.starts_with("startup ") {
+                1
+            } else {
+                2
+            }
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn generated_locator_casing_and_non_unicode_fail_closed() {
+        use std::ffi::OsString;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt as _;
+        #[cfg(windows)]
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let root = tempfile::tempdir().expect("root");
+        let missing = root.path().join("missing.toml");
+        #[cfg(unix)]
+        let non_unicode = OsString::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let non_unicode = OsString::from_wide(&[0xd800]);
+        for prefix in ["EDGEZERO__", "edgezero__", "EdGeZeRo__"] {
+            for (value, selected_error) in [
+                (
+                    missing.clone().into_os_string(),
+                    "startup settings: bindings: native bindings file unavailable",
+                ),
+                (
+                    non_unicode.clone(),
+                    "startup settings: STORE_BINDINGS_FILE: non-Unicode value",
+                ),
+            ] {
+                let recognized = prefix == "EDGEZERO__" || cfg!(windows);
+                // Non-Unicode rejection belongs to selected strict startup; do not exercise
+                // the unchanged development runner's Unicode-only environment collection.
+                if !recognized && value.to_str().is_none() {
+                    continue;
+                }
+                let expected = if recognized {
+                    selected_error
+                } else {
+                    "application configuration failed"
+                };
+                let output = Command::new(env::current_exe().expect("test executable"))
+                    .args([
+                        "--exact",
+                        "dev_server::tests::generated_bindings_locator_child",
+                    ])
+                    .env_clear()
+                    .env("EDGEZERO_TEST_BINDINGS_ERROR", expected)
+                    .env(format!("{prefix}store_bindings_file"), value)
+                    .output()
+                    .expect("isolated generated entrypoint");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{stdout}\n{stderr}");
+                assert!(
+                    stdout.contains("1 passed"),
+                    "child test must execute: {stdout}"
+                );
+            }
         }
     }
 
@@ -1034,12 +2332,48 @@ mod tests {
         format!("{stdout}\n{stderr}")
     }
 
+    fn strict_logging_options() -> AxumRunOptions {
+        AxumRunOptions::from_vars([(
+            "EDGEZERO__LOGGING__LEVEL",
+            env::var("EDGEZERO__LOGGING__LEVEL").expect("probe logging level"),
+        )])
+        .expect("strict probe options")
+    }
+
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one isolated child entry point dispatches every startup logging scenario by name"
+    )]
     fn startup_logging_child() {
         let Ok(scenario) = env::var("EDGEZERO_TEST_LOGGING_SCENARIO") else {
             return;
         };
         let result = match scenario.as_str() {
+            "strict-managed" => run_production_app_with_options_and_initializer::<
+                LoggingConfiguration,
+                _,
+            >(strict_logging_options(), no_initialize),
+            "strict-invalid-sources" => {
+                SimpleLogger::new().init().expect("existing logger");
+                let mut overrides = NativeStoreOverrides::default();
+                overrides
+                    .prepare_config("undeclared", async { panic!("setup must not be polled") })
+                    .expect("deferred source");
+                let result = run_app_with_native_stores::<LoggingConfiguration, _, _>(
+                    strict_logging_options(),
+                    overrides,
+                    future::pending::<()>(),
+                    no_initialize,
+                );
+                assert!(
+                    result
+                        .expect_err("source error must precede logger conflict")
+                        .to_string()
+                        .contains("undeclared binding"),
+                );
+                return;
+            }
             "invalid-ingress" => {
                 let result = run_app_with_preflight::<LoggingConfiguration, _>(|| {
                     panic!(
@@ -1054,30 +2388,50 @@ mod tests {
                 );
                 return;
             }
-            "installed" => {
+            "installed" | "strict-installed" => {
                 SimpleLogger::new()
                     .with_level(LevelFilter::Trace)
                     .init()
                     .expect("existing logger");
-                let result = run_app_with_preflight::<LoggingConfiguration, _>(|| {
-                    log::warn!(target: BOOT_LOG_TARGET, "unexpected-preflight-probe");
-                    Ok(())
-                });
+                let strict = scenario == "strict-installed";
+                let result = if strict {
+                    run_production_app_with_options_and_initializer::<LoggingConfiguration, _>(
+                        strict_logging_options(),
+                        no_initialize,
+                    )
+                } else {
+                    run_app_with_preflight::<LoggingConfiguration, _>(|| {
+                        log::warn!(target: BOOT_LOG_TARGET, "unexpected-preflight-probe");
+                        Ok(())
+                    })
+                };
+                let expected = if strict {
+                    "startup logging: application: initialization failed"
+                } else {
+                    "failed to initialize application logger"
+                };
                 assert_eq!(
                     result
                         .expect_err("logger conflict must stop startup")
                         .to_string(),
-                    "failed to initialize application logger"
+                    expected
                 );
                 return;
             }
-            "owned" => {
+            "owned" | "strict-owned" => {
                 SimpleLogger::new()
                     .with_level(LevelFilter::Trace)
                     .init()
                     .expect("owned logger");
                 log::set_max_level(LevelFilter::Debug);
-                let result = run_app::<OwnedLoggingConfiguration>();
+                let result = if scenario == "strict-owned" {
+                    run_production_app_with_options_and_initializer::<OwnedLoggingConfiguration, _>(
+                        strict_logging_options(),
+                        no_initialize,
+                    )
+                } else {
+                    run_app::<OwnedLoggingConfiguration>()
+                };
                 assert_eq!(log::max_level(), LevelFilter::Debug);
                 result
             }
@@ -1176,13 +2530,77 @@ mod tests {
                 level == "trace",
                 "{output}"
             );
+            assert_aws_targets_capped_at_info(&output, level);
         }
+    }
+
+    #[test]
+    fn strict_logging_is_ready_before_configure_with_separate_boot_filter() {
+        for level in ["off", "error", "trace"] {
+            let output = logging_probe("strict-managed", level);
+            assert!(output.contains("boot-warning-probe"), "{output}");
+            assert!(!output.contains("boot-info-probe"), "{output}");
+            assert_eq!(
+                output.contains("runtime-warning-probe"),
+                level == "trace",
+                "{output}"
+            );
+            assert_eq!(
+                output.contains("runtime-debug-probe"),
+                level == "trace",
+                "{output}"
+            );
+            assert_aws_targets_capped_at_info(&output, level);
+        }
+    }
+
+    /// SDK `tracing` events reach the `log` facade with their crate targets.
+    fn aws_sdk_log_probes() {
+        tracing::info!(target: "aws_config::probe", "aws-sdk-info-probe");
+        tracing::debug!(target: "aws_sdk_dynamodb::probe", "aws-sdk-debug-probe");
+        tracing::trace!(
+            target: "aws_smithy_runtime::client::orchestrator",
+            "aws-sdk-trace-probe"
+        );
+    }
+
+    /// SDK DEBUG/TRACE records can carry request and response bodies, so the managed
+    /// logger keeps AWS targets at INFO even when the application runs at TRACE.
+    fn assert_aws_targets_capped_at_info(output: &str, level: &str) {
+        assert_eq!(
+            output.contains("aws-sdk-info-probe"),
+            level == "trace",
+            "{output}"
+        );
+        assert!(!output.contains("aws-sdk-debug-probe"), "{output}");
+        assert!(!output.contains("aws-sdk-trace-probe"), "{output}");
+    }
+
+    #[test]
+    fn strict_logger_conflict_prevents_configuration() {
+        let output = logging_probe("strict-installed", "trace");
+        assert!(!output.contains("boot-warning-probe"), "{output}");
+    }
+
+    #[test]
+    fn strict_owned_logging_preserves_backend_and_facade_filter() {
+        let output = logging_probe("strict-owned", "off");
+        assert!(output.contains("runtime-debug-probe"), "{output}");
+        assert!(output.contains("aws-sdk-debug-probe"), "{output}");
+        assert!(output.contains("boot-info-probe"), "{output}");
+    }
+
+    #[test]
+    fn strict_source_validation_precedes_logging_and_configuration() {
+        let output = logging_probe("strict-invalid-sources", "trace");
+        assert!(!output.contains("boot-warning-probe"), "{output}");
     }
 
     #[test]
     fn owned_logging_preserves_backend_and_facade_filter() {
         let output = logging_probe("owned", "off");
         assert!(output.contains("runtime-debug-probe"), "{output}");
+        assert!(output.contains("aws-sdk-debug-probe"), "{output}");
         assert!(
             output.contains("boot-info-probe"),
             "application owns boot filtering: {output}"
@@ -1254,6 +2672,45 @@ mod tests {
     }
 
     #[test]
+    fn initializer_borrows_inputs_across_await_and_captures_rc() {
+        use futures::executor::block_on;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        async fn initialize<Initialize>(
+            app: &mut App,
+            stores: &PreparedStores,
+            callback: Initialize,
+        ) -> Result<(), EdgeError>
+        where
+            Initialize: for<'startup> FnOnce(
+                &'startup mut App,
+                &'startup PreparedStores,
+            ) -> LocalStartupFuture<'startup>,
+        {
+            callback(app, stores).await
+        }
+        let calls = Rc::new(Cell::new(0_u32));
+        let recorded = Rc::clone(&calls);
+        let mut owned_app = App::new(RouterService::builder().build());
+        block_on(initialize(
+            &mut owned_app,
+            &PreparedStores::default(),
+            move |app, stores| {
+                Box::pin(async move {
+                    future::ready(()).await;
+                    assert!(stores.config().is_none());
+                    app.insert_state(Arc::<str>::from("initialized"));
+                    recorded.set(recorded.get() + 1);
+                    Ok(())
+                })
+            },
+        ))
+        .expect("initialize");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
     fn default_config_uses_expected_address() {
         let config = AxumDevServerConfig::default();
         assert_eq!(config.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -1288,6 +2745,121 @@ mod tests {
     }
 
     #[test]
+    fn json_limit_development_capture_and_explicit_router_builder() {
+        let (env, selected, _native) = capture_dev_environment([
+            (
+                OsString::from("EDGEZERO__ADAPTER__HOST"),
+                OsString::from("invalid-host"),
+            ),
+            (
+                OsString::from("EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES"),
+                OsString::from("64"),
+            ),
+        ])
+        .expect("permissive bind and strict JSON option");
+        assert_eq!(selected.get().get(), 64);
+        assert_eq!(resolve_addr(&env).addr.ip(), addr::DEFAULT_HOST);
+        let router = RouterService::builder().build();
+        let default = AxumDevServer::new(App::new(router.clone()));
+        assert_eq!(default.json_body_limit.get().get(), 2 * 1024 * 1024);
+        let explicit = AxumDevServer::with_config(App::new(router), AxumDevServerConfig::default())
+            .with_json_body_limit_bytes(64)
+            .expect("builder");
+        let prepared = prepare_transport(
+            explicit.app,
+            explicit.stores.into(),
+            explicit.json_body_limit,
+            explicit.native,
+        )
+        .expect("prepared transport");
+        assert_eq!(prepared.3.get().get(), 64);
+        assert!(
+            AxumDevServer::new(App::new(RouterService::builder().build()))
+                .with_json_body_limit_bytes(0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn development_capture_reads_ja4_trusted_proxy_env() {
+        let header = (
+            OsString::from("EDGEZERO__ADAPTER__JA4_HEADER"),
+            OsString::from("x-ja4"),
+        );
+        let proxies = (
+            OsString::from("EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS"),
+            OsString::from("127.0.0.0/8"),
+        );
+        let (_env, _limit, native) =
+            capture_dev_environment([header.clone(), proxies.clone()]).expect("both JA4 variables");
+        assert!(native.ja4.is_some(), "run_app must pick up the JA4 config");
+        let (_, _, unconfigured) =
+            capture_dev_environment(Vec::<(OsString, OsString)>::new()).expect("no JA4 config");
+        assert!(unconfigured.ja4.is_none());
+        for partial in [header, proxies.clone()] {
+            assert!(
+                capture_dev_environment([partial]).is_err(),
+                "a partial JA4 config must fail startup"
+            );
+        }
+        for name in ["x-forwarded-ja4", "Forwarded"] {
+            let forwarding = (
+                OsString::from("EDGEZERO__ADAPTER__JA4_HEADER"),
+                OsString::from(name),
+            );
+            assert!(
+                capture_dev_environment([forwarding, proxies.clone()]).is_err(),
+                "{name} is stripped before JA4 is read, so startup must fail"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn development_capture_rejects_only_owned_binary_settings() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let binary = OsString::from_vec(vec![0xff]);
+        let (env, selected, _native) = capture_dev_environment([
+            (binary.clone(), OsString::from("ignored")),
+            (OsString::from("UNRELATED"), binary.clone()),
+            (OsString::from("EDGEZERO__ADAPTER__HOST"), binary.clone()),
+            (
+                OsString::from("EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS"),
+                binary.clone(),
+            ),
+            (
+                OsString::from("EDGEZERO__STORES__KV__DEFAULT__NAME"),
+                binary,
+            ),
+        ])
+        .expect("unrelated omissions");
+        assert_eq!(selected.get().get(), 2 * 1024 * 1024);
+        assert!(env.adapter_host().is_none());
+        assert_eq!(env.store_name("kv", "default"), "default");
+        for (path, category) in [
+            ("ADAPTER__INGRESS__MAX_CONNECTIONS", "INGRESS"),
+            ("ADAPTER__CONFIG_STORE__MAX_FILE_BYTES", "CONFIG_STORE"),
+            ("ADAPTER__JSON_BODY_LIMIT_BYTES", "JSON_BODY_LIMIT_BYTES"),
+            ("ADAPTER__TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"),
+            (
+                "ADAPTER__FORWARDING_HEADER_FAMILY",
+                "FORWARDING_HEADER_FAMILY",
+            ),
+            ("LOGGING__REQUEST_RECORDS", "LOGGING__REQUEST_RECORDS"),
+        ] {
+            let owned_error = capture_dev_environment([(
+                OsString::from(format!("EDGEZERO__{path}")),
+                OsString::from_vec(b"PRIVATE_SENTINEL\xff".to_vec()),
+            )])
+            .err()
+            .expect("owned binary setting must fail");
+            assert!(owned_error.to_string().contains(category));
+            assert!(!format!("{owned_error:?}").contains("PRIVATE_SENTINEL"));
+            assert_eq!(owned_error.chain().count(), 1);
+        }
+    }
+
+    #[test]
     fn dev_server_new_uses_default_config() {
         use edgezero_core::router::RouterService;
 
@@ -1295,6 +2867,122 @@ mod tests {
         let server = AxumDevServer::new(App::new(router));
         assert_eq!(server.config.addr.port(), 8787);
         assert!(server.config.enable_ctrl_c);
+    }
+
+    async fn router_json_upload(addr: SocketAddr, body: String, status: u16) -> String {
+        use std::io::ErrorKind;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpStream;
+        use tokio::time::timeout;
+
+        let socket = TcpStream::connect(addr).await.expect("upload connection");
+        let (mut reader, mut writer) = socket.into_split();
+        let request_head = format!(
+            "POST /json HTTP/1.1\r\nHost: fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut bytes = Vec::new();
+        // Keep reading an early 413 even if the peer stops accepting the upload.
+        let (sent, reading) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    writer.write_all(request_head.as_bytes()).await?;
+                    writer.write_all(body.as_bytes()).await
+                },
+                reader.read_to_end(&mut bytes)
+            )
+        })
+        .await
+        .expect("bounded upload and response");
+        let response = String::from_utf8(bytes).expect("UTF-8 response");
+        let (head, payload) = response
+            .split_once("\r\n\r\n")
+            .expect("usable response head");
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("response length"))
+            })
+            .expect("finite response framing");
+        assert_eq!(payload.len(), length, "complete response: {response}");
+        if let Err(error) = reading {
+            assert!(
+                status == 413 && error.kind() == ErrorKind::ConnectionReset,
+                "response read: {error}"
+            );
+        }
+        if let Err(error) = sent {
+            assert_eq!(status, 413, "upload failure without 413: {error}");
+        }
+        payload.to_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn router_only_json_boundaries_for_both_constructors() {
+        use edgezero_core::action;
+        use edgezero_core::extractor::Json;
+        use edgezero_core::http::StatusCode;
+        #[action]
+        async fn count_json(Json(value): Json<String>) -> String {
+            value.len().to_string()
+        }
+        for (with_config, configured_limit) in [
+            (false, None),
+            (true, None),
+            (false, Some(64)),
+            (true, Some(64)),
+        ] {
+            let listener = TokioTcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let addr = listener.local_addr().expect("address");
+            let router = RouterService::builder().post("/json", count_json).build();
+            let server = if with_config {
+                AxumDevServer::with_config(
+                    App::new(router),
+                    AxumDevServerConfig {
+                        addr,
+                        enable_ctrl_c: false,
+                        ..AxumDevServerConfig::default()
+                    },
+                )
+            } else {
+                AxumDevServer::new(App::new(router))
+            };
+            let configured_server = if let Some(limit) = configured_limit {
+                server.with_json_body_limit_bytes(limit).expect("JSON cap")
+            } else {
+                server
+            };
+            let serving =
+                tokio::spawn(
+                    async move { configured_server.serve(listener, future::pending()).await },
+                );
+            let limit = configured_limit.unwrap_or(2 * 1024 * 1024);
+            for (bytes, status) in [
+                (limit, StatusCode::OK),
+                (limit.saturating_add(1), StatusCode::PAYLOAD_TOO_LARGE),
+            ] {
+                let body = format!(
+                    "\"{}\"",
+                    "x".repeat(bytes.checked_sub(2).expect("delimiters"))
+                );
+                let text = router_json_upload(addr, body, status.as_u16()).await;
+                if status == StatusCode::OK {
+                    assert_eq!(text, limit.checked_sub(2).expect("length").to_string());
+                } else {
+                    assert!(text.contains("payload_too_large"));
+                }
+            }
+            serving.abort();
+            assert!(serving.await.expect_err("cancel server").is_cancelled());
+        }
     }
 
     #[test]
@@ -1310,6 +2998,117 @@ mod tests {
         let server = AxumDevServer::with_config(App::new(router), config);
         assert_eq!(server.config.addr.port(), 9000);
         assert!(!server.config.enable_ctrl_c);
+    }
+
+    #[test]
+    fn prepared_stores_preserve_legacy_defaults_and_explicit_registry_precedence() {
+        let temp = tempfile::tempdir().expect("database directory");
+        let config = ConfigStoreHandle::new(Arc::new(
+            AxumConfigStore::from_map([], ConfigStoreLimits::default()).expect("config store"),
+        ));
+        let kv = KvHandle::new(Arc::new(
+            PersistentKvStore::new(temp.path().join("registry.redb")).expect("KV store"),
+        ));
+        let secrets = SecretHandle::new(Arc::new(EnvSecretStore::new()));
+        let with_handles = |server: AxumDevServer| {
+            server
+                .with_config_store(config.clone())
+                .with_kv_handle(kv.clone())
+                .with_secret_handle(secrets.clone())
+        };
+        let legacy: PreparedStores = with_handles(AxumDevServer::new(App::new(
+            RouterService::builder().build(),
+        )))
+        .stores
+        .into();
+        let legacy_config = legacy.config().expect("config registry");
+        let legacy_kv = legacy.kv().expect("KV registry");
+        let legacy_secrets = legacy.secrets().expect("secret registry");
+        assert_eq!(legacy_config.ids().collect::<Vec<_>>(), ["default"]);
+        assert_eq!(legacy_config.default_id(), "default");
+        assert_eq!(
+            legacy_config.default_ref().expect("binding").default_key,
+            "default"
+        );
+        assert_eq!(legacy_kv.ids().collect::<Vec<_>>(), ["default"]);
+        assert_eq!(legacy_kv.default_id(), "default");
+        assert_eq!(legacy_secrets.ids().collect::<Vec<_>>(), ["default"]);
+        assert_eq!(legacy_secrets.default_id(), "default");
+        assert_eq!(
+            legacy_secrets.default_ref().expect("binding").store_name(),
+            "default"
+        );
+
+        let with_registries = |server: AxumDevServer| {
+            server
+                .with_config_registry(ConfigRegistry::single_id(
+                    "application".to_owned(),
+                    ConfigStoreBinding {
+                        handle: config.clone(),
+                        default_key: "settings".to_owned(),
+                    },
+                ))
+                .with_kv_registry(KvRegistry::single_id("sessions".to_owned(), kv.clone()))
+                .with_secret_registry(SecretRegistry::single_id(
+                    "runtime".to_owned(),
+                    BoundSecretStore::new(secrets.clone(), "vault".to_owned()),
+                ))
+        };
+        for registry_first in [true, false] {
+            let unwired = AxumDevServer::new(App::new(RouterService::builder().build()));
+            let server = if registry_first {
+                with_handles(with_registries(unwired))
+            } else {
+                with_registries(with_handles(unwired))
+            };
+            let prepared: PreparedStores = server.stores.into();
+            let config_registry = prepared.config().expect("config registry");
+            let kv_registry = prepared.kv().expect("KV registry");
+            let secret_registry = prepared.secrets().expect("secret registry");
+            assert_eq!(config_registry.default_id(), "application");
+            assert_eq!(
+                config_registry.default_ref().expect("binding").default_key,
+                "settings"
+            );
+            assert_eq!(kv_registry.default_id(), "sessions");
+            assert_eq!(secret_registry.default_id(), "runtime");
+            assert_eq!(
+                secret_registry.default_ref().expect("binding").store_name(),
+                "vault"
+            );
+            assert!(config_registry.named("default").is_none());
+            assert!(kv_registry.named("default").is_none());
+            assert!(secret_registry.named("default").is_none());
+        }
+    }
+
+    #[test]
+    fn bare_kv_handle_normalizes_to_default_unless_a_registry_is_supplied() {
+        let dir = tempfile::tempdir().expect("KV directory");
+        let handle = KvHandle::new(Arc::new(
+            PersistentKvStore::new(dir.path().join("store.redb")).expect("KV"),
+        ));
+        let bare = PreparedStores::from(Stores {
+            kv: Some(handle.clone()),
+            ..Stores::default()
+        });
+        let bare_registry = bare.kv().expect("bare handle is normalized");
+        assert_eq!(bare_registry.default_id(), "default");
+        assert!(bare_registry.named("default").is_some());
+        assert!(bare_registry.named("sessions").is_none());
+
+        let configured = PreparedStores::from(Stores {
+            kv_registry: Some(KvRegistry::single_id("sessions".to_owned(), handle.clone())),
+            kv: Some(handle),
+            ..Stores::default()
+        });
+        let explicit_registry = configured.kv().expect("explicit registry");
+        assert_eq!(explicit_registry.default_id(), "sessions");
+        assert!(explicit_registry.named("sessions").is_some());
+        assert!(
+            explicit_registry.named("default").is_none(),
+            "the bare handle is not a fallback"
+        );
     }
 
     #[test]
@@ -1791,6 +3590,8 @@ mod bounded_ingress_tests {
                 )
                 .expect("ingress"),
                 super::Stores::default(),
+                super::JsonBodyLimit::DEFAULT,
+                super::NativeHosting::default(),
                 pending(),
             ));
             if disconnect {
@@ -1955,6 +3756,10 @@ mod bounded_ingress_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture proves pending handler, body and completion cleanup together"
+    )]
     async fn shutdown_releases_pending_handler_stream_and_completion_resources() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2012,6 +3817,8 @@ mod bounded_ingress_tests {
             false,
             AxumIngressConfig::new(2, 8192, 100, Duration::from_secs(10)).unwrap(),
             super::Stores::default(),
+            super::JsonBodyLimit::DEFAULT,
+            super::NativeHosting::default(),
             pending(),
         ));
         let mut handler = TcpStream::connect(address).await.unwrap();
@@ -2441,6 +4248,221 @@ mod integration_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn server_reads_ja4_only_from_trusted_proxy_peers() {
+        use edgezero_core::ja4::{CapturedJa4, Ja4Source, Ja4Unavailable};
+
+        async fn ja4_state(ctx: RequestContext) -> Result<&'static str, EdgeError> {
+            Ok(match ctx.ja4() {
+                Some(CapturedJa4::Captured {
+                    fingerprint,
+                    source: Ja4Source::TrustedProxyHeader,
+                }) if fingerprint.as_str() == "t13d1516h2_8daaf6152771_e5627efa2ab1" => "captured",
+                Some(CapturedJa4::Unavailable(Ja4Unavailable::NotExposed)) => "not_exposed",
+                _ => "unexpected",
+            })
+        }
+
+        // The test client connects from loopback, so only the first policy trusts it.
+        for (trusted_proxies, expected) in
+            [("127.0.0.0/8", "captured"), ("192.0.2.0/24", "not_exposed")]
+        {
+            let listener = TokioTcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let config = AxumDevServerConfig {
+                addr,
+                enable_ctrl_c: false,
+                ingress: AxumIngressConfig::default(),
+            };
+            let trusted = TrustedJa4Header::parse("x-ja4", trusted_proxies)
+                .expect("should parse trusted proxy config");
+            let server = AxumDevServer::with_config(
+                App::new(RouterService::builder().get("/ja4", ja4_state).build()),
+                config,
+            )
+            .with_trusted_ja4_header(trusted);
+            let handle = tokio::spawn(async move {
+                let _result = server.serve(listener, future::pending()).await;
+            });
+
+            let client = reqwest::Client::new();
+            let url = format!("http://{addr}/ja4");
+            let response = send_with_retry(&client, |http_client| {
+                http_client
+                    .get(url.as_str())
+                    .header("x-ja4", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+            })
+            .await;
+            assert_eq!(response.text().await.expect("body"), expected);
+            handle.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_rejects_a_forwarding_ja4_header_before_serving() {
+        use tokio::time::timeout;
+        let listener = TokioTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let config = AxumDevServerConfig {
+            addr: listener.local_addr().expect("local addr"),
+            enable_ctrl_c: false,
+            ingress: AxumIngressConfig::default(),
+        };
+        let trusted = TrustedJa4Header::parse("x-forwarded-ja4", "127.0.0.0/8")
+            .expect("should parse trusted proxy config");
+        let server = AxumDevServer::with_config(App::new(RouterService::builder().build()), config)
+            .with_trusted_ja4_header(trusted);
+        let result = timeout(
+            Duration::from_secs(10),
+            server.serve(listener, future::pending()),
+        )
+        .await
+        .expect("startup must fail instead of serving");
+        let _error = result.expect_err("forwarding headers are stripped before JA4 is read");
+    }
+
+    // Test-only label: the snapshot's `Debug` deliberately hides addresses.
+    async fn client_info_state(ctx: RequestContext) -> Result<String, EdgeError> {
+        use edgezero_core::client_info::{Capture, PeerAddress, UnavailableReason};
+        let info = ctx.client_info().expect("managed listener snapshot");
+        let source = match info.effective_client() {
+            Capture::Captured(address) => format!("{:?}", address.source()),
+            Capture::Unavailable(reason) => format!("{reason:?}"),
+            _ => "unexpected".to_owned(),
+        };
+        let ip = info
+            .effective_client_ip()
+            .map_or_else(|| "none".to_owned(), |ip| ip.to_string());
+        let peer = info.direct_peer().captured().map_or_else(
+            || "none".to_owned(),
+            |peer| PeerAddress::ip(peer).to_string(),
+        );
+        assert_eq!(
+            info.tls_version().unavailable_reason(),
+            Some(UnavailableReason::NotExposed)
+        );
+        Ok(format!("{source}|{ip}|{peer}"))
+    }
+
+    async fn client_info_over_tcp(
+        bind: &str,
+        policy: TrustedProxyPolicy,
+        headers: &[(&str, &str)],
+    ) -> String {
+        let listener = TokioTcpListener::bind(bind)
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let config = AxumDevServerConfig {
+            addr,
+            enable_ctrl_c: false,
+            ingress: AxumIngressConfig::default(),
+        };
+        let server = AxumDevServer::with_config(
+            App::new(
+                RouterService::builder()
+                    .get("/client", client_info_state)
+                    .build(),
+            ),
+            config,
+        )
+        .with_trusted_proxy_policy(policy);
+        let handle = tokio::spawn(async move {
+            let _result = server.serve(listener, future::pending()).await;
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/client");
+        let response = send_with_retry(&client, |http_client| {
+            let mut request = http_client.get(url.as_str());
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            request
+        })
+        .await;
+        let body = response.text().await.expect("body");
+        handle.abort();
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_projects_checked_ingress_into_client_info() {
+        use crate::trusted_proxy::ForwardingHeaderFamily;
+        use edgezero_core::client_info::{ClientIpSource, UnavailableReason};
+        type Case<'case> = (
+            &'case str,
+            TrustedProxyPolicy,
+            &'case [(&'case str, &'case str)],
+            String,
+        );
+
+        let xff = |cidr: &str| {
+            TrustedProxyPolicy::new(ForwardingHeaderFamily::XForwarded, [cidr]).expect("policy")
+        };
+        let direct = format!("{:?}|127.0.0.1|127.0.0.1", ClientIpSource::DirectPeer);
+        let missing = format!(
+            "{:?}|none|127.0.0.1",
+            ClientIpSource::PeerFallback(UnavailableReason::Missing)
+        );
+        let spoofed = [
+            ("x-forwarded-for", "198.51.100.7"),
+            ("forwarded", "for=198.51.100.8"),
+        ];
+        let cases: [Case<'_>; 7] = [
+            (
+                "127.0.0.1:0",
+                TrustedProxyPolicy::no_trust(),
+                &spoofed,
+                direct.clone(),
+            ),
+            ("127.0.0.1:0", xff("192.0.2.0/24"), &spoofed[..1], direct),
+            (
+                "127.0.0.1:0",
+                xff("127.0.0.0/8"),
+                &spoofed[..1],
+                format!(
+                    "{:?}|198.51.100.7|127.0.0.1",
+                    ClientIpSource::TrustedXForwardedFor
+                ),
+            ),
+            ("127.0.0.1:0", xff("127.0.0.0/8"), &[], missing.clone()),
+            (
+                "127.0.0.1:0",
+                xff("127.0.0.0/8"),
+                &[
+                    ("x-forwarded-host", "public.example"),
+                    ("x-forwarded-proto", "https"),
+                ],
+                missing,
+            ),
+            (
+                "127.0.0.1:0",
+                xff("127.0.0.0/8"),
+                &[("x-forwarded-for", "not-an-ip")],
+                format!(
+                    "{:?}|none|127.0.0.1",
+                    ClientIpSource::PeerFallback(UnavailableReason::Rejected)
+                ),
+            ),
+            (
+                "[::1]:0",
+                xff("::1/128"),
+                &[("x-forwarded-for", "2001:db8::7")],
+                format!("{:?}|2001:db8::7|::1", ClientIpSource::TrustedXForwardedFor),
+            ),
+        ];
+        for (bind, policy, headers, expected) in cases {
+            assert_eq!(
+                client_info_over_tcp(bind, policy, headers).await,
+                expected,
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn server_returns_404_for_unknown_routes() {
         let router = RouterService::builder().build();
         let server = start_test_server(router).await;
@@ -2841,5 +4863,966 @@ mod integration_tests {
         ));
 
         server.handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod record_preparation_tests {
+    use std::cell::Cell;
+    use std::fs;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use edgezero_core::RecordKeyLayout;
+    use edgezero_core::key_value_store::{KvError, NoopKvStore};
+    use edgezero_core::record_store::contract::assert_record_contract;
+    use edgezero_store_aws::settings::DynamoDbKvSettings;
+    use futures::executor::block_on;
+
+    use super::*;
+    use crate::native_stores::{NativeKvSource, NativeStoreOverrides};
+
+    struct Groups(u32);
+
+    impl RecordKeyLayout for Groups {
+        fn id(&self) -> &'static str {
+            "native.record-groups"
+        }
+
+        fn partition_prefix<'key>(&self, key: &'key str) -> Result<&'key str, KvError> {
+            key.split_once('/')
+                .and_then(|(_, suffix)| key.strip_suffix(suffix))
+                .ok_or_else(|| KvError::Validation("unknown group".to_owned()))
+        }
+
+        fn validate(&self) -> Result<(), KvError> {
+            Ok(())
+        }
+
+        fn validate_partition(&self, prefix: &str) -> Result<(), KvError> {
+            if prefix.ends_with('/') && prefix.matches('/').count() == 1 {
+                Ok(())
+            } else {
+                Err(KvError::Validation("incomplete group".to_owned()))
+            }
+        }
+
+        fn version(&self) -> u32 {
+            self.0
+        }
+    }
+
+    fn metadata() -> StoresMetadata {
+        StoresMetadata {
+            kv: Some(StoreMetadata {
+                ids: &["first", "second"],
+                default: "first",
+            }),
+            ..StoresMetadata::default()
+        }
+    }
+
+    fn requirements() -> RecordStoreRequirements {
+        RecordStoreRequirements::from([("first".to_owned(), RecordLayout::new(Groups(1)).unwrap())])
+    }
+
+    fn options() -> AxumRunOptions {
+        AxumRunOptions::new("127.0.0.1:19001".parse().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn local_record_preparation_publishes_the_declared_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options().with_data_dir(root.path()).unwrap();
+        let plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        let stores = block_on(build_production_stores_with_records(
+            metadata(),
+            &options,
+            plan,
+            &requirements(),
+        ))
+        .unwrap();
+        let records = stores.kv().unwrap().named("first").unwrap();
+        assert_eq!(
+            records
+                .require_records()
+                .unwrap()
+                .binding()
+                .layout
+                .version(),
+            1
+        );
+        stores
+            .kv()
+            .unwrap()
+            .named("second")
+            .unwrap()
+            .require_records()
+            .unwrap_err();
+        block_on(assert_record_contract(&records, "group/"));
+    }
+
+    #[test]
+    fn unknown_record_id_fails_before_opening_local_files() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options().with_data_dir(root.path()).unwrap();
+        let plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        let unknown = RecordStoreRequirements::from([(
+            "unknown".to_owned(),
+            RecordLayout::new(Groups(1)).unwrap(),
+        )]);
+        assert!(
+            block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                plan,
+                &unknown
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn shared_local_backing_names_cannot_mix_layouts_or_formats() {
+        let root = tempfile::tempdir().unwrap();
+        let options = AxumRunOptions::from_vars([
+            ("EDGEZERO__STORES__KV__FIRST__NAME", "shared"),
+            ("EDGEZERO__STORES__KV__SECOND__NAME", "shared"),
+        ])
+        .unwrap()
+        .with_data_dir(root.path())
+        .unwrap();
+        let mut required = requirements();
+        for second in [None, Some(RecordLayout::new(Groups(2)).unwrap())] {
+            if let Some(layout) = second {
+                required.insert("second".to_owned(), layout);
+            }
+            let plan =
+                NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                    .unwrap();
+            assert!(
+                block_on(build_production_stores_with_records(
+                    metadata(),
+                    &options,
+                    plan,
+                    &required
+                ))
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+        required.insert("second".to_owned(), RecordLayout::new(Groups(1)).unwrap());
+        let plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        let stores = block_on(build_production_stores_with_records(
+            metadata(),
+            &options,
+            plan,
+            &required,
+        ))
+        .unwrap();
+        stores
+            .kv()
+            .unwrap()
+            .named("second")
+            .unwrap()
+            .require_records()
+            .unwrap();
+    }
+
+    #[test]
+    fn ready_mismatch_is_rejected_before_deferred_work_is_polled() {
+        let polled = Rc::new(Cell::new(false));
+        let observed = Rc::clone(&polled);
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .insert_kv("first", KvHandle::new(Arc::new(NoopKvStore)))
+            .unwrap();
+        overrides
+            .prepare_kv("second", async move {
+                observed.set(true);
+                Ok(KvHandle::new(Arc::new(NoopKvStore)))
+            })
+            .unwrap();
+        let options = options();
+        let plan = NativeSourcePlan::validate(metadata(), &options, overrides).unwrap();
+        assert!(
+            block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                plan,
+                &requirements()
+            ))
+            .is_err()
+        );
+        assert!(!polled.get());
+    }
+
+    #[test]
+    fn deferred_handles_must_already_be_record_capable_before_publication() {
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .prepare_kv("first", async { Ok(KvHandle::new(Arc::new(NoopKvStore))) })
+            .unwrap();
+        overrides
+            .insert_kv("second", KvHandle::new(Arc::new(NoopKvStore)))
+            .unwrap();
+        let options = options();
+        let plan = NativeSourcePlan::validate(metadata(), &options, overrides).unwrap();
+        assert!(
+            block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                plan,
+                &requirements()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn raw_builtin_is_not_implicitly_upgraded_and_record_mode_requires_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options().with_data_dir(root.path()).unwrap();
+        let settings: DynamoDbKvSettings = toml::from_str(
+            "region='us-east-1'\ntable='record-fixture'\nnamespace='record-fixture'",
+        )
+        .unwrap();
+        let mut raw_plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        raw_plan.kv.insert(
+            "first",
+            NativeStoreSource::BuiltIn(NativeKvSource::DynamoDb(settings.clone())),
+        );
+        assert!(
+            block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                raw_plan,
+                &requirements()
+            ))
+            .is_err()
+        );
+        let mut record_plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        record_plan.kv.insert(
+            "first",
+            NativeStoreSource::BuiltIn(NativeKvSource::DynamoDbRecords(settings)),
+        );
+        assert!(
+            block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                record_plan,
+                &RecordStoreRequirements::new()
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "native store fixtures stay next to the scenarios that use them"
+)]
+mod native_store_tests {
+    use super::*;
+    use crate::native_stores::NativeStorePreparationError;
+    use bytes::Bytes;
+    use edgezero_core::config_store::{ConfigStore, finish_bounded_config_read};
+    use edgezero_core::context::RequestContext;
+    use edgezero_core::extractor::State;
+    use edgezero_core::key_value_store::NoopKvStore;
+    use edgezero_core::secret_store::InMemorySecretStore;
+    use edgezero_core::{ConfigValue, EdgeError, action};
+    use futures::executor::block_on;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    struct ProbeConfig {
+        drops: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
+    )]
+    impl Drop for ProbeConfig {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl ConfigStore for ProbeConfig {
+        async fn get(&self, key: &str) -> Result<Option<ConfigValue>, ConfigStoreError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok((key == "owned_key").then(|| ConfigValue::from("snapshot")))
+        }
+
+        async fn get_bounded(
+            &self,
+            key: &str,
+            clock: &edgezero_core::MonotonicClock,
+            deadline: edgezero_core::Deadline,
+            max_backend_bytes: u64,
+            max_value_bytes: u64,
+        ) -> Result<edgezero_core::BoundedStoreRead<ConfigValue>, ConfigStoreError> {
+            if deadline.is_expired_at(clock.now()) {
+                return Err(ConfigStoreError::DeadlineExceeded);
+            }
+            finish_bounded_config_read(
+                self.get(key).await,
+                clock,
+                deadline,
+                max_backend_bytes,
+                max_value_bytes,
+            )
+        }
+    }
+
+    fn binding(drops: &Arc<AtomicUsize>, reads: &Arc<AtomicUsize>) -> ConfigStoreBinding {
+        ConfigStoreBinding {
+            default_key: "owned_key".to_owned(),
+            handle: ConfigStoreHandle::new(Arc::new(ProbeConfig {
+                drops: Arc::clone(drops),
+                reads: Arc::clone(reads),
+            })),
+        }
+    }
+
+    fn options() -> AxumRunOptions {
+        reserved_options().0
+    }
+
+    fn reserved_options() -> (AxumRunOptions, StdTcpListener) {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let options = AxumRunOptions::new(listener.local_addr().unwrap()).unwrap();
+        (options, listener)
+    }
+
+    fn metadata() -> StoresMetadata {
+        StoresMetadata {
+            config: Some(StoreMetadata {
+                ids: &["first", "second"],
+                default: "first",
+            }),
+            ..StoresMetadata::default()
+        }
+    }
+
+    struct CustomApp;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "fixture overrides only routes, store declarations and logging ownership"
+    )]
+    impl Hooks for CustomApp {
+        fn owns_logging() -> bool {
+            true
+        }
+        fn stores() -> StoresMetadata {
+            metadata()
+        }
+        fn routes() -> Result<RouterService, EdgeError> {
+            Ok(RouterService::builder().get("/", read_snapshot).build())
+        }
+    }
+
+    #[action]
+    async fn read_snapshot(
+        ctx: RequestContext,
+        State(state): State<Arc<str>>,
+    ) -> Result<String, EdgeError> {
+        let selected = ctx
+            .config_store_default_binding()
+            .ok_or_else(|| EdgeError::internal(anyhow::anyhow!("missing fixture binding")))?;
+        let value = selected
+            .handle
+            .get(&selected.default_key)
+            .await?
+            .unwrap_or_default();
+        Ok(format!("{}:{state}", value.as_str()))
+    }
+
+    #[cfg(not(feature = "geo-cloudfront"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn geo_unavailable_selection_fails_before_runner_resources() {
+        use crate::geo::{NativeGeoSelection, ProtectedCloudFrontAlb};
+        let root = tempfile::tempdir().unwrap();
+        let options = options()
+            .with_config_dir(root.path())
+            .unwrap()
+            .with_data_dir(root.path())
+            .unwrap()
+            .with_geo(NativeGeoSelection::CloudFront {
+                policy: ProtectedCloudFrontAlb::new(["127.0.0.1/32"], "x-origin-verify-fixture")
+                    .unwrap(),
+            });
+        let address = options.addr();
+        let prepared = Rc::new(Cell::new(false));
+        let initialized = Rc::new(Cell::new(false));
+        let prepare_observed = Rc::clone(&prepared);
+        let initialize_observed = Rc::clone(&initialized);
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .prepare_config("first", async move {
+                prepare_observed.set(true);
+                Err(NativeStorePreparationError::Unavailable)
+            })
+            .unwrap();
+        // Existing Tokio runtime would reject nested runner construction if validation were late.
+        let error = run_app_with_native_stores::<CustomApp, _, _>(
+            options,
+            overrides,
+            future::pending::<()>(),
+            move |_app, _stores| {
+                Box::pin(async move {
+                    initialize_observed.set(true);
+                    Ok(())
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unavailable"));
+        assert!(!prepared.get());
+        assert!(!initialized.get());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        let listener = StdTcpListener::bind(address).expect("runner never bound listener");
+        drop(listener);
+    }
+
+    #[test]
+    fn ready_and_rc_deferred_inputs_share_completed_registries_with_requests() {
+        let options = options();
+        let address = options.addr();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let initialized = Rc::new(Cell::new(false));
+        let polls = Rc::new(Cell::new(0_usize));
+        let mut overrides = NativeStoreOverrides::default();
+        let deferred = binding(&drops, &reads);
+        let counted = Rc::clone(&polls);
+        overrides
+            .prepare_config("first", async move {
+                counted.set(counted.get() + 1);
+                yield_now().await;
+                Ok(deferred)
+            })
+            .unwrap();
+        overrides
+            .insert_config("second", binding(&drops, &Arc::new(AtomicUsize::new(0))))
+            .unwrap();
+        let completed = Rc::clone(&initialized);
+        run_app_with_native_stores::<CustomApp, _, _>(
+            options,
+            overrides,
+            async {
+                timeout(Duration::from_secs(5), async {
+                    while !initialized.get() {
+                        yield_now().await;
+                    }
+                    let mut socket = loop {
+                        if let Ok(socket) = TcpStream::connect(address).await {
+                            break socket;
+                        }
+                        yield_now().await;
+                    };
+                    socket
+                        .write_all(
+                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    let mut response = Vec::new();
+                    socket.read_to_end(&mut response).await.unwrap();
+                    assert!(response.ends_with(b"snapshot:initialized"));
+                })
+                .await
+                .unwrap();
+            },
+            move |app, stores| {
+                Box::pin(async move {
+                    let registry = stores.config().unwrap();
+                    assert_eq!(registry.default_id(), "first");
+                    let selected = registry.default_ref().unwrap();
+                    assert_eq!(selected.default_key, "owned_key");
+                    assert_eq!(
+                        selected
+                            .handle
+                            .get(&selected.default_key)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .as_str(),
+                        "snapshot"
+                    );
+                    assert!(registry.named("second").is_some());
+                    app.insert_state(Arc::<str>::from("initialized"));
+                    completed.set(true);
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(polls.get(), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn ready_and_deferred_kv_need_no_local_data_root() {
+        let opened = Rc::new(Cell::new(0_usize));
+        let tracked = Rc::clone(&opened);
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .insert_kv("first", KvHandle::new(Arc::new(NoopKvStore)))
+            .unwrap();
+        overrides
+            .prepare_kv("second", async move {
+                tracked.set(tracked.get() + 1);
+                Ok(KvHandle::new(Arc::new(NoopKvStore)))
+            })
+            .unwrap();
+        let metadata = StoresMetadata {
+            kv: Some(StoreMetadata {
+                ids: &["first", "second"],
+                default: "second",
+            }),
+            ..StoresMetadata::default()
+        };
+        let options = options();
+        let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
+        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        assert_eq!(opened.get(), 1);
+        assert_eq!(stores.kv().unwrap().default_id(), "second");
+        assert!(stores.kv().unwrap().named("first").is_some());
+    }
+
+    #[test]
+    fn malformed_metadata_is_rejected_before_any_deferred_poll() {
+        for declaration in [
+            StoreMetadata {
+                default: "missing",
+                ids: &["first"],
+            },
+            StoreMetadata {
+                default: "first",
+                ids: &["first", "first"],
+            },
+            StoreMetadata {
+                default: "bad/id",
+                ids: &["bad/id"],
+            },
+            StoreMetadata {
+                default: "first",
+                ids: &[],
+            },
+        ] {
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
+            let mut overrides = NativeStoreOverrides::default();
+            overrides
+                .prepare_kv("first", async move {
+                    observed.set(true);
+                    Ok(KvHandle::new(Arc::new(NoopKvStore)))
+                })
+                .unwrap();
+            let metadata = StoresMetadata {
+                kv: Some(declaration),
+                ..StoresMetadata::default()
+            };
+            assert!(NativeSourcePlan::validate(metadata, &options(), overrides).is_err());
+            assert!(!polled.get());
+        }
+    }
+
+    #[test]
+    fn duplicate_inputs_never_replace_an_existing_source_and_debug_is_redacted() {
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .insert_kv("SENTINEL", KvHandle::new(Arc::new(NoopKvStore)))
+            .unwrap();
+        assert_eq!(
+            overrides.prepare_kv("SENTINEL", async { panic!("must not poll") }),
+            Err(NativeStorePreparationError::DuplicateBinding)
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+        overrides
+            .insert_config("SENTINEL", binding(&drops, &drops))
+            .unwrap();
+        assert_eq!(
+            overrides.insert_config("SENTINEL", binding(&drops, &drops)),
+            Err(NativeStorePreparationError::DuplicateBinding)
+        );
+        let secret = BoundSecretStore::new(
+            SecretHandle::new(Arc::new(InMemorySecretStore::new([("right/key", "value")]))),
+            "right".to_owned(),
+        );
+        overrides
+            .insert_secrets("SENTINEL", secret.clone())
+            .unwrap();
+        assert_eq!(
+            overrides.prepare_secrets("SENTINEL", async move { Ok(secret) }),
+            Err(NativeStorePreparationError::DuplicateBinding)
+        );
+        assert!(!format!("{overrides:?}").contains("SENTINEL"));
+    }
+
+    #[test]
+    fn file_and_inline_source_errors_precede_deferred_polls_and_local_opens() {
+        use crate::native_bindings::{NativeBindingsLimits, NativeStoreBindings};
+
+        for file_input in [false, true] {
+            for invalid in ["duplicate", "undeclared", "overlay", "disabled"] {
+                if invalid == "disabled" && cfg!(feature = "aws-appconfig-agent") {
+                    continue;
+                }
+                let data = tempfile::tempdir().unwrap();
+                let bootstrap = tempfile::tempdir().unwrap();
+                let mut selected = options().with_data_dir(data.path()).unwrap();
+                if invalid == "overlay" {
+                    selected = AxumRunOptions::from_vars([(
+                        "EDGEZERO__STORES__CONFIG__FIRST__KEY",
+                        "OVERLAY_SENTINEL",
+                    )])
+                    .unwrap()
+                    .with_data_dir(data.path())
+                    .unwrap();
+                }
+                let input = "version = 1\n[config.first]\nprovider = 'aws-appconfig-agent'\ndefault_key = 'settings'\nendpoint = 'http://127.0.0.1:2772'\n[config.first.documents.settings]\napplication = 'example'\nenvironment = 'production'\nprofile = 'PROFILE_SENTINEL'\n";
+                let document = if invalid == "undeclared" {
+                    input.replace("config.first", "config.UNKNOWN_SENTINEL")
+                } else {
+                    input.to_owned()
+                };
+                if file_input {
+                    let path = bootstrap.path().join("bindings.toml");
+                    fs::write(&path, document).unwrap();
+                    selected = selected.with_store_bindings_file(&path).unwrap();
+                    fs::remove_file(path).unwrap();
+                } else {
+                    selected = selected
+                        .with_store_bindings(
+                            NativeStoreBindings::parse(&document, NativeBindingsLimits::default())
+                                .unwrap(),
+                        )
+                        .unwrap();
+                }
+                let polls = Rc::new(Cell::new(0_usize));
+                let tracked = Rc::clone(&polls);
+                let drops = Arc::new(AtomicUsize::new(0));
+                let handle = binding(&drops, &drops);
+                let mut overrides = NativeStoreOverrides::default();
+                let id = if invalid == "duplicate" {
+                    "first"
+                } else {
+                    "second"
+                };
+                overrides
+                    .prepare_config(id, async move {
+                        tracked.set(tracked.get() + 1);
+                        Ok(handle)
+                    })
+                    .unwrap();
+                let initialized = Rc::new(Cell::new(false));
+                let called = Rc::clone(&initialized);
+                let error = run_app_with_native_stores::<WithLocalKv, _, _>(
+                    selected,
+                    overrides,
+                    future::pending(),
+                    move |_, _| {
+                        called.set(true);
+                        Box::pin(future::ready(Ok(())))
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(polls.get(), 0);
+                assert!(!initialized.get());
+                assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+                assert!(!format!("{error:?}").contains("SENTINEL"));
+                let expected = match invalid {
+                    "duplicate" => "duplicate",
+                    "undeclared" => "undeclared",
+                    "overlay" => "NAME/KEY",
+                    _ => "not compiled",
+                };
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn source_errors_do_not_poll_futures_open_databases_or_run_initializer() {
+        for invalid in ["undeclared", "name", "key", "config_root", "data_root"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut options = options().with_data_dir(root.path()).unwrap();
+            if matches!(invalid, "name" | "key") {
+                options = AxumRunOptions::from_vars([(
+                    format!(
+                        "EDGEZERO__STORES__CONFIG__FIRST__{}",
+                        invalid.to_uppercase()
+                    ),
+                    "OVERLAY_SENTINEL".to_owned(),
+                )])
+                .unwrap()
+                .with_data_dir(root.path())
+                .unwrap();
+            }
+            if invalid == "data_root" {
+                options = AxumRunOptions::new(options.addr()).unwrap();
+            }
+            let polled = Rc::new(Cell::new(0_usize));
+            let tracked = Rc::clone(&polled);
+            let drops = Arc::new(AtomicUsize::new(0));
+            let supplied = binding(&drops, &Arc::new(AtomicUsize::new(0)));
+            let mut overrides = NativeStoreOverrides::default();
+            overrides
+                .prepare_config("first", async move {
+                    tracked.set(tracked.get() + 1);
+                    Ok(supplied)
+                })
+                .unwrap();
+            if invalid != "config_root" {
+                overrides
+                    .insert_config("second", binding(&drops, &Arc::new(AtomicUsize::new(0))))
+                    .unwrap();
+            }
+            if invalid == "undeclared" {
+                overrides
+                    .insert_kv("OTHER_SENTINEL", KvHandle::new(Arc::new(NoopKvStore)))
+                    .unwrap();
+            }
+            let calls = Rc::new(Cell::new(0_usize));
+            let called = Rc::clone(&calls);
+            let result = run_app_with_native_stores::<WithLocalKv, _, _>(
+                options,
+                overrides,
+                future::pending(),
+                move |_, _| {
+                    called.set(called.get() + 1);
+                    Box::pin(future::ready(Ok(())))
+                },
+            );
+            let error = result.unwrap_err();
+            assert_eq!(polled.get(), 0, "{invalid}");
+            assert_eq!(calls.get(), 0);
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+            assert!(!format!("{error:?}").contains("SENTINEL"));
+        }
+    }
+
+    struct WithLocalKv;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "fixture overrides only routes, store declarations and logging ownership"
+    )]
+    impl Hooks for WithLocalKv {
+        fn owns_logging() -> bool {
+            true
+        }
+        fn stores() -> StoresMetadata {
+            StoresMetadata {
+                kv: Some(StoreMetadata {
+                    ids: &["state"],
+                    default: "state",
+                }),
+                ..metadata()
+            }
+        }
+        fn routes() -> Result<RouterService, EdgeError> {
+            Ok(RouterService::builder().build())
+        }
+    }
+
+    #[test]
+    fn local_roots_are_required_only_for_remaining_local_ids() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("local-config-second.json"),
+            r#"{"second":"local"}"#,
+        )
+        .unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let config = binding(&drops, &Arc::new(AtomicUsize::new(0)));
+        let mut overrides = NativeStoreOverrides::default();
+        overrides.insert_config("first", config).unwrap();
+        overrides
+            .insert_kv("state", KvHandle::new(Arc::new(NoopKvStore)))
+            .unwrap();
+        let metadata = WithLocalKv::stores();
+        let options = options().with_config_dir(root.path()).unwrap();
+        let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
+        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let registry = stores.config().unwrap();
+        assert_eq!(
+            registry.named_ref("first").unwrap().default_key,
+            "owned_key"
+        );
+        let local = registry.named_ref("second").unwrap();
+        assert_eq!(local.default_key, "second");
+        assert_eq!(
+            block_on(local.handle.get("second"))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "local"
+        );
+        assert!(stores.kv().unwrap().named("state").is_some());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn supplied_secret_namespace_is_preserved_and_wrong_namespaces_miss() {
+        let handle =
+            SecretHandle::new(Arc::new(InMemorySecretStore::new([("right/key", "value")])));
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .insert_secrets(
+                "first",
+                BoundSecretStore::new(handle.clone(), "right".to_owned()),
+            )
+            .unwrap();
+        overrides
+            .prepare_secrets("second", async move {
+                Ok(BoundSecretStore::new(handle, "wrong".to_owned()))
+            })
+            .unwrap();
+        let metadata = StoresMetadata {
+            secrets: Some(StoreMetadata {
+                ids: &["first", "second"],
+                default: "second",
+            }),
+            ..StoresMetadata::default()
+        };
+        let options = options();
+        let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
+        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let registry = stores.secrets().unwrap();
+        assert_eq!(registry.default_id(), "second");
+        assert_eq!(
+            block_on(registry.named("first").unwrap().get_bytes("key")).unwrap(),
+            Some(Bytes::from("value"))
+        );
+        assert_eq!(
+            block_on(registry.default().unwrap().get_bytes("key")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn later_failure_drops_staged_handles_and_unpolled_futures_without_readiness() {
+        let (options, _reservation) = reserved_options();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let order = Rc::new(Cell::new(0_usize));
+        let first = binding(&drops, &Arc::new(AtomicUsize::new(0)));
+        let recorded = Rc::clone(&order);
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .prepare_config("first", async move {
+                assert_eq!(recorded.get(), 0);
+                recorded.set(1);
+                Ok(first)
+            })
+            .unwrap();
+        let failing_order = Rc::clone(&order);
+        overrides
+            .prepare_config("second", async move {
+                assert_eq!(failing_order.get(), 1);
+                failing_order.set(2);
+                Err(NativeStorePreparationError::Unavailable)
+            })
+            .unwrap();
+        let unused = binding(&drops, &Arc::new(AtomicUsize::new(0)));
+        overrides
+            .prepare_secrets("third", async move {
+                let _retained = unused;
+                panic!("later future must not poll after preparation failure")
+            })
+            .unwrap();
+        let result = run_app_with_native_stores::<WithSecrets, _, _>(
+            options,
+            overrides,
+            future::pending(),
+            |_, _| panic!("initializer must not run after failed preparation"),
+        );
+        let error = result.expect_err("staged provider failure must win over a listener bind");
+        assert_eq!(
+            error.to_string(),
+            "startup config: second: provider unavailable"
+        );
+        assert_eq!(order.get(), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    struct WithSecrets;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "fixture overrides only routes, store declarations and logging ownership"
+    )]
+    impl Hooks for WithSecrets {
+        fn owns_logging() -> bool {
+            true
+        }
+        fn stores() -> StoresMetadata {
+            StoresMetadata {
+                secrets: Some(StoreMetadata {
+                    ids: &["third"],
+                    default: "third",
+                }),
+                ..metadata()
+            }
+        }
+        fn routes() -> Result<RouterService, EdgeError> {
+            Ok(RouterService::builder().build())
+        }
+    }
+
+    #[test]
+    fn stop_during_pending_preparation_drops_staged_state_without_binding() {
+        let (options, _reservation) = reserved_options();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut overrides = NativeStoreOverrides::default();
+        overrides
+            .insert_config("first", binding(&drops, &Arc::new(AtomicUsize::new(0))))
+            .unwrap();
+        let entered = Rc::new(Cell::new(false));
+        let observed = Rc::clone(&entered);
+        overrides
+            .prepare_config("second", async move {
+                observed.set(true);
+                future::pending().await
+            })
+            .unwrap();
+        run_app_with_native_stores::<CustomApp, _, _>(
+            options,
+            overrides,
+            async {
+                while !entered.get() {
+                    yield_now().await;
+                }
+            },
+            |_, _| panic!("initializer must not run after startup stop"),
+        )
+        .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

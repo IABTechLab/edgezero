@@ -4,6 +4,7 @@
 )]
 
 mod batch;
+mod client_identity;
 mod dispatch;
 mod exchange;
 mod head;
@@ -63,7 +64,12 @@ pub use batch::{
     OutboundBatchMergeFailure, OutboundBatchNext, OutboundBatchResults, OutboundBatchTermination,
     OutboundCollectedSlot, OutboundPreparedBatch,
 };
-pub(crate) use dispatch::ForwardedReadDeadline;
+pub(crate) use client_identity::is_https;
+pub use client_identity::{
+    ClientCertificateChain, ClientIdentityError, ClientIdentityHosts, ClientIdentityMaterial,
+    ClientIdentityMetadata, ClientIdentityName, ClientIdentityPolicy,
+};
+pub(crate) use dispatch::{ForwardedReadDeadline, ResolvedClientIdentity};
 pub use exchange::OutboundExchangeFailure;
 pub use redirect::{
     OutboundFollowFailure, OutboundFollowResult, OutboundRedirectAction, OutboundRedirectContext,
@@ -135,6 +141,7 @@ pub enum OutboundSendMode {
 /// Providers inspect or consume this value, never construct or reset it.
 #[derive(Debug)]
 pub struct OutboundDispatchRequest {
+    client_identity: Option<ResolvedClientIdentity>,
     context: OutboundResponseContext,
     request: OutboundRequest,
 }
@@ -309,6 +316,7 @@ pub(crate) struct BudgetInputs {
 pub struct OutboundRequest {
     body: Body,
     cache_policy: OutboundCachePolicy,
+    client_identity: Option<ClientIdentityName>,
     connect_timeout: Option<Duration>,
     deadline: Option<Deadline>,
     headers: HeaderMap,
@@ -342,6 +350,7 @@ pub struct OutboundRequest {
 pub struct OutboundRequestParts {
     pub body: Body,
     pub cache_policy: OutboundCachePolicy,
+    pub client_identity: Option<ClientIdentityName>,
     pub connect_timeout: Option<Duration>,
     pub deadline: Option<Deadline>,
     pub headers: HeaderMap,
@@ -413,15 +422,27 @@ pub struct ResponseBodyPolicy {
 }
 
 /// Controls use of an adapter-managed intermediary cache for one request.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+///
+/// A surrogate key is mutually exclusive with bypass: Fastly's SDK setter clears
+/// pass mode. Tagging does not override origin freshness or make private responses
+/// cacheable. Cloudflare rejects tagged requests. Axum and Spin accept valid tags
+/// without changing transport behavior.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum OutboundCachePolicy {
     Bypass,
     #[default]
     PlatformDefault,
+    /// Fastly cache metadata, not an outbound `Surrogate-Key` request header.
+    ///
+    /// The value must contain at least one key. Keys contain only printable ASCII
+    /// bytes 0x21..=0x7e, separated by ASCII spaces. Preflight rejects an invalid list
+    /// before body polling or provider I/O. Image Optimizer rejects this variant.
+    PlatformDefaultWithSurrogateKey(HeaderValue),
 }
 
 #[derive(Clone)]
 pub struct HttpClient {
+    client_identity_policy: Option<Arc<ClientIdentityPolicy>>,
     inner: Arc<dyn OutboundHttpClient>,
     proxy_marker_enabled: bool,
 }
@@ -600,6 +621,13 @@ impl ResponseHeaderLimiter {
 }
 
 impl HttpClient {
+    /// Gives this client the app's identity policy unless it already has one.
+    pub(crate) fn attach_client_identity_policy(&mut self, policy: &Arc<ClientIdentityPolicy>) {
+        if self.client_identity_policy.is_none() {
+            self.client_identity_policy = Some(Arc::clone(policy));
+        }
+    }
+
     /// Settles permitted GET/HEAD streams, then schedules the complete exchange.
     ///
     /// # Errors
@@ -625,6 +653,14 @@ impl HttpClient {
                     .bind(&pending_scope, pending_time, entered_at)
             }),
         )
+    }
+
+    /// The identity policy requests from this client are checked against.
+    /// `None` means every client identity is undeclared.
+    #[must_use]
+    #[inline]
+    pub fn client_identity_policy(&self) -> Option<&Arc<ClientIdentityPolicy>> {
+        self.client_identity_policy.as_ref()
     }
 
     /// Inspects effective marker policy without validation or I/O.
@@ -669,6 +705,7 @@ impl HttpClient {
     #[inline]
     pub fn new(client: Arc<dyn OutboundHttpClient>) -> Self {
         Self {
+            client_identity_policy: None,
             inner: client,
             proxy_marker_enabled: true,
         }
@@ -822,12 +859,30 @@ impl HttpClient {
             .start_batch_until(OutboundPreparedBatch::new(context, slots))
     }
 
+    /// Returns the provider's paired clock and timer factory without creating a
+    /// timer or starting an exchange. Waiting retains `OutboundTime`'s existing
+    /// deadline, failure and cancellation semantics.
+    #[must_use]
+    #[inline]
+    pub fn time(&self) -> OutboundTime {
+        self.inner.time()
+    }
+
     #[inline]
     pub fn with_client<Client>(client: Client) -> Self
     where
         Client: OutboundHttpClient + 'static,
     {
         Self::new(Arc::new(client))
+    }
+
+    /// Sets this client's identity policy. Dispatch keeps an explicit policy
+    /// instead of the app's.
+    #[must_use]
+    #[inline]
+    pub fn with_client_identity_policy(mut self, policy: Arc<ClientIdentityPolicy>) -> Self {
+        self.client_identity_policy = Some(policy);
+        self
     }
 
     /// Sets the marker default for this handle; explicit per-request settings win.
@@ -1106,10 +1161,36 @@ impl OutboundRequest {
         self
     }
 
+    /// Borrows the request-local cache selection without cloning tag metadata.
+    #[must_use]
+    #[inline]
+    pub fn cache_policy_setting(&self) -> &OutboundCachePolicy {
+        &self.cache_policy
+    }
+
     #[must_use]
     #[inline]
     pub fn cert_host(&self) -> Option<&str> {
         (self.uri.scheme_str() == Some("https")).then(|| self.host_name())
+    }
+
+    /// Presents this declared client identity's certificate on the TLS connection.
+    ///
+    /// The request fails before any network I/O when the identity is undeclared,
+    /// the URI is not HTTPS, the adapter cannot present it, or the origin is not
+    /// in the identity's runtime hosts. Redirect hops keep the identity and are
+    /// checked again.
+    #[must_use]
+    #[inline]
+    pub fn client_identity(mut self, name: ClientIdentityName) -> Self {
+        self.client_identity = Some(name);
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn client_identity_name(&self) -> Option<&ClientIdentityName> {
+        self.client_identity.as_ref()
     }
 
     /// Sets an independent connect-phase ceiling; zero is rejected at preflight.
@@ -1144,6 +1225,7 @@ impl OutboundRequest {
         Ok(Self {
             body: parts.body,
             cache_policy: parts.cache_policy,
+            client_identity: parts.client_identity,
             connect_timeout: parts
                 .connect_timeout
                 .map(|timeout| timeout.min(DEADLINE_FAR_FUTURE)),
@@ -1319,6 +1401,7 @@ impl OutboundRequest {
         OutboundRequestParts {
             body: self.body,
             cache_policy: self.cache_policy,
+            client_identity: self.client_identity,
             connect_timeout: self.connect_timeout,
             deadline: self.deadline,
             headers: self.headers,
@@ -1544,6 +1627,7 @@ impl OutboundRequest {
         Self {
             body: Body::empty(),
             cache_policy: OutboundCachePolicy::PlatformDefault,
+            client_identity: None,
             connect_timeout: None,
             deadline: None,
             headers: HeaderMap::new(),
@@ -1892,7 +1976,7 @@ pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU6
     .boxed_local()
 }
 
-/// Validates the adapter-independent outbound method, body, and response-policy contract.
+/// Validates the adapter-independent outbound method, body, cache, and response-policy contract.
 /// Adapter-specific supported-option checks must run first. Begin requires buffered
 /// uploads; Batch requires buffered uploads and responses. Validation never polls a body.
 ///
@@ -1919,6 +2003,7 @@ pub fn validate_for_dispatch(
         )));
     }
     image_optimizer::validate_options(request)?;
+    validate_surrogate_keys(request.cache_policy_setting())?;
     if !matches!(
         request.method,
         Method::GET
@@ -2001,6 +2086,22 @@ pub fn validate_for_dispatch(
             return Err(EdgeError::internal(anyhow::anyhow!(
                 "outbound batches require buffered responses; use send for a streamed response",
             )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_surrogate_keys(policy: &OutboundCachePolicy) -> Result<(), EdgeError> {
+    if let OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) = policy {
+        let keys = value.as_bytes();
+        if !keys
+            .iter()
+            .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
+            || !keys.iter().any(u8::is_ascii_graphic)
+        {
+            return Err(EdgeError::bad_request(
+                "surrogate keys must be a non-empty space-separated list of printable ASCII keys",
+            ));
         }
     }
     Ok(())

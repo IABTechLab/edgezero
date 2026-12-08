@@ -1,33 +1,38 @@
+use std::panic::catch_unwind;
 use std::sync::Arc;
 
 use crate::body::Body;
+use crate::client_info::ClientInfo;
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::{
     EdgeError, RequestBodyOverflowResponse, mark_body_overflow_response,
     suppress_overflow_retry_after,
 };
+use crate::geo::GeoOutcome;
 use crate::http::header::CONTENT_TYPE;
-use crate::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use crate::http::{Extensions, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use crate::ingress::{
     AdmissionDecision, IngressAdmissionOutcome, IngressAdmissionPolicy, IngressBeginOutcome,
     IngressDispatchOutcome, IngressFraming, IngressHead, IngressHeadAccounting, IngressHeadLimits,
     IngressHeadParts, PreparedIngress, apply_admission_policy, default_admission_policy,
 };
+use crate::key_value_store::KvError;
 use crate::logging::BOOT_LOG_TARGET;
 use crate::manifest::{BakedManifest, ResolvedLoggingConfig};
+use crate::outbound::{ClientIdentityPolicy, HttpClient};
 use crate::platform::PlatformMetadata;
-use crate::response::IntoResponse as _;
+use crate::record_store::{RecordKeyLayout, RecordLayout, RecordStoreRequirements};
 use crate::response_egress::{
     DEFAULT_RESPONSE_WRITE_BUDGET, DetachedResponseEgressDecision,
     DetachedResponseEgressDecisionFactory, DetachedResponseEgressHead, ResponseEgressCompletion,
-    ResponseEgressDeadline, ResponseEgressEnvelope, ResponseEgressHead, ResponseEgressObserver,
-    ResponseEgressObserverHandle, ResponseEgressPolicy, ResponseEgressPolicyCallback,
-    ResponseEgressRequestMetadata, default_response_egress_policy,
+    ResponseEgressDeadline, ResponseEgressEnvelope, ResponseEgressFailureClassification,
+    ResponseEgressHead, ResponseEgressObserver, ResponseEgressObserverHandle, ResponseEgressPolicy,
+    ResponseEgressPolicyCallback, ResponseEgressRequestMetadata, default_response_egress_policy,
 };
 use crate::response_headers::{
     RequiredErrorResponseHeaders, SynthesizedResponseHeaders, SynthesizedResponseHeadersError,
 };
-use crate::router::{RouteMetadata, RouterService};
+use crate::router::{RouteErrorKind, RouteMetadata, RouterService};
 use crate::time::{MonotonicClock, MonotonicInstant};
 
 /// Canonical adapter name for the Axum adapter.
@@ -39,10 +44,29 @@ const DEFAULT_APP_NAME: &str = "EdgeZero App";
 pub const FASTLY_ADAPTER: &str = "fastly";
 /// Canonical adapter name for the Spin adapter.
 pub const SPIN_ADAPTER: &str = "spin";
-type ErrorResponseRenderer = Arc<dyn Fn(EdgeError) -> Response + Send + Sync + 'static>;
+type AdmittedErrorResponseFinalizer =
+    Arc<dyn Fn(&GeoOutcome, &mut Response) + Send + Sync + 'static>;
+
+enum ErrorResponseRenderer {
+    Custom(Arc<dyn Fn(EdgeError) -> Response + Send + Sync + 'static>),
+    Default,
+}
+
+/// Controls framework-generated routing and extraction error detail on a managed adapter path.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameworkErrorDetail {
+    /// Use fixed text for path, query and form parse errors, ordinary extractor validation
+    /// errors, and default routing responses.
+    CategoryOnly,
+    /// Retain the usual framework diagnostics.
+    Default,
+}
 
 /// Lightweight container around a `RouterService` that can be extended via hook implementations.
 pub struct App {
+    admitted_error_response_finalizer: Option<AdmittedErrorResponseFinalizer>,
+    client_identity_policy: Arc<ClientIdentityPolicy>,
     config_extraction_limits: ConfigExtractionLimits,
     detached_response_egress_decision_factory: DetachedResponseEgressDecisionFactory,
     error_response_renderer: ErrorResponseRenderer,
@@ -51,6 +75,8 @@ pub struct App {
     monotonic_clock: MonotonicClock,
     name: String,
     platform: PlatformMetadata,
+    record_store_requirements: RecordStoreRequirements,
+    record_store_requirements_sealed: bool,
     response_egress_observer: ResponseEgressObserverHandle,
     response_egress_policy: ResponseEgressPolicyCallback,
     router: RouterService,
@@ -102,6 +128,7 @@ impl App {
         let request_start = prepared.request_start();
         let route = prepared.route_metadata().cloned();
         let (_resolved, _admitted, completion) = prepared.into_parts();
+        let failure = ResponseEgressFailureClassification::error(error.kind());
         self.response_egress_envelope(
             self.render_error_response(error),
             request_method,
@@ -110,6 +137,7 @@ impl App {
             completion,
         )
         .synthesized()
+        .with_failure(Some(failure))
     }
 
     /// Prepares canonical assembly-error egress without constructing or retaining an application.
@@ -200,6 +228,14 @@ impl App {
         Self::from_router::<A>(A::routes()?, platform)
     }
 
+    /// Declared client identities and the outbound allowlist, built once from the
+    /// baked manifest. Dispatch attaches it to each request's `HttpClient`.
+    #[must_use]
+    #[inline]
+    pub fn client_identity_policy(&self) -> &Arc<ClientIdentityPolicy> {
+        &self.client_identity_policy
+    }
+
     #[must_use]
     #[inline]
     pub fn config_extraction_limits(&self) -> ConfigExtractionLimits {
@@ -226,6 +262,7 @@ impl App {
         request_method: Method,
         request_start: MonotonicInstant,
     ) -> IngressDispatchOutcome {
+        let failure = ResponseEgressFailureClassification::error(error.kind());
         let head = DetachedResponseEgressHead::new(
             &request_method,
             request_start,
@@ -249,7 +286,8 @@ impl App {
                         request_start,
                         completion,
                     )
-                    .synthesized(),
+                    .synthesized()
+                    .with_failure(Some(failure)),
                 ))
             }
         }
@@ -280,25 +318,138 @@ impl App {
         prepared: PreparedIngress,
         request: Request,
     ) -> ResponseEgressEnvelope {
+        self.dispatch_admitted_with_framework_error_detail(
+            prepared,
+            request,
+            FrameworkErrorDetail::Default,
+        )
+        .await
+    }
+
+    /// Dispatches with adapter-owned Geo and client facts, independent of public request extensions.
+    ///
+    /// Pre-dispatch hooks, middleware and handlers read the snapshot through
+    /// [`RequestContext::client_info`](crate::context::RequestContext::client_info).
+    #[doc(hidden)]
+    #[inline]
+    pub async fn dispatch_admitted_with_client_info(
+        &self,
+        prepared: PreparedIngress,
+        request: Request,
+        detail: FrameworkErrorDetail,
+        geo: GeoOutcome,
+        client_info: ClientInfo,
+    ) -> ResponseEgressEnvelope {
+        self.dispatch_admitted_with_request_facts(prepared, request, detail, geo, Some(client_info))
+            .await
+    }
+
+    /// Dispatches with the requested framework error detail, preserving custom renderers.
+    #[doc(hidden)]
+    #[inline]
+    pub async fn dispatch_admitted_with_framework_error_detail(
+        &self,
+        prepared: PreparedIngress,
+        request: Request,
+        detail: FrameworkErrorDetail,
+    ) -> ResponseEgressEnvelope {
+        self.dispatch_admitted_with_geo(prepared, request, detail, GeoOutcome::NoSelection)
+            .await
+    }
+
+    /// Dispatches with an adapter-owned outcome, independent of public request extensions.
+    #[doc(hidden)]
+    #[inline]
+    pub async fn dispatch_admitted_with_geo(
+        &self,
+        prepared: PreparedIngress,
+        request: Request,
+        detail: FrameworkErrorDetail,
+        geo: GeoOutcome,
+    ) -> ResponseEgressEnvelope {
+        self.dispatch_admitted_with_request_facts(prepared, request, detail, geo, None)
+            .await
+    }
+
+    async fn dispatch_admitted_with_request_facts(
+        &self,
+        prepared: PreparedIngress,
+        mut request: Request,
+        detail: FrameworkErrorDetail,
+        geo: GeoOutcome,
+        client_info: Option<ClientInfo>,
+    ) -> ResponseEgressEnvelope {
+        if let Some(client) = request.extensions_mut().get_mut::<HttpClient>() {
+            client.attach_client_identity_policy(&self.client_identity_policy);
+        }
         let request_method = request.method().clone();
         let request_start = prepared.request_start();
         let route = prepared.route_metadata().cloned();
         let (resolved, admitted, completion) = prepared.into_parts();
-        let (response, synthesized) = match self
+        let error_geo = geo.clone();
+        let (result, route_error, mut failure) = self
             .router
-            .dispatch_resolved(resolved, request, admitted)
+            .dispatch_resolved_outcome(
+                resolved,
+                request,
+                admitted.with_geo(geo).with_client_info(client_info),
+                detail,
+            )
             .await
-        {
-            Ok(response) => (response, false),
-            Err(error) => (self.render_error_response(error), route.is_none()),
+            .into_parts();
+        let synthesized = result.is_err() && route.is_none();
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                failure = Some(if route_error.is_some() {
+                    ResponseEgressFailureClassification::routing(error.kind())
+                } else {
+                    ResponseEgressFailureClassification::error(error.kind())
+                });
+                let fixed = if detail == FrameworkErrorDetail::CategoryOnly {
+                    match route_error {
+                        Some(RouteErrorKind::NotFound) => Some("route not found"),
+                        Some(RouteErrorKind::MethodNotAllowed) => Some("method not allowed"),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let mut response = self.render_error_response_with_message(error, fixed);
+                if let Some(finalizer) = &self.admitted_error_response_finalizer {
+                    // Keep framework metadata outside the callback, which can replace the response.
+                    let status = response.status();
+                    let required_headers = response
+                        .extensions_mut()
+                        .remove::<RequiredErrorResponseHeaders>();
+                    let overflow_marker = response
+                        .extensions_mut()
+                        .remove::<RequestBodyOverflowResponse>();
+                    finalizer(&error_geo, &mut response);
+                    *response.status_mut() = status;
+                    if let Some(headers) = required_headers {
+                        headers.clone().apply(response.headers_mut());
+                        response.extensions_mut().insert(headers);
+                    } else {
+                        response
+                            .extensions_mut()
+                            .remove::<RequiredErrorResponseHeaders>();
+                    }
+                    if let Some(overflow) = overflow_marker {
+                        response.extensions_mut().insert(overflow);
+                    } else {
+                        response
+                            .extensions_mut()
+                            .remove::<RequestBodyOverflowResponse>();
+                    }
+                    suppress_overflow_retry_after(&mut response);
+                }
+                response
+            }
         };
-        let envelope = self.response_egress_envelope(
-            response,
-            request_method,
-            request_start,
-            route,
-            completion,
-        );
+        let envelope = self
+            .response_egress_envelope(response, request_method, request_start, route, completion)
+            .with_failure(failure);
         if synthesized {
             envelope.synthesized()
         } else {
@@ -361,12 +512,25 @@ impl App {
         A: Hooks,
     {
         let mut app = Self::with_name_and_platform(router, A::name(), platform);
+        app.client_identity_policy = Arc::new(ClientIdentityPolicy::from_baked(A::manifest()));
         A::configure(&mut app)?;
         if app.platform() != platform {
             return Err(EdgeError::internal(anyhow::anyhow!(
                 "application configuration changed adapter-selected platform metadata"
             )));
         }
+        // Router state replaces the request's client after dispatch attaches the policy.
+        if let Some(client) = app
+            .router
+            .state::<HttpClient>()
+            .filter(|client| client.client_identity_policy().is_none())
+            .cloned()
+        {
+            let policy = Arc::clone(&app.client_identity_policy);
+            app.router
+                .insert_state(client.with_client_identity_policy(policy));
+        }
+        app.record_store_requirements_sealed = true;
         Ok(app)
     }
 
@@ -374,6 +538,19 @@ impl App {
     #[inline]
     pub fn ingress_head_limits(&self) -> IngressHeadLimits {
         self.ingress_head_limits
+    }
+
+    /// Registers typed handler state during startup, before ingress admission or serving.
+    ///
+    /// Same-type insertion replaces previous state for this App only. Shared routers
+    /// fork on write, preserving routes and peer Apps. Previously resolved or admitted
+    /// dispatch tokens are invalid for this App after insertion. This is not live reload.
+    #[inline]
+    pub fn insert_state<T>(&mut self, value: T)
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.router.insert_state(value);
     }
 
     /// Consume the app and return the contained router service.
@@ -418,14 +595,45 @@ impl App {
         self.platform
     }
 
+    /// Captures application-authenticated facts before a managed host strips forwarding fields.
+    ///
+    /// The host must structurally validate the original head first and may remove adapter-owned
+    /// credentials and assertions before calling this method. The router's
+    /// [`crate::router::RouterBuilder::received_head_preparer`] can retain facts but cannot mutate
+    /// headers, poll a body, choose a route or return a response at this stage.
+    #[inline]
+    pub fn prepare_received_head(&self, headers: &HeaderMap, extensions: &mut Extensions) {
+        self.router.prepare_received_head(headers, extensions);
+    }
+
+    /// Borrow immutable requirements for store preparation and ready-handle validation.
+    #[must_use]
+    #[inline]
+    pub fn record_store_requirements(&self) -> &RecordStoreRequirements {
+        &self.record_store_requirements
+    }
+
     fn render_error_response(&self, error: EdgeError) -> Response {
+        self.render_error_response_with_message(error, None)
+    }
+
+    fn render_error_response_with_message(
+        &self,
+        error: EdgeError,
+        fixed: Option<&'static str>,
+    ) -> Response {
         let status = error.status();
         let overflow_origin = error.request_body_overflow_origin();
         let required_headers = match error.required_response_headers() {
             Ok(headers) => headers,
             Err(header_error) => return render_default_error_response(header_error),
         };
-        let mut response = (self.error_response_renderer)(error);
+        let mut response = match &self.error_response_renderer {
+            ErrorResponseRenderer::Default => {
+                render_default_error_response_with_message(error, fixed)
+            }
+            ErrorResponseRenderer::Custom(renderer) => renderer(error),
+        };
         *response.status_mut() = status;
         response.headers_mut().extend(required_headers.clone());
         response
@@ -439,6 +647,39 @@ impl App {
         }
         suppress_overflow_retry_after(&mut response);
         response
+    }
+
+    /// Declare a record layout once during configuration, before provider preparation.
+    /// Declarations cannot be replaced or added after hook-based construction finishes.
+    /// Low-level constructors leave configuration open until the caller prepares stores.
+    ///
+    /// # Errors
+    /// Rejects duplicate/empty logical IDs, invalid layouts or post-configuration changes.
+    #[inline]
+    pub fn require_record_store<Id, KeyLayout>(
+        &mut self,
+        id: Id,
+        layout: KeyLayout,
+    ) -> Result<(), KvError>
+    where
+        Id: Into<String>,
+        KeyLayout: RecordKeyLayout + 'static,
+    {
+        if self.record_store_requirements_sealed {
+            return Err(KvError::Validation(
+                "record store declarations are already sealed".to_owned(),
+            ));
+        }
+        let logical_id = id.into();
+        if logical_id.is_empty() || self.record_store_requirements.contains_key(&logical_id) {
+            return Err(KvError::Validation(
+                "record store ID is empty or already declared".to_owned(),
+            ));
+        }
+        let declaration = RecordLayout::new(layout)?;
+        self.record_store_requirements
+            .insert(logical_id, declaration);
+        Ok(())
     }
 
     fn response_egress_envelope(
@@ -481,6 +722,26 @@ impl App {
         &self.router
     }
 
+    /// Installs a synchronous finalizer for rendered admitted dispatch errors only.
+    ///
+    /// The callback runs exactly once after the configured error renderer, with the same
+    /// immutable geographic outcome supplied to the admitted request context. It does not
+    /// resolve geography again. Use middleware to finalize successful dispatch responses,
+    /// including application-returned error statuses. Errors an adapter raises after admission
+    /// but before routing (opening the request body, record-store requirement validation, and
+    /// Axum outbound transport initialization) bypass this hook even when Geo was already
+    /// resolved, as do detached and pre-admission errors.
+    ///
+    /// `EdgeZero` preserves failure classification and reapplies the rendered status and
+    /// mandatory protocol headers after the callback. With no finalizer, behavior is unchanged.
+    #[inline]
+    pub fn set_admitted_error_response_finalizer<Finalizer>(&mut self, finalizer: Finalizer)
+    where
+        Finalizer: Fn(&GeoOutcome, &mut Response) + Send + Sync + 'static,
+    {
+        self.admitted_error_response_finalizer = Some(Arc::new(finalizer));
+    }
+
     /// Installs validated typed-config extraction limits.
     ///
     /// # Errors
@@ -518,7 +779,7 @@ impl App {
     where
         Renderer: Fn(EdgeError) -> Response + Send + Sync + 'static,
     {
-        self.error_response_renderer = Arc::new(renderer);
+        self.error_response_renderer = ErrorResponseRenderer::Custom(Arc::new(renderer));
     }
 
     /// Installs the synchronous body-blind ingress admission callback.
@@ -572,6 +833,17 @@ impl App {
         self.response_egress_policy = Arc::new(policy);
     }
 
+    /// Installs routes and router state assembled during exclusive application startup.
+    ///
+    /// This replaces router-owned state, middleware and received-head preparation.
+    /// Application metadata, clocks and admission/egress policies remain unchanged.
+    /// Dispatch tokens from a different router are rejected. This is not live reload;
+    /// finish initialization before sharing the App with a listener.
+    #[inline]
+    pub fn set_router(&mut self, router: RouterService) {
+        self.router = router;
+    }
+
     /// Validates and installs fields for framework-generated errors and adapter fallbacks.
     ///
     /// Routed responses, admission refusals and assembly failures are not decorated.
@@ -623,6 +895,8 @@ impl App {
         S: Into<String>,
     {
         Self {
+            admitted_error_response_finalizer: None,
+            client_identity_policy: Arc::new(ClientIdentityPolicy::default()),
             config_extraction_limits: ConfigExtractionLimits::default(),
             detached_response_egress_decision_factory: Arc::new(|head| {
                 DetachedResponseEgressDecision::Send {
@@ -630,12 +904,14 @@ impl App {
                     deadline: head.write_deadline_after(DEFAULT_RESPONSE_WRITE_BUDGET),
                 }
             }),
-            error_response_renderer: Arc::new(render_default_error_response),
+            error_response_renderer: ErrorResponseRenderer::Default,
             ingress_head_limits: IngressHeadLimits::default(),
             ingress_policy: default_admission_policy(),
             monotonic_clock: MonotonicClock::default(),
             name: name.into(),
             platform,
+            record_store_requirements: RecordStoreRequirements::new(),
+            record_store_requirements_sealed: false,
             response_egress_observer: ResponseEgressObserverHandle::default(),
             response_egress_policy: Arc::new(default_response_egress_policy),
             router,
@@ -767,10 +1043,18 @@ pub trait Hooks {
 }
 
 fn render_default_error_response(error: EdgeError) -> Response {
-    match error.into_response() {
+    render_default_error_response_with_message(error, None)
+}
+
+fn render_default_error_response_with_message(
+    error: EdgeError,
+    fixed: Option<&'static str>,
+) -> Response {
+    match error.into_response_with_message(fixed) {
         Ok(response) => response,
-        Err(render_error) => {
-            log::error!("failed to render typed ingress error response: {render_error}");
+        Err(_render_error) => {
+            let _logged =
+                catch_unwind(|| log::error!("failed to render typed ingress error response"));
             // Keep the last-resort response independent of JSON serialization.
             let mut response = Response::new(Body::from(
                 r#"{"error":{"kind":"internal","message":"internal server error","status":500}}"#,
@@ -786,6 +1070,233 @@ fn render_default_error_response(error: EdgeError) -> Response {
 
 #[cfg(test)]
 mod tests {
+    mod extraction_detail {
+        use super::*;
+        use crate::extractor::{
+            Form, Json, Path, Query, ValidatedForm, ValidatedFormWithin, ValidatedJson,
+            ValidatedJsonWithin, ValidatedPath, ValidatedQuery,
+        };
+        use serde::Deserialize;
+        use serde_json::json;
+        use std::num::NonZeroUsize;
+        use validator::Validate;
+
+        macro_rules! extraction_action {
+            ($name:ident, $input:ty) => {
+                #[crate::action]
+                async fn $name(_: $input) -> &'static str {
+                    "ok"
+                }
+            };
+        }
+
+        const SENTINEL: &str = "private-sentinel";
+
+        #[derive(Deserialize)]
+        enum Choice {
+            Allowed,
+        }
+
+        #[derive(Deserialize)]
+        struct ParseInput {
+            #[serde(rename = "value")]
+            _value: Choice,
+        }
+
+        #[derive(Deserialize, Validate)]
+        struct ValidateInput {
+            #[validate(length(max = 3_u64))]
+            value: String,
+        }
+
+        extraction_action!(parse_path, Path<ParseInput>);
+        extraction_action!(parse_query, Query<ParseInput>);
+        extraction_action!(parse_form, Form<ParseInput>);
+        extraction_action!(parse_json, Json<ParseInput>);
+        extraction_action!(validate_path, ValidatedPath<ValidateInput>);
+        extraction_action!(validate_query, ValidatedQuery<ValidateInput>);
+        extraction_action!(validate_form, ValidatedForm<ValidateInput>);
+        extraction_action!(validate_form_within, ValidatedFormWithin<ValidateInput, 32>);
+        extraction_action!(validate_json, ValidatedJson<ValidateInput>);
+        extraction_action!(validate_json_within, ValidatedJsonWithin<ValidateInput, 32>);
+
+        #[crate::action]
+        async fn application_validation_error() -> Result<&'static str, EdgeError> {
+            Err(EdgeError::validation(SENTINEL))
+        }
+
+        fn extraction_app() -> App {
+            App::new(
+                RouterService::builder()
+                    .post("/parse-path/{value}", parse_path)
+                    .post("/parse-query", parse_query)
+                    .post("/parse-form", parse_form)
+                    .post("/parse-json", parse_json)
+                    .post("/validate-path/{value}", validate_path)
+                    .post("/validate-query", validate_query)
+                    .post("/validate-form", validate_form)
+                    .post("/validate-form-within", validate_form_within)
+                    .post("/validate-json", validate_json)
+                    .post("/validate-json-within", validate_json_within)
+                    .post("/application-error", application_validation_error)
+                    .build(),
+            )
+        }
+
+        fn dispatch(app: &App, detail: FrameworkErrorDetail, path: &str, body: Body) -> Response {
+            let request = request_builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(body)
+                .expect("request");
+            let envelope = managed_dispatch_request(app, request, detail);
+            complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)))
+        }
+
+        #[test]
+        fn managed_extractor_errors_discard_input_before_rendering() {
+            let app = extraction_app();
+            let mut custom = extraction_app();
+            let seen = Arc::new(Mutex::new(None));
+            let renderer_seen = Arc::clone(&seen);
+            custom.set_error_response_renderer(move |error| {
+                *renderer_seen.lock().expect("seen") = Some(error.message());
+                let mut response = Response::new(Body::from("application-owned"));
+                response
+                    .headers_mut()
+                    .insert("x-renderer", HeaderValue::from_static("custom"));
+                response
+            });
+
+            let form = format!("value={SENTINEL}");
+            let json = json!({"value": SENTINEL}).to_string();
+            let parse_failures = [
+                (
+                    "/parse-path/private-sentinel",
+                    "",
+                    "invalid path parameters",
+                ),
+                (
+                    "/parse-query?value=private-sentinel",
+                    "",
+                    "invalid query string",
+                ),
+                ("/parse-form", form.as_str(), "invalid form payload"),
+            ]
+            .map(|(path, body, fixed)| (path, body, StatusCode::BAD_REQUEST, fixed));
+            let validation_failures = [
+                ("/validate-path/private-sentinel", ""),
+                ("/validate-query?value=private-sentinel", ""),
+                ("/validate-form", form.as_str()),
+                ("/validate-form-within", form.as_str()),
+                ("/validate-json", json.as_str()),
+                ("/validate-json-within", json.as_str()),
+            ]
+            .map(|(path, body)| {
+                (
+                    path,
+                    body,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation failed",
+                )
+            });
+            for detail in [
+                FrameworkErrorDetail::CategoryOnly,
+                FrameworkErrorDetail::Default,
+            ] {
+                for (path, body, status, fixed) in parse_failures
+                    .into_iter()
+                    .chain(validation_failures)
+                    .chain([(
+                        "/application-error",
+                        "",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        SENTINEL,
+                    )])
+                {
+                    let response = dispatch(&custom, detail, path, Body::from(body.to_owned()));
+                    assert_eq!(response.status(), status, "{path}");
+                    assert_eq!(response.headers()["x-renderer"], "custom");
+                    assert_eq!(
+                        response.body().as_bytes().expect("body"),
+                        b"application-owned"
+                    );
+                    let renderer_input = seen.lock().expect("seen").take().expect("rendered error");
+
+                    let default_response =
+                        dispatch(&app, detail, path, Body::from(body.to_owned()));
+                    assert_eq!(default_response.status(), status, "{path}");
+                    for message in [renderer_input, error_message(&default_response)] {
+                        if detail == FrameworkErrorDetail::CategoryOnly
+                            || path == "/application-error"
+                        {
+                            assert_eq!(message, fixed, "{path}");
+                        } else if status == StatusCode::UNPROCESSABLE_ENTITY {
+                            assert_eq!(message, "value: failed `length` validation", "{path}");
+                        } else {
+                            assert!(message.contains(SENTINEL), "{path}: {message}");
+                        }
+                    }
+                }
+            }
+        }
+
+        fn error_message(response: &Response) -> String {
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("body")).expect("json");
+            payload["error"]["message"]
+                .as_str()
+                .expect("message")
+                .to_owned()
+        }
+
+        #[test]
+        fn managed_detail_keeps_body_caps_and_json_parse_policy() {
+            let app = extraction_app();
+            let json = json!({"value": SENTINEL}).to_string();
+            for detail in [
+                FrameworkErrorDetail::Default,
+                FrameworkErrorDetail::CategoryOnly,
+            ] {
+                for buffered in [false, true] {
+                    let raw_body = Body::from(json.clone());
+                    let body = if buffered {
+                        raw_body.with_buffered_json_policy(
+                            NonZeroUsize::new(32).expect("nonzero"),
+                            true,
+                        )
+                    } else {
+                        raw_body
+                    };
+                    let response = dispatch(&app, detail, "/parse-json", body);
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    let message = error_message(&response);
+                    if buffered {
+                        assert_eq!(message, "invalid JSON payload");
+                    } else {
+                        assert!(message.contains(SENTINEL), "{message}");
+                    }
+                }
+
+                for (path, body) in [
+                    ("/validate-form-within", Body::from("x".repeat(33))),
+                    ("/validate-json-within", Body::from("x".repeat(33))),
+                    (
+                        "/parse-json",
+                        Body::from(json.clone()).with_buffered_json_policy(
+                            NonZeroUsize::new(8).expect("nonzero"),
+                            true,
+                        ),
+                    ),
+                ] {
+                    let response = dispatch(&app, detail, path, body);
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+                }
+            }
+        }
+    }
+
+    use crate::response::IntoResponse as _;
     use crate::response_egress_framing::ResponseEgressFramingMode;
     use crate::response_egress_framing::prepare_response_egress;
     use std::num::NonZeroU32;
@@ -801,6 +1312,7 @@ mod tests {
     use crate::config_store::ConfigExtractionLimits;
     use crate::context::RequestContext;
     use crate::error::{EdgeError, StoreExtractionReason};
+    use crate::geo::{GeoInput, GeoProvider, GeoResolution};
     use crate::http::{
         HeaderMap, HeaderValue, Method, StatusCode, Version, request_builder, response_builder,
     };
@@ -847,6 +1359,15 @@ mod tests {
     struct CountingMiddleware(Arc<AtomicUsize>);
 
     struct GrantDropProbe(Arc<AtomicUsize>);
+
+    struct CountingGeoProvider(GeoResolution, Arc<AtomicUsize>);
+
+    impl GeoProvider for CountingGeoProvider {
+        fn resolve(&self, _input: &GeoInput) -> GeoResolution {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.clone()
+        }
+    }
 
     #[derive(Clone)]
     struct AppEgressObserver(Arc<Mutex<Vec<ResponseEgressReport>>>);
@@ -1861,7 +2382,7 @@ mod tests {
             admitted.read_deadline().instant()
                 <= start.checked_add(DEADLINE_FAR_FUTURE).expect("maximum")
         );
-        let (_, _, grant, _, _) = admitted.into_parts();
+        let (_, _, grant, _, _, _) = admitted.into_parts();
         grant.downcast::<()>().expect_err("empty grant");
     }
 
@@ -2557,6 +3078,704 @@ mod tests {
             response.headers().get("allow").expect("Allow header"),
             "GET"
         );
+    }
+
+    #[test]
+    fn geo_owned_outcome_survives_public_request_mutation() {
+        use crate::geo::{GeoOutcome, GeoProviderId, GeoStatus, GeoUnavailableReason};
+        use crate::params::PathParams;
+        fn selected() -> GeoOutcome {
+            GeoOutcome::Selected {
+                provider: GeoProviderId::new("owned").unwrap(),
+                status: GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata),
+            }
+        }
+        struct MutatePublic;
+        #[async_trait(?Send)]
+        impl Middleware for MutatePublic {
+            async fn handle(
+                &self,
+                mut ctx: RequestContext,
+                next: Next<'_>,
+            ) -> Result<Response, EdgeError> {
+                assert_eq!(ctx.geo(), &selected());
+                ctx.extensions_mut().insert(GeoOutcome::NoSelection);
+                ctx.headers_mut()
+                    .insert("cloudfront-viewer-country", HeaderValue::from_static("DE"));
+                assert_eq!(ctx.geo(), &selected());
+                next.run(ctx).await
+            }
+        }
+        let router = RouterService::builder()
+            .middleware(MutatePublic)
+            .get("/geo", |mut ctx: RequestContext| async move {
+                assert_eq!(ctx.geo(), &selected());
+                ctx.extensions_mut().remove::<GeoOutcome>();
+                ctx.parts_mut().extensions.insert(GeoOutcome::NoSelection);
+                assert_eq!(ctx.geo(), &selected());
+                ctx.extensions_mut().insert(selected());
+                let reconstructed =
+                    RequestContext::new(ctx.into_request().unwrap(), PathParams::default());
+                assert_eq!(reconstructed.geo(), &GeoOutcome::NoSelection);
+                Ok::<_, EdgeError>("owned")
+            })
+            .build();
+        let app = App::new(router);
+        let mut request = request_builder().uri("/geo").body(Body::empty()).unwrap();
+        request.extensions_mut().insert(GeoOutcome::NoSelection);
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) =
+            app.begin_ingress(head, app.monotonic_now()).unwrap()
+        else {
+            panic!("admission")
+        };
+        let response = complete_envelope(block_on(app.dispatch_admitted_with_geo(
+            prepared,
+            request,
+            FrameworkErrorDetail::CategoryOnly,
+            selected(),
+        )));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body().as_bytes().unwrap(), b"owned");
+    }
+
+    #[test]
+    fn default_dispatch_preserves_serde_json_error_detail() {
+        let app = App::new(
+            RouterService::builder()
+                .post("/json", |ctx: RequestContext| async move {
+                    ctx.json_within::<u64>(64).await?;
+                    Ok::<_, EdgeError>("ok")
+                })
+                .build(),
+        );
+        let invalid = "\"not a number\"";
+        let request = request_builder()
+            .method(Method::POST)
+            .uri("/json")
+            .header("content-type", "application/json")
+            .body(Body::from(invalid))
+            .unwrap();
+        let response = complete_dispatch(
+            block_on(app.dispatch_ingress(
+                request,
+                app.monotonic_now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            ))
+            .expect("dispatch invalid JSON"),
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(response.body().as_bytes().unwrap()).unwrap();
+        let detail = serde_json::from_str::<u64>(invalid).unwrap_err();
+        assert_eq!(
+            body["error"]["message"],
+            format!("invalid JSON payload: {detail}")
+        );
+    }
+
+    #[test]
+    fn admitted_error_finalizer_retains_geo_without_resolving_again() {
+        use crate::geo::{
+            CountryCode, GeoAssertion, GeoLocation, GeoProviderId, GeoSource, GeoStatus,
+            GeoTrustBasis, GeoUnavailableReason,
+        };
+
+        for resolution in [
+            GeoResolution::Located(GeoLocation::new(CountryCode::new("US").unwrap(), None)),
+            GeoResolution::MissingMetadata,
+        ] {
+            let provider_calls = Arc::new(AtomicUsize::new(0));
+            let provider = CountingGeoProvider(resolution, Arc::clone(&provider_calls));
+            let status = match provider.resolve(&GeoInput {
+                country: GeoAssertion::absent(),
+                subdivision: GeoAssertion::absent(),
+            }) {
+                GeoResolution::Located(location) => GeoStatus::Located {
+                    location,
+                    source: GeoSource::CloudFront,
+                    trust_basis: GeoTrustBasis::DeclaredProtectedAlb,
+                },
+                GeoResolution::MissingMetadata => {
+                    GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata)
+                }
+                GeoResolution::Error(_) => panic!("unexpected provider error"),
+            };
+            let geo = GeoOutcome::Selected {
+                provider: GeoProviderId::new("counted").unwrap(),
+                status,
+            };
+            let handler_geo = geo.clone();
+            let router = RouterService::builder()
+                .get("/fails", move |mut ctx: RequestContext| {
+                    let expected = handler_geo.clone();
+                    async move {
+                        assert_eq!(ctx.geo(), &expected);
+                        ctx.headers_mut()
+                            .insert("cloudfront-viewer-country", HeaderValue::from_static("DE"));
+                        ctx.extensions_mut().insert(GeoOutcome::NoSelection);
+                        assert_eq!(ctx.geo(), &expected);
+                        Err::<&str, _>(EdgeError::config_out_of_date("private-sentinel", "field"))
+                    }
+                })
+                .build();
+            let mut app = App::new(router);
+            let renderer_calls = Arc::new(AtomicUsize::new(0));
+            let rendered = Arc::clone(&renderer_calls);
+            app.set_error_response_renderer(move |error| {
+                rendered.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(error.message(), "private-sentinel");
+                response_builder()
+                    .header("connection", "retry-after")
+                    .body(Body::from("application-owned"))
+                    .unwrap()
+            });
+            let finalizer_calls = Arc::new(AtomicUsize::new(0));
+            let finalized = Arc::clone(&finalizer_calls);
+            let finalizer_geo = geo.clone();
+            app.set_admitted_error_response_finalizer(move |outcome, response| {
+                finalized.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(outcome, &finalizer_geo);
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()["retry-after"], "60");
+                assert_eq!(response.body().as_bytes().unwrap(), b"application-owned");
+                response
+                    .headers_mut()
+                    .insert("x-geo-finalized", HeaderValue::from_static("yes"));
+                response.headers_mut().remove("retry-after");
+                response.extensions_mut().clear();
+                *response.status_mut() = StatusCode::OK;
+            });
+            let request = request_builder().uri("/fails").body(Body::empty()).unwrap();
+            let head = IngressHeadParts::from_request(
+                &request,
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            );
+            let IngressBeginOutcome::Admitted(prepared) =
+                app.begin_ingress(head, app.monotonic_now()).unwrap()
+            else {
+                panic!("admission");
+            };
+            let envelope = block_on(app.dispatch_admitted_with_geo(
+                prepared,
+                request,
+                FrameworkErrorDetail::CategoryOnly,
+                geo,
+            ));
+            assert_eq!(
+                envelope.failure_classification(),
+                Some(ResponseEgressFailureClassification::error(
+                    "config_out_of_date"
+                ))
+            );
+            let response = complete_envelope(envelope);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "60");
+            assert_eq!(response.headers()["x-geo-finalized"], "yes");
+            assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(renderer_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(finalizer_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn admitted_error_finalizer_preserves_category_only_routing_errors() {
+        let mut app = App::new(
+            RouterService::builder()
+                .get("/known", |_ctx: RequestContext| async {
+                    Ok::<_, EdgeError>("ok")
+                })
+                .build(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        app.set_admitted_error_response_finalizer(move |geo, response| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(geo, &GeoOutcome::NoSelection);
+            assert!(
+                !str::from_utf8(response.body().as_bytes().unwrap())
+                    .unwrap()
+                    .contains("sentinel")
+            );
+            response
+                .headers_mut()
+                .insert("x-robots-tag", HeaderValue::from_static("noindex"));
+            response.headers_mut().remove("allow");
+            *response.status_mut() = StatusCode::OK;
+        });
+        for (method, path, status, message) in [
+            (
+                Method::GET,
+                "/private-sentinel",
+                StatusCode::NOT_FOUND,
+                "route not found",
+            ),
+            (
+                Method::from_bytes(b"PRIVATE-SENTINEL").unwrap(),
+                "/known",
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed",
+            ),
+        ] {
+            let envelope = managed_dispatch(&app, method, path, FrameworkErrorDetail::CategoryOnly);
+            assert_eq!(
+                envelope.failure_classification(),
+                Some(ResponseEgressFailureClassification::routing(
+                    if status == StatusCode::NOT_FOUND {
+                        "not_found"
+                    } else {
+                        "method_not_allowed"
+                    }
+                ))
+            );
+            let response = complete_envelope(envelope);
+            assert_eq!(response.status(), status);
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                assert_eq!(response.headers()["allow"], "GET");
+            }
+            assert_eq!(response.headers()["x-robots-tag"], "noindex");
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().unwrap()).unwrap();
+            assert_eq!(payload["error"]["message"], message);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn admitted_error_finalizer_preserves_body_overflow_retry_policy() {
+        let mut app = App::new(
+            RouterService::builder()
+                .get("/overflow", |_ctx: RequestContext| async {
+                    Err::<&str, _>(EdgeError::payload_too_large(
+                        crate::RequestBodyOverflowOrigin::Inbound,
+                    ))
+                })
+                .build(),
+        );
+        app.set_admitted_error_response_finalizer(|_, response| {
+            *response = response_builder()
+                .header("retry-after", "120")
+                .header("x-finalized", "yes")
+                .body(Body::empty())
+                .unwrap();
+        });
+        let response = complete_envelope(managed_dispatch(
+            &app,
+            Method::GET,
+            "/overflow",
+            FrameworkErrorDetail::CategoryOnly,
+        ));
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.headers()["x-finalized"], "yes");
+        assert!(!response.headers().contains_key("retry-after"));
+    }
+
+    #[test]
+    fn admitted_error_finalizer_bypasses_ok_and_errors_without_geo_outcomes() {
+        let mut app = App::new(
+            RouterService::builder()
+                .get("/{status}", |ctx: RequestContext| async move {
+                    let status = match ctx.uri().path() {
+                        "/401" => StatusCode::UNAUTHORIZED,
+                        "/404" => StatusCode::NOT_FOUND,
+                        _ => StatusCode::OK,
+                    };
+                    Ok::<_, EdgeError>(
+                        response_builder()
+                            .status(status)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                })
+                .build(),
+        );
+        app.set_admitted_error_response_finalizer(|_, _| panic!("must not finalize"));
+        for (path, status) in [
+            ("/200", StatusCode::OK),
+            ("/401", StatusCode::UNAUTHORIZED),
+            ("/404", StatusCode::NOT_FOUND),
+        ] {
+            let envelope =
+                managed_dispatch(&app, Method::GET, path, FrameworkErrorDetail::CategoryOnly);
+            assert!(envelope.failure_classification().is_none());
+            assert_eq!(complete_envelope(envelope).status(), status);
+        }
+        let detached = app.detached_ingress_error_egress(
+            EdgeError::uri_too_long("private"),
+            Method::GET,
+            app.monotonic_now(),
+        );
+        assert_eq!(
+            complete_dispatch(detached).status(),
+            StatusCode::URI_TOO_LONG
+        );
+        let head = IngressHeadParts::new(
+            Method::GET,
+            "/200".parse().unwrap(),
+            Version::HTTP_11,
+            HeaderMap::new(),
+        );
+        let IngressBeginOutcome::Admitted(prepared) =
+            app.begin_ingress(head, app.monotonic_now()).unwrap()
+        else {
+            panic!("admission");
+        };
+        assert_eq!(
+            complete_envelope(
+                app.admitted_error_egress(prepared, EdgeError::bad_request("conversion"))
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        app.set_ingress_admission_policy(|_| AdmissionDecision::Refuse {
+            completion: ResponseEgressCompletion::empty(),
+            response: response_builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::empty())
+                .unwrap(),
+        });
+        let request = request_builder().uri("/200").body(Body::empty()).unwrap();
+        let refused = block_on(app.dispatch_ingress(
+            request,
+            app.monotonic_now(),
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        ))
+        .unwrap();
+        assert_eq!(complete_dispatch(refused).status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn geo_legacy_dispatch_ignores_forged_extensions() {
+        use crate::geo::{GeoError, GeoOutcome, GeoProviderId, GeoStatus};
+        use crate::params::PathParams;
+        let forged = GeoOutcome::Selected {
+            provider: GeoProviderId::new("forged").unwrap(),
+            status: GeoStatus::Error(GeoError::ProviderFailure),
+        };
+        let mut unmanaged = request_builder().body(Body::empty()).unwrap();
+        unmanaged.extensions_mut().insert(forged.clone());
+        assert_eq!(
+            RequestContext::new(unmanaged, PathParams::default()).geo(),
+            &GeoOutcome::NoSelection
+        );
+        let legacy = App::new(
+            RouterService::builder()
+                .get("/legacy", |ctx: RequestContext| async move {
+                    assert_eq!(ctx.geo(), &GeoOutcome::NoSelection);
+                    Ok::<_, EdgeError>("legacy")
+                })
+                .build(),
+        );
+        let mut legacy_request = request_builder()
+            .uri("/legacy")
+            .body(Body::empty())
+            .unwrap();
+        legacy_request.extensions_mut().insert(forged.clone());
+        let legacy_head = IngressHeadParts::from_request(
+            &legacy_request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(legacy_prepared) = legacy
+            .begin_ingress(legacy_head, legacy.monotonic_now())
+            .unwrap()
+        else {
+            panic!("admission")
+        };
+        let legacy_response = complete_envelope(block_on(
+            legacy.dispatch_admitted(legacy_prepared, legacy_request),
+        ));
+        assert_eq!(legacy_response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn client_info_snapshot_survives_hook_middleware_and_handler_mutation() {
+        use crate::client_info::{
+            Capture, ClientAddress, ClientInfo, ClientIpSource, UnavailableReason,
+        };
+        use crate::params::PathParams;
+        use crate::pre_dispatch::PreDispatchRequest;
+        use crate::router::PreDispatchHook;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        fn owned() -> ClientInfo {
+            ClientInfo::new(
+                Capture::Unavailable(UnavailableReason::NotExposed),
+                Capture::Captured(ClientAddress::new(
+                    "203.0.113.9".parse().unwrap(),
+                    ClientIpSource::Fastly,
+                )),
+                Capture::Unavailable(UnavailableReason::Missing),
+                Capture::Unavailable(UnavailableReason::Missing),
+            )
+        }
+        struct Hook;
+        #[async_trait(?Send)]
+        impl PreDispatchHook for Hook {
+            async fn handle(
+                &self,
+                request: &mut PreDispatchRequest,
+            ) -> Result<Option<Response>, EdgeError> {
+                assert_eq!(request.client_info(), Some(&owned()));
+                request.extensions_mut().insert(ClientInfo::not_exposed());
+                request
+                    .headers_mut()
+                    .insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
+                assert_eq!(request.client_info(), Some(&owned()));
+                Ok(None)
+            }
+        }
+        struct MutatePublic;
+        #[async_trait(?Send)]
+        impl Middleware for MutatePublic {
+            async fn handle(
+                &self,
+                mut ctx: RequestContext,
+                next: Next<'_>,
+            ) -> Result<Response, EdgeError> {
+                assert_eq!(ctx.client_info(), Some(&owned()));
+                ctx.extensions_mut().remove::<ClientInfo>();
+                ctx.headers_mut()
+                    .insert("cf-connecting-ip", HeaderValue::from_static("192.0.2.2"));
+                assert_eq!(ctx.client_info(), Some(&owned()));
+                next.run(ctx).await
+            }
+        }
+        let handled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&handled);
+        let router = RouterService::builder()
+            .pre_dispatch_hook(Hook)
+            .middleware(MutatePublic)
+            .get("/client", move |mut ctx: RequestContext| {
+                let handler_seen = Arc::clone(&seen);
+                async move {
+                    assert_eq!(ctx.client_info(), Some(&owned()));
+                    ctx.parts_mut().extensions.insert(ClientInfo::not_exposed());
+                    assert_eq!(ctx.client_info(), Some(&owned()));
+                    let reconstructed =
+                        RequestContext::new(ctx.into_request().unwrap(), PathParams::default());
+                    assert_eq!(reconstructed.client_info(), None);
+                    handler_seen.store(true, Ordering::SeqCst);
+                    Ok::<_, EdgeError>("client")
+                }
+            })
+            .build();
+        let app = App::new(router);
+        let mut request = request_builder()
+            .uri("/client")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(ClientInfo::not_exposed());
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) =
+            app.begin_ingress(head, app.monotonic_now()).unwrap()
+        else {
+            panic!("admission")
+        };
+        let response = complete_envelope(block_on(app.dispatch_admitted_with_client_info(
+            prepared,
+            request,
+            FrameworkErrorDetail::Default,
+            GeoOutcome::NoSelection,
+            owned(),
+        )));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(handled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn client_info_is_absent_without_an_adapter_snapshot() {
+        use crate::client_info::ClientInfo;
+        use crate::params::PathParams;
+        let mut unmanaged = request_builder().body(Body::empty()).unwrap();
+        unmanaged.extensions_mut().insert(ClientInfo::not_exposed());
+        assert_eq!(
+            RequestContext::new(unmanaged, PathParams::default()).client_info(),
+            None
+        );
+        let app = App::new(
+            RouterService::builder()
+                .get("/geo-only", |ctx: RequestContext| async move {
+                    assert_eq!(ctx.client_info(), None);
+                    Ok::<_, EdgeError>("geo-only")
+                })
+                .build(),
+        );
+        let mut request = request_builder()
+            .uri("/geo-only")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(ClientInfo::not_exposed());
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) =
+            app.begin_ingress(head, app.monotonic_now()).unwrap()
+        else {
+            panic!("admission")
+        };
+        let response = complete_envelope(block_on(app.dispatch_admitted_with_geo(
+            prepared,
+            request,
+            FrameworkErrorDetail::Default,
+            GeoOutcome::NoSelection,
+        )));
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn managed_dispatch(
+        app: &App,
+        method: Method,
+        path: &str,
+        detail: FrameworkErrorDetail,
+    ) -> ResponseEgressEnvelope {
+        let request = request_builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .expect("request");
+        managed_dispatch_request(app, request, detail)
+    }
+
+    fn managed_dispatch_request(
+        app: &App,
+        request: Request,
+        detail: FrameworkErrorDetail,
+    ) -> ResponseEgressEnvelope {
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) = app
+            .begin_ingress(head, app.monotonic_now())
+            .expect("admission")
+        else {
+            panic!("admission");
+        };
+        block_on(app.dispatch_admitted_with_framework_error_detail(prepared, request, detail))
+    }
+
+    #[test]
+    fn native_default_routing_errors_do_not_reflect_path_or_custom_method() {
+        let app = App::new(
+            RouterService::builder()
+                .get("/known", |_ctx: RequestContext| async {
+                    Ok::<_, EdgeError>("ok")
+                })
+                .build(),
+        );
+        for (method, path, status, fixed) in [
+            (
+                Method::GET,
+                "/private-sentinel",
+                StatusCode::NOT_FOUND,
+                "route not found",
+            ),
+            (
+                Method::from_bytes(b"PRIVATE-SENTINEL").expect("method"),
+                "/known",
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed",
+            ),
+        ] {
+            let envelope = managed_dispatch(&app, method, path, FrameworkErrorDetail::CategoryOnly);
+            let failure = envelope.failure_classification().expect("routing category");
+            assert!(failure.is_framework_route_error());
+            let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)));
+            assert_eq!(response.status(), status);
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                assert_eq!(response.headers()["allow"], "GET");
+            }
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("body")).expect("json");
+            assert_eq!(payload["error"]["message"], fixed);
+            assert!(
+                !str::from_utf8(response.body().as_bytes().expect("body"))
+                    .expect("utf8")
+                    .to_ascii_lowercase()
+                    .contains("sentinel")
+            );
+        }
+        let legacy = managed_dispatch(
+            &app,
+            Method::GET,
+            "/private-sentinel",
+            FrameworkErrorDetail::Default,
+        );
+        let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(legacy)));
+        assert!(
+            str::from_utf8(response.body().as_bytes().expect("body"))
+                .expect("utf8")
+                .contains("private-sentinel")
+        );
+    }
+
+    #[test]
+    fn native_routing_detail_preserves_custom_renderer_input_and_handler_errors() {
+        let mut app = App::new(
+            RouterService::builder()
+                .get("/handler", |_ctx: RequestContext| async {
+                    Err::<&'static str, _>(EdgeError::not_found("handler-sentinel"))
+                })
+                .build(),
+        );
+        let handler = managed_dispatch(
+            &app,
+            Method::GET,
+            "/handler",
+            FrameworkErrorDetail::CategoryOnly,
+        );
+        assert!(
+            !handler
+                .failure_classification()
+                .expect("handler error")
+                .is_framework_route_error()
+        );
+        let handler_response =
+            complete_dispatch(IngressDispatchOutcome::Response(Box::new(handler)));
+        assert!(
+            str::from_utf8(handler_response.body().as_bytes().expect("body"))
+                .expect("utf8")
+                .contains("handler-sentinel")
+        );
+        let seen = Arc::new(Mutex::new(String::new()));
+        let renderer_seen = Arc::clone(&seen);
+        app.set_error_response_renderer(move |error| {
+            *renderer_seen.lock().expect("seen") = error.to_string();
+            Response::new(Body::from("application-owned"))
+        });
+        let envelope = managed_dispatch(
+            &app,
+            Method::GET,
+            "/route-sentinel",
+            FrameworkErrorDetail::CategoryOnly,
+        );
+        assert!(
+            envelope
+                .failure_classification()
+                .expect("routing error")
+                .is_framework_route_error()
+        );
+        let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.body().as_bytes().expect("body"),
+            b"application-owned"
+        );
+        assert!(seen.lock().expect("seen").contains("route-sentinel"));
     }
 
     #[test]
@@ -3570,6 +4789,99 @@ mod tests {
             .expect("request");
         let response = block_on(app.dispatch_admitted(prepared, request));
         assert_eq!(complete_envelope(response).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn startup_state_forks_router_and_invalidates_old_admission() {
+        use crate::extractor::State;
+
+        #[crate::action]
+        async fn state(State(value): State<Arc<str>>) -> Result<String, EdgeError> {
+            Ok(value.to_string())
+        }
+
+        let router = RouterService::builder()
+            .get("/state/{id}", state)
+            .with_state(Arc::<str>::from("builder"))
+            .build();
+        let peer = App::new(router.clone());
+        let mut app = App::new(router);
+        let head = || {
+            IngressHeadParts::new(
+                Method::GET,
+                "/state/42".parse().expect("URI"),
+                Version::HTTP_11,
+                HeaderMap::new(),
+            )
+        };
+        let IngressBeginOutcome::Admitted(old) = app
+            .begin_ingress(head(), MonotonicInstant::now())
+            .expect("admission")
+        else {
+            panic!("expected admission")
+        };
+        let request = || {
+            request_builder()
+                .uri("/state/42")
+                .body(Body::empty())
+                .expect("request")
+        };
+        app.insert_state(Arc::<str>::from("first"));
+        app.insert_state(Arc::<str>::from("startup"));
+        assert_eq!(app.router().routes(), peer.router().routes());
+        let rejected = complete_envelope(block_on(app.dispatch_admitted(old, request())));
+        assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        for _ in 0..2_u8 {
+            let IngressBeginOutcome::Admitted(new) = app
+                .begin_ingress(head(), MonotonicInstant::now())
+                .expect("admission")
+            else {
+                panic!("expected admission")
+            };
+            let response = complete_envelope(block_on(app.dispatch_admitted(new, request())));
+            assert_eq!(response.body().as_bytes().expect("body"), b"startup");
+        }
+        let response = block_on(peer.router().oneshot(request())).expect("peer response");
+        assert_eq!(response.body().as_bytes().expect("body"), b"builder");
+    }
+
+    #[test]
+    fn startup_router_replacement_rejects_admission_for_a_different_router() {
+        #[crate::action]
+        async fn route() -> &'static str {
+            "replacement"
+        }
+        let router = || RouterService::builder().get("/startup", route).build();
+        let mut app = App::new(router());
+        let admit = |application: &App| {
+            let head = IngressHeadParts::new(
+                Method::GET,
+                "/startup".parse().expect("URI"),
+                Version::HTTP_11,
+                HeaderMap::new(),
+            );
+            let IngressBeginOutcome::Admitted(admitted) = application
+                .begin_ingress(head, MonotonicInstant::now())
+                .expect("admission")
+            else {
+                panic!("expected admission")
+            };
+            admitted
+        };
+        let request = || {
+            request_builder()
+                .uri("/startup")
+                .body(Body::empty())
+                .expect("request")
+        };
+        let old = admit(&app);
+        app.set_router(router());
+        let rejected = complete_envelope(block_on(app.dispatch_admitted(old, request())));
+        assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let current = complete_envelope(block_on(app.dispatch_admitted(admit(&app), request())));
+        assert_eq!(current.status(), StatusCode::OK);
+        assert_eq!(current.body().as_bytes().expect("body"), b"replacement");
     }
 
     #[test]

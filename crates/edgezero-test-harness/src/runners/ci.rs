@@ -236,6 +236,50 @@ fn pinned_tool(
 
 pub(crate) fn run(args: &Args, run: &Path, records: &mut Records) -> Result<()> {
     if args.adapter != "spin" {
+        if args.adapter == "fastly" {
+            let output = run.join("record-contract");
+            phase(
+                "fastly",
+                "record-contract",
+                Command::new(std::env::current_exe()?)
+                    .args([
+                        "--adapter",
+                        "fastly",
+                        "--suite",
+                        "record-contract",
+                        "--output",
+                    ])
+                    .arg(&output),
+                &repository_root(),
+                run,
+                records,
+            )?;
+            super::record_contract::validate_events(&read_events(
+                &output.join("events.jsonl"),
+                CI_ARTIFACT_RECORDS,
+            )?)?;
+            let identity_output = run.join("client-identity");
+            phase(
+                "fastly",
+                "client-identity",
+                Command::new(std::env::current_exe()?)
+                    .args([
+                        "--adapter",
+                        "fastly",
+                        "--suite",
+                        "client-identity",
+                        "--output",
+                    ])
+                    .arg(&identity_output),
+                &repository_root(),
+                run,
+                records,
+            )?;
+            super::client_identity::validate_events(&read_events(
+                &identity_output.join("events.jsonl"),
+                CI_ARTIFACT_RECORDS,
+            )?)?;
+        }
         return platforms::run(args, run, records);
     }
     require(
@@ -784,6 +828,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("events.jsonl");
         let record = format!("{}\n", json!({"event":"wire-case", "status":"pass"}));
+        // The current complete Fastly wire capture contains 518 records.
         fs::write(&file, record.repeat(518)).unwrap();
         assert_eq!(
             read_events(&file, WIRE_ARTIFACT_RECORDS).unwrap().len(),
@@ -822,6 +867,9 @@ mod tests {
         assert!(read_events(&file, CI_ARTIFACT_RECORDS).is_err());
         fs::write(&file, vec![b' '; ARTIFACT_BYTES as usize + 1]).unwrap();
         assert!(read_events(&file, CI_ARTIFACT_RECORDS).is_err());
-        assert!(read_events(&file, WIRE_ARTIFACT_RECORDS).is_err());
+        let error = read_events(&file, WIRE_ARTIFACT_RECORDS)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing or oversized CI artifact"));
     }
 }

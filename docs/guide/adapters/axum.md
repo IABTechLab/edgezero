@@ -24,20 +24,33 @@ crates/my-app-adapter-axum/
 
 ### Entrypoint
 
-The Axum entrypoint wires the adapter:
+New scaffolds use `run_generated_app`. If your native `main` calls `run_app` and you want it to
+support native bindings, switch to the generated entrypoint:
 
 ```rust
-use edgezero_adapter_axum::dev_server::run_app;
+use edgezero_adapter_axum::dev_server::run_generated_app;
 use my_app_core::App;
 
 fn main() -> anyhow::Result<()> {
-    run_app::<App>()
+    run_generated_app::<App>()
 }
 ```
 
-`run_app` installs `simple_logger` (unless `owns_logging = true`), builds the app, and reads bind /
-store / logging config at runtime from `EDGEZERO__*` environment
-variables (see [the migration guide](../manifest-store-migration.md)).
+Without `EDGEZERO__STORE_BINDINGS_FILE`, this calls the same `run_app` development runner.
+With the locator set, it uses strict startup and requires an absolute bindings file. An empty,
+invalid, or unreadable locator fails startup. The legacy `run_app` and `run_app_with_preflight`
+reject the locator rather than silently starting with local stores. Without it, preflight still
+runs after logging and policy validation and before application configuration.
+
+The runner installs `simple_logger` unless `owns_logging = true` and reads bind, store, and
+logging settings from `EDGEZERO__*` environment variables. See
+[the manifest migration guide](../manifest-store-migration.md).
+
+Incoming proxy trust defaults to no trusted networks. Managed hosting strips raw forwarding
+headers before admission and exposes checked ingress metadata instead. See
+[Axum diagnostics and trusted proxies](/guide/axum-diagnostics) for configuration, migration,
+request records, and work snapshots.
+
 The portable store metadata baked into `App` by the `app!` macro
 drives which logical stores are exposed; no `edgezero.toml` needs to
 be loaded by the runtime.
@@ -95,6 +108,117 @@ cargo build -p my-app-adapter-axum --release
 
 The binary is placed in `target/release/my-app-adapter-axum`.
 
+## Choose an entrypoint
+
+- **Development.** Generated Axum apps call `run_generated_app`. Without
+  `EDGEZERO__STORE_BINDINGS_FILE` it runs the `run_app` development runner, which keeps
+  local bind and store defaults; with the locator it uses strict production startup.
+  After binding, `run_app` logs the listening URL. Ctrl-C closes
+  owned connections, including in-flight requests, and returns success. The
+  lower-level `AxumDevServer::run` and `serve` do the same on Ctrl-C when
+  `enable_ctrl_c` is true. With `serve`, a caller can also cancel using its shutdown
+  future. These dev paths do not handle SIGTERM or read a shutdown grace setting.
+- **Standalone production.** Call `dev_server::run_production_app` to validate
+  native settings, required declared stores, application assembly, and HTTP
+  transport before binding. Use `run_production_app_with_initializer` when
+  the app must check its own settings or bootstrap state before readiness. The
+  managed logger is available during app configuration unless the app owns logging.
+- **Embedded production.** Use `run_app_with_options` or
+  `run_app_with_options_and_initializer` with explicit `AxumRunOptions` and a
+  caller-owned stop future. The host owns logging and signal handling. These
+  entrypoints do not merge ambient hosting or store settings unless the caller
+  explicitly builds options with `AxumRunOptions::from_env`. Environment-backed
+  secret values still use the existing secret backend.
+
+Production requires explicit absolute roots for declared local config and KV
+stores. Set `EDGEZERO__ADAPTER__CONFIG_DIR` and `EDGEZERO__ADAPTER__DATA_DIR`
+for standalone production, or use `with_config_dir` and `with_data_dir` when
+building embedding options explicitly. A required config snapshot is read
+from `local-config-<id>.json` under the config root. A supplied config `NAME` override is validated, but
+the filename still uses the logical ID. The `KEY` override controls the default
+lookup key. Development does not require either root.
+
+The initializer receives the same `PreparedStores` bindings handlers will use.
+Load required typed config with `AppConfig::from_binding` and retain it for
+handlers with `App::insert_state`. If an initializer assembles a new router
+with `App::set_router`, install that router before inserting state into it.
+Readiness does not imply app-specific checks unless the app performs them.
+
+Bind `edgezero_core::probe::readiness` and `liveness` as ordinary app routes
+at paths you choose. No routes are reserved or added by the adapter.
+Readiness returns 200 only in Ready. After the listener closes, a new health
+check can get a connection failure rather than an HTTP response.
+
+### Production shutdown
+
+| Setting                                     | Default    | Behavior                                                                                                                                                          |
+| ------------------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS` | 10 seconds | Positive integer seconds, used by standalone production and by embedders that explicitly load options from the environment. Invalid supplied values fail startup. |
+
+In a standalone process, SIGINT or Unix SIGTERM stops acceptance, revokes
+readiness, and allows already dispatched work to finish. Embedding starts the
+same bounded drain when its stop future resolves. A completed drain returns
+success. Grace expiry, or a second observed termination signal in standalone
+mode, cancels remaining work and returns an error. Give the supervisor a
+longer stop timeout than the drain budget. The runner cannot preempt blocking
+application code.
+
+## Buffered JSON body limits
+
+Every standard Axum hosting path defaults framework-managed JSON buffering to 2 MiB,
+exactly 2,097,152 bytes. Valid JSON at the effective limit succeeds; one byte over returns
+HTTP 413. Malformed JSON within the limit remains HTTP 400.
+
+For standalone development or production, select decimal integer bytes at startup:
+
+```bash
+EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES=4194304 cargo run -p my-app-adapter-axum
+```
+
+The value must be positive and representable by the collector. Zero, signs, whitespace,
+suffixes, fractions, overflowing values, and non-Unicode values fail startup before application
+configuration or readiness. There is no unlimited sentinel, CLI flag, or manifest setting.
+The selected value is captured once per run. It governs buffering after admission. The separate
+[`AxumIngressConfig` settings](#bounded-http-1-ingress) govern HTTP/1 connections and request heads
+before admission.
+
+For explicit production embedding or a router-only server, use the fallible builder:
+
+```rust
+use edgezero_adapter_axum::dev_server::{AxumDevServer, AxumRunOptions};
+
+let options = AxumRunOptions::new("127.0.0.1:8787".parse()?)?
+    .with_json_body_limit_bytes(4 * 1024 * 1024)?;
+let server = AxumDevServer::new(app).with_json_body_limit_bytes(4 * 1024 * 1024)?;
+```
+
+Explicit options and router builders do not merge ambient settings. `AxumRunOptions::from_env`
+is the deliberate environment-driven alternative. The low-level `into_core_request` converter
+attaches the finite default without reading this environment setting.
+
+Ordinary `Json` and `ValidatedJson` use the selected ceiling, including overrides above the
+portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap and native ceiling,
+regardless of Content-Type. Generic buffered helpers clamp their caller cap only when the original
+ingress media type is `application/json` or `application/*+json`. For classification, the adapter
+uses the first Content-Type field value. A missing or malformed value does not classify the body as
+JSON or cause the adapter to reject it. Ordinary Form retains its 1 MiB caller cap, which the
+native ceiling can lower on JSON ingress.
+
+Header and extension edits do not change policy, and rebuilding a request with the original
+`Body` preserves it. Extracting the raw payload and constructing a new body does not carry it
+over. See [buffered body limits](../handlers.md#buffered-body-limits) for middleware options.
+
+Axum JSON deserialization failures on bodies carrying the native buffering policy return HTTP 400
+with the fixed text `invalid JSON payload`. This includes the managed host and the low-level
+`into_core_request` converter. Custom renderers receive that same fixed error, not serde detail.
+Bodies without that policy, and application-authored `EdgeError` messages, retain their
+existing behavior. See [privacy limits](/guide/axum-diagnostics#timing-failures-and-privacy-limits).
+
+Taken streams and proxy forwarding receive no new aggregate size cap. Manual body collection
+keeps its supplied cap and existing typed 413 overflow behavior. The ceiling bounds logical buffered
+body bytes, not parsed JSON allocations, host buffers, concurrent requests, or process memory.
+It does not promise client receipt or keep-alive reuse after rejection.
+
 ## Bounded HTTP/1 Ingress
 
 The standard server entrypoints own a bounded pool of HTTP/1 connections. These limits apply
@@ -142,8 +266,8 @@ permit-waiter queue. The accept loop may own **one additional transient accepted
 capacity is exhausted it closes that socket immediately, without a parser, response, or
 background task. Completed connections are reaped before accepting more work. Disconnect,
 parser failure, timeout, cancellation, and shutdown drop the single connection owner and release
-capacity; unwinding handler failures are isolated to their connection. Shutdown closes the
-owned connections rather than waiting indefinitely for a graceful drain.
+capacity; unwinding handler failures are isolated to their connection. On shutdown,
+development cancels owned connections and production drains within its grace budget.
 
 The first absolute idle-plus-header deadline starts when the accepted socket enters the pool,
 before its future is first polled. Each subsequent deadline starts when Hyper first polls the
@@ -225,6 +349,58 @@ field-section accounting or raw framing-rejection policy. Admission still receiv
 `IngressHeadAccounting::HostManaged` and `IngressFraming::HostManaged`; both raw-ingress
 capabilities remain `Unsupported`. See [Capabilities](/guide/capabilities).
 
+## Checked ingress and diagnostics
+
+Managed hosting validates the original normalized request head, removes raw forwarding fields,
+and exposes checked metadata from the actual socket peer. Proxy trust is off by default.
+Configure a bounded `TrustedProxyPolicy` only for deployment-owned peers. Native request records
+omit raw headers, addresses, paths/queries, and source error strings; application-owned loggers
+and observers remain responsible for their own output. See
+[Axum diagnostics and trusted proxies](../axum-diagnostics.md) for configuration, metadata,
+request identity, counters, and deployment examples.
+
+## Client info
+
+[`ctx.client_info()`](../handlers.md#client-metadata) projects the same checked ingress result.
+`direct_peer()` is the listener's owned socket address. `effective_client()` follows the
+trusted proxy policy and never parses forwarding headers a second time:
+
+| Checked ingress                                                                 | `effective_client()`                         | `effective_client_ip()` |
+| ------------------------------------------------------------------------------- | -------------------------------------------- | ----------------------- |
+| Client accepted from a trusted chain                                            | `TrustedForwarded` or `TrustedXForwardedFor` | The client              |
+| Peer not in the trusted proxy policy, including the default no-trust policy     | `DirectPeer`                                 | The peer                |
+| Trusted peer that sent no client node, or a chain whose every hop is trusted    | `PeerFallback(Missing)`                      | `None`                  |
+| Trusted peer with an obfuscated node such as `for=_hidden`                      | `PeerFallback(Missing)`                      | `None`                  |
+| Trusted peer with a malformed assertion in the part of the chain the walk reads | `PeerFallback(Rejected)`                     | `None`                  |
+
+An untrusted peer that sends `Forwarded` or `X-Forwarded-For` is reported as `DirectPeer`: its
+socket address is the client. Only the [trusted proxy policy](../axum-diagnostics.md) makes a
+peer a proxy here. A peer listed only in the protected CloudFront ALB networks
+(`alb_peer_cidrs`) or in `EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS` is still `DirectPeer`, so
+`effective_client_ip()` returns that proxy's own address. Add those networks to
+`EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS`, with a forwarding header family, for
+`effective_client_ip()` to skip them; the client then follows the forwarding headers those
+proxies send, as in the rows above. A host accepted from a trusted proxy does not mean the
+client was: the client can still fall back to the proxy while the host is forwarded. Repeated
+`X-Forwarded-For` fields join into one chain, but a duplicate `X-Forwarded-Host` or
+`X-Forwarded-Proto` rejects the whole assertion, including a valid client. IPv4-mapped IPv6
+addresses are reported as IPv4. Viewer TLS is `NotExposed`: the listener serves plain HTTP, and
+a forwarded `https` scheme or a trusted JA4 does not change that.
+
+## Native Geo providers
+
+Geo is off by default. Select it with `[adapters.axum.geo]` in `edgezero.toml` and
+`EDGEZERO__ADAPTER__GEO__*` settings, or in code with `AxumRunOptions::with_geo`. The opt-in
+`geo-cloudfront` feature adds a bounded local CloudFront parser, not AWS SDKs or store setup.
+Both built-in and supplied providers require a separate `ProtectedCloudFrontAlb` policy using
+the actual socket peer. Ordinary trusted-proxy configuration does not admit geographic assertions.
+
+Read the immutable outcome through `RequestContext::geo()`. Missing metadata, untrusted ingress,
+invalid assertions, and provider failures remain distinct; none grants permission or chooses an
+HTTP status. The [native Geo guide](../native-geo.md) covers the Rust API, mandatory HTTPS origin
+credential gate and network isolation, header generation, disabled shared caching, rotation,
+and the separate cloud/downstream acceptance checks.
+
 ## Outbound HTTP
 
 The Axum adapter uses a `HttpClient` registered in the assembled app's router state when present,
@@ -291,9 +467,10 @@ unparseable. It does not read `edgezero.toml`, and `echo_stdout` has no effect o
 the runtime. To install a different logger, set `owns_logging = true` on your `app!`
 declaration so `run_app` skips its own logger, then install yours in `main` **before** `run_app`.
 Logger setup now precedes application configuration, and setup failures are returned rather than
-ignored. For embedding startup validation, `run_app_with_preflight::<App, _>(check)` runs `check`
-after logging is ready and before configuration or listener binding. The bundled `edgezero demo`
-uses this for its capability gate instead of preinstalling a second CLI logger.
+ignored. The contributor-only `edgezero demo` uses `run_app_with_preflight::<App, _>(check)`
+for its capability gate and does not accept the bindings locator. The standalone `app-demo`
+Axum package uses `run_generated_app` and can select native bindings with the same opt-in
+features as a generated project.
 
 Managed boot warnings use `edgezero::boot` at `Warn`, even when runtime logging is `Off`.
 Application-owned loggers can reuse the shared resolver and constants:
@@ -337,9 +514,26 @@ address takes precedence over `config.addr`. Resolving the shutdown future cance
 connections and waits for the local worker and its resources; it does not drain responses.
 Dropping the serving future signals cancellation but cannot wait for cleanup.
 
-::: tip Logging status
-`run_app` wires logging automatically; custom entrypoints should install a logger explicitly.
-:::
+The development `run_app` helper installs `simple_logger` at the level read from
+`EDGEZERO__LOGGING__LEVEL`, falling back to `info` when that variable is unset or unparseable.
+Production `AxumRunOptions` rejects an invalid supplied level. Neither reads `edgezero.toml`
+for logger setup, and `echo_stdout` has no runtime effect.
+
+To install your own logger, set `owns_logging = true` in the `app!` declaration and initialize
+it once in `main` before entering the runner. Ownership controls installation, not framework
+facade output. Safe native request and lifecycle records use target `edgezero::native`.
+
+Request records are on by default. `EDGEZERO__LOGGING__REQUEST_RECORDS` accepts exactly
+`true` or `false`; invalid supplied values fail startup in development and production.
+`AxumRunOptions::with_request_records(false)` and `AxumDevServer::with_request_records(false)`
+suppress only default native request logs. Application/native observers, lifecycle records,
+counts, and snapshots remain active. Explicit builders do not merge ambient record settings.
+
+Use `with_diagnostics` to attach a `NativeDiagnosticsHandle` for snapshots or an optional
+native request observer. No exporter or public metrics endpoint is installed. See
+[logger ownership](/guide/axum-diagnostics#records-and-logger-ownership) and
+[snapshots and metrics](/guide/axum-diagnostics#snapshots-and-optional-metrics) for examples
+and the synchronous sink limitations.
 
 ## Testing
 
@@ -394,9 +588,9 @@ cargo test -p my-app-adapter-axum
 
 ## KV Storage
 
-Each declared `[stores.kv]` id resolves to a `redb`-backed store on disk under
-`.edgezero/`, so values persist across dev-server restarts. The file name is
-derived from the platform store name, which comes from
+In development, each declared `[stores.kv]` ID resolves to a `redb`-backed store in
+`.edgezero/`, so values persist across server restarts. The file name is derived from
+the platform store name, which comes from
 `EDGEZERO__STORES__KV__<ID>__NAME` or defaults to the logical id:
 
 ```
@@ -407,30 +601,55 @@ The database file grows over time and does not shrink after deletions. To reclai
 space, delete the file in `.edgezero/`; the data is lost. See [KV Storage](/guide/kv)
 for the portable API.
 
+## Native store providers
+
+The portable manifest still declares logical IDs and defaults only. Select a provider per
+ID in a separate native bindings file. Strict startup checks all selected sources and compiled
+features before preparing stores and running the initializer. AppConfig Agent and Secrets
+Manager load snapshots before listening. DynamoDB checks the table at startup and handles live
+KV requests after startup. AWS failures never fall back to a local provider. See the
+[native AWS stores guide](../native-aws-stores.md) for setup and limits.
+
+Strict startup requires an existing absolute `EDGEZERO__ADAPTER__CONFIG_DIR` for any remaining
+local config store and an existing writable absolute `EDGEZERO__ADAPTER__DATA_DIR` for any
+remaining local KV store. Remote, ready, or deferred handles do not require the corresponding
+local root. Local `NAME` and `KEY` overrides cannot be used on an explicitly bound ID.
+
+The independent [native celld KV provider](../native-celld-stores.md) adds live KV
+through the EdgeZero store service, which runs on an official celld release.
+
+Programmatic applications can select bindings explicitly with `AxumRunOptions` and set the
+roots with `with_config_dir` and `with_data_dir`. Options constructed in code do not merge
+ambient EdgeZero settings. `run_app_with_native_stores` also accepts ready handles or deferred
+setup. Construct deferred setup without performing provider work; the runner polls it on its
+current-thread runtime only after validating sources.
+
 ## Secret Store
 
-A declared `[stores.secrets]` id resolves to an `EnvSecretStore`, which reads
-secret key `api_key` from the environment variable `EDGEZERO__SECRETS__API_KEY`,
-which is the `EDGEZERO__SECRETS__` prefix plus the key in uppercase. Keys may contain only
-ASCII letters, digits, and `_`. `config validate` rejects other keys, and two keys
-that differ only in case. Axum lists `secrets` in its `single_store_kinds`, so
-only one secrets id may be declared:
+An `EnvSecretStore` reads the uppercase key under `EDGEZERO__SECRETS__`. For example, it reads
+`api_key` from `EDGEZERO__SECRETS__API_KEY`. Env-backed secret key names may contain only ASCII
+letters, digits, and `_`. Typed validation rejects invalid names and case-only collisions.
 
 ```bash
 EDGEZERO__SECRETS__API_KEY=mysecret edgezero serve --adapter axum
 ```
 
+With no bindings locator, development keeps existing aliases: all implicit local secret IDs
+read the same `EDGEZERO__SECRETS__` namespace. `EDGEZERO__STORES__SECRETS__<ID>__NAME` does not
+create a separate environment prefix. Strict startup and explicit CLI bindings validation
+reject more than one implicit local environment-backed secret ID. Bind other IDs to Secrets
+Manager or, in a programmatic runner, supply separate ready or deferred handles. Ordinary
+manifest validation without a bindings file keeps its existing checks.
+
 ## Config Store
 
-For local development, each declared `[stores.config]` id resolves to a
-local-file config store backed by `.edgezero/local-config-<id>.json`.
-The standard runner loads immutable snapshots before binding its listener.
-Missing files create empty declared stores. Malformed files retain typed failing
-bindings, while allocation-limit violations fail startup. Changes made by `config
-push` take effect after restart, not on the next request.
-The portable manifest carries no inline defaults — the
-pre-rewrite `[stores.config.defaults]` table is gone (see
-[the migration guide](../manifest-store-migration.md)).
+In development, each declared `[stores.config]` ID reads an immutable snapshot from
+`.edgezero/local-config-<id>.json` before listening. A missing file gives an empty store. A
+malformed file leaves a failing binding, while an allocation-limit violation fails startup.
+Strict startup requires a readable, valid regular snapshot file for every remaining local
+config ID in `CONFIG_DIR`; it does not start with empty or failing bindings. Changes made by
+`config push` take effect at restart. Use a snapshot for defaults instead of the removed
+`[stores.config.defaults]` table. See the [manifest migration guide](../manifest-store-migration.md).
 
 ```toml
 [stores.config]
@@ -467,10 +686,12 @@ hand-seeded flat file returns individual values. Do not pass raw user input
 straight to `store.get(…)` in production handlers; validate or allowlist keys
 first.
 
-Seed the per-id files with `<your-cli> config push --adapter axum` (the typed
-flow — the bundled `edgezero config push` errors), which writes the same
-`.edgezero/local-config-<id>.json` files the runtime reads — no shell-out, no
-server to authenticate against.
+Seed the per-ID files with `<your-cli> config push --adapter axum`. The typed CLI writes
+`.edgezero/local-config-<id>.json` without a shell-out or a server; the bundled `edgezero`
+binary cannot push. For strict startup, put those files in the selected `CONFIG_DIR`.
+The typed push accepts an explicit absolute `--store-bindings` path as a guard. If it finds an
+AWS binding for the selected config ID, it rejects the operation before diffing, prompting, or
+writing. Push does not read the runtime locator and never publishes to AppConfig.
 
 ### Snapshot Allocation Limits
 
@@ -519,6 +740,19 @@ secrets. Kernel buffers, filesystem page cache, allocator fragmentation and tota
 not guaranteed. Local file reads are synchronous; no finite startup I/O interruption is
 claimed. The broad `config-read-allocation-bounds` capability remains `Unsupported`;
 this bounded local config-snapshot path does not certify every secret/provider allocation.
+
+## Optional AWS features
+
+Generated native targets opt into `aws-appconfig-agent`, `aws-secrets-manager`, and
+`aws-dynamodb` independently. `aws-stores` enables AppConfig Agent and Secrets Manager only;
+combine it with `aws-dynamodb` to enable all three. These are application features, separate
+from the CLI binary's features. They are off by default, and the AWS SDK and provider clients
+stay out of default native and WASM target graphs. A bindings file cannot enable a provider
+that the application did not compile.
+
+EdgeZero adds no per-request store logs and redacts its own provider diagnostics. The AWS SDK
+and its dependencies can still emit sensitive fields at `DEBUG` or `TRACE`. See
+[dependency logging](../native-aws-stores.md#dependency-logging) before enabling those levels.
 
 ## Container Deployment
 
@@ -585,6 +819,24 @@ extensions, and body. Restarting the server creates a fresh app. Native Axum
 measurements are a useful ownership reference but do not establish WASM runtime
 performance or resource lifetimes.
 
+## After-response tasks
+
+`ctx.after_response(budget, task)` spawns the task on the server's executor. It starts when Hyper
+drops the response body, after the final frame is handed over or when the connection ends early. The
+budget starts at that drop, even when the executor reaches the task later, and the task is cancelled
+before its next poll once the budget expires. A request may register at most 64 tasks, each with a
+budget of at most 30 s. On SIGINT or Unix SIGTERM, the standalone production entrypoints
+(`run_production_app*`) first drain connections, then wait for registered tasks, all within one
+[shutdown grace](#production-shutdown). Tasks still pending at the grace are cancelled and the
+process exits non-zero with `grace exhausted`; a second signal still stops immediately. The
+embedded entrypoints (`run_app_with_options*`, `run_app_with_native_stores`) wait the same way when
+their stop future resolves and return the `grace exhausted` error to the host. The development
+`run_app`, `AxumDevServer::run` and `AxumDevServer::serve` cancel registered tasks at shutdown, like
+their in-flight connections, and log how many were abandoned.
+Tasks share the server's single-threaded executor with every connection. The budget cancels a
+task only at an await point, so a CPU-bound or blocking task overruns its budget and delays all
+request serving.
+
 ## Ingress provenance
 
 Conversion captures runtime URI parts and retains the original HeaderMap and
@@ -608,8 +860,136 @@ Origin validation checks HTTP(S) URI authority syntax, including registered
 names and trailing-dot hosts. It does not establish DNS resolution or ownership.
 Consumers that require DNS-label syntax must apply that additional policy.
 
+## JA4 from a trusted proxy
+
+The Axum adapter serves plain HTTP and never sees a TLS handshake, so by
+default `ctx.ja4()` reports `Unavailable(NotExposed)` and JA4 headers such as
+`cloudfront-viewer-ja4-fingerprint` are ignored. See
+[Client TLS fingerprint](./overview#client-tls-fingerprint-ja4).
+
+When a TLS-terminating proxy in front of Axum computes JA4 (FoxIO's
+[ja4-nginx-module](https://github.com/FoxIO-LLC/ja4-nginx-module), HAProxy's
+ja4 module, the Apache Traffic Server JA4 plugin, …), Axum can read it from a
+header, but only when the direct TCP peer is one of the proxies you name:
+
+```sh
+EDGEZERO__ADAPTER__JA4_HEADER=x-ja4
+EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.0.2.7
+```
+
+Both variables must be set together. Entries are CIDRs or bare IPs; startup
+fails on an invalid entry, an empty list or a `/0` network. IPv4-mapped IPv6
+peers and entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as
+`192.0.2.7`; an IPv6 entry covering every mapped address, such as
+`::ffff:0:0/96` or `::/64`, is rejected like `/0`.
+
+| Request                                          | `ctx.ja4()`                                      |
+| ------------------------------------------------ | ------------------------------------------------ |
+| From a trusted proxy, one valid header           | `Captured { source: TrustedProxyHeader, .. }`    |
+| From a trusted proxy, no or empty header         | `Unavailable(Missing)`                           |
+| From a trusted proxy, invalid or repeated header | `Unavailable(Malformed)`                         |
+| From any other peer                              | `Unavailable(NotExposed)`; the header is ignored |
+
+::: warning The proxy must overwrite the header
+The peer check proves which hop sent the request, not who wrote the header.
+Configure the proxy to set the header on every request and drop any copy the
+client sent, including when it has no JA4. With FoxIO's nginx module,
+`proxy_set_header` does both, because it replaces the client's header and
+omits it when the value is empty:
+
+```nginx
+proxy_set_header X-JA4 $http_ssl_ja4;
+```
+
+Without FoxIO's module, `$http_ssl_ja4` is not JA4: nginx resolves it as the
+client's own `Ssl-Ja4` request header, and `nginx -t` still accepts the
+configuration, so the client chooses the value Axum records. Before relying on
+it, send a request with a valid fingerprint in a client `Ssl-Ja4` header, over
+HTTPS and over plain HTTP, and confirm `ctx.ja4()` never reports that value.
+Also confirm the module is loaded: `nginx -V` lists it, or a `load_module`
+line loads it.
+
+nginx inherits `proxy_set_header` from an enclosing block only when the
+current block defines none. A `location` that sets its own
+`proxy_set_header Host …` silently drops an `X-JA4` set at the `server` or
+`http` level, and the client's own `X-JA4` then reaches Axum from a trusted
+peer. Set it in every block that has its own `proxy_set_header`, and in every
+server block that proxies to Axum, including plain-HTTP ones.
+:::
+
+::: danger Only list proxies you operate
+The allowlist works only when nobody else can send requests from those
+addresses. Do not list shared provider ranges such as CloudFront's: any AWS
+customer can point their own distribution at your origin and add any header
+they like, so its requests pass the peer check. Use
+[protected CloudFront JA4](#ja4-from-protected-cloudfront) instead.
+:::
+
+In code, build the setting with `TrustedJa4Header::parse(header, cidrs)` and
+pass it to `AxumDevServer::with_trusted_ja4_header`.
+
+The header cannot be `Forwarded` or an `X-Forwarded-*` name. The listener
+removes those before it reads JA4, so startup fails on one, from the variables
+or from `with_trusted_ja4_header`.
+
+The managed listener checks the peer against its own socket address. An
+application's received-head preparer cannot change the decision by editing
+request extensions.
+
+This allowlist covers JA4 only. Unless the trusted proxy policy also lists the
+proxy, [`ctx.client_info()`](#client-info) reports it as the visitor.
+
+### JA4 from protected CloudFront
+
+Behind CloudFront and an ALB, select the fixed `CloudFront-Viewer-JA4-Fingerprint`
+header in the manifest. It reuses the protected path of the
+[CloudFront Geo selection](../native-geo.md), so there are no separate JA4 network
+settings:
+
+```toml
+[adapters.axum.geo]
+provider = "cloudfront"
+origin_credential_header_name = "x-origin-verify"
+# alb_peer_cidrs usually comes from EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS
+
+[adapters.axum.ja4]
+source = "protected-cloudfront"
+```
+
+| Request                                       | `ctx.ja4()`                                   |
+| --------------------------------------------- | --------------------------------------------- |
+| Admitted ALB peer, one valid header           | `Captured { source: TrustedProxyHeader, .. }` |
+| Admitted ALB peer, no or empty header         | `Unavailable(Missing)`                        |
+| Admitted ALB peer, invalid or repeated header | `Unavailable(Malformed)`                      |
+| Any other peer                                | `Unavailable(NotExposed)`; header not parsed  |
+
+Startup fails before listening when protected JA4 is selected and Geo is off, Geo uses
+KV, or the `EDGEZERO__ADAPTER__JA4_*` variables are also set. An unknown country or a failed
+Geo lookup does not change JA4. The credential header is removed before handlers, as for Geo.
+The ALB networks admit Geo and JA4 only. Unless the trusted proxy policy also lists them,
+[`ctx.client_info()`](#client-info) reports the ALB node as the visitor.
+The development runner reads settings only and ignores this manifest table, as it does for Geo.
+A generated project's `main` calls `run_generated_app`, which stays on the development runner
+unless `EDGEZERO__STORE_BINDINGS_FILE` selects a native bindings file. Without that file, call
+`run_production_app` or `run_production_app_with_initializer` from `main`; otherwise protected
+JA4 stays off, and `ctx.ja4()` reports `Unavailable(NotExposed)` unless the generic
+`EDGEZERO__ADAPTER__JA4_*` settings are configured.
+
+The peer check proves the route to Axum, not who generated the header. Before enabling this
+mode, meet two CloudFront requirements that EdgeZero cannot check:
+
+1. The origin request policy includes `CloudFront-Viewer-JA4-Fingerprint`, so CloudFront
+   generates it. CloudFront adds it only to HTTPS requests.
+2. No viewer-supplied header of that name reaches the origin. AWS does not document what
+   CloudFront does with one, so verify it on your distribution.
+
+Then check the live deployment: an HTTPS request carries a fingerprint, a plain HTTP request
+carries none, and a request with a forged `CloudFront-Viewer-JA4-Fingerprint` header arrives
+without the forged value.
+
 ## Next Steps
 
+- Configure [native diagnostics and trusted proxies](/guide/axum-diagnostics)
 - Deploy to [Fastly Compute](/guide/adapters/fastly) for production
 - Deploy to [Cloudflare Workers](/guide/adapters/cloudflare) as an alternative
 - Explore [Configuration](/guide/configuration) for manifest options

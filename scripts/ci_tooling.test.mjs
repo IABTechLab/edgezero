@@ -57,6 +57,40 @@ test("CLI-only compilation is isolated from adapter feature unification", () => 
   assert.ok(readFileSync(join(root, "scripts/run_tests.sh"), "utf8").includes(check));
 });
 
+test("native store dependency contract fails closed on an AWS-only graph error", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "edgezero-native-store-graph-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, "cargo"), `#!/bin/sh
+case " $* " in
+  *' --format '*' --features aws-stores,aws-dynamodb '*)
+    if [ "\${FAIL_AWS_GRAPH:-}" = 1 ]; then
+      echo 'injected AWS-only graph failure' >&2
+      exit 42
+    fi ;;
+  *' --format '*' -p edgezero-store-aws '*) ;;
+  *' -p edgezero-store-aws '*' --features dynamodb-kv '*) echo 'aws-sdk-dynamodb v1.0.0' ;;
+  *' -p edgezero-store-aws '*' --features dynamodb-records '*) echo 'aws-sdk-dynamodb v1.0.0' ;;
+  *' -p edgezero-store-aws '*' --features secrets-manager '*) echo 'aws-sdk-secretsmanager v1.0.0' ;;
+  *' --format '*' -p edgezero-store-celld '*' --features kv '*) echo 'edgezero-store-celld v0.1.0|kv' ;;
+  *' --format '*' -p edgezero-store-celld '*' --features records '*) echo 'edgezero-store-celld v0.1.0|records' ;;
+  *' --format '*' --features aws-dynamodb '*) echo 'edgezero-store-aws v0.1.0|dynamodb-kv' ;;
+  *' --format '*' --features aws-dynamodb-records '*) echo 'edgezero-store-aws v0.1.0|dynamodb-kv,dynamodb-records' ;;
+  *' --format '*' --features celld-kv '*) echo 'edgezero-store-celld v0.1.0|kv' ;;
+  *' --format '*' --features celld-records '*) echo 'edgezero-store-celld v0.1.0|kv,records' ;;
+esac
+`, { mode: 0o755 });
+  const args = [join(root, "scripts/check_native_store_dependency_contract.sh")];
+  const env = { ...process.env, PATH: `${directory}:${process.env.PATH}`, FAIL_AWS_GRAPH: "0" };
+  const success = spawnSync("bash", args, { encoding: "utf8", env, timeout: 10_000 });
+  assert.equal(success.status, 0, success.stderr || success.error?.message);
+  const failure = spawnSync("bash", args, {
+    encoding: "utf8", env: { ...env, FAIL_AWS_GRAPH: "1" }, timeout: 10_000,
+  });
+  assert.match(failure.stderr, /injected AWS-only graph failure/);
+  assert.equal(failure.status, 1);
+  assert.doesNotMatch(failure.stdout, /isolation graphs passed/);
+});
+
 test("complete local suite requires the repaired Viceroy before any long step", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "edgezero-run-tests-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -109,7 +143,7 @@ process.exit(${JSON.stringify(executable)} === "npm" ? 41 : 0);
 test(yamlContractName, () => {
   assert.deepEqual(tests.on, {
     push: { branches: ["main"] },
-    pull_request: { branches: ["main"] },
+    pull_request: null,
   });
   assert.equal(host.strategy["fail-fast"], false);
   const checkout = host.steps.find(

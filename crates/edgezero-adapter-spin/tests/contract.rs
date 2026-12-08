@@ -52,8 +52,12 @@ mod tests {
     };
     use edgezero_core::context::RequestContext;
     use edgezero_core::error::EdgeError;
+    use edgezero_core::geo::{GeoError, GeoOutcome, GeoProviderId, GeoStatus};
     use edgezero_core::http::{Response, StatusCode, request_builder, response_builder};
     use edgezero_core::key_value_store::{KvError, KvHandle, KvPage, KvStore};
+    use edgezero_core::record_store::{
+        Record, RecordBinding, RecordPage, RecordPartition, RecordWrite, RecordWriteOutcome,
+    };
     use edgezero_core::router::RouterService;
     use edgezero_core::secret_store::{
         SecretError, SecretHandle, SecretStore, finish_bounded_secret_read,
@@ -180,6 +184,62 @@ mod tests {
         ) -> Result<(), KvError> {
             Ok(())
         }
+
+        fn record_binding(&self) -> Option<RecordBinding> {
+            None
+        }
+
+        async fn record_delete(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<(), KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_delete".to_owned(),
+            })
+        }
+
+        async fn record_exists_strong(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<bool, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_exists_strong".to_owned(),
+            })
+        }
+
+        async fn record_insert(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+            _write: RecordWrite<'_>,
+        ) -> Result<RecordWriteOutcome, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_insert".to_owned(),
+            })
+        }
+
+        async fn record_list_partition(
+            &self,
+            _partition: &RecordPartition,
+            _cursor: Option<&str>,
+            _limit: usize,
+        ) -> Result<RecordPage, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_list_partition".to_owned(),
+            })
+        }
+
+        async fn record_lookup(
+            &self,
+            _key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<Option<Record>, KvError> {
+            Err(KvError::Unsupported {
+                operation: "record_lookup".to_owned(),
+            })
+        }
     }
 
     /// Secret store that returns a fixed value for one (store, key) pair.
@@ -224,8 +284,17 @@ mod tests {
         }
     }
 
+    fn forged_geo() -> GeoOutcome {
+        GeoOutcome::Selected {
+            provider: GeoProviderId::new("forged-portable").expect("fixture provider ID"),
+            status: GeoStatus::Error(GeoError::ProviderFailure),
+        }
+    }
+
     fn build_test_app() -> App {
         async fn capture_uri(ctx: RequestContext) -> Result<Response, EdgeError> {
+            assert_eq!(ctx.geo(), &GeoOutcome::NoSelection);
+            assert_eq!(ctx.extensions().get::<GeoOutcome>(), Some(&forged_geo()));
             let body = Body::text(ctx.uri().to_string());
             let response = response_builder()
                 .status(StatusCode::OK)
@@ -327,7 +396,9 @@ mod tests {
             .get("/secret-value", secret_value)
             .build();
 
-        App::new(router)
+        let mut app = App::new(router);
+        app.insert_state(forged_geo());
+        app
     }
 
     #[test]
@@ -351,6 +422,54 @@ mod tests {
     #[test]
     fn deadline_body_releases_source_when_timeout_is_emitted() {
         assert!(deadline_body_releases_source());
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn unbound_record_requirement_answers_a_server_error() {
+        use edgezero_adapter_spin::outbound::test_support::dispatch_ingress_with;
+        use edgezero_core::RecordKeyLayout;
+        use edgezero_core::http::{Method, Uri};
+        use std::io::Error as IoError;
+
+        struct Layout;
+        impl RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "spin.record-contract"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn version(&self) -> u32 {
+                1
+            }
+        }
+
+        let mut app = build_test_app();
+        app.require_record_store("identity", Layout).unwrap();
+        // No record registry is wired, so every route answers 500 before routing.
+        let mut envelope = block_on(dispatch_ingress_with(
+            &app,
+            Method::GET,
+            Uri::from_static("/uri"),
+            || Ok(stream::empty::<Result<Bytes, IoError>>()),
+            Ok,
+        ))
+        .expect("response");
+        assert_eq!(
+            envelope.response_mut().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]
@@ -561,7 +680,7 @@ mod tests {
     mod ingress_contract {
         use edgezero_core::response_egress_framing::ResponseEgressFramingMode;
         use std::collections::VecDeque;
-        use std::future::{Future, poll_fn as poll_future, ready};
+        use std::future::{Future, pending, poll_fn as poll_future, ready};
         use std::io;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -571,7 +690,7 @@ mod tests {
         use edgezero_adapter_spin::outbound::SpinOutboundClient;
         use edgezero_adapter_spin::outbound::test_support::{
             dispatch_ingress_stream, dispatch_ingress_stream_with_timer, dispatch_ingress_with,
-            dispatch_request,
+            dispatch_request, dispatch_request_with_geo_stores,
         };
         use edgezero_core::http::{HeaderMap, HeaderValue, Method};
         use edgezero_core::ingress::{
@@ -594,6 +713,20 @@ mod tests {
         use spin_sdk::wasip3::wit_bindgen::block_on as sdk_block_on;
 
         use super::*;
+
+        #[test]
+        fn geo_managed_dispatch_ignores_forged_extensions() {
+            let app = build_test_app();
+            let response = block_on(dispatch_ingress_stream_with_timer(
+                &app,
+                Method::GET,
+                "http://example.com/uri".parse().expect("URI"),
+                empty::<Result<Bytes, io::Error>>(),
+                |_remaining| pending::<()>(),
+            ))
+            .expect("Spin admitted dispatch");
+            assert_eq!(captured_body(response).as_ref(), b"http://example.com/uri");
+        }
 
         #[test]
         fn admission_abort() {
@@ -944,6 +1077,365 @@ mod tests {
         }
 
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one real-index fixture traces admission, ClientInfo and Geo through managed dispatch"
+        )]
+        fn managed_kv_geo_strips_ip_and_token_before_callbacks() {
+            use edgezero_adapter_spin::outbound::test_support::dispatch_request_with_geo_stores;
+            use edgezero_core::app::StoreMetadata;
+            use edgezero_core::client_info::{
+                Capture, ClientAddress, ClientInfo, ClientIpSource, UnavailableReason,
+            };
+            use edgezero_core::env_config::EnvConfig;
+            use edgezero_core::geo::kv::{Location, Range, Source, build, hex};
+            use edgezero_core::store_registry::KvRegistry;
+            use std::collections::BTreeMap;
+            use std::net::Ipv4Addr;
+            const VISITOR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+            #[derive(Default)]
+            struct Index(Mutex<BTreeMap<String, Bytes>>);
+            #[async_trait::async_trait(?Send)]
+            #[expect(
+                clippy::missing_trait_methods,
+                reason = "ordinary-only index fixture retains default record methods"
+            )]
+            impl KvStore for Index {
+                async fn get_bytes(&self, key: &str) -> Result<Option<Bytes>, KvError> {
+                    Ok(self.0.lock().unwrap().get(key).cloned())
+                }
+                async fn put_bytes(&self, key: &str, value: Bytes) -> Result<(), KvError> {
+                    self.0.lock().unwrap().insert(key.to_owned(), value);
+                    Ok(())
+                }
+                async fn delete(&self, _: &str) -> Result<(), KvError> {
+                    panic!("no deletion")
+                }
+                async fn list_keys_page(
+                    &self,
+                    _: &str,
+                    _: Option<&str>,
+                    _: usize,
+                ) -> Result<KvPage, KvError> {
+                    panic!("no listing")
+                }
+                async fn put_bytes_with_ttl(
+                    &self,
+                    _: &str,
+                    _: Bytes,
+                    _: Duration,
+                ) -> Result<(), KvError> {
+                    panic!("no TTL")
+                }
+            }
+            use edgezero_core::manifest::BakedManifest;
+            #[edgezero_core::action]
+            async fn observe(ctx: RequestContext) -> String {
+                assert!(!ctx.headers().contains_key("x-edgezero-geo-token"));
+                assert!(!ctx.headers().contains_key("x-edgezero-geo-ip"));
+                // One admission feeds both facts, whether or not the lookup succeeds.
+                let admitted = ClientInfo::new(
+                    Capture::Unavailable(UnavailableReason::NotExposed),
+                    Capture::Captured(ClientAddress::new(
+                        VISITOR.into(),
+                        ClientIpSource::AuthenticatedHeader,
+                    )),
+                    Capture::Unavailable(UnavailableReason::NotExposed),
+                    Capture::Unavailable(UnavailableReason::NotExposed),
+                );
+                assert_eq!(ctx.client_info(), Some(&admitted));
+                if matches!(ctx.geo(), GeoOutcome::Selected { status: GeoStatus::Located { location, .. }, .. } if location.country().as_str() == "US" && location.subdivision().unwrap().as_str() == "CA")
+                {
+                    "located".to_owned()
+                } else if matches!(
+                    ctx.geo(),
+                    GeoOutcome::Selected {
+                        status: GeoStatus::Error(GeoError::ProviderFailure),
+                        ..
+                    }
+                ) {
+                    "failed".to_owned()
+                } else {
+                    format!("unexpected {:?}", ctx.geo())
+                }
+            }
+            sdk_block_on(async {
+                let kv = KvHandle::new(Arc::new(Index::default()));
+                let (receipt, _, _) = build(
+                    &kv,
+                    Source {
+                        edition: "synthetic".into(),
+                        files: vec![],
+                    },
+                    // Only the admitted visitor's address is located.
+                    &[Range {
+                        start: u128::from(u32::from(VISITOR)),
+                        end: u128::from(u32::from(VISITOR)),
+                        location: Location::new("US", "CA").unwrap(),
+                    }],
+                    &[],
+                    1024,
+                )
+                .await
+                .unwrap();
+                let pin = format!(
+                    "{}@{}",
+                    receipt.manifest_key.split('/').nth(2).unwrap(),
+                    hex(&receipt.manifest_hash)
+                );
+                let env = EnvConfig::from_vars([
+                    ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+                    ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+                    ("EDGEZERO__ADAPTER__GEO__PIN", pin.as_str()),
+                    ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+                    ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+                ]);
+                let mut app = App::new(RouterService::builder().get("/geo", observe).build());
+                app.set_ingress_admission_policy(|head| {
+                    assert!(!head.headers().contains_key("x-edgezero-geo-token"));
+                    assert!(!head.headers().contains_key("x-edgezero-geo-ip"));
+                    AdmissionDecision::Admit {
+                        completion: ResponseEgressCompletion::empty(),
+                        grant: edgezero_core::IngressGrant::new(()),
+                        read_deadline: head
+                            .read_deadline_after(edgezero_core::DEFAULT_INBOUND_READ_BUDGET),
+                    }
+                });
+                // Without a KV handle the lookup fails, but the admitted address stays captured.
+                for (registry, expected) in [
+                    (
+                        Some(KvRegistry::single_id("geo".to_owned(), kv.clone())),
+                        "located",
+                    ),
+                    (None, "failed"),
+                ] {
+                    let request = SpinRequest::builder()
+                        .method("GET")
+                        .uri("http://example.test/geo")
+                        .header("content-length", "0")
+                        .header("x-edgezero-geo-ip", VISITOR.to_string())
+                        .header("x-edgezero-geo-token", "0123456789abcdef0123456789abcdef")
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .unwrap();
+                    let incoming =
+                        SpinRequest::from_request(request.into_request().unwrap()).unwrap();
+                    let response = dispatch_request_with_geo_stores(
+                        &app,
+                        incoming,
+                        Some(Bytes::from_static(b"0123456789abcdef0123456789abcdef")),
+                        None,
+                        registry,
+                        Some((
+                            BakedManifest::Absent,
+                            &env,
+                            StoreMetadata {
+                                default: "geo",
+                                ids: &["geo"],
+                            },
+                        )),
+                        |_| pending::<()>(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(captured_body(response).as_ref(), expected.as_bytes());
+                }
+            });
+        }
+
+        #[test]
+        fn managed_client_info_reads_spin_client_addr_only_for_direct_ingress() {
+            use edgezero_adapter_spin::outbound::test_support::dispatch_request_with_geo_stores;
+            use edgezero_core::app::StoreMetadata;
+            use edgezero_core::client_info::{
+                Capture, ClientAddress, ClientInfo, ClientIpSource, PeerAddress, UnavailableReason,
+            };
+            use edgezero_core::env_config::EnvConfig;
+            use edgezero_core::manifest::{BakedManifest, Manifest};
+            let not_exposed = Capture::Unavailable(UnavailableReason::NotExposed);
+            // Spin appends its own field last; the first is a client forgery.
+            let socket = "198.51.100.4:5555".parse().unwrap();
+            let direct = ClientInfo::new(
+                Capture::Captured(PeerAddress::new(socket)),
+                Capture::Captured(ClientAddress::new(socket.ip(), ClientIpSource::DirectPeer)),
+                not_exposed.clone(),
+                not_exposed.clone(),
+            );
+            sdk_block_on(async {
+                let env = EnvConfig::default();
+                // The helper resolves the client source from the manifest as managed dispatch does.
+                let direct_ingress = Manifest::from_baked_json(
+                    r#"{"adapters":{"spin":{"client_info":{"direct_ingress":true}}}}"#,
+                );
+                for (label, manifest, expected) in [
+                    ("no source", None, ClientInfo::not_exposed()),
+                    (
+                        "absent manifest",
+                        Some(BakedManifest::Absent),
+                        ClientInfo::not_exposed(),
+                    ),
+                    ("direct ingress", Some(direct_ingress), direct.clone()),
+                ] {
+                    let seen = Arc::new(Mutex::new(None));
+                    let recorder = Arc::clone(&seen);
+                    let app = App::new(
+                        RouterService::builder()
+                            .get("/client", move |ctx: RequestContext| {
+                                let slot = Arc::clone(&recorder);
+                                async move {
+                                    assert!(!ctx.headers().contains_key("x-edgezero-geo-ip"));
+                                    assert_eq!(ctx.geo(), &GeoOutcome::NoSelection);
+                                    *slot.lock().unwrap() = ctx.client_info().cloned();
+                                    Ok::<_, EdgeError>("seen")
+                                }
+                            })
+                            .build(),
+                    );
+                    let request = SpinRequest::builder()
+                        .method("GET")
+                        .uri("http://example.test/client")
+                        .header("content-length", "0")
+                        .header("spin-client-addr", "203.0.113.66:1")
+                        .header("spin-client-addr", "198.51.100.4:5555")
+                        .header("x-edgezero-geo-ip", "192.0.2.1")
+                        .header("x-edgezero-geo-token", "0123456789abcdef0123456789abcdef")
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .unwrap();
+                    let incoming =
+                        SpinRequest::from_request(request.into_request().unwrap()).unwrap();
+                    let response = dispatch_request_with_geo_stores(
+                        &app,
+                        incoming,
+                        Some(Bytes::from_static(b"0123456789abcdef0123456789abcdef")),
+                        None,
+                        None,
+                        manifest.map(|baked| {
+                            (
+                                baked,
+                                &env,
+                                StoreMetadata {
+                                    default: "geo",
+                                    ids: &["geo"],
+                                },
+                            )
+                        }),
+                        |_| pending::<()>(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(captured_body(response).as_ref(), b"seen", "{label}");
+                    assert_eq!(seen.lock().unwrap().as_ref(), Some(&expected), "{label}");
+                }
+            });
+        }
+
+        #[test]
+        fn configured_geo_does_not_read_secrets_before_admission() {
+            use edgezero_core::app::StoreMetadata;
+            use edgezero_core::env_config::EnvConfig;
+            use edgezero_core::manifest::BakedManifest;
+            sdk_block_on(async {
+                for abort in [false, true] {
+                    let mut app = App::new(RouterService::builder().build());
+                    let pin = format!("{}@{}", "a".repeat(64), "b".repeat(64));
+                    let env = EnvConfig::from_vars([
+                        ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+                        ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+                        ("EDGEZERO__ADAPTER__GEO__PIN", pin.as_str()),
+                        ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+                        ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+                    ]);
+                    app.set_ingress_admission_policy(move |head| {
+                        assert!(!head.headers().contains_key("x-edgezero-geo-token"));
+                        if abort {
+                            AdmissionDecision::Abort
+                        } else {
+                            AdmissionDecision::Refuse {
+                                completion: ResponseEgressCompletion::empty(),
+                                response: response_builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Body::empty())
+                                    .expect("refusal"),
+                            }
+                        }
+                    });
+                    let secret = Bytes::from_static(b"0123456789abcdef0123456789abcdef");
+                    let request = SpinRequest::builder()
+                        .method("GET")
+                        .uri("http://example.test/geo")
+                        .header("content-length", "0")
+                        .header("x-edgezero-geo-token", "0123456789abcdef0123456789abcdef")
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .expect("request");
+                    let incoming =
+                        SpinRequest::from_request(request.into_request().expect("WASI request"))
+                            .expect("incoming request");
+                    let reads = Arc::new(AtomicUsize::new(0));
+                    let result = dispatch_request_with_geo_stores(
+                        &app,
+                        incoming,
+                        Some(secret),
+                        Some(Arc::clone(&reads)),
+                        None,
+                        Some((
+                            BakedManifest::Absent,
+                            &env,
+                            StoreMetadata {
+                                default: "geo",
+                                ids: &["geo"],
+                            },
+                        )),
+                        |_| pending::<()>(),
+                    )
+                    .await;
+                    match (abort, result) {
+                        (true, Err(_)) => {}
+                        (false, Ok(response)) => assert_eq!(
+                            capture_response(response).status(),
+                            StatusCode::SERVICE_UNAVAILABLE
+                        ),
+                        _ => panic!("admission decision must precede geo lookup"),
+                    }
+                    assert_eq!(
+                        reads.load(Ordering::SeqCst),
+                        0,
+                        "rejected admission must not fetch the credential"
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn private_geo_headers_count_toward_original_head_limits() {
+            sdk_block_on(async {
+                for header in ["x-edgezero-geo-token", "x-edgezero-geo-ip"] {
+                    let mut app = App::new(RouterService::builder().build());
+                    app.set_ingress_head_limits(
+                        IngressHeadLimits::default()
+                            .with_max_request_header_bytes(1024)
+                            .unwrap(),
+                    );
+                    app.set_ingress_admission_policy(|_| {
+                        panic!("oversized original head must be rejected before callbacks")
+                    });
+                    let request = SpinRequest::builder()
+                        .method("GET")
+                        .uri("http://example.test/geo")
+                        .header("content-length", "0")
+                        .header(header, "a".repeat(1500))
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .unwrap();
+                    let incoming =
+                        SpinRequest::from_request(request.into_request().unwrap()).unwrap();
+                    let response = dispatch_request(&app, incoming).await.unwrap();
+                    assert_eq!(
+                        capture_response(response).status(),
+                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+                    );
+                }
+            });
+        }
+
+        #[test]
         fn standard_native_request_refuses_before_body_read() {
             sdk_block_on(async {
                 let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
@@ -980,6 +1472,65 @@ mod tests {
                     b"spin unavailable\n",
                 );
                 assert_no_route_dispatch(&handler_calls, &middleware_calls);
+            });
+        }
+
+        #[test]
+        fn native_request_after_response_registration_reports_spin_capability_error() {
+            sdk_block_on(async {
+                let polls = Arc::new(AtomicUsize::new(0));
+                let drops = Arc::new(AtomicUsize::new(0));
+                let handler_polls = Arc::clone(&polls);
+                let handler_drops = Arc::clone(&drops);
+                let router = RouterService::builder()
+                    .get("/task", move |ctx: RequestContext| {
+                        let task_polls = Arc::clone(&handler_polls);
+                        let probe = DropSignal(Arc::clone(&handler_drops));
+                        async move {
+                            let error = ctx
+                                .after_response(Duration::from_secs(1), async move {
+                                    let _probe = probe;
+                                    task_polls.fetch_add(1, Ordering::SeqCst);
+                                })
+                                .expect_err("Spin must reject after-response tasks");
+                            Ok::<_, EdgeError>(format!(
+                                "{} {}",
+                                error.status().as_u16(),
+                                error.message()
+                            ))
+                        }
+                    })
+                    .get("/control", |_ctx: RequestContext| async {
+                        Ok::<_, EdgeError>("control")
+                    })
+                    .build();
+                let app = App::new(router);
+
+                for (path, expected) in [
+                    (
+                        "/task",
+                        format!("501 {}", edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED),
+                    ),
+                    ("/control", "control".to_owned()),
+                ] {
+                    let outgoing_request = SpinRequest::builder()
+                        .method("GET")
+                        .uri(format!("http://example.test{path}"))
+                        .body(http_body_util::Empty::<Bytes>::new())
+                        .expect("outgoing-compatible request");
+                    let wasi_request = outgoing_request.into_request().expect("WASI request");
+                    let incoming_request =
+                        SpinRequest::from_request(wasi_request).expect("incoming Spin request");
+
+                    let mut response = dispatch_request(&app, incoming_request)
+                        .await
+                        .expect("Spin response");
+
+                    assert_eq!(response.response_mut().status(), StatusCode::OK);
+                    assert_eq!(captured_body(response).as_ref(), expected.as_bytes());
+                }
+                assert_eq!(polls.load(Ordering::SeqCst), 0, "task must never be polled");
+                assert_eq!(drops.load(Ordering::SeqCst), 1, "task must be dropped");
             });
         }
 

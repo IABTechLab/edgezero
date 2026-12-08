@@ -20,11 +20,13 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::body::Body;
+use crate::client_info::ClientInfo;
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::EdgeError;
+use crate::geo::GeoOutcome;
 use crate::http::{
-    Extensions, HeaderMap, HeaderValue, Method, Request, RequestParts, Response, StatusCode, Uri,
-    Version,
+    Authority, Extensions, HeaderMap, HeaderValue, Method, Request, RequestParts, Response,
+    StatusCode, Uri, Version,
     header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
 };
 use crate::response_egress::{ResponseEgressCompletion, ResponseEgressEnvelope};
@@ -235,10 +237,16 @@ pub struct AdmittedIngress {
     head_limits: IngressHeadLimits,
     monotonic_clock: MonotonicClock,
     read_deadline: Deadline,
+    request_client_info: Option<Box<ClientInfo>>,
+    request_geo: GeoOutcome,
     request_start: MonotonicInstant,
 }
 
 impl AdmittedIngress {
+    pub(crate) fn client_info(&self) -> Option<ClientInfo> {
+        self.request_client_info.as_deref().cloned()
+    }
+
     pub(crate) fn fallback_max_body_bytes(&self) -> Option<usize> {
         match &self.dispatch_disposition {
             IngressDispatchDisposition::Dispatch => None,
@@ -279,6 +287,7 @@ impl AdmittedIngress {
         IngressGrant,
         ConfigExtractionLimits,
         MonotonicClock,
+        GeoOutcome,
     ) {
         (
             self.request_start,
@@ -286,6 +295,7 @@ impl AdmittedIngress {
             self.grant,
             self.config_extraction_limits,
             self.monotonic_clock,
+            self.request_geo,
         )
     }
 
@@ -314,14 +324,98 @@ impl AdmittedIngress {
         self.request_start
     }
 
+    pub(crate) fn take_client_info(&mut self) -> Option<ClientInfo> {
+        self.request_client_info.take().map(|info| *info)
+    }
+
+    pub(crate) fn with_client_info(mut self, client_info: Option<ClientInfo>) -> Self {
+        self.request_client_info = client_info.map(Box::new);
+        self
+    }
+
     pub(crate) fn with_config_extraction_limits(mut self, limits: ConfigExtractionLimits) -> Self {
         self.config_extraction_limits = limits;
+        self
+    }
+
+    pub(crate) fn with_geo(mut self, geo: GeoOutcome) -> Self {
+        self.request_geo = geo;
         self
     }
 
     pub(crate) fn with_head_limits(mut self, limits: IngressHeadLimits) -> Self {
         self.head_limits = limits;
         self
+    }
+}
+
+/// Provenance of one independently checked effective proxy field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CheckedHostSource {
+    Direct,
+    TrustedForwarded,
+    TrustedXForwarded,
+    Unavailable,
+}
+
+/// Adapter-checked authority for portable host consumers.
+/// This witness does not itself authorize forwarding assertions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedEffectiveHost {
+    authority: Option<Authority>,
+    source: CheckedHostSource,
+}
+
+impl CheckedEffectiveHost {
+    #[must_use]
+    #[inline]
+    pub fn authority(&self) -> Option<&str> {
+        self.authority.as_ref().map(Authority::as_str)
+    }
+
+    /// For adapters that already performed the trust and syntax checks.
+    /// Inserting a witness from application code does not establish transport trust.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub const fn from_ingress(authority: Option<Authority>, source: CheckedHostSource) -> Self {
+        Self { authority, source }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn source(&self) -> CheckedHostSource {
+        self.source
+    }
+}
+
+/// Received normalized-head sizes; never proof of raw-wire accounting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NormalizedIngressHeadSummary {
+    header_bytes: u64,
+    header_count: u64,
+    target_bytes: u64,
+}
+
+impl NormalizedIngressHeadSummary {
+    /// Normalized name and value bytes, plus four bytes per field line and two final CRLF bytes.
+    #[must_use]
+    #[inline]
+    pub const fn header_bytes(self) -> u64 {
+        self.header_bytes
+    }
+    /// Header field count, counting repeated values separately.
+    #[must_use]
+    #[inline]
+    pub const fn header_count(self) -> u64 {
+        self.header_count
+    }
+    /// Byte length of the normalized request target's URI string.
+    #[must_use]
+    #[inline]
+    pub const fn target_bytes(self) -> u64 {
+        self.target_bytes
     }
 }
 
@@ -518,6 +612,7 @@ impl IngressHeadParts {
     #[inline]
     pub fn validate_normalized(&self, limits: IngressHeadLimits) -> Result<(), EdgeError> {
         validate_normalized_head(&self.target, self.version, &self.headers, limits)
+            .map(|_summary| ())
     }
 
     #[must_use]
@@ -801,6 +896,8 @@ pub(crate) fn apply_admission_policy(
     Ok(IngressAdmissionOutcome::Admitted {
         completion,
         ingress: AdmittedIngress {
+            request_client_info: None,
+            request_geo: GeoOutcome::NoSelection,
             config_extraction_limits: ConfigExtractionLimits::default(),
             dispatch_disposition,
             grant,
@@ -833,6 +930,19 @@ pub fn validate_normalized_ingress_parts(
     parts: &RequestParts,
     limits: IngressHeadLimits,
 ) -> Result<(), EdgeError> {
+    validate_normalized_ingress_parts_with_summary(parts, limits).map(|_summary| ())
+}
+
+/// Validates and accounts for the received head in the same bounded pass.
+/// Call before stripping assertions; returned sizes remain normalized, not raw-wire.
+///
+/// # Errors
+/// Returns the same head/framing errors as [`validate_normalized_ingress_parts`].
+#[inline]
+pub fn validate_normalized_ingress_parts_with_summary(
+    parts: &RequestParts,
+    limits: IngressHeadLimits,
+) -> Result<NormalizedIngressHeadSummary, EdgeError> {
     validate_normalized_head(&parts.uri, parts.version, &parts.headers, limits)
 }
 
@@ -841,7 +951,7 @@ fn validate_normalized_head(
     version: Version,
     headers: &HeaderMap,
     limits: IngressHeadLimits,
-) -> Result<(), EdgeError> {
+) -> Result<NormalizedIngressHeadSummary, EdgeError> {
     let target_bytes = u64::try_from(target.to_string().len()).map_err(|_length_error| {
         EdgeError::uri_too_long("normalized request target is too large")
     })?;
@@ -885,7 +995,12 @@ fn validate_normalized_head(
         }
     }
 
-    validate_normalized_framing(version, headers)
+    validate_normalized_framing(version, headers)?;
+    Ok(NormalizedIngressHeadSummary {
+        header_bytes,
+        header_count,
+        target_bytes,
+    })
 }
 
 fn validate_normalized_framing(version: Version, headers: &HeaderMap) -> Result<(), EdgeError> {

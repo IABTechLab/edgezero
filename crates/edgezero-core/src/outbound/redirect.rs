@@ -7,8 +7,8 @@ use url::Url;
 
 use super::dispatch::{self, DispatchBounds};
 use super::{
-    HttpClient, OutboundDispatchRequest, OutboundHead, OutboundRequest, OutboundResponse,
-    OutboundScope, OutboundSendMode, OutboundTime, canonicalize_url, head, scope,
+    ClientIdentityError, HttpClient, OutboundDispatchRequest, OutboundHead, OutboundRequest,
+    OutboundResponse, OutboundScope, OutboundSendMode, OutboundTime, canonicalize_url, head, scope,
 };
 use crate::body::Body;
 use crate::error::{BadGatewayReason, EdgeError};
@@ -107,9 +107,10 @@ impl FollowChain {
     }
 
     fn hop<E>(&self, error: EdgeError) -> OutboundFollowFailure<E> {
+        let index = self.index.get();
         OutboundFollowFailure::Hop {
-            index: self.index.get(),
-            error,
+            index,
+            error: mark_redirect_host_refusal(error, index),
         }
     }
 
@@ -196,6 +197,7 @@ impl FollowChain {
             self.index.set(redirect_number);
             let entered_at = head::checked_sample(self.time.clock(), &mut self.previous)
                 .map_err(|error| self.hop(error))?;
+            let http_origin = plain_http_identity_origin(&next);
             prepared = dispatch::prepare(
                 &self.client,
                 next,
@@ -208,7 +210,7 @@ impl FollowChain {
                 },
                 self.scope.clone(),
             )
-            .map_err(|error| self.hop(error))?;
+            .map_err(|error| self.hop(refuse_plain_http_hop(error, http_origin)))?;
             let sent = prepared.request();
             log::debug!(
                 target: "edgezero::outbound::redirect",
@@ -385,6 +387,65 @@ where
     })
 }
 
+/// The `http://host:port` origin of an identity hop that is not https.
+fn plain_http_identity_origin(request: &OutboundRequest) -> Option<String> {
+    if request.client_identity.is_none() || request.uri.scheme_str() != Some("http") {
+        return None;
+    }
+    let host = request.uri.host()?.to_ascii_lowercase();
+    Some(format!(
+        "http://{host}:{}",
+        request.uri.port_u16().unwrap_or(80)
+    ))
+}
+
+/// No identity's hosts list an `http` origin, so a hop to one is refused like any
+/// other unlisted redirect target instead of as the application's `RequiresHttps`.
+fn refuse_plain_http_hop(error: EdgeError, http_origin: Option<String>) -> EdgeError {
+    match (error, http_origin) {
+        (
+            EdgeError::ClientIdentity {
+                name,
+                reason: ClientIdentityError::RequiresHttps,
+            },
+            Some(origin),
+        ) => EdgeError::ClientIdentity {
+            name,
+            reason: ClientIdentityError::HostNotAllowed {
+                origin,
+                redirect: true,
+            },
+        },
+        (unchanged, _) => unchanged,
+    }
+}
+
+/// An upstream redirect, not the application, chose a hop's origin, so an
+/// unlisted redirect target is reported as a redirect failure.
+fn mark_redirect_host_refusal(error: EdgeError, index: usize) -> EdgeError {
+    if index == 0 {
+        return error;
+    }
+    if let EdgeError::ClientIdentity {
+        name,
+        reason:
+            ClientIdentityError::HostNotAllowed {
+                origin,
+                redirect: false,
+            },
+    } = error
+    {
+        return EdgeError::ClientIdentity {
+            name,
+            reason: ClientIdentityError::HostNotAllowed {
+                origin,
+                redirect: true,
+            },
+        };
+    }
+    error
+}
+
 fn followable(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
@@ -418,6 +479,7 @@ fn replay_request(request: &OutboundRequest) -> (OutboundRequest, bool) {
     let OutboundRequest {
         body,
         cache_policy,
+        client_identity,
         connect_timeout,
         deadline,
         headers,
@@ -448,7 +510,8 @@ fn replay_request(request: &OutboundRequest) -> (OutboundRequest, bool) {
     (
         OutboundRequest {
             body: replayed_body,
-            cache_policy: *cache_policy,
+            cache_policy: cache_policy.clone(),
+            client_identity: client_identity.clone(),
             connect_timeout: *connect_timeout,
             deadline: *deadline,
             headers: headers.clone(),

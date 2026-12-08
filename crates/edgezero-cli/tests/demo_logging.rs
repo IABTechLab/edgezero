@@ -42,11 +42,11 @@ mod tests {
     #[test]
     fn demo_respects_off_without_hiding_terminal_errors() {
         let (stdout, stderr) = demo_startup("off", "not-an-ip");
-        assert!(!stdout.contains("starting axum server"), "{stdout}");
+        assert!(!stdout.contains("native server ready on"), "{stdout}");
         assert!(stdout.contains("[edgezero::boot]"), "{stdout}");
         assert!(stdout.contains("not a valid IP address"), "{stdout}");
         assert!(
-            stderr.contains("[edgezero] demo server error: failed to bind"),
+            stderr.contains("[edgezero] demo server error: startup bind: listener: address in use"),
             "{stderr}"
         );
         assert!(
@@ -63,9 +63,10 @@ mod tests {
             stdout.contains("[edgezero_adapter_axum::dev_server]"),
             "{stdout}"
         );
-        assert!(stdout.contains("starting axum server"), "{stdout}");
+        assert!(stdout.contains("axum HTTP/1 ingress limits"), "{stdout}");
+        assert!(!stdout.contains("native server ready on"), "{stdout}");
         assert!(
-            stderr.contains("[edgezero] demo server error: failed to bind"),
+            stderr.contains("[edgezero] demo server error: startup bind: listener: address in use"),
             "{stderr}"
         );
     }

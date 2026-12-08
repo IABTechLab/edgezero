@@ -136,6 +136,126 @@ boilerplate. A closed canonical scope never falls back to caller-owned work. Exi
 caps, source errors and provider-side cancellation guarantees are unchanged; hosted qualification
 remains separate.
 
+## Request-local cache metadata
+
+`OutboundCachePolicy::PlatformDefaultWithSurrogateKey(HeaderValue)` preserves Fastly
+surrogate-key purge metadata while leaving origin freshness unchanged. The value can contain
+space-separated keys, such as an all-scope key and a URL-specific key. It is SDK cache metadata,
+not an origin-visible `Surrogate-Key` request header.
+
+```rust
+use edgezero_core::http::HeaderValue;
+use edgezero_core::{OutboundCachePolicy, OutboundRequest};
+
+let request = OutboundRequest::get("https://origin.example.com/article")?
+    .cache_policy(OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
+        HeaderValue::from_static("example-all example-reader-0123"),
+    ));
+let policy = request.cache_policy_setting();
+```
+
+Fastly extends origin response surrogate keys without a TTL/stale override. Origin
+`private`/`no-store` remains origin policy; tags are not permission to cache a private response.
+A tag list must contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e`
+and are separated by ASCII spaces. A malformed or empty list returns `BadRequest` before
+body polling or provider I/O. No keys are filtered or deduplicated, and EdgeZero adds no size
+or count limit. Parse application strings into `HeaderValue` at their boundary, but note that
+a successful conversion does not validate the tag list. If the application requires purge
+tags, do not silently fall back to untagged default caching.
+
+The enum cannot combine a tag with `Bypass`, because Fastly's tag setter clears pass mode.
+Replacing a cache policy replaces that whole selection. The enum is `Clone`, not `Copy`;
+`cache_policy_setting()` borrows it and parts/redirect replay retain it explicitly.
+Axum and Spin accept valid tags without changing their transport. Cloudflare rejects tagged
+requests before Fetch because it cannot apply the tags. Untagged `PlatformDefault` still
+leaves Fetch caching unchanged, and `Bypass` still maps to `NoStore`.
+
+Image Optimizer still requires exactly `PlatformDefault`. SDK 0.13.3 overrides custom cache
+metadata on that path, so tagged-default plus optimizer is rejected before upload polling or
+provider I/O, not accepted with a silently discarded purge tag. Signed HEAD bypass and a
+separate signed optimized GET retain their independent existing policies.
+
+## Client Certificates (mTLS)
+
+An outbound request can present a TLS client certificate by naming a declared client identity.
+The application never holds certificate or key bytes; the adapter resolves the name to its own
+binding at runtime.
+
+```toml
+[capabilities]
+optional = ["outbound-http", "outbound-client-identity"]
+
+[capabilities.outbound.client-identities.prebid-server]
+config-store = "app_config"   # optional; defaults to the [stores.config] default
+secret-store = "default"      # optional; defaults to the [stores.secrets] default
+```
+
+```rust
+use edgezero_core::{ClientIdentityName, OutboundRequest};
+
+let identity = ClientIdentityName::new("prebid-server")?;
+let request = OutboundRequest::post("https://pbs.example.com/openrtb2/auction")?
+    .client_identity(identity);
+```
+
+The manifest holds only the name and its logical stores. The hosts the certificate may be
+presented to, the certificate and the key are bound at runtime, so operator configuration stays
+out of the compiled binary. Names are 1 to 64 characters of `[a-z0-9-]` and cannot start or end
+with `-`.
+
+On every adapter that supports identities:
+
+- The identity applies to one request. `HttpClient` has no default identity.
+- A request that selects an identity is never sent without it. Every refusal below happens
+  before network I/O.
+- The request's scheme, host and port must match one origin in the identity's runtime hosts
+  list. `host_authority_override` and the `Host` header are not compared.
+- Redirect hops keep the identity and are checked again. A hop to an unlisted origin fails with
+  `OutboundFollowFailure::Hop { index, .. }` before it is sent.
+- Identity responses always bypass the provider's response cache. An identity combined with
+  `PlatformDefaultWithSurrogateKey` or with Image Optimizer options is unsupported.
+
+`App` gives the manifest's identity policy to the adapter's request client and to an `HttpClient`
+registered with `RouterBuilder::with_state` or with `App::insert_state` during `configure`, unless
+that client already carries a policy. A client the application keeps anywhere else, such as a
+field of its own state type, has no policy, so every identity it sends fails as `Undeclared`.
+Give it the policy in `configure`:
+
+```rust
+fn configure(app: &mut App) -> Result<(), EdgeError> {
+    let client = HttpClient::with_client(FastlyOutboundClient::new())
+        .with_client_identity_policy(Arc::clone(app.client_identity_policy()));
+    app.insert_state(Arc::new(AuctionState { client }));
+    Ok(())
+}
+```
+
+Whether a request without an identity presents a certificate, and whether two identities can
+target the same host, depend on the adapter. Spin attaches certificates by component and
+destination host, so neither holds there once Spin support lands.
+
+Refusals surface as `EdgeError::ClientIdentity`; read the reason with
+`EdgeError::client_identity_error()`:
+
+| `ClientIdentityError`                | When                                                                                             | Status |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------ | ------ |
+| `Undeclared`                         | The name is not declared in the manifest                                                         | 500    |
+| `RequiresHttps`                      | The application's request URI is not `https`                                                     | 500    |
+| `Unsupported { adapter }`            | The adapter cannot present an identity, or an option cannot carry one                            | 500    |
+| `MaterialMissing { which }`          | A binding entry or its store is absent                                                           | 503    |
+| `MaterialInvalid { which }`          | A binding entry is malformed, oversized, or lists a host outside `[capabilities.outbound].hosts` | 503    |
+| `HostNotAllowed { redirect: false }` | The request's origin is not in the identity's hosts                                              | 503    |
+| `HostNotAllowed { redirect: true }`  | A redirect hop's origin is not in the identity's hosts, including any `http` origin              | 502    |
+
+A read that hits the request deadline keeps the ordinary `GatewayTimeout`. An origin that rejects
+the handshake is a transport failure with the provider's TLS cause where the provider reports one.
+A rendered refusal carries only fixed text for its status (`internal server error`,
+`service unavailable` or `bad gateway`) in the response body. The identity name, origin and reason
+stay in `Display`, logs and `client_identity_error()`.
+
+Only Fastly presents identities today; Cloudflare, Spin and Axum reject them with `Unsupported`.
+See [Fastly client certificates](/guide/adapters/fastly#client-certificates) for its binding.
+
 ## Following Redirects
 
 `HttpClient::follow` is an explicit per-call choice with a mandatory target policy and hop limit.

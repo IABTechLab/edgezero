@@ -3,15 +3,21 @@ use std::fmt::Display;
 #[cfg(all(feature = "test-utils", target_arch = "wasm32"))]
 use std::io::Cursor;
 use std::io::Read;
+use std::net::IpAddr;
 use std::str::from_utf8;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 
 use bytes::Bytes;
-use edgezero_core::app::{App, StoreMetadata, StoresMetadata};
+use edgezero_core::app::{App, FrameworkErrorDetail, StoreMetadata, StoresMetadata};
 use edgezero_core::body::Body;
+use edgezero_core::client_info::{
+    Capture, ClientAddress, ClientInfo, ClientIpSource, UnavailableReason, ViewerTlsSource,
+    ViewerTlsValue,
+};
 use edgezero_core::config_store::{ConfigStoreHandle, ConfigStoreOpenFailure};
 use edgezero_core::error::EdgeError;
+use edgezero_core::geo::{GeoOutcome, GeoSource};
 use edgezero_core::http::header::HOST;
 use edgezero_core::http::{
     Extensions, HeaderValue, Method, Request, Response, Uri, request_builder,
@@ -21,6 +27,7 @@ use edgezero_core::ingress::{
     IngressFraming, IngressHeadAccounting, IngressHeadParts, OriginSource, PreparedIngress,
     RequestIngress, TargetUnavailable,
 };
+use edgezero_core::ja4::CapturedJa4;
 use edgezero_core::key_value_store::{KvError, KvHandle, KvStoreOpenFailure};
 use edgezero_core::outbound::HttpClient;
 use edgezero_core::response_egress::ResponseEgressEnvelope;
@@ -29,11 +36,13 @@ use edgezero_core::store_registry::{
     BoundSecretStore, ConfigRegistry, ConfigStoreBinding, KvRegistry, SecretRegistry, StoreRegistry,
 };
 use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
+use fastly::geo::{Geo, geo_lookup};
 use fastly::{Error as FastlyError, Request as FastlyRequest};
 use futures::executor;
 use futures_util::stream;
 use std::collections::BTreeMap;
 
+use crate::after_response;
 use crate::config_store::FastlyConfigStore;
 use crate::context::{FastlyOutboundObservation, FastlyRequestContext};
 use crate::delivery::{
@@ -173,13 +182,34 @@ impl<'app> FastlyService<'app> {
         Prepare: FnOnce(&mut FastlyRequest, &mut Extensions),
     {
         let request_start = self.app.monotonic_now();
+        // The bare KV handle binds only the "default" ID, so no other record ID can be served.
+        if self
+            .app
+            .record_store_requirements()
+            .keys()
+            .any(|id| id != "default")
+        {
+            let error = EdgeError::internal(anyhow::anyhow!(
+                "FastlyService binds a record store only under the default ID; use run_app for named record stores"
+            ));
+            return Ok(DispatchOutcome::Detached(App::assembly_error_egress(
+                error,
+                req.get_method().clone(),
+                request_start,
+                self.app.monotonic_clock(),
+            )));
+        }
         let config_store = match self.config {
             ConfigSource::Handle(handle) => Some(handle),
             ConfigSource::Name(name) => Some(open_config_handle(&name)),
             ConfigSource::None => None,
         };
         let kv = match self.kv {
-            Some(source) => resolve_kv_handle(&source.name, source.required)?,
+            Some(source) => resolve_kv_handle(
+                &source.name,
+                source.required,
+                self.app.record_store_requirements().get("default"),
+            )?,
             None => None,
         };
         let secrets = match self.secrets {
@@ -251,8 +281,11 @@ impl<'app> FastlyService<'app> {
     {
         with_callback(|| {
             init_fastly_abi();
-            let outcome = self.dispatch_with(req, prepare);
-            finish_request(outcome, finalize, deliver)
+            let clock = self.app.monotonic_clock();
+            with_after_response(clock, || {
+                let outcome = self.dispatch_with(req, prepare);
+                finish_request(outcome, finalize, deliver)
+            })
         })
     }
 
@@ -350,6 +383,12 @@ impl<'app> FastlyService<'app> {
     /// dispatch continues. Pair with `require_kv()` to explicitly fail
     /// before dispatch. Canonical metadata-driven declarations instead
     /// open lazily and return typed failures only when used.
+    ///
+    /// The handle is registered under the ID `"default"`, so only a record
+    /// layout declared for `"default"` binds here. An app that declares a
+    /// record store under any other ID answers every request with a 500
+    /// before preparation; use [`run_app`](crate::run_app) for named record
+    /// stores.
     #[must_use]
     #[inline]
     pub fn with_kv<S>(mut self, name: S) -> Self
@@ -402,6 +441,8 @@ fn dispatch_core_request(
     mut core_request: Request,
     stores: Stores,
     prepared: PreparedIngress,
+    geo: GeoOutcome,
+    client_info: ClientInfo,
 ) -> DispatchOutcome {
     // Hard-cutoff: legacy bare handles are no longer
     // inserted into request extensions. `with_config_handle`
@@ -412,6 +453,23 @@ fn dispatch_core_request(
     // use `ctx.{config,kv,secret}_store_default()` or the
     // `Kv` / `Config` / `Secrets` extractors.
     let (config_registry, kv_registry, secret_registry) = synthesise_store_registries(stores);
+    if !app.record_store_requirements().is_empty() {
+        let validation = kv_registry
+            .as_ref()
+            .ok_or_else(|| KvError::Validation("required record registry missing".to_owned()))
+            .and_then(|registry| {
+                registry.validate_record_requirements(app.record_store_requirements())
+            });
+        if let Err(error) = validation {
+            // A missing or mismatched record binding is a deployment fault, not a client error.
+            let response_error = if matches!(error, KvError::Unsupported { .. }) {
+                EdgeError::from(error)
+            } else {
+                EdgeError::internal(error)
+            };
+            return DispatchOutcome::Detached(app.admitted_error_egress(prepared, response_error));
+        }
+    }
     if let Some(registry) = config_registry {
         core_request.extensions_mut().insert(registry);
     }
@@ -425,7 +483,13 @@ fn dispatch_core_request(
     let entered = prepared.request_start();
     let method = prepared.request_method().clone();
     match executor::block_on(drive_callback(
-        Box::pin(app.dispatch_admitted(prepared, core_request)),
+        Box::pin(app.dispatch_admitted_with_client_info(
+            prepared,
+            core_request,
+            FrameworkErrorDetail::Default,
+            geo,
+            client_info,
+        )),
         clock,
         entered,
     )) {
@@ -453,6 +517,17 @@ where
     scratch
 }
 
+/// Runs one request lifecycle, then its after-response tasks inside the same callback scope.
+///
+/// Registration is open while `run` executes. The tasks start after `run` returns, which is
+/// after the response attempt ended, and each is bounded by its budget.
+fn with_after_response<T>(clock: MonotonicClock, run: impl FnOnce() -> T) -> T {
+    let armed = after_response::arm();
+    let result = run();
+    after_response::drain(armed.take(), clock);
+    result
+}
+
 fn dispatch_with_handles<Prepare>(
     app: &App,
     mut req: FastlyRequest,
@@ -464,6 +539,8 @@ where
     Prepare: FnOnce(&mut FastlyRequest, &mut Extensions),
 {
     let ingress = capture_request_ingress(&req);
+    let geo = request_geo(&req);
+    let client_info = request_client_info(&req);
     let mut scratch = apply_request_prepare(&mut req, prepare);
     scratch.remove::<RequestIngress>();
     let synthesized_headers = scratch.remove::<edgezero_core::SynthesizedResponseHeaders>();
@@ -475,9 +552,19 @@ where
             )
         })?;
     head_request.extensions_mut().extend(scratch);
-    let outcome = dispatch_ingress_reader(app, head_request, stores, request_start, move || {
-        Ok(req.try_take_body())
-    });
+    // Inserted after the hook's extensions so preparation cannot replace the adapter's handle.
+    if let Some(handle) = after_response::handle_if_armed() {
+        head_request.extensions_mut().insert(handle);
+    }
+    let outcome = dispatch_ingress_reader(
+        app,
+        head_request,
+        stores,
+        request_start,
+        geo,
+        client_info,
+        move || Ok(req.try_take_body()),
+    );
     Ok(match (outcome, synthesized_headers) {
         (DispatchOutcome::Detached(envelope), Some(headers)) => {
             DispatchOutcome::Detached(envelope.with_synthesized_response_headers(headers))
@@ -494,6 +581,8 @@ fn dispatch_ingress_reader<Source, MakeSource>(
     mut head_request: Request,
     stores: Stores,
     request_start: MonotonicInstant,
+    geo: GeoOutcome,
+    client_info: ClientInfo,
     make_source: MakeSource,
 ) -> DispatchOutcome
 where
@@ -539,7 +628,38 @@ where
         source,
         Some((prepared.read_deadline(), prepared.monotonic_clock())),
     );
-    dispatch_core_request(app, head_request, stores, prepared)
+    dispatch_core_request(app, head_request, stores, prepared, geo, client_info)
+}
+
+/// Client facts from Fastly's runtime, read from the original downstream request before
+/// any application hook. Fastly exposes no peer port, so the direct peer is not exposed.
+fn request_client_info(req: &FastlyRequest) -> ClientInfo {
+    let effective_client = req
+        .get_client_ip_addr()
+        .map_or(Capture::Unavailable(UnavailableReason::Missing), |ip| {
+            Capture::Captured(ClientAddress::new(ip, ClientIpSource::Fastly))
+        });
+    ClientInfo::new(
+        Capture::Unavailable(UnavailableReason::NotExposed),
+        effective_client,
+        ViewerTlsValue::capture_utf8(req.get_tls_protocol(), ViewerTlsSource::Fastly),
+        ViewerTlsValue::capture_utf8(req.get_tls_cipher_openssl_name(), ViewerTlsSource::Fastly),
+    )
+}
+
+/// Fastly's own geolocation for the downstream client address. `Geo::region` is
+/// already the subdivision part of the ISO 3166-2 code (`CA`, not `US-CA`).
+fn request_geo(req: &FastlyRequest) -> GeoOutcome {
+    client_geo(req.get_client_ip_addr())
+}
+
+fn client_geo(client_ip: Option<IpAddr>) -> GeoOutcome {
+    let geo = client_ip.and_then(geo_lookup);
+    GeoOutcome::platform(
+        GeoSource::Fastly,
+        geo.as_ref().map(Geo::country_code),
+        geo.as_ref().and_then(Geo::region),
+    )
 }
 
 /// Dispatch with per-id store registries built from baked metadata and closed lifecycle hooks.
@@ -602,25 +722,64 @@ where
     Prepare: FnOnce(&mut FastlyRequest, &mut Extensions),
     Finalize: FnOnce(&mut Response) -> State,
 {
+    request_with_registries_and_delivery(app, stores, req, prepare, finalize, send_egress_response)
+}
+
+/// Exercises production registry construction with an injected delivery boundary.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+#[inline]
+pub fn run_request_with_registries_and_hooks_for_test<State, Prepare, Finalize, Deliver>(
+    app: &App,
+    stores: StoresMetadata,
+    req: FastlyRequest,
+    prepare: Prepare,
+    finalize: Finalize,
+    deliver: Deliver,
+) -> FastlyRequestDelivery<State>
+where
+    Prepare: FnOnce(&mut FastlyRequest, &mut Extensions),
+    Finalize: FnOnce(&mut Response) -> State,
+    Deliver: FnOnce(ResponseEgressEnvelope) -> FastlyResponseDelivery,
+{
+    request_with_registries_and_delivery(app, stores, req, prepare, finalize, deliver)
+}
+
+fn request_with_registries_and_delivery<State, Prepare, Finalize, Deliver>(
+    app: &App,
+    stores: StoresMetadata,
+    req: FastlyRequest,
+    prepare: Prepare,
+    finalize: Finalize,
+    deliver: Deliver,
+) -> FastlyRequestDelivery<State>
+where
+    Prepare: FnOnce(&mut FastlyRequest, &mut Extensions),
+    Finalize: FnOnce(&mut Response) -> State,
+    Deliver: FnOnce(ResponseEgressEnvelope) -> FastlyResponseDelivery,
+{
     with_callback(|| {
         init_fastly_abi();
         let request_start = app.monotonic_now();
-        let kv_registry = build_kv_registry(stores.kv);
+        let kv_registry =
+            build_kv_registry_with_records(stores.kv, app.record_store_requirements());
         let config_registry = build_config_registry(stores.config);
         let secret_registry = build_secret_registry(stores.secrets);
-        let outcome = dispatch_with_handles(
-            app,
-            req,
-            Stores {
-                config_registry,
-                kv_registry,
-                secret_registry,
-                ..Default::default()
-            },
-            request_start,
-            prepare,
-        );
-        finish_request(outcome, finalize, send_egress_response)
+        with_after_response(app.monotonic_clock(), || {
+            let outcome = dispatch_with_handles(
+                app,
+                req,
+                Stores {
+                    config_registry,
+                    kv_registry,
+                    secret_registry,
+                    ..Default::default()
+                },
+                request_start,
+                prepare,
+            );
+            finish_request(outcome, finalize, deliver)
+        })
     })
 }
 
@@ -688,13 +847,24 @@ fn synthesise_store_registries(
     (config_registry, kv_registry, secret_registry)
 }
 
+#[cfg(test)]
 fn build_kv_registry(kv_meta: Option<StoreMetadata>) -> Option<KvRegistry> {
+    build_kv_registry_with_records(kv_meta, &edgezero_core::RecordStoreRequirements::new())
+}
+
+fn build_kv_registry_with_records(
+    kv_meta: Option<StoreMetadata>,
+    requirements: &edgezero_core::RecordStoreRequirements,
+) -> Option<KvRegistry> {
     let meta = kv_meta?;
     let mut by_id: BTreeMap<String, KvHandle> = BTreeMap::new();
     for id in meta.ids {
         by_id.insert(
             (*id).to_owned(),
-            KvHandle::new(Arc::new(FastlyKvStore::declared(id))),
+            KvHandle::new(Arc::new(match requirements.get(*id) {
+                Some(layout) => FastlyKvStore::declared_records(id, layout.clone()),
+                None => FastlyKvStore::declared(id),
+            })),
         );
     }
     let default_id = meta.default.to_owned();
@@ -779,6 +949,7 @@ pub fn capture_request_ingress(req: &FastlyRequest) -> RequestIngress {
         None
     };
     RequestIngress::new(target, origin, HeaderFidelity::default())
+        .with_ja4(CapturedJa4::from_runtime_tls(req.get_tls_ja4()))
 }
 
 fn origin_from_runtime_uri<'header>(
@@ -952,6 +1123,8 @@ where
         core_request,
         Stores::default(),
         request_start,
+        GeoOutcome::NoSelection,
+        ClientInfo::not_exposed(),
         move || Ok(Some(source)),
     )
     .into_envelope()
@@ -987,6 +1160,8 @@ where
         core_request,
         Stores::default(),
         request_start,
+        GeoOutcome::NoSelection,
+        ClientInfo::not_exposed(),
         move || make_source().map(Some),
     );
     match outcome {
@@ -1020,6 +1195,8 @@ pub fn dispatch_ingress_source_error_for_test(
         core_request,
         Stores::default(),
         request_start,
+        GeoOutcome::NoSelection,
+        ClientInfo::not_exposed(),
         || -> Result<Option<Cursor<Vec<u8>>>, EdgeError> {
             Err(EdgeError::internal(anyhow::anyhow!(
                 "fastly source construction failed"
@@ -1036,11 +1213,18 @@ fn map_edge_error(err: &EdgeError) -> FastlyError {
 fn resolve_kv_handle(
     kv_store_name: &str,
     kv_required: bool,
+    layout: Option<&edgezero_core::RecordLayout>,
 ) -> Result<Option<KvHandle>, FastlyNoAttempt> {
-    match FastlyKvStore::open(kv_store_name) {
+    let opened = match layout {
+        Some(declared_layout) => {
+            FastlyKvStore::open_records(kv_store_name, declared_layout.clone())
+        }
+        None => FastlyKvStore::open(kv_store_name),
+    };
+    match opened {
         Ok(store) => Ok(Some(KvHandle::new(Arc::new(store)))),
         Err(err) => {
-            if kv_required {
+            if kv_required || layout.is_some() {
                 let reason = if let KvError::OpenFailed { reason } = &err {
                     *reason
                 } else {
@@ -1155,6 +1339,30 @@ mod synthesis_tests {
         }
     }
 
+    struct DispatchLayout;
+
+    impl edgezero_core::RecordKeyLayout for DispatchLayout {
+        fn id(&self) -> &'static str {
+            "fastly.record-dispatch"
+        }
+
+        fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+            Ok("group/")
+        }
+
+        fn validate(&self) -> Result<(), KvError> {
+            Ok(())
+        }
+
+        fn validate_partition(&self, _prefix: &str) -> Result<(), KvError> {
+            Ok(())
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+    }
+
     fn kv_handle() -> KvHandle {
         let store: Arc<dyn KvStore> = Arc::new(NoopKvStore);
         KvHandle::new(store)
@@ -1169,6 +1377,58 @@ mod synthesis_tests {
     }
 
     #[test]
+    fn declared_record_registry_keeps_the_configured_layout_without_provider_io() {
+        struct Layout;
+        impl edgezero_core::RecordKeyLayout for Layout {
+            fn id(&self) -> &'static str {
+                "fastly.record-registry"
+            }
+
+            fn partition_prefix<'key>(&self, _key: &'key str) -> Result<&'key str, KvError> {
+                Ok("group/")
+            }
+
+            fn validate(&self) -> Result<(), KvError> {
+                Ok(())
+            }
+
+            fn validate_partition(&self, prefix: &str) -> Result<(), KvError> {
+                if prefix == "group/" {
+                    Ok(())
+                } else {
+                    Err(KvError::Validation("incomplete partition".to_owned()))
+                }
+            }
+
+            fn version(&self) -> u32 {
+                3
+            }
+        }
+        let requirements = edgezero_core::RecordStoreRequirements::from([(
+            "record_binding_not_opened".to_owned(),
+            edgezero_core::RecordLayout::new(Layout).unwrap(),
+        )]);
+        let registry = build_kv_registry_with_records(
+            Some(StoreMetadata {
+                default: "record_binding_not_opened",
+                ids: &["record_binding_not_opened", "ordinary_binding_not_opened"],
+            }),
+            &requirements,
+        )
+        .unwrap();
+        registry
+            .validate_record_requirements(&requirements)
+            .unwrap();
+        let records = registry.default().unwrap().require_records().unwrap();
+        assert_eq!(records.binding().layout.version(), 3);
+        registry
+            .named("ordinary_binding_not_opened")
+            .unwrap()
+            .require_records()
+            .unwrap_err();
+    }
+
+    #[test]
     fn declared_kv_registry_construction_never_opens_a_provider() {
         let registry = build_kv_registry(Some(StoreMetadata {
             default: "unlinked_f8_fixture",
@@ -1178,6 +1438,58 @@ mod synthesis_tests {
         assert!(registry.named("unlinked_f8_fixture").is_some());
         assert!(registry.default().is_some());
         assert!(build_kv_registry(None).is_none());
+    }
+
+    #[test]
+    fn unbound_record_requirements_answer_server_errors_on_every_route() {
+        // A missing registry or an unregistered ID is a deployment fault, while an
+        // ordinary-only binding keeps the unsupported-records answer.
+        for (id, kv, status) in [
+            ("identity", None, 500),
+            ("identity", Some(kv_handle()), 500),
+            ("default", Some(kv_handle()), 501),
+        ] {
+            let mut app = App::new(
+                RouterService::builder()
+                    .get("/plain", |_ctx: RequestContext| async {
+                        Ok::<_, EdgeError>("plain")
+                    })
+                    .build(),
+            );
+            app.require_record_store(id, DispatchLayout).unwrap();
+            let outcome = dispatch_with_handles(
+                &app,
+                FastlyRequest::get("https://example.com/plain"),
+                Stores {
+                    kv,
+                    ..Default::default()
+                },
+                app.monotonic_now(),
+                |_, _| {},
+            )
+            .expect("dispatch");
+            let DispatchOutcome::Detached(mut envelope) = outcome else {
+                panic!("a record requirement failure must answer before routing");
+            };
+            assert_eq!(envelope.response_mut().status().as_u16(), status, "{id}");
+        }
+    }
+
+    #[test]
+    fn service_rejects_record_ids_its_default_binding_cannot_serve() {
+        let mut app = App::new(RouterService::builder().build());
+        app.require_record_store("sessions", DispatchLayout)
+            .unwrap();
+        let outcome = FastlyService::new(&app)
+            .with_kv("sessions")
+            .dispatch_with(FastlyRequest::get("https://example.com/"), |_, _| {
+                panic!("an unservable record ID must fail before preparation")
+            })
+            .expect("dispatch");
+        let DispatchOutcome::Detached(mut envelope) = outcome else {
+            panic!("an unservable record ID must answer before routing");
+        };
+        assert_eq!(envelope.response_mut().status().as_u16(), 500);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1642,6 +1954,49 @@ mod synthesis_tests {
     fn resolve_secret_handle_builds_handle_when_required_true_matches_require_secrets() {
         let _handle = resolve_secret_handle(true);
     }
+
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn client_geo_reads_fastly_country_and_region() {
+        use edgezero_core::geo::{
+            GeoOutcome, GeoSource, GeoStatus, GeoUnavailableReason, SubdivisionCode,
+        };
+
+        // Viceroy answers loopback lookups with its default San Francisco record.
+        let loopback = client_geo(Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(
+            loopback,
+            GeoOutcome::platform(GeoSource::Fastly, Some("US"), Some("CA"))
+        );
+        let GeoOutcome::Selected {
+            provider,
+            status: GeoStatus::Located { location, .. },
+        } = loopback
+        else {
+            panic!("loopback must be located: {loopback:?}");
+        };
+        assert_eq!(provider.as_str(), "fastly");
+        assert_eq!(location.country().as_str(), "US");
+        assert_eq!(
+            location.subdivision().map(SubdivisionCode::as_str),
+            Some("CA")
+        );
+
+        let unavailable = GeoOutcome::platform(GeoSource::Fastly, None, None);
+        assert!(matches!(
+            &unavailable,
+            GeoOutcome::Selected {
+                status: GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata),
+                ..
+            }
+        ));
+        assert_eq!(client_geo(None), unavailable, "no client address");
+        assert_eq!(
+            client_geo(Some("192.0.2.1".parse().unwrap())),
+            unavailable,
+            "address without geolocation data"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1799,6 +2154,17 @@ mod ingress_tests {
             CapturedTarget::Unavailable(TargetUnavailable::NotExposed)
         ));
         assert!(ingress.origin().is_none());
+    }
+
+    #[test]
+    fn ingress_ja4_is_missing_for_non_client_request_despite_header() {
+        use edgezero_core::ja4::{CapturedJa4, Ja4Unavailable};
+        let mut native = FastlyRequest::get("https://example.com/");
+        native.set_header("ja4", "t13d1516h2_8daaf6152771_e5627efa2ab1");
+        assert_eq!(
+            capture_request_ingress(&native).ja4(),
+            Some(&CapturedJa4::Unavailable(Ja4Unavailable::Missing))
+        );
     }
 
     #[test]

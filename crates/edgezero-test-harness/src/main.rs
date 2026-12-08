@@ -58,7 +58,7 @@ impl Args {
         while let Some(key) = args.next() {
             if key == "--help" || key == "-h" {
                 println!(
-                    "edgezero-test-harness [--adapter fastly|cloudflare|spin|axum|all] [--suite smoke|benchmark|assembly|outbound-readiness|outbound-client-progress|outbound-progress|outbound-overflow|outbound-wire|outbound-lifetimes|response-framing|synthesized-headers|ingress-fidelity|ci] [--output EMPTY_DIR] [--requests 100] [--repetitions 3] [--seed 856] [--construction-rounds 0] [--max-requests 10] [--readiness-timeout 40] [--record-observations]"
+                    "edgezero-test-harness [--adapter fastly|cloudflare|spin|axum|all] [--suite smoke|benchmark|assembly|record-contract|outbound-readiness|outbound-client-progress|outbound-progress|outbound-overflow|outbound-wire|outbound-lifetimes|response-framing|synthesized-headers|ingress-fidelity|ci] [--output EMPTY_DIR] [--requests 100] [--repetitions 3] [--seed 856] [--construction-rounds 0] [--max-requests 10] [--readiness-timeout 40] [--record-observations]"
                 );
                 std::process::exit(0);
             }
@@ -94,6 +94,8 @@ impl Args {
                 "smoke",
                 "benchmark",
                 "assembly",
+                "record-contract",
+                "client-identity",
                 "outbound-readiness",
                 "outbound-client-progress",
                 "outbound-progress",
@@ -107,6 +109,14 @@ impl Args {
             ]
             .contains(&a.suite.as_str()),
             "unknown suite",
+        )?;
+        require(
+            a.suite != "record-contract" || a.adapter == "fastly",
+            "record contract requires --adapter fastly",
+        )?;
+        require(
+            a.suite != "client-identity" || a.adapter == "fastly",
+            "client identity contract requires --adapter fastly",
         )?;
         require(
             !matches!(
@@ -1060,6 +1070,26 @@ mod argument_tests {
     }
 
     #[test]
+    fn client_identity_suite_selects_only_fastly() {
+        for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
+            let result = Args::parse_from(
+                ["--adapter", adapter, "--suite", "client-identity"].map(str::to_owned),
+            );
+            assert_eq!(result.is_ok(), adapter == "fastly", "{adapter}");
+        }
+    }
+
+    #[test]
+    fn record_contract_suite_selects_only_fastly() {
+        for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
+            let result = Args::parse_from(
+                ["--adapter", adapter, "--suite", "record-contract"].map(str::to_owned),
+            );
+            assert_eq!(result.is_ok(), adapter == "fastly", "{adapter}");
+        }
+    }
+
+    #[test]
     fn client_progress_suite_is_explicit_and_fastly_only() {
         for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
             let result = Args::parse_from(
@@ -1472,11 +1502,17 @@ mod process_tests {
             return;
         };
         let path = PathBuf::from(std::env::var_os("EDGEZERO_PROCESS_TEST_DIR").unwrap());
-        if mode == "static-check" {
+        if matches!(mode.as_str(), "static-check" | "cargo-cancellation") {
             let arguments =
                 serde_json::from_str(&std::env::var("EDGEZERO_STATIC_CHECK_ARGS").unwrap())
                     .unwrap();
-            exit_result(run(arguments));
+            let result = if mode == "cargo-cancellation" {
+                // Supervisor fixtures exercise fake Cargo, not source/compiler fingerprinting.
+                startup::with_fixture_build_id(TEST_BUILD_ID, || run(arguments))
+            } else {
+                run(arguments)
+            };
+            exit_result(result);
         }
         if mode == "acceptance-blocked-git" {
             let ready = path.join("git-started");
@@ -1864,18 +1900,39 @@ case "$1" in
 esac
 "#).unwrap();
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+        let compiler = fixture.0.join("rustc");
+        fs::write(
+            &compiler,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'rustc process-fixture\\n' ;;\n  *) exit 64 ;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+        let viceroy = fixture.0.join("viceroy");
+        let pins = fs::read_to_string(repository_root().join(".tool-versions")).unwrap();
+        let version = pins
+            .lines()
+            .find_map(|line| line.strip_prefix("viceroy "))
+            .unwrap();
+        fs::write(
+            &viceroy,
+            format!("#!/bin/sh\nprintf 'viceroy {}\\n'\n", version.trim()),
+        )
+        .unwrap();
+        fs::set_permissions(&viceroy, fs::Permissions::from_mode(0o700)).unwrap();
         let output = fixture.0.join("evidence");
         let mut command = static_check_command(&fixture, "--help");
         command
+            .env("EDGEZERO_PROCESS_TEST_MODE", "cargo-cancellation")
             .env(
                 "EDGEZERO_STATIC_CHECK_ARGS",
                 json!(["--adapter", adapter, "--suite", suite, "--output", output,]).to_string(),
             )
             .env("EDGEZERO_TEST_HELPER", std::env::current_exe().unwrap())
             .env("CARGO", &cargo)
-            .env("RUSTC", executable("RUSTC", "rustc").unwrap())
+            .env("RUSTC", &compiler)
             .env("WRANGLER_BIN", &cargo)
             .env("WORKER_BUILD_BIN", &cargo);
+        command.env("VICEROY_BIN", &viceroy);
         let mut controller =
             Process::spawn(&mut command, &fixture.0.join("controller.log")).unwrap();
         fixture.ready();
@@ -1933,11 +1990,24 @@ esac
             descendant_closed,
             "{adapter}: Cargo descendant retained its socket"
         );
+        let events = fs::read_to_string(output.join("events.jsonl")).unwrap();
+        let run: serde_json::Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+        assert_eq!(run["fixture_build_id"], TEST_BUILD_ID);
     }
 
     #[test]
     fn progress_build_cancellation_reaps_cargo_and_descendants() {
         assert_cargo_cancellation("axum", "outbound-progress");
+    }
+
+    #[test]
+    fn record_contract_build_cancellation_reaps_cargo_and_descendants() {
+        assert_cargo_cancellation("fastly", "record-contract");
+    }
+
+    #[test]
+    fn client_identity_build_cancellation_reaps_cargo_and_descendants() {
+        assert_cargo_cancellation("fastly", "client-identity");
     }
 
     #[test]

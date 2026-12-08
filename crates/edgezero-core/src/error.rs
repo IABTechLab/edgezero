@@ -11,6 +11,7 @@ use crate::http::{
     HeaderMap, HeaderValue, Method, Response, StatusCode,
     header::{ALLOW, CONTENT_TYPE, RETRY_AFTER},
 };
+use crate::outbound::{ClientIdentityError, ClientIdentityName};
 use crate::response::{IntoResponse, response_with_body};
 use crate::response_egress_framing::ResponseEgressFramingError;
 
@@ -160,6 +161,13 @@ pub enum EdgeError {
         message: String,
         provider_detail: Option<ProviderFailureDetail>,
     },
+    /// A request that selects a client identity was refused before network I/O.
+    /// The reason chooses the HTTP status.
+    #[error("client identity `{name}`: {reason}")]
+    ClientIdentity {
+        name: String,
+        reason: ClientIdentityError,
+    },
     /// The blob's `data` shape disagrees with the deployed `C`
     /// type. Re-running `<app-cli> config push` for the deployed
     /// code revision fixes it. HTTP 503, kind
@@ -289,6 +297,41 @@ impl EdgeError {
         }
     }
 
+    /// A client-identity refusal.
+    #[inline]
+    #[must_use]
+    pub fn client_identity(name: &ClientIdentityName, reason: ClientIdentityError) -> Self {
+        Self::ClientIdentity {
+            name: name.as_str().to_owned(),
+            reason,
+        }
+    }
+
+    /// The client-identity reason, when this error refused an identity request.
+    #[inline]
+    #[must_use]
+    pub fn client_identity_error(&self) -> Option<&ClientIdentityError> {
+        match self {
+            Self::ClientIdentity { reason, .. } => Some(reason),
+            Self::BadGateway { .. }
+            | Self::BadRequest { .. }
+            | Self::ConfigOutOfDate { .. }
+            | Self::GatewayTimeout { .. }
+            | Self::Internal { .. }
+            | Self::MethodNotAllowed { .. }
+            | Self::NotFound { .. }
+            | Self::NotImplemented { .. }
+            | Self::PayloadTooLarge { .. }
+            | Self::RequestHeaderFieldsTooLarge { .. }
+            | Self::RequestTimeout { .. }
+            | Self::ResponseTooLarge { .. }
+            | Self::ServiceUnavailable { .. }
+            | Self::StoreExtraction { .. }
+            | Self::UriTooLong { .. }
+            | Self::Validation { .. } => None,
+        }
+    }
+
     /// Construct from an explicit `(message, field_path)` pair.
     /// Used by the secret walk and validator paths. `field_path`
     /// SHOULD be a dotted path naming the offending field; pass
@@ -369,6 +412,7 @@ impl EdgeError {
             | EdgeError::RequestTimeout { .. }
             | EdgeError::ResponseTooLarge { .. }
             | EdgeError::MethodNotAllowed { .. }
+            | EdgeError::ClientIdentity { .. }
             | EdgeError::StoreExtraction { .. }
             | EdgeError::UriTooLong { .. }
             | EdgeError::Validation { .. }
@@ -399,6 +443,71 @@ impl EdgeError {
         }
     }
 
+    pub(crate) fn into_response_with_message(
+        self,
+        fixed_message: Option<&'static str>,
+    ) -> Result<Response, EdgeError> {
+        let required_headers = self.required_response_headers()?;
+        let kind = self.kind();
+        // `ConfigOutOfDate { field_path: String::new(), .. }` (the missing-blob
+        // path) must OMIT the `field_path` JSON key entirely, not emit
+        // `"field_path": ""`: there is no field path to report for an absent blob.
+        let field_path_opt: Option<&str> = match &self {
+            EdgeError::ConfigOutOfDate { field_path, .. } if !field_path.is_empty() => {
+                Some(field_path.as_str())
+            }
+            EdgeError::StoreExtraction {
+                field_path: Some(field_path),
+                ..
+            } => Some(field_path.as_str()),
+            EdgeError::PayloadTooLarge { .. }
+            | EdgeError::BadGateway { .. }
+            | EdgeError::BadRequest { .. }
+            | EdgeError::ConfigOutOfDate { .. }
+            | EdgeError::GatewayTimeout { .. }
+            | EdgeError::Internal { .. }
+            | EdgeError::MethodNotAllowed { .. }
+            | EdgeError::NotFound { .. }
+            | EdgeError::NotImplemented { .. }
+            | EdgeError::RequestHeaderFieldsTooLarge { .. }
+            | EdgeError::RequestTimeout { .. }
+            | EdgeError::ResponseTooLarge { .. }
+            | EdgeError::ServiceUnavailable { .. }
+            | EdgeError::ClientIdentity { .. }
+            | EdgeError::StoreExtraction { .. }
+            | EdgeError::UriTooLong { .. }
+            | EdgeError::Validation { .. } => None,
+        };
+        let status = self.status();
+        let message = fixed_message.map_or_else(|| self.wire_message(), str::to_owned);
+
+        let mut payload = json!({
+            "error": {
+                "status": status.as_u16(),
+                "kind": kind,
+                "message": message,
+            },
+        });
+        if let Some(field_path) = field_path_opt
+            && let Some(error_obj) = payload
+                .get_mut("error")
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            error_obj.insert("field_path".into(), json!(field_path));
+        }
+
+        let body = json_or_text(&payload);
+        let mut response = response_with_body(status, body)?;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        response.headers_mut().extend(required_headers);
+        if let Some(origin) = self.request_body_overflow_origin() {
+            mark_body_overflow_response(&mut response, origin);
+        }
+        Ok(response)
+    }
+
     /// Returns the stable public category without provider or application diagnostics.
     #[must_use]
     #[inline]
@@ -418,6 +527,7 @@ impl EdgeError {
             EdgeError::ResponseTooLarge { .. } => "response_too_large",
             EdgeError::ServiceUnavailable { .. } => "service_unavailable",
             EdgeError::StoreExtraction { reason, .. } => reason.wire_kind(),
+            EdgeError::ClientIdentity { reason, .. } => reason.wire_kind(),
             EdgeError::UriTooLong { .. } => "uri_too_long",
             EdgeError::Validation { .. } => "validation",
         }
@@ -448,6 +558,9 @@ impl EdgeError {
             }
             EdgeError::Internal { source, .. } => format!("internal error: {source}"),
             EdgeError::PayloadTooLarge { .. } => "request body too large".to_owned(),
+            EdgeError::ClientIdentity { name, reason } => {
+                format!("client identity `{name}`: {reason}")
+            }
         }
     }
 
@@ -514,6 +627,7 @@ impl EdgeError {
             | Self::RequestTimeout { .. }
             | Self::ResponseTooLarge { .. }
             | Self::ServiceUnavailable { .. }
+            | Self::ClientIdentity { .. }
             | Self::StoreExtraction { .. }
             | Self::UriTooLong { .. }
             | Self::Validation { .. } => None,
@@ -628,6 +742,7 @@ impl EdgeError {
             EdgeError::NotImplemented { .. } => StatusCode::NOT_IMPLEMENTED,
             EdgeError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             EdgeError::StoreExtraction { reason, .. } => reason.wire_status(),
+            EdgeError::ClientIdentity { reason, .. } => reason.wire_status(),
             EdgeError::UriTooLong { .. } => StatusCode::URI_TOO_LONG,
             EdgeError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -677,6 +792,7 @@ impl EdgeError {
             Self::StoreExtraction { reason, .. } => Some(*reason),
             Self::BadGateway { .. }
             | Self::BadRequest { .. }
+            | Self::ClientIdentity { .. }
             | Self::ConfigOutOfDate { .. }
             | Self::GatewayTimeout { .. }
             | Self::Internal { .. }
@@ -721,6 +837,13 @@ impl EdgeError {
             EdgeError::ResponseTooLarge { .. } => {
                 "upstream response exceeded configured limits".to_owned()
             }
+            // The reason names the identity, upstream origins and binding state.
+            EdgeError::ClientIdentity { reason, .. } => match reason.wire_status() {
+                StatusCode::BAD_GATEWAY => "bad gateway",
+                StatusCode::SERVICE_UNAVAILABLE => "service unavailable",
+                _ => "internal server error",
+            }
+            .to_owned(),
             EdgeError::BadRequest { .. }
             | EdgeError::ConfigOutOfDate { .. }
             | EdgeError::MethodNotAllowed { .. }
@@ -768,64 +891,7 @@ impl From<ConfigStoreError> for EdgeError {
 impl IntoResponse for EdgeError {
     #[inline]
     fn into_response(self) -> Result<Response, EdgeError> {
-        let required_headers = self.required_response_headers()?;
-        let kind = self.kind();
-        // `ConfigOutOfDate { field_path: String::new(), .. }` (the missing-blob
-        // path) must OMIT the `field_path` JSON key entirely, not emit
-        // `"field_path": ""`. Per spec 6.3.1.
-        let field_path_opt: Option<&str> = match &self {
-            EdgeError::ConfigOutOfDate { field_path, .. } if !field_path.is_empty() => {
-                Some(field_path.as_str())
-            }
-            EdgeError::StoreExtraction {
-                field_path: Some(field_path),
-                ..
-            } => Some(field_path.as_str()),
-            EdgeError::BadGateway { .. }
-            | EdgeError::BadRequest { .. }
-            | EdgeError::ConfigOutOfDate { .. }
-            | EdgeError::GatewayTimeout { .. }
-            | EdgeError::Internal { .. }
-            | EdgeError::MethodNotAllowed { .. }
-            | EdgeError::NotFound { .. }
-            | EdgeError::NotImplemented { .. }
-            | EdgeError::PayloadTooLarge { .. }
-            | EdgeError::RequestHeaderFieldsTooLarge { .. }
-            | EdgeError::RequestTimeout { .. }
-            | EdgeError::ResponseTooLarge { .. }
-            | EdgeError::ServiceUnavailable { .. }
-            | EdgeError::StoreExtraction { .. }
-            | EdgeError::UriTooLong { .. }
-            | EdgeError::Validation { .. } => None,
-        };
-        let status = self.status();
-        let message = self.wire_message();
-
-        let mut payload = json!({
-            "error": {
-                "status": status.as_u16(),
-                "kind": kind,
-                "message": message,
-            },
-        });
-        if let Some(field_path) = field_path_opt
-            && let Some(error_obj) = payload
-                .get_mut("error")
-                .and_then(serde_json::Value::as_object_mut)
-        {
-            error_obj.insert("field_path".into(), json!(field_path));
-        }
-
-        let body = json_or_text(&payload);
-        let mut response = response_with_body(status, body)?;
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        response.headers_mut().extend(required_headers);
-        if let Some(origin) = self.request_body_overflow_origin() {
-            mark_body_overflow_response(&mut response, origin);
-        }
-        Ok(response)
+        self.into_response_with_message(None)
     }
 }
 
@@ -1258,6 +1324,63 @@ mod tests {
     }
 
     #[test]
+    fn client_identity_wire_messages_do_not_expose_identity_or_origin() {
+        use crate::outbound::{ClientIdentityMaterial, ClientIdentityName};
+
+        let name = ClientIdentityName::new("prebid-server").expect("valid name");
+        let origin = "https://pbs.internal.example:8443".to_owned();
+        let cases = [
+            (
+                ClientIdentityError::HostNotAllowed {
+                    origin: origin.clone(),
+                    redirect: false,
+                },
+                "service unavailable",
+            ),
+            (
+                ClientIdentityError::HostNotAllowed {
+                    origin,
+                    redirect: true,
+                },
+                "bad gateway",
+            ),
+            (
+                ClientIdentityError::MaterialMissing {
+                    which: ClientIdentityMaterial::Key,
+                },
+                "service unavailable",
+            ),
+            (ClientIdentityError::Undeclared, "internal server error"),
+            (
+                ClientIdentityError::Unsupported { adapter: "fastly" },
+                "internal server error",
+            ),
+        ];
+
+        for (reason, public_message) in cases {
+            let error = EdgeError::client_identity(&name, reason);
+            assert!(
+                error.message().contains("prebid-server"),
+                "the diagnostic remains available before wire conversion"
+            );
+            let response = error.into_response().expect("response");
+            let body = parse_body(response);
+            assert_eq!(body["error"]["message"], public_message);
+            let encoded = body.to_string();
+            assert!(
+                !encoded.contains("prebid-server"),
+                "name escaped in {encoded}"
+            );
+            assert!(
+                !encoded.contains("pbs.internal"),
+                "origin escaped in {encoded}"
+            );
+            assert!(!encoded.contains("fastly"), "adapter escaped in {encoded}");
+            assert!(!encoded.contains("key"), "material escaped in {encoded}");
+        }
+    }
+
+    #[test]
     fn config_store_provider_diagnostics_do_not_reach_wire() {
         const TOKEN: &str = "provider-secret-token";
         let cases = [
@@ -1352,6 +1475,7 @@ mod tests {
             | EdgeError::RequestTimeout { .. }
             | EdgeError::ResponseTooLarge { .. }
             | EdgeError::ServiceUnavailable { .. }
+            | EdgeError::ClientIdentity { .. }
             | EdgeError::StoreExtraction { .. }
             | EdgeError::UriTooLong { .. }
             | EdgeError::PayloadTooLarge { .. }
