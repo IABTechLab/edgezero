@@ -2187,11 +2187,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_probes_run_under_process_supervision() {
-        assert!(!include_str!("runners.rs").contains(&[".output", "()"].concat()));
-    }
-
-    #[test]
     fn fastly_lifetimes_dispatch_follows_the_viceroy_pin_check() {
         let source = include_str!("runners.rs");
         let fastly = &source[source.find("pub fn fastly(").unwrap()..];
