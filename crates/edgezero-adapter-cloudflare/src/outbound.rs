@@ -1,12 +1,8 @@
 #![cfg_attr(
-    all(
-        feature = "cloudflare",
-        target_arch = "wasm32",
-        any(test, feature = "test-utils")
-    ),
+    all(feature = "cloudflare", target_arch = "wasm32"),
     expect(
         clippy::self_named_module_files,
-        reason = "the established outbound module keeps private Workers response fixtures in a submodule"
+        reason = "the established outbound module keeps Workers identity handling and test fixtures in private submodules"
     )
 )]
 #![cfg_attr(
