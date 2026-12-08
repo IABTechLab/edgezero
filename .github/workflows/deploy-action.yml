@@ -112,10 +112,39 @@ jobs:
           npm run lint
           npm run build
 
+  cache-smoke-scope:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      cache-changed: ${{ steps.paths.outputs.cache-changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check cache-related paths
+        id: paths
+        run: |
+          # Compare the tested PR merge commit to its first parent (the base).
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            .github/actions/setup-rust-build-cache/ \
+            .github/actions/build-app-cli/ \
+            .github/workflows/deploy-action.yml \
+            .tool-versions Cargo.toml Cargo.lock)
+          if [[ -n "$changed" ]]; then
+            echo 'cache-changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'cache-changed=false' >> "$GITHUB_OUTPUT"
+          fi
+
   # Exercise source reuse and revision-isolated target caching across real jobs.
   # Run-specific compiler inputs prevent accidental hits from older smoke runs.
   # The tiny per-run target archive lets downstream jobs verify exact restores.
   cache-restore-seed:
+    needs: cache-smoke-scope
+    # Pushes skip the PR-only scope check, not the cache smoke.
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.cache-smoke-scope.outputs.cache-changed == 'true') }}
     runs-on: ubuntu-latest
     # Publication retries are bounded; bound hung builds and cache calls too.
     timeout-minutes: 20
