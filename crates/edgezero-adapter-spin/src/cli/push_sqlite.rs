@@ -525,41 +525,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_spin_major_version_reads_the_supported_four_line() {
-        // Real output from `spin --version` on the 4.1.0 release, the
-        // floor spin-sdk 7 requires.
-        assert_eq!(
-            parse_spin_major_version("spin 4.1.0 (c0b3726 2026-08-25)\n"),
-            Some(4)
-        );
-    }
-
-    #[test]
-    fn parse_spin_major_version_handles_cli_default_format() {
-        // Real output from `spin --version` on 3.6.3.
-        assert_eq!(
-            parse_spin_major_version("spin 3.6.3 (88d51cf 2026-04-09)\n"),
-            Some(3)
-        );
-    }
-
-    #[test]
-    fn parse_spin_major_version_handles_spin_cli_hyphenated_prefix() {
-        // Some Spin builds (and `spin cloud --version`) prefix with
-        // the binary name like `spin-cloud`.
-        assert_eq!(parse_spin_major_version("spin-cloud 0.11.0\n"), Some(0));
-    }
-
-    #[test]
-    fn parse_spin_major_version_returns_none_for_unrecognised_output() {
-        assert_eq!(parse_spin_major_version(""), None);
-        assert_eq!(parse_spin_major_version("hello world\n"), None);
-        assert_eq!(parse_spin_major_version("spin not-a-version\n"), None);
-    }
-
-    #[test]
-    fn parse_spin_major_version_parses_double_digit_major() {
-        // Defensive: when Spin reaches 10.x we keep working.
-        assert_eq!(parse_spin_major_version("spin 10.0.1 (abc)\n"), Some(10));
+    fn parse_spin_major_version_cases() {
+        for (label, output, expected) in [
+            (
+                "Spin 4.1.0 (spin-sdk 7 floor)",
+                "spin 4.1.0 (c0b3726 2026-08-25)\n",
+                Some(4),
+            ),
+            (
+                "Spin 3.6.3 default format",
+                "spin 3.6.3 (88d51cf 2026-04-09)\n",
+                Some(3),
+            ),
+            ("hyphenated binary name", "spin-cloud 0.11.0\n", Some(0)),
+            ("empty output", "", None),
+            ("unrecognised program", "hello world\n", None),
+            ("invalid version", "spin not-a-version\n", None),
+            ("double-digit major", "spin 10.0.1 (abc)\n", Some(10)),
+        ] {
+            assert_eq!(parse_spin_major_version(output), expected, "{label}");
+        }
     }
 }
