@@ -820,9 +820,9 @@ mod kv_tests {
         input
     }
 
-    #[test]
-    fn pinned_lookup_reaches_real_objects_and_never_writes() {
-        block_on(async {
+    #[tokio::test]
+    async fn pinned_lookup_reaches_real_objects_and_never_writes() {
+        {
             let memory = Arc::new(Memory::default());
             let kv = KvHandle::new(memory.clone());
             let (receipt, _, _) = build(
@@ -1081,7 +1081,7 @@ mod kv_tests {
                     ..
                 }
             ));
-        });
+        };
     }
 
     #[test]
@@ -1151,9 +1151,9 @@ mod kv_tests {
         }
     }
 
-    #[test]
-    fn lookup_timeout_drops_pending_backend_work() {
-        block_on(async {
+    #[tokio::test]
+    async fn lookup_timeout_drops_pending_backend_work() {
+        {
             let env = EnvConfig::from_vars([
                 ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
                 ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
@@ -1204,7 +1204,7 @@ mod kv_tests {
                 1,
                 "guest cancellation drops its pending read"
             );
-        });
+        };
     }
 
     struct AdvancingKv {
@@ -1391,8 +1391,8 @@ mod kv_tests {
         );
     }
 
-    #[test]
-    fn every_admission_keeps_its_previous_geo_outcome_without_reading_kv() {
+    #[tokio::test]
+    async fn every_admission_keeps_its_previous_geo_outcome_without_reading_kv() {
         let selection = authenticated_selection();
         let clock = MonotonicClock::default();
         let untrusted = GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress);
@@ -1410,13 +1410,15 @@ mod kv_tests {
                 GeoStatus::Error(edgezero_core::geo::GeoError::ProviderFailure),
             ),
         ] {
-            let outcome = block_on(selection.lookup(
-                admission,
-                &clock,
-                clock.deadline_after(Duration::from_secs(1)),
-                None,
-                |_| pending(),
-            ));
+            let outcome = selection
+                .lookup(
+                    admission,
+                    &clock,
+                    clock.deadline_after(Duration::from_secs(1)),
+                    None,
+                    |_| pending(),
+                )
+                .await;
             assert!(
                 matches!(&outcome, GeoOutcome::Selected { status, .. } if *status == expected),
                 "{admission:?}: {outcome:?}"
@@ -1534,9 +1536,9 @@ mod kv_tests {
         }
     }
 
-    #[test]
-    fn early_timer_wakes_rearm_and_keep_in_flight_reads() {
-        block_on(async {
+    #[tokio::test]
+    async fn early_timer_wakes_rearm_and_keep_in_flight_reads() {
+        {
             let memory = Arc::new(Memory::default());
             let kv = KvHandle::new(memory.clone());
             let location = Range {
@@ -1629,7 +1631,7 @@ mod kv_tests {
                 lookup_reads,
                 "the KV lookup is not restarted"
             );
-        });
+        };
     }
 
     thread_local! {

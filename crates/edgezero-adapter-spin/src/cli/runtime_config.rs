@@ -135,87 +135,63 @@ mod tests {
     }
 
     #[test]
-    fn spin_backend_parses_without_path() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("runtime-config.toml");
-        fs::write(&path, "[key_value_store.app_config]\ntype = \"spin\"\n").expect("write");
-        let parsed = read(&path).expect("parse");
-        assert!(matches!(
-            parsed.key_value_stores["app_config"],
-            KeyValueBackend::Spin { path: None }
-        ));
-    }
-
-    #[test]
-    fn spin_backend_parses_with_explicit_path() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("runtime-config.toml");
-        fs::write(
-            &path,
-            "[key_value_store.app_config]\ntype = \"spin\"\npath = \"/custom/kv.db\"\n",
-        )
-        .expect("write");
-        let parsed = read(&path).expect("parse");
-        let KeyValueBackend::Spin {
-            path: Some(custom), ..
-        } = &parsed.key_value_stores["app_config"]
-        else {
-            panic!(
-                "expected Spin with custom path, got: {:?}",
-                parsed.key_value_stores["app_config"]
-            );
-        };
-        assert_eq!(custom, &PathBuf::from("/custom/kv.db"));
-    }
-
-    #[test]
-    fn redis_backend_parses_url() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("runtime-config.toml");
-        fs::write(
-            &path,
-            "[key_value_store.cache]\ntype = \"redis\"\nurl = \"redis://localhost:6379\"\n",
-        )
-        .expect("write");
-        let parsed = read(&path).expect("parse");
-        let KeyValueBackend::Redis { url } = &parsed.key_value_stores["cache"] else {
-            panic!(
-                "expected Redis, got: {:?}",
-                parsed.key_value_stores["cache"]
-            );
-        };
-        assert_eq!(url, "redis://localhost:6379");
-    }
-
-    #[test]
-    fn unknown_backend_preserves_type_name() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("runtime-config.toml");
-        fs::write(
-            &path,
-            "[key_value_store.future]\ntype = \"new-backend-spin-will-add-tomorrow\"\n",
-        )
-        .expect("write");
-        let parsed = read(&path).expect("parse");
-        let KeyValueBackend::Unknown { type_name } = &parsed.key_value_stores["future"] else {
-            panic!(
-                "expected Unknown, got: {:?}",
-                parsed.key_value_stores["future"]
-            );
-        };
-        assert_eq!(type_name, "new-backend-spin-will-add-tomorrow");
-    }
-
-    #[test]
-    fn azure_cosmos_backend_parses() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("runtime-config.toml");
-        fs::write(&path, "[key_value_store.global]\ntype = \"azure_cosmos\"\n").expect("write");
-        let parsed = read(&path).expect("parse");
-        assert!(matches!(
-            parsed.key_value_stores["global"],
-            KeyValueBackend::AzureCosmos
-        ));
+    fn runtime_config_parses_known_and_future_kv_backends() {
+        enum Expected {
+            Spin(Option<&'static str>),
+            Redis(&'static str),
+            Unknown(&'static str),
+            AzureCosmos,
+        }
+        for (case, label, fields, expected) in [
+            (
+                "default Spin path",
+                "app_config",
+                "type = \"spin\"\n",
+                Expected::Spin(None),
+            ),
+            (
+                "explicit Spin path",
+                "app_config",
+                "type = \"spin\"\npath = \"/custom/kv.db\"\n",
+                Expected::Spin(Some("/custom/kv.db")),
+            ),
+            (
+                "Redis URL",
+                "cache",
+                "type = \"redis\"\nurl = \"redis://localhost:6379\"\n",
+                Expected::Redis("redis://localhost:6379"),
+            ),
+            (
+                "future backend",
+                "future",
+                "type = \"new-backend-spin-will-add-tomorrow\"\n",
+                Expected::Unknown("new-backend-spin-will-add-tomorrow"),
+            ),
+            (
+                "Azure Cosmos",
+                "global",
+                "type = \"azure_cosmos\"\n",
+                Expected::AzureCosmos,
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = dir.path().join("runtime-config.toml");
+            fs::write(&path, format!("[key_value_store.{label}]\n{fields}")).expect(case);
+            let config = read(&path).expect(case);
+            match (expected, &config.key_value_stores[label]) {
+                (Expected::Spin(expected_path), KeyValueBackend::Spin { path: actual }) => {
+                    assert_eq!(actual.as_deref(), expected_path.map(Path::new), "{case}");
+                }
+                (Expected::Redis(url), KeyValueBackend::Redis { url: actual }) => {
+                    assert_eq!(actual, url, "{case}");
+                }
+                (Expected::Unknown(name), KeyValueBackend::Unknown { type_name }) => {
+                    assert_eq!(type_name, name, "{case}");
+                }
+                (Expected::AzureCosmos, KeyValueBackend::AzureCosmos) => {}
+                (_, actual) => panic!("{case}: {actual:?}"),
+            }
+        }
     }
 
     #[test]

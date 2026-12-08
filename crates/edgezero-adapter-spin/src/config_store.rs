@@ -239,7 +239,6 @@ mod tests {
     use std::time::Duration;
 
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
-    use futures::executor::block_on;
 
     // Contract tests exercise the InMemory backend with bytes-backed values.
     // KV accepts arbitrary key bytes so the dotted-key form is preserved
@@ -286,8 +285,8 @@ mod tests {
         (clock, Deadline::at_instant(terminal))
     }
 
-    #[test]
-    fn bounded_read_timer_drops_never_ready_provider() {
+    #[tokio::test]
+    async fn bounded_read_timer_drops_never_ready_provider() {
         let drops = Arc::new(AtomicUsize::new(0));
         let guard = DropProbe(Arc::clone(&drops));
         let read = async move {
@@ -296,22 +295,16 @@ mod tests {
         };
         let (clock, deadline) = clock_reaching_deadline();
 
-        let error = block_on(bounded_config_read_with_timer(
-            read,
-            &clock,
-            deadline,
-            1,
-            1,
-            |_| ready(()),
-        ))
-        .expect_err("timer must terminate a pending config read");
+        let error = bounded_config_read_with_timer(read, &clock, deadline, 1, 1, |_| ready(()))
+            .await
+            .expect_err("timer must terminate a pending config read");
 
         assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn bounded_read_timer_cancels_pending_store_open() {
+    #[tokio::test]
+    async fn bounded_read_timer_cancels_pending_store_open() {
         let drops = Arc::new(AtomicUsize::new(0));
         let guard = DropProbe(Arc::clone(&drops));
         let opening = async move {
@@ -323,26 +316,20 @@ mod tests {
         });
         let (clock, deadline) = clock_reaching_deadline();
 
-        let error = block_on(bounded_config_read_with_timer(
-            read,
-            &clock,
-            deadline,
-            1,
-            1,
-            |_| ready(()),
-        ))
-        .expect_err("timer must terminate a pending store open");
+        let error = bounded_config_read_with_timer(read, &clock, deadline, 1, 1, |_| ready(()))
+            .await
+            .expect_err("timer must terminate a pending store open");
 
         assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn bounded_read_rearms_after_an_early_timer_wake() {
+    #[tokio::test]
+    async fn bounded_read_rearms_after_an_early_timer_wake() {
         let timer_calls = Arc::new(AtomicUsize::new(0));
         let observed_timer_calls = Arc::clone(&timer_calls);
         let clock = MonotonicClock::default();
-        let error = block_on(bounded_config_read_with_timer(
+        let error = bounded_config_read_with_timer(
             ready(Err(ConfigStoreError::unavailable("provider error"))),
             &clock,
             Deadline::after(Duration::from_secs(1)),
@@ -356,31 +343,33 @@ mod tests {
                     }
                 }
             },
-        ))
+        )
+        .await
         .expect_err("provider error must win after an early timer wake");
 
         assert!(matches!(error, ConfigStoreError::Unavailable { .. }));
         assert_eq!(timer_calls.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn bounded_read_timer_wins_simultaneous_ready_error_at_deadline() {
+    #[tokio::test]
+    async fn bounded_read_timer_wins_simultaneous_ready_error_at_deadline() {
         let (clock, deadline) = clock_reaching_deadline();
-        let error = block_on(bounded_config_read_with_timer(
+        let error = bounded_config_read_with_timer(
             ready(Err(ConfigStoreError::unavailable("provider error"))),
             &clock,
             deadline,
             1,
             1,
             |_| ready(()),
-        ))
+        )
+        .await
         .expect_err("timer readiness at the deadline must win equality");
 
         assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
     }
 
-    #[test]
-    fn dotted_get_resolves_verbatim_under_kv() {
+    #[tokio::test]
+    async fn dotted_get_resolves_verbatim_under_kv() {
         // The KV backend stores keys verbatim — `feature.new_checkout`
         // round-trips without the legacy `.→__` translation.
         let store = SpinConfigStore::from_entries([
@@ -395,23 +384,32 @@ mod tests {
         ]);
 
         assert_eq!(
-            block_on(store.get("feature.new_checkout")).expect("dotted lookup"),
+            store
+                .get("feature.new_checkout")
+                .await
+                .expect("dotted lookup"),
             Some(edgezero_core::ConfigValue::from("false")),
         );
         assert_eq!(
-            block_on(store.get("service.timeout_ms")).expect("dotted lookup"),
+            store
+                .get("service.timeout_ms")
+                .await
+                .expect("dotted lookup"),
             Some(edgezero_core::ConfigValue::from("1500")),
         );
         // Negative: the legacy flat form is NOT a fallback any more.
         assert_eq!(
-            block_on(store.get("feature__new_checkout")).expect("flat lookup"),
+            store
+                .get("feature__new_checkout")
+                .await
+                .expect("flat lookup"),
             None,
             "KV accepts arbitrary keys; the dotted and flat forms are distinct"
         );
     }
 
-    #[test]
-    fn non_utf8_value_returns_unavailable() {
+    #[tokio::test]
+    async fn non_utf8_value_returns_unavailable() {
         // Mirrors the wasm backend's strict-UTF-8 path. Documents the
         // contract that binary KV values are NOT silently lossily decoded.
         let store = SpinConfigStore::from_entries([(
@@ -419,7 +417,7 @@ mod tests {
             // `0xFF` is not a valid UTF-8 lead byte.
             bytes::Bytes::from_static(&[0xFF_u8, 0xFE_u8]),
         )]);
-        let err = block_on(store.get("binary")).expect_err("non-utf8 -> error");
+        let err = store.get("binary").await.expect_err("non-utf8 -> error");
         let msg = err.to_string();
         assert!(
             msg.contains("non-utf8 value for `binary`"),
@@ -427,50 +425,46 @@ mod tests {
         );
     }
 
-    #[test]
-    fn missing_key_returns_none() {
+    #[tokio::test]
+    async fn missing_key_returns_none() {
         let store = SpinConfigStore::from_entries([]);
-        assert_eq!(block_on(store.get("absent")).expect("ok"), None);
+        assert_eq!(store.get("absent").await.expect("ok"), None);
     }
 
-    #[test]
-    fn bounded_read_reports_exact_bytes_and_accepts_exact_caps() {
-        let clock = MonotonicClock::default();
-        let result = block_on(bounded_config_read(
-            async { Ok(Some("value".to_owned())) },
-            &clock,
-            Deadline::after(Duration::from_secs(1)),
-            5,
-            5,
-        ))
-        .expect("exact caps must succeed");
-
-        assert_eq!(result.backend_bytes, 5);
-        assert_eq!(result.value.as_deref(), Some("value"));
-    }
-
-    #[test]
-    fn bounded_read_rejects_either_exceeded_cap() {
-        for (max_backend_bytes, max_value_bytes) in [(4, 5), (5, 4)] {
+    #[tokio::test]
+    async fn bounded_read_checks_backend_and_value_caps() {
+        for (case, backend_cap, value_cap, accepted) in [
+            ("exact caps", 5, 5, true),
+            ("backend cap exceeded", 4, 5, false),
+            ("value cap exceeded", 5, 4, false),
+        ] {
             let clock = MonotonicClock::default();
-            let error = block_on(bounded_config_read(
+            let result = bounded_config_read(
                 async { Ok(Some("value".to_owned())) },
                 &clock,
                 Deadline::after(Duration::from_secs(1)),
-                max_backend_bytes,
-                max_value_bytes,
-            ))
-            .expect_err("an exceeded cap must fail");
-
-            assert!(matches!(error, ConfigStoreError::ValueTooLarge));
+                backend_cap,
+                value_cap,
+            )
+            .await;
+            if accepted {
+                let value = result.expect(case);
+                assert_eq!(value.backend_bytes, 5, "{case}: backend bytes");
+                assert_eq!(value.value.as_deref(), Some("value"), "{case}: value");
+            } else {
+                assert!(
+                    matches!(result.expect_err(case), ConfigStoreError::ValueTooLarge),
+                    "{case}"
+                );
+            }
         }
     }
 
-    #[test]
-    fn bounded_read_checks_deadline_before_polling_host_call() {
+    #[tokio::test]
+    async fn bounded_read_checks_deadline_before_polling_host_call() {
         let polled = Cell::new(false);
         let clock = MonotonicClock::default();
-        let error = block_on(bounded_config_read(
+        let error = bounded_config_read(
             async {
                 polled.set(true);
                 Ok(None)
@@ -479,63 +473,48 @@ mod tests {
             Deadline::after(Duration::ZERO),
             1,
             1,
-        ))
+        )
+        .await
         .expect_err("expired deadline must fail");
 
         assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
         assert!(!polled.get(), "expired reads must not poll the host call");
     }
 
-    #[test]
-    fn bounded_read_checks_deadline_after_host_call() {
-        let start = MonotonicInstant::now();
-        let terminal = start
-            .checked_add(Duration::from_secs(1))
-            .expect("terminal instant");
-        let now = Arc::new(Mutex::new(start));
-        let clock_now = Arc::clone(&now);
-        let clock = MonotonicClock::new(move || *clock_now.lock().expect("clock lock"));
-        let error = block_on(bounded_config_read(
-            async {
-                *now.lock().expect("clock lock") = terminal;
-                Ok(None)
-            },
-            &clock,
-            Deadline::at_instant(terminal),
-            1,
-            1,
-        ))
-        .expect_err("a host call completing after the deadline must fail");
-
-        assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
+    #[tokio::test]
+    async fn bounded_read_deadline_overrides_late_host_result() {
+        for (case, outcome) in [
+            ("provider success", Ok(None)),
+            (
+                "provider error",
+                Err(ConfigStoreError::unavailable("late host error")),
+            ),
+        ] {
+            let start = MonotonicInstant::now();
+            let terminal = start.checked_add(Duration::from_secs(1)).expect(case);
+            let now = Arc::new(Mutex::new(start));
+            let clock_now = Arc::clone(&now);
+            let clock = MonotonicClock::new(move || *clock_now.lock().expect("clock lock"));
+            let result = bounded_config_read(
+                async {
+                    *now.lock().expect(case) = terminal;
+                    outcome
+                },
+                &clock,
+                Deadline::at_instant(terminal),
+                1,
+                1,
+            )
+            .await;
+            assert!(
+                matches!(result.expect_err(case), ConfigStoreError::DeadlineExceeded),
+                "{case}"
+            );
+        }
     }
 
-    #[test]
-    fn bounded_read_deadline_wins_over_late_host_error() {
-        let start = MonotonicInstant::now();
-        let terminal = start
-            .checked_add(Duration::from_secs(1))
-            .expect("terminal instant");
-        let now = Arc::new(Mutex::new(start));
-        let clock_now = Arc::clone(&now);
-        let clock = MonotonicClock::new(move || *clock_now.lock().expect("clock lock"));
-        let error = block_on(bounded_config_read(
-            async {
-                *now.lock().expect("clock lock") = terminal;
-                Err(ConfigStoreError::unavailable("late host error"))
-            },
-            &clock,
-            Deadline::at_instant(terminal),
-            1,
-            1,
-        ))
-        .expect_err("the post-call deadline check must run after host errors");
-
-        assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
-    }
-
-    #[test]
-    fn bounded_config_read_uses_injected_clock() {
+    #[tokio::test]
+    async fn bounded_config_read_uses_injected_clock() {
         let process_now = MonotonicInstant::now();
         let injected_now = process_now
             .checked_sub(Duration::from_mins(1))
@@ -547,13 +526,14 @@ mod tests {
                 .expect("deadline instant"),
         );
 
-        let result = block_on(bounded_config_read(
+        let result = bounded_config_read(
             async { Ok(Some("value".to_owned())) },
             &clock,
             deadline,
             5,
             5,
-        ))
+        )
+        .await
         .expect("the application clock is still before its deadline");
 
         assert_eq!(result.value.as_deref(), Some("value"));

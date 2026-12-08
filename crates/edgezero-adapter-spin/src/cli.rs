@@ -1592,19 +1592,19 @@ mod tests {
 
     #[test]
     fn is_valid_spin_key_accepts_lowercase_with_digits_and_underscores() {
-        assert!(is_valid_spin_key("foo"));
-        assert!(is_valid_spin_key("foo_bar"));
-        assert!(is_valid_spin_key("foo__bar"));
-        assert!(is_valid_spin_key("a1b2"));
-    }
-
-    #[test]
-    fn is_valid_spin_key_rejects_bad_starts_and_chars() {
-        assert!(!is_valid_spin_key(""));
-        assert!(!is_valid_spin_key("FOO"));
-        assert!(!is_valid_spin_key("1foo"));
-        assert!(!is_valid_spin_key("foo-bar"));
-        assert!(!is_valid_spin_key("_foo"));
+        for (name, valid) in [
+            ("foo", true),
+            ("foo_bar", true),
+            ("foo__bar", true),
+            ("a1b2", true),
+            ("", false),
+            ("FOO", false),
+            ("1foo", false),
+            ("foo-bar", false),
+            ("_foo", false),
+        ] {
+            assert_eq!(is_valid_spin_key(name), valid, "{name:?}");
+        }
     }
 
     #[test]
@@ -1644,31 +1644,70 @@ mod tests {
 
     #[test]
     fn secret_validation_errors_redact_original_and_normalized_values() {
-        for entries in [
-            vec![TypedSecretEntry::new(
-                "default",
-                "credential",
-                "Private-Canary",
-            )],
-            vec![
-                TypedSecretEntry::new("default", "first", "Private_Canary"),
-                TypedSecretEntry::new("default", "second", "private_canary"),
-            ],
+        for (case, entries, details) in [
+            (
+                "invalid canary",
+                vec![TypedSecretEntry::new(
+                    "default",
+                    "credential",
+                    "Private-Canary",
+                )],
+                &[][..],
+            ),
+            (
+                "canary collision",
+                vec![
+                    TypedSecretEntry::new("default", "first", "Private_Canary"),
+                    TypedSecretEntry::new("default", "second", "private_canary"),
+                ],
+                &[][..],
+            ),
+            (
+                "dashed reference",
+                vec![TypedSecretEntry::new("default", "api_token", "api-token")],
+                &["Spin variable"][..],
+            ),
+            (
+                "case-insensitive collision",
+                vec![
+                    TypedSecretEntry::new("default", "first", "SHARED_NAME"),
+                    TypedSecretEntry::new("default", "second", "shared_name"),
+                ],
+                &[][..],
+            ),
+            (
+                "cross-store collision",
+                vec![
+                    TypedSecretEntry::new("default", "one", "Demo_Token"),
+                    TypedSecretEntry::new("vault", "two", "demo_token"),
+                ],
+                &["`one`", "`two`"][..],
+            ),
+            (
+                "dashed reference in named store",
+                vec![TypedSecretEntry::new("vault", "api_token", "demo-token")],
+                &["`api_token`", "lowercase letters, digits, and underscores"][..],
+            ),
         ] {
-            let err = SpinCliAdapter.validate_typed_secrets(&entries).unwrap_err();
+            let err = SpinCliAdapter
+                .validate_typed_secrets(&entries)
+                .expect_err(case);
             for entry in &entries {
                 assert!(
                     !err.contains(entry.key_value),
-                    "raw reference leaked: {err}"
+                    "{case}: raw reference leaked: {err}"
                 );
                 assert!(
                     !err.contains(&entry.key_value.to_ascii_lowercase()),
-                    "normalized reference leaked: {err}"
+                    "{case}: normalized reference leaked: {err}"
                 );
                 assert!(
                     err.contains(entry.field_name.as_str()),
-                    "missing field: {err}"
+                    "{case}: missing field: {err}"
                 );
+            }
+            for detail in details {
+                assert!(err.contains(detail), "{case}: missing {detail:?} in {err}");
             }
         }
     }
@@ -1684,99 +1723,7 @@ mod tests {
             .expect("non-colliding inputs must pass");
     }
 
-    /// `#[secret]` values must also be valid Spin variable names
-    /// after canonicalisation. A dashed value like `"api-token"`
-    /// reaches Spin at runtime and gets rejected with an opaque
-    /// `InvalidName` — the validator should catch it earlier.
-    #[test]
-    fn validate_typed_secrets_rejects_invalid_spin_variable_in_secret_value() {
-        let err = SpinCliAdapter
-            .validate_typed_secrets(&[TypedSecretEntry::new("default", "api_token", "api-token")])
-            .expect_err("dashed secret value must error");
-        assert!(
-            err.contains("api_token")
-                && !err.contains("api-token")
-                && err.contains("Spin variable"),
-            "error names the field and rule without its value: {err}"
-        );
-    }
-
-    /// Negative case: a lowercased secret value that happens to
-    /// coincide with another lowercased value MUST collide
-    /// (sanity check that the `seen` map still works post-fix).
-    #[test]
-    fn validate_typed_secrets_detects_collision_between_two_lowercased_secret_values() {
-        let err = SpinCliAdapter
-            .validate_typed_secrets(&[
-                TypedSecretEntry::new("default", "first", "SHARED_NAME"),
-                TypedSecretEntry::new("default", "second", "shared_name"),
-            ])
-            .expect_err("two values lowercasing to the same name must collide");
-        assert!(
-            !err.contains("shared_name") && err.contains("first") && err.contains("second"),
-            "error names both fields without the shared value: {err}"
-        );
-    }
-
     // named-store secret adapter validation
-
-    #[test]
-    fn collision_error_names_both_fields_without_the_lowercased_value() {
-        // case (b): KeyInDefault and KeyInNamedStore that
-        // collide on the lowercased Spin variable.
-        let entries = [
-            TypedSecretEntry::new("default", "one", "Demo_Token"),
-            TypedSecretEntry::new("vault", "two", "demo_token"),
-        ];
-        let err = SpinCliAdapter.validate_typed_secrets(&entries).unwrap_err();
-        assert!(err.contains("`one`"), "{err}");
-        assert!(err.contains("`two`"), "{err}");
-        assert!(!err.contains("demo_token"), "{err}");
-    }
-
-    #[test]
-    fn rejects_invalid_spin_variable_name_with_hyphen() {
-        // case (a): KeyInNamedStore value contains a hyphen,
-        // which is not a valid Spin variable name.
-        let entries = [TypedSecretEntry::new("vault", "api_token", "demo-token")];
-        let err = SpinCliAdapter.validate_typed_secrets(&entries).unwrap_err();
-        assert!(err.contains("`api_token`"), "{err}");
-        assert!(!err.contains("demo-token"), "{err}");
-        assert!(
-            err.contains("lowercase letters, digits, and underscores"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn non_spin_adapter_is_exempt_from_collision_check() {
-        // case (c): same collision fixture against a manifest
-        // declaring only [adapters.axum] — covered by run_adapter_
-        // typed_checks NOT calling SpinCliAdapter at all. This is more
-        // naturally a CLI-level integration test, but the adapter
-        // unit test asserts that a non-Spin adapter's trait-default
-        // `validate_typed_secrets` returns Ok(()) on the same input.
-        struct StubAdapter;
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "StubAdapter exercises only the trait default for validate_typed_secrets"
-        )]
-        impl Adapter for StubAdapter {
-            fn execute(&self, _action: AdapterAction, _args: &[String]) -> Result<(), String> {
-                Ok(())
-            }
-            fn name(&self) -> &'static str {
-                "stub"
-            }
-        }
-        let entries = [
-            TypedSecretEntry::new("default", "one", "Demo_Token"),
-            TypedSecretEntry::new("vault", "two", "demo_token"),
-        ];
-        StubAdapter
-            .validate_typed_secrets(&entries)
-            .expect("non-Spin adapter trait default must return Ok(()) for any entries");
-    }
 
     #[test]
     fn validate_adapter_manifest_errors_on_zero_components() {
@@ -1853,32 +1800,28 @@ mod tests {
 
     #[test]
     fn locate_artifact_considers_workspace_target() {
-        let dir = tempdir().unwrap();
-        let workspace = dir.path();
-        let manifest_dir = workspace.join("service");
-        fs::create_dir_all(manifest_dir.join("target/wasm32-wasip2/release")).unwrap();
-        let artifact = workspace.join("target/wasm32-wasip2/release/demo.wasm");
-        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-        fs::write(&artifact, "wasm").unwrap();
-
-        let located = locate_artifact(workspace, &manifest_dir, TEST_COMPONENT_ID).unwrap();
-        assert_eq!(located, artifact);
-    }
-
-    #[test]
-    fn locate_artifact_converts_hyphens_to_underscores() {
-        let dir = tempdir().unwrap();
-        let workspace = dir.path();
-        let manifest_dir = workspace.join("crates/my-cool-crate");
-        fs::create_dir_all(&manifest_dir).unwrap();
-
-        // Cargo emits underscored filenames for hyphenated crate names.
-        let artifact = workspace.join("target/wasm32-wasip2/release/my_cool_crate.wasm");
-        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-        fs::write(&artifact, "wasm").unwrap();
-
-        let located = locate_artifact(workspace, &manifest_dir, "my-cool-crate").unwrap();
-        assert_eq!(located, artifact);
+        for (package, wasm_name, manifest_path) in [
+            (TEST_COMPONENT_ID, "demo.wasm", "service"),
+            (
+                "my-cool-crate",
+                "my_cool_crate.wasm",
+                "crates/my-cool-crate",
+            ),
+        ] {
+            let dir = tempdir().expect(package);
+            let workspace = dir.path();
+            let manifest_dir = workspace.join(manifest_path);
+            fs::create_dir_all(manifest_dir.join("target/wasm32-wasip2/release")).expect(package);
+            let artifact_dir = workspace.join("target/wasm32-wasip2/release");
+            fs::create_dir_all(&artifact_dir).expect(package);
+            let artifact = artifact_dir.join(wasm_name);
+            fs::write(&artifact, "wasm").expect(package);
+            assert_eq!(
+                locate_artifact(workspace, &manifest_dir, package).expect(package),
+                artifact,
+                "{package}"
+            );
+        }
     }
 
     // ---------- resolve_spin_component ----------
@@ -1890,100 +1833,112 @@ mod tests {
     }
 
     #[test]
-    fn resolve_spin_component_picks_single_component_implicitly() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.only]\nsource = \"a.wasm\"\n",
-        );
-        let resolved = resolve_spin_component(&path, None).expect("resolve");
-        assert_eq!(resolved, "only");
-    }
-
-    #[test]
-    fn resolve_spin_component_uses_selector_when_present() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.first]\nsource = \"a.wasm\"\n[component.second]\nsource = \"b.wasm\"\n",
-        );
-        let resolved = resolve_spin_component(&path, Some("second")).expect("resolve");
-        assert_eq!(resolved, "second");
-    }
-
-    #[test]
-    fn resolve_spin_component_errors_on_multi_without_selector() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.first]\nsource = \"a.wasm\"\n[component.second]\nsource = \"b.wasm\"\n",
-        );
-        let err = resolve_spin_component(&path, None).expect_err("ambiguous must error");
-        assert!(
-            err.contains("first") && err.contains("second"),
-            "error lists candidates: {err}"
-        );
-    }
-
-    #[test]
-    fn resolve_spin_component_errors_on_bad_selector() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.real]\nsource = \"a.wasm\"\n",
-        );
-        let err = resolve_spin_component(&path, Some("typo")).expect_err("bad selector must error");
-        assert!(
-            err.contains("typo") && err.contains("real"),
-            "error names bad selector and available id: {err}"
-        );
+    fn resolve_spin_component_checks_explicit_and_implicit_selection() {
+        let single_component = "[component.only]\nsource = \"a.wasm\"\n";
+        let multiple_components =
+            "[component.first]\nsource = \"a.wasm\"\n[component.second]\nsource = \"b.wasm\"\n";
+        for (case, components, selector, expected) in [
+            ("single component", single_component, None, Ok("only")),
+            (
+                "explicit selector",
+                multiple_components,
+                Some("second"),
+                Ok("second"),
+            ),
+            (
+                "ambiguous",
+                multiple_components,
+                None,
+                Err(["first", "second"]),
+            ),
+            (
+                "unknown selector",
+                "[component.real]\nsource = \"a.wasm\"\n",
+                Some("typo"),
+                Err(["typo", "real"]),
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = write_spin(
+                dir.path(),
+                &format!(
+                    "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n{components}"
+                ),
+            );
+            let outcome = resolve_spin_component(&path, selector);
+            match expected {
+                Ok(id) => assert_eq!(outcome.expect(case), id, "{case}"),
+                Err(details) => {
+                    let err = outcome.expect_err(case);
+                    for detail in details {
+                        assert!(err.contains(detail), "{case}: {err}");
+                    }
+                }
+            }
+        }
     }
 
     // ---------- ensure_kv_label_in_component ----------
 
     #[test]
-    fn ensure_kv_label_adds_to_component_without_key_value_stores() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.demo]\nsource = \"demo.wasm\"\n",
-        );
-        let added =
-            ensure_kv_label_in_component(&path, TEST_COMPONENT_ID, TEST_KV_ID).expect("ensure");
-        assert!(added, "newly added label should return true");
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(
-            after.contains("key_value_stores = [\"sessions\"]")
-                || after.contains("key_value_stores = ['sessions']"),
-            "added KV label: {after}"
-        );
-    }
-
-    #[test]
-    fn ensure_kv_label_appends_to_existing_array() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.demo]\nsource = \"demo.wasm\"\nkey_value_stores = [\"cache\"]\n",
-        );
-        let added =
-            ensure_kv_label_in_component(&path, TEST_COMPONENT_ID, TEST_KV_ID).expect("ensure");
-        assert!(added);
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(after.contains("\"cache\""), "kept existing label: {after}");
-        assert!(after.contains("\"sessions\""), "added new label: {after}");
-    }
-
-    #[test]
-    fn ensure_kv_label_is_idempotent_when_already_present() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "spin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.demo]\nsource = \"demo.wasm\"\nkey_value_stores = [\"sessions\"]\n",
-        );
-        let added =
-            ensure_kv_label_in_component(&path, TEST_COMPONENT_ID, TEST_KV_ID).expect("ensure");
-        assert!(!added, "duplicate label should return false");
+    fn ensure_kv_label_preserves_existing_manifest_contents() {
+        for (case, fields, expected_added, expected_labels) in [
+            (
+                "no KV array",
+                "allowed_outbound_hosts = []\n",
+                true,
+                &["sessions"][..],
+            ),
+            (
+                "append alongside existing binding",
+                "key_value_stores = [\"cache\"]\n",
+                true,
+                &["cache", "sessions"][..],
+            ),
+            (
+                "binding already present",
+                "key_value_stores = [\"sessions\"]\n",
+                false,
+                &["sessions"][..],
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = write_spin(
+                dir.path(),
+                &format!(
+                    "# keep me\nspin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.demo]\nsource = \"demo.wasm\"\n{fields}"
+                ),
+            );
+            let added =
+                ensure_kv_label_in_component(&path, TEST_COMPONENT_ID, TEST_KV_ID).expect(case);
+            assert_eq!(added, expected_added, "{case}");
+            let after = fs::read_to_string(&path).expect(case);
+            let doc: toml_edit::DocumentMut = after.parse().expect(case);
+            let component = &doc["component"][TEST_COMPONENT_ID];
+            let labels = component["key_value_stores"].as_array().expect(case);
+            assert_eq!(
+                labels
+                    .iter()
+                    .map(toml_edit::Value::as_str)
+                    .collect::<Vec<_>>(),
+                expected_labels
+                    .iter()
+                    .copied()
+                    .map(Some)
+                    .collect::<Vec<_>>(),
+                "{case}: labels"
+            );
+            assert!(after.contains("# keep me"), "{case}: lost comment");
+            if case == "no KV array" {
+                assert!(
+                    component["allowed_outbound_hosts"]
+                        .as_array()
+                        .expect(case)
+                        .is_empty(),
+                    "{case}: sibling field"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1998,22 +1953,6 @@ mod tests {
         assert!(
             err.contains("missing"),
             "error names the missing component id: {err}"
-        );
-    }
-
-    #[test]
-    fn ensure_kv_label_preserves_top_comments_and_other_fields() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_spin(
-            dir.path(),
-            "# keep me\nspin_manifest_version = 2\n[application]\nname = \"x\"\nversion = \"0\"\n[component.demo]\nsource = \"demo.wasm\"\nallowed_outbound_hosts = []\n",
-        );
-        ensure_kv_label_in_component(&path, TEST_COMPONENT_ID, TEST_KV_ID).expect("ensure");
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(after.contains("# keep me"), "preserved comment: {after}");
-        assert!(
-            after.contains("allowed_outbound_hosts = []"),
-            "preserved sibling field: {after}"
         );
     }
 

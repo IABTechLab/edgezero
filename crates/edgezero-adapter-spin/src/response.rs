@@ -873,7 +873,6 @@ fn fallback_response(cause: ResponseEgressOutcome) -> Response {
 mod race_tests {
     use super::{EgressRace, poll_egress_operation, race_egress_operation};
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
-    use futures::executor::block_on;
     use futures_util::future::poll_fn;
     use std::cell::Cell;
     use std::future::{Ready, pending, ready};
@@ -883,12 +882,12 @@ mod race_tests {
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    #[test]
-    fn early_timer_wake_rearms_instead_of_ending_the_operation() {
+    #[tokio::test]
+    async fn early_timer_wake_rearms_instead_of_ending_the_operation() {
         let timer_calls = Cell::new(0_u8);
         let mut observer = None::<Pin<Box<Ready<Result<(), u8>>>>>;
         let mut operation = Box::pin(ready(7_u8));
-        let race = block_on(race_egress_operation(
+        let race = race_egress_operation(
             Deadline::after(Duration::from_secs(1)),
             &MonotonicClock::default(),
             &mut observer,
@@ -902,13 +901,14 @@ mod race_tests {
                     }
                 }
             },
-        ));
+        )
+        .await;
         assert!(matches!(race, EgressRace::Operation(7)));
         assert_eq!(timer_calls.get(), 2);
     }
 
-    #[test]
-    fn timer_wake_at_the_deadline_still_ends_the_operation() {
+    #[tokio::test]
+    async fn timer_wake_at_the_deadline_still_ends_the_operation() {
         let start = MonotonicInstant::now();
         let deadline_at = start
             .checked_add(Duration::from_secs(1))
@@ -924,7 +924,7 @@ mod race_tests {
         let timer_calls = Cell::new(0_u8);
         let mut observer = None::<Pin<Box<Ready<Result<(), u8>>>>>;
         let mut operation = Box::pin(pending::<u8>());
-        let race = block_on(race_egress_operation(
+        let race = race_egress_operation(
             Deadline::at_instant(deadline_at),
             &clock,
             &mut observer,
@@ -933,7 +933,8 @@ mod race_tests {
                 timer_calls.set(timer_calls.get() + 1);
                 ready(())
             },
-        ));
+        )
+        .await;
         assert!(matches!(race, EgressRace::Deadline));
         assert_eq!(timer_calls.get(), 1);
     }
@@ -1369,8 +1370,8 @@ mod tests {
         assert_eq!(state.borrow().aborts, 1);
     }
 
-    #[test]
-    fn owned_headers_and_overflow_retry_precedence() {
+    #[tokio::test]
+    async fn owned_headers_and_overflow_retry_precedence() {
         use edgezero_core::RequestBodyOverflowOrigin;
         use edgezero_core::response_egress_framing::test_support::{
             ordinary_413_fixture, synthesized_error_fixture,
@@ -1410,7 +1411,7 @@ mod tests {
                 .is_some_and(|value| value.status() == StatusCode::METHOD_NOT_ALLOWED);
             let envelope = match error {
                 Some(value) => synthesized_error_fixture(value).expect("fixture"),
-                None => block_on(ordinary_413_fixture()).expect("ordinary response"),
+                None => ordinary_413_fixture().await.expect("ordinary response"),
             };
             let Ok((prepared, policy, attempt, clock)) =
                 envelope.begin(ResponseEgressFramingMode::ExplicitBufferedLength)
@@ -1468,14 +1469,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn framing_observer_preserves_each_typed_reason() {
+    #[tokio::test]
+    async fn framing_observer_preserves_each_typed_reason() {
         use edgezero_core::response_egress_framing::test_support::{
             FRAMING_RULES, framing_fixture, has_full_synthesized_fixture_headers,
         };
         for reason in FRAMING_RULES {
             for detached in [false, true] {
-                let fixture = block_on(framing_fixture(reason, detached)).expect("fixture");
+                let fixture = framing_fixture(reason, detached).await.expect("fixture");
                 let method = fixture.envelope.request_method().clone();
                 let Err(failure) = fixture
                     .envelope
@@ -1559,8 +1560,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn provider_diagnostics_reach_response_observer_before_deadline_arbitration() {
+    #[tokio::test]
+    async fn provider_diagnostics_reach_response_observer_before_deadline_arbitration() {
         use edgezero_core::error::BadGatewayReason;
         use edgezero_core::error_detail::{
             ProviderFailureDetail, ProviderFailurePhase, SpinFailureCause,
@@ -1603,14 +1604,15 @@ mod tests {
                 }));
                 let observer = RecordingObserver::default();
                 let state = Rc::new(RefCell::new(MockState::default()));
-                let result = block_on(transmit_committed(
+                let result = transmit_committed(
                     body,
                     policy,
                     attempt(&observer, now),
                     clock,
                     EgressKind::Application,
                     MockIo(Rc::clone(&state)),
-                ));
+                )
+                .await;
                 assert!(result.is_err());
                 let reports = observer.reports();
                 assert_eq!(reports.len(), 1);
@@ -1828,12 +1830,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deadline_equality_aborts_before_polling_the_source() {
+    #[tokio::test]
+    async fn deadline_equality_aborts_before_polling_the_source() {
         let now = MonotonicInstant::now();
         let observer = RecordingObserver::default();
         let state = Rc::new(RefCell::new(MockState::default()));
-        let result = block_on(transmit_committed(
+        let result = transmit_committed(
             Body::from("body"),
             ResponseEgressPolicy {
                 write_deadline: Deadline::at_instant(now),
@@ -1842,7 +1844,8 @@ mod tests {
             stable_clock(now),
             EgressKind::Application,
             MockIo(Rc::clone(&state)),
-        ));
+        )
+        .await;
 
         assert_eq!(result, Err(DeliveryError::Deadline));
         assert_eq!(state.borrow().events, ["abort"]);

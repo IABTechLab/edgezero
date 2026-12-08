@@ -306,34 +306,36 @@ mod callback_scope_tests {
     use edgezero_core::outbound::{
         IndependentOutboundProgress, OutboundScope, OutboundScopeKind, OutboundScopeOwner,
     };
-    use futures::executor::block_on;
     use futures_util::future::{FutureExt as _, poll_fn};
 
     fn capture() -> OutboundScope {
         OutboundScope::capture(Rc::new(IndependentOutboundProgress))
     }
 
-    #[test]
-    fn callback_return_closes_captured_scope_without_leaking_ambient_state() {
+    #[tokio::test]
+    async fn callback_return_closes_captured_scope_without_leaking_ambient_state() {
         assert!(!capture().is_managed());
-        let captured = block_on(super::in_outbound_callback(async {
+        let captured = super::in_outbound_callback(async {
             let captured = capture();
             assert!(captured.is_managed());
             assert_eq!(captured.kind(), Some(OutboundScopeKind::Callback));
             captured.check().expect("active callback");
             captured
-        }));
+        })
+        .await;
         assert!(captured.check().is_err());
         assert!(!capture().is_managed());
     }
 
-    #[test]
-    fn nested_dispatch_reuses_callback_without_closing_outer_work() {
+    #[tokio::test]
+    async fn nested_dispatch_reuses_callback_without_closing_outer_work() {
         let outer = OutboundScopeOwner::callback();
         let outer_state = outer.scope().provider_state(|| 7_u8).expect("outer state");
-        let captured = block_on(outer.run(super::in_outbound_callback(async {
-            super::in_outbound_callback(async { capture() }).await
-        })));
+        let captured = outer
+            .run(super::in_outbound_callback(async {
+                super::in_outbound_callback(async { capture() }).await
+            }))
+            .await;
         let state = captured
             .provider_state(|| 9_u8)
             .expect("same callback state");
@@ -343,10 +345,12 @@ mod callback_scope_tests {
         assert!(captured.check().is_err());
     }
 
-    #[test]
-    fn nested_dispatch_reuses_response_body_owner_without_reparenting() {
+    #[tokio::test]
+    async fn nested_dispatch_reuses_response_body_owner_without_reparenting() {
         let body = OutboundScopeOwner::response_body();
-        let captured = block_on(body.run(super::in_outbound_callback(async { capture() })));
+        let captured = body
+            .run(super::in_outbound_callback(async { capture() }))
+            .await;
         assert_eq!(captured.kind(), Some(OutboundScopeKind::ResponseBody));
         captured.check().expect("body remains live");
         drop(body);
@@ -367,14 +371,15 @@ mod callback_scope_tests {
         assert!(captured.expect("polled callback").check().is_err());
     }
 
-    #[test]
-    fn callback_error_closes_scope_and_accepts_borrowed_future() {
+    #[tokio::test]
+    async fn callback_error_closes_scope_and_accepts_borrowed_future() {
         let mut captured = None;
         let failure = "caller-owned error";
-        let result = block_on(super::in_outbound_callback(async {
+        let result = super::in_outbound_callback(async {
             captured = Some(capture());
             Err::<(), _>(&failure)
-        }));
+        })
+        .await;
         assert_eq!(result, Err(&failure));
         assert!(captured.expect("callback error").check().is_err());
         assert!(!capture().is_managed());
