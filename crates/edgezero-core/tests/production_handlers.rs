@@ -11,12 +11,11 @@ mod tests {
     use edgezero_core::http::{StatusCode, request_builder};
     use edgezero_core::probe;
     use edgezero_core::router::RouterService;
-    use futures::executor::block_on;
 
     use super::fixture;
 
-    #[test]
-    fn shared_state_config_and_probe_actions_use_portable_routes() {
+    #[tokio::test]
+    async fn shared_state_config_and_probe_actions_use_portable_routes() {
         let router = RouterService::builder()
             .get("/state", fixture::state)
             .get("/typed", fixture::typed)
@@ -34,7 +33,7 @@ mod tests {
                 .uri(path)
                 .body(Body::empty())
                 .expect("request");
-            let response = block_on(router.oneshot(request)).expect("response");
+            let response = router.oneshot(request).await.expect("response");
             assert_eq!(response.status(), status);
         }
     }
