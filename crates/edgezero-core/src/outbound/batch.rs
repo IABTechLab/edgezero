@@ -1073,9 +1073,8 @@ mod tests {
         item
     }
 
-    fn next_item(batch: &mut OutboundBatch) -> OutboundBatchItem {
-        let OutboundBatchNext::Item(item) = block_on(batch.next()).expect("valid observation")
-        else {
+    async fn next_item(batch: &mut OutboundBatch) -> OutboundBatchItem {
+        let OutboundBatchNext::Item(item) = batch.next().await.expect("valid observation") else {
             panic!("expected next item");
         };
         item
@@ -1146,7 +1145,7 @@ mod tests {
         }
     }
 
-    fn assert_merged_receipts(
+    async fn assert_merged_receipts(
         slots: Vec<OutboundCollectedSlot>,
         completed: bool,
         releases: &[Rc<Cell<usize>>],
@@ -1163,13 +1162,12 @@ mod tests {
             let OutboundCollectedSlot::Resolved(result) = slot else {
                 panic!("merged collection owns each delivered result");
             };
-            let body = block_on(
-                result
-                    .outcome
-                    .expect("original response")
-                    .into_bytes_bounded(1),
-            )
-            .expect("original body");
+            let body = result
+                .outcome
+                .expect("original response")
+                .into_bytes_bounded(1)
+                .await
+                .expect("original body");
             assert_eq!(body.as_ref(), &[*b"ABC".get(index).expect("slot byte")]);
             assert_eq!(counter.get(), 1, "one original body owner released");
         }
@@ -1190,7 +1188,7 @@ mod tests {
             }
             let mut batch = fixture.batch(if cutoff { 4 } else { 3 }, events);
             assert_eq!(checked_item(&mut batch).index(), 1);
-            assert_eq!(next_item(&mut batch).index(), 2);
+            assert_eq!(next_item(&mut batch).await.index(), 2);
             let result = batch.collect().await.expect("mixed collection");
             assert_resolved(result.slots().first().expect("slot zero"), 30);
             assert!(matches!(
@@ -1272,7 +1270,7 @@ mod tests {
             }]),
             OutboundExchangeOwner::new(|| {}),
         );
-        let item = next_item(&mut batch);
+        let item = next_item(&mut batch).await;
         assert!(matches!(
             &item.result().outcome,
             Err(EdgeError::GatewayTimeout { cause: BudgetSource::ConnectTimeout, message, .. })
@@ -1847,7 +1845,7 @@ mod tests {
         assert!(batch.next().now_or_never().is_none());
         assert_eq!(releases.get(), 0);
         fixture.advance(10);
-        assert_eq!(next_item(&mut batch).index(), 0);
+        assert_eq!(block_on(next_item(&mut batch)).index(), 0);
         assert_eq!(releases.get(), 0, "last slot is not clean EOF");
         assert!(matches!(
             batch.check().expect("EOF"),
@@ -1934,23 +1932,26 @@ mod tests {
         assert_resolved(result.slots().get(1).expect("collected result"), 20);
     }
 
-    #[test]
-    fn batch_collections_preserve_identity_until_consumed() {
+    #[tokio::test]
+    async fn batch_collections_preserve_identity_until_consumed() {
         for terminal in [
             Ok(OutboundBatchTermination::Completed),
             Ok(OutboundBatchTermination::Cutoff),
             Err(()),
         ] {
             for mixed in [false, true] {
-                assert_three_slot_collection(terminal, mixed);
+                assert_three_slot_collection(terminal, mixed).await;
             }
         }
         for failure in [false, true] {
-            assert_four_slot_collection(failure);
+            assert_four_slot_collection(failure).await;
         }
     }
 
-    fn assert_three_slot_collection(terminal: Result<OutboundBatchTermination, ()>, mixed: bool) {
+    async fn assert_three_slot_collection(
+        terminal: Result<OutboundBatchTermination, ()>,
+        mixed: bool,
+    ) {
         let fixture = Fixture::new();
         fixture.advance(101);
         let releases: [Rc<Cell<usize>>; 3] = array::from_fn(|_| Rc::new(Cell::new(0)));
@@ -1992,7 +1993,7 @@ mod tests {
                 .as_ref()
                 .expect("inspect without consuming");
             accumulator.insert(receipt).expect("intact checked receipt");
-            let next_receipt = next_item(&mut batch);
+            let next_receipt = next_item(&mut batch).await;
             assert_eq!(next_receipt.index(), 1);
             accumulator
                 .insert(next_receipt)
@@ -2003,7 +2004,7 @@ mod tests {
             );
         }
         gate.set(true);
-        let collection = block_on(batch.collect());
+        let collection = batch.collect().await;
         assert!(terminal_seen.get());
         let collected = match &collection {
             Ok(result) => {
@@ -2046,10 +2047,11 @@ mod tests {
             merged,
             terminal == Ok(OutboundBatchTermination::Completed),
             &releases,
-        );
+        )
+        .await;
     }
 
-    fn assert_four_slot_collection(failure: bool) {
+    async fn assert_four_slot_collection(failure: bool) {
         let fixture = Fixture::new();
         fixture.advance(101);
         let mut events = vec![
@@ -2076,11 +2078,11 @@ mod tests {
         accumulator
             .insert(receipt)
             .expect("intact inspected receipt");
-        let next_receipt = next_item(&mut batch);
+        let next_receipt = next_item(&mut batch).await;
         assert_eq!(next_receipt.index(), 1);
         accumulator.insert(next_receipt).expect("next receipt");
         if failure {
-            let result = block_on(batch.collect()).expect_err("driver failure");
+            let result = batch.collect().await.expect_err("driver failure");
             assert!(
                 result
                     .error()
@@ -2100,7 +2102,7 @@ mod tests {
                 Some(OutboundCollectedSlot::Unresolved)
             ));
         } else {
-            let result = block_on(batch.collect()).expect("cutoff");
+            let result = batch.collect().await.expect("cutoff");
             assert_eq!(result.slots().len(), 4);
             assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
             let (slots, termination) = accumulator
