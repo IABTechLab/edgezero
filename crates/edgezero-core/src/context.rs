@@ -1920,64 +1920,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn declared_overflow_does_not_read_body_but_expired_deadline_poisons_it() {
-        for (case, header, expired, buffered) in [
-            ("ordinary length", "10", false, false),
-            ("padded length", " 10 \t", false, true),
-            ("expired deadline", "10", true, false),
-        ] {
-            let bytes = Bytes::from_static(b"0123456789");
-            let (body, polls) = if buffered {
-                (Body::from(bytes.clone()), Rc::new(Cell::new(0_usize)))
-            } else {
-                counted_body(bytes.clone())
-            };
-            let mut context = ctx("/body", body, PathParams::default());
-            context
-                .headers_mut()
-                .insert("content-length", HeaderValue::from_static(header));
-            if expired {
-                context.read_deadline = Some(Deadline::after(Duration::ZERO));
-            }
-            let error = context.body_bytes(5).await.expect_err(case);
-            assert_eq!(polls.get(), 0, "{case}: body not polled");
-            if expired {
-                assert_eq!(
-                    error.status(),
-                    StatusCode::REQUEST_TIMEOUT,
-                    "{case}: deadline beats length"
-                );
-                assert_eq!(
-                    context.body_bytes(10).await.expect_err(case).status(),
-                    StatusCode::REQUEST_TIMEOUT,
-                    "{case}: replay"
-                );
-                assert_eq!(polls.get(), 0, "{case}: replay does not poll");
-                assert_eq!(context.body_kind(), BodyKind::Poisoned, "{case}: poisoned");
-            } else {
-                assert_eq!(
-                    error.status(),
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "{case}: status"
-                );
-                assert_eq!(error.kind(), "payload_too_large", "{case}: category");
-                assert_eq!(
-                    error.request_body_overflow_origin(),
-                    Some(RequestBodyOverflowOrigin::Inbound),
-                    "{case}: origin"
-                );
-                assert_eq!(context.body_kind(), BodyKind::Initial, "{case}: no poison");
-                assert_eq!(
-                    context.body_bytes(10).await.expect(case),
-                    bytes,
-                    "{case}: full body retained"
-                );
-                assert_eq!(
-                    polls.get(),
-                    if buffered { 0 } else { 2 },
-                    "{case}: polls on retry"
-                );
-            }
+    async fn declared_overflow_does_not_read_or_poison_the_body() {
+        assert_declared_read_limit("ordinary length", "10", false, false).await;
+    }
+
+    #[tokio::test]
+    async fn padded_declared_length_rejects_without_consuming_the_body() {
+        assert_declared_read_limit("padded length", " 10 \t", false, true).await;
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_wins_over_declared_overflow_without_polling() {
+        assert_declared_read_limit("expired deadline", "10", true, false).await;
+    }
+
+    async fn assert_declared_read_limit(
+        case: &str,
+        header: &'static str,
+        expired: bool,
+        buffered: bool,
+    ) {
+        let bytes = Bytes::from_static(b"0123456789");
+        let (body, polls) = if buffered {
+            (Body::from(bytes.clone()), Rc::new(Cell::new(0_usize)))
+        } else {
+            counted_body(bytes.clone())
+        };
+        let mut context = ctx("/body", body, PathParams::default());
+        context
+            .headers_mut()
+            .insert("content-length", HeaderValue::from_static(header));
+        if expired {
+            context.read_deadline = Some(Deadline::after(Duration::ZERO));
+        }
+        let error = context.body_bytes(5).await.expect_err(case);
+        assert_eq!(polls.get(), 0, "{case}: body not polled");
+        if expired {
+            assert_eq!(
+                error.status(),
+                StatusCode::REQUEST_TIMEOUT,
+                "{case}: deadline beats length"
+            );
+            assert_eq!(
+                context.body_bytes(10).await.expect_err(case).status(),
+                StatusCode::REQUEST_TIMEOUT,
+                "{case}: replay"
+            );
+            assert_eq!(polls.get(), 0, "{case}: replay does not poll");
+            assert_eq!(context.body_kind(), BodyKind::Poisoned, "{case}: poisoned");
+        } else {
+            assert_eq!(
+                error.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{case}: status"
+            );
+            assert_eq!(error.kind(), "payload_too_large", "{case}: category");
+            assert_eq!(
+                error.request_body_overflow_origin(),
+                Some(RequestBodyOverflowOrigin::Inbound),
+                "{case}: origin"
+            );
+            assert_eq!(context.body_kind(), BodyKind::Initial, "{case}: no poison");
+            assert_eq!(
+                context.body_bytes(10).await.expect(case),
+                bytes,
+                "{case}: full body retained"
+            );
+            assert_eq!(
+                polls.get(),
+                if buffered { 0 } else { 2 },
+                "{case}: polls on retry"
+            );
         }
     }
 
@@ -2354,7 +2367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json_deserializes_or_reports_invalid_payload() {
+    async fn json_deserializes_successfully() {
         #[derive(Debug, Deserialize, Serialize, PartialEq)]
         struct Payload {
             name: String,
@@ -2374,6 +2387,10 @@ mod tests {
                 .expect("JSON payload"),
             data
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_json_returns_bad_request() {
         for cap in [8, DEFAULT_INBOUND_JSON_BYTES] {
             let invalid = ctx("/echo", Body::from(&b"not json"[..]), PathParams::default());
             let error = invalid
