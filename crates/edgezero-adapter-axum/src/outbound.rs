@@ -2477,15 +2477,18 @@ mod clock_tests {
         );
     }
 
-    #[tokio::test]
-    async fn paired_timer_rejects_final_expiry_before_transport_poll() {
+    // Runs without a Tokio runtime on purpose: if equality expiry reached the
+    // native timer, it would fail with "requires a Tokio runtime" instead of
+    // GatewayTimeout.
+    #[test]
+    fn paired_timer_rejects_final_expiry_before_transport_poll() {
         let start = MonotonicInstant::now();
         let budget = test_budget(start, Duration::from_millis(10));
         let clock = MonotonicClock::new(move || budget.deadline.instant());
         let time = native_time(clock);
         let mut previous = start;
         let mut timer = time.wait_until(budget.deadline);
-        let error = race_with_timer(
+        let error = block_on(race_with_timer(
             async {},
             budget,
             &time,
@@ -2493,8 +2496,7 @@ mod clock_tests {
             &mut previous,
             None,
             |()| None,
-        )
-        .await
+        ))
         .expect_err("dispatch sample must reject equality expiry without a runtime");
 
         assert!(matches!(error, EdgeError::GatewayTimeout { .. }));
