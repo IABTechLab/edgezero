@@ -3398,84 +3398,14 @@ serve = "echo"
     }
 
     #[test]
-    fn typed_errors_on_unknown_field() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "default"
-extra_unknown = "rejected"
+    fn typed_validation_error_cases() {
+        struct Case {
+            label: &'static str,
+            manifest: &'static str,
+            app_config: String,
+            matches_error: fn(&str) -> bool,
+        }
 
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("unknown field must error");
-        assert!(
-            err.contains("extra_unknown") || err.to_lowercase().contains("unknown"),
-            "error mentions the unknown field: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_on_validator_rule_failure() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "default"
-
-[service]
-timeout_ms = 50
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("validator rule must error");
-        assert!(
-            err.to_lowercase().contains("validation"),
-            "error mentions validation: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_on_empty_secret_field() {
-        let app_config = r#"
-api_token = ""
-greeting = "hi"
-vault = "default"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("empty secret must error");
-        assert!(
-            err.contains("api_token") && err.contains("non-empty"),
-            "error names the empty secret field: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_when_store_ref_value_not_in_ids() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "missing-id"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("store_ref miss must error");
-        assert!(
-            err.contains("vault") && err.contains("missing-id"),
-            "error names both the field and the bad value: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_when_secret_in_default_lacks_stores_secrets() {
         let manifest_without_secrets = r#"
 [app]
 name = "demo-app"
@@ -3487,13 +3417,50 @@ build = "echo"
 deploy = "echo"
 serve = "echo"
 "#;
-        let (_dir, manifest, _) = setup_project(manifest_without_secrets, FIXTURE_APP_CONFIG);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("missing [stores.secrets] must error");
-        assert!(
-            err.contains("[stores.secrets]"),
-            "error names the missing manifest section: {err}"
-        );
+        for case in [
+            Case {
+                label: "unknown field",
+                manifest: VALID_MANIFEST,
+                app_config: format!("extra_unknown = \"rejected\"\n{FIXTURE_APP_CONFIG}"),
+                matches_error: |err| {
+                    err.contains("extra_unknown") || err.to_lowercase().contains("unknown")
+                },
+            },
+            Case {
+                label: "validator rule failure",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("timeout_ms = 1500", "timeout_ms = 50"),
+                matches_error: |err| err.to_lowercase().contains("validation"),
+            },
+            Case {
+                label: "empty secret field",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("demo_api_token", ""),
+                matches_error: |err| err.contains("api_token") && err.contains("non-empty"),
+            },
+            Case {
+                label: "store ref not in ids",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG
+                    .replace("vault = \"default\"", "vault = \"missing-id\""),
+                matches_error: |err| err.contains("vault") && err.contains("missing-id"),
+            },
+            Case {
+                label: "default secret lacks [stores.secrets]",
+                manifest: manifest_without_secrets,
+                app_config: FIXTURE_APP_CONFIG.to_owned(),
+                matches_error: |err| err.contains("[stores.secrets]"),
+            },
+        ] {
+            let (_dir, manifest, _) = setup_project(case.manifest, &case.app_config);
+            let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
+                .expect_err(&format!("{}: typed validation must fail", case.label));
+            assert!(
+                (case.matches_error)(&err),
+                "{}: unexpected error: {err}",
+                case.label
+            );
+        }
     }
 
     /// Typed validate uses `validate_excluding_secrets`,
