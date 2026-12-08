@@ -1,6 +1,5 @@
 use super::*;
 use crate::index::{Location, Range, Source};
-use futures::executor::block_on;
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -90,9 +89,9 @@ async fn fixture() -> (tempfile::TempDir, Artifact) {
     (dir, artifact)
 }
 
-#[test]
-fn manifest_last_identical_resume_and_serving_read_only() {
-    block_on(async {
+#[tokio::test]
+async fn manifest_last_identical_resume_and_serving_read_only() {
+    {
         let (_dir, artifact) = fixture().await;
         let raw = Arc::new(Remote::default());
         let remote = KvHandle::new(raw.clone());
@@ -127,12 +126,12 @@ fn manifest_last_identical_resume_and_serving_read_only() {
             resolver.lookup("0.0.0.2".parse().unwrap()).await.unwrap(),
             None
         );
-    });
+    };
 }
 
-#[test]
-fn resume_after_every_write_including_manifest() {
-    block_on(async {
+#[tokio::test]
+async fn resume_after_every_write_including_manifest() {
+    {
         let (_dir, artifact) = fixture().await;
         for stop in 1..=artifact.inventory.len() {
             let raw = Arc::new(Remote::default());
@@ -144,12 +143,12 @@ fn resume_after_every_write_including_manifest() {
             verify(&artifact, remote).await.unwrap();
             assert_eq!(raw.0.lock().unwrap().puts.len(), artifact.inventory.len());
         }
-    });
+    };
 }
 
-#[test]
-fn remote_conflict_and_bad_readback_do_not_publish_manifest() {
-    block_on(async {
+#[tokio::test]
+async fn remote_conflict_and_bad_readback_do_not_publish_manifest() {
+    {
         let (_dir, artifact) = fixture().await;
         for corrupt_readback in [false, true] {
             let raw = Arc::new(Remote::default());
@@ -178,12 +177,12 @@ fn remote_conflict_and_bad_readback_do_not_publish_manifest() {
                     .contains_key(&artifact.receipt.manifest_key)
             );
         }
-    });
+    };
 }
 
-#[test]
-fn serving_verification_detects_incomplete_visibility_and_corruption() {
-    block_on(async {
+#[tokio::test]
+async fn serving_verification_detects_incomplete_visibility_and_corruption() {
+    {
         let (_dir, artifact) = fixture().await;
         let raw = Arc::new(Remote::default());
         let remote = KvHandle::new(raw.clone());
@@ -205,12 +204,12 @@ fn serving_verification_detects_incomplete_visibility_and_corruption() {
         assert!(verify(&artifact, remote.clone()).await.is_err());
         raw.0.lock().unwrap().data.insert(key.clone(), bytes);
         verify(&artifact, remote).await.unwrap();
-    });
+    };
 }
 
-#[test]
-fn artifact_rejects_tamper_duplicates_omissions_extras_and_cross_generation() {
-    block_on(async {
+#[tokio::test]
+async fn artifact_rejects_tamper_duplicates_omissions_extras_and_cross_generation() {
+    {
         for mode in [
             "tamper",
             "duplicate",
@@ -263,5 +262,5 @@ fn artifact_rejects_tamper_duplicates_omissions_extras_and_cross_generation() {
             .unwrap();
             assert!(Artifact::open(dir.path()).await.is_err(), "accepted {mode}");
         }
-    });
+    };
 }

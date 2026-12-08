@@ -128,9 +128,9 @@ impl KvStore for ArtifactStore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn artifact_keys_are_local_and_immutable() {
-        futures::executor::block_on(async {
+    #[tokio::test]
+    async fn artifact_keys_are_local_and_immutable() {
+        {
             let root = tempfile::tempdir().unwrap();
             let store = ArtifactStore::new(root.path());
             let key = "geo/v1/fixture/manifest";
@@ -146,6 +146,6 @@ mod tests {
                     .is_err()
             );
             assert_eq!(store.get_bytes(key).await.unwrap(), Some(original));
-        });
+        };
     }
 }
