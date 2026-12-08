@@ -2079,8 +2079,7 @@ fn validate_store_declaration(declaration: &StoreDeclaration) -> Result<(), Vali
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::process;
+    use std::fmt::Write as _;
     use tempfile::{NamedTempFile, tempdir, tempdir_in};
 
     const SAMPLE: &str = r#"
@@ -2111,106 +2110,53 @@ env = "APP_TOKEN"
 "#;
 
     #[test]
-    fn buffered_response_content_length_capability_round_trip() {
-        let name = "buffered-response-content-length";
-        let capability: Capability =
-            serde_json::from_value(serde_json::json!(name)).expect("buffered framing capability");
-        assert_eq!(capability.as_str(), name);
-        assert_eq!(
-            serde_json::to_value(capability).expect("serialize capability"),
-            serde_json::json!(name)
-        );
-    }
-
-    #[test]
-    fn outbound_image_optimizer_capability_round_trip() {
-        let name = "outbound-image-optimizer";
-        let capability: Capability = serde_json::from_value(serde_json::json!(name)).unwrap();
-        assert_eq!(capability, Capability::OutboundImageOptimizer);
-        assert_eq!(capability.as_str(), name);
-        assert_eq!(
-            serde_json::to_value(capability).unwrap(),
-            serde_json::json!(name)
-        );
-    }
-
-    #[test]
-    fn outbound_connect_timeout_capability_round_trip() {
-        let name = "outbound-connect-timeout";
-        let capability: Capability =
-            serde_json::from_value(serde_json::json!(name)).expect("connect timeout capability");
-        assert_eq!(capability.as_str(), name);
-        assert_eq!(
-            serde_json::to_value(capability).unwrap(),
-            serde_json::json!(name)
-        );
-        for disposition in ["required", "optional"] {
-            let source = format!("[capabilities]\n{disposition} = [\"{name}\"]\n");
-            let loader = ManifestLoader::try_load_from_str(&source).expect("connect manifest");
-            let serialized = toml::to_string(loader.manifest()).unwrap();
-            let reparsed = ManifestLoader::try_load_from_str(&serialized).unwrap();
-            let declared = &reparsed.manifest().capabilities;
-            let (selected, other) = if disposition == "required" {
-                (&declared.required, &declared.optional)
-            } else {
-                (&declared.optional, &declared.required)
-            };
-            assert_eq!(selected, &[capability]);
-            assert!(other.is_empty());
-        }
-    }
-
-    #[test]
-    fn outbound_redirect_following_capability_round_trip() {
-        let name = "outbound-redirect-following";
-        let capability: Capability =
-            serde_json::from_value(serde_json::json!(name)).expect("redirect capability");
-        assert_eq!(capability, Capability::OutboundRedirectFollowing);
-        assert_eq!(capability.as_str(), name);
-        assert_eq!(
-            serde_json::to_value(capability).expect("serialize redirect capability"),
-            serde_json::json!(name)
-        );
-        for disposition in ["required", "optional"] {
-            let source = format!("[capabilities]\n{disposition} = [\"{name}\"]\n");
-            let loader = ManifestLoader::try_load_from_str(&source).expect("redirect manifest");
-            let serialized = toml::to_string(loader.manifest()).expect("serialize manifest");
-            let reparsed = ManifestLoader::try_load_from_str(&serialized).expect("round trip");
-            let declared = &reparsed.manifest().capabilities;
-            let (selected, other) = if disposition == "required" {
-                (&declared.required, &declared.optional)
-            } else {
-                (&declared.optional, &declared.required)
-            };
-            assert_eq!(selected, &[capability]);
-            assert!(other.is_empty());
-        }
-    }
-
-    #[test]
-    fn provider_failure_diagnostics_capability_round_trip() {
-        let name = "outbound-failure-diagnostics";
-        let capability: Capability =
-            serde_json::from_value(serde_json::json!(name)).expect("diagnostic capability");
-        assert_eq!(capability.as_str(), name);
-        assert_eq!(
-            serde_json::to_value(capability).unwrap(),
-            serde_json::json!(name)
-        );
-
-        for disposition in ["required", "optional"] {
-            let source = format!("[capabilities]\n{disposition} = [\"{name}\"]\n");
-            let loader = ManifestLoader::try_load_from_str(&source).expect("diagnostic manifest");
-            let serialized = toml::to_string(loader.manifest()).expect("serialize manifest");
-            let reparsed = ManifestLoader::try_load_from_str(&serialized).expect("round trip");
-            let declared = &reparsed.manifest().capabilities;
-            let (selected, other) = if disposition == "required" {
-                (&declared.required, &declared.optional)
-            } else {
-                (&declared.optional, &declared.required)
-            };
-            assert_eq!(selected, &[capability]);
-            assert!(other.is_empty());
+    fn capability_round_trips_preserve_wire_names_and_dispositions() {
+        for (name, expected) in [
+            (
+                "buffered-response-content-length",
+                Capability::BufferedResponseContentLength,
+            ),
+            (
+                "outbound-image-optimizer",
+                Capability::OutboundImageOptimizer,
+            ),
+            (
+                "outbound-connect-timeout",
+                Capability::OutboundConnectTimeout,
+            ),
+            (
+                "outbound-redirect-following",
+                Capability::OutboundRedirectFollowing,
+            ),
+            (
+                "outbound-failure-diagnostics",
+                Capability::OutboundFailureDiagnostics,
+            ),
+        ] {
+            let wire_name = serde_json::json!(name);
+            let capability: Capability = serde_json::from_value(wire_name.clone())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(capability, expected, "{name}: variant");
+            assert_eq!(capability.as_str(), name, "{name}: string form");
+            assert_eq!(
+                serde_json::to_value(capability).expect(name),
+                wire_name,
+                "{name}: JSON"
+            );
+            for disposition in ["required", "optional"] {
+                let source = format!("[capabilities]\n{disposition} = [\"{name}\"]\n");
+                let loader = ManifestLoader::try_load_from_str(&source).expect(name);
+                let serialized = toml::to_string(loader.manifest()).expect(name);
+                let reparsed = ManifestLoader::try_load_from_str(&serialized).expect(name);
+                let declared = &reparsed.manifest().capabilities;
+                let (selected, other) = if disposition == "required" {
+                    (&declared.required, &declared.optional)
+                } else {
+                    (&declared.optional, &declared.required)
+                };
+                assert_eq!(selected, &[capability], "{name}: {disposition}");
+                assert!(other.is_empty(), "{name}: only declared as {disposition}");
+            }
         }
     }
 
@@ -3057,46 +3003,34 @@ level = "info"
     }
 
     #[test]
-    fn try_load_from_str_rejects_invalid_toml() {
-        let err = ManifestLoader::try_load_from_str("not a [valid manifest\n")
-            .err()
-            .expect("expected err");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(
-            err.to_string().to_lowercase().contains("toml")
-                || err.to_string().to_lowercase().contains("expected"),
-            "expected toml-parse error message, got: {err}"
-        );
-    }
-
-    #[test]
-    fn try_load_from_str_rejects_failed_validation() {
-        // `[stores.config]` requires a non-empty `ids` list; an empty list
-        // trips `validator` and surfaces as InvalidData.
-        let err = ManifestLoader::try_load_from_str(
-            r#"
-[app]
-name = "demo"
-
-[stores.config]
-ids = []
-"#,
-        )
-        .err()
-        .expect("expected err");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn try_load_from_str_type_errors_carry_source_location() {
-        let err = ManifestLoader::try_load_from_str(
-            "[[triggers.http]]\npath = \"/a\"\n\n[[triggers.http]]\npath = \"/b\"\nmethods = [\"FETCH\"]\n",
-        )
-        .err()
-        .expect("unknown method must fail to load");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        let msg = err.to_string();
-        assert!(msg.contains("line 6"), "error must locate the value: {msg}");
+    fn try_load_from_str_reports_syntax_validation_and_type_failures() {
+        for (case, manifest, expected) in [
+            (
+                "syntax",
+                "not a [valid manifest\n",
+                &["toml", "expected"][..],
+            ),
+            (
+                "validation",
+                "[app]\nname = \"demo\"\n[stores.config]\nids = []\n",
+                &[][..],
+            ),
+            (
+                "type error location",
+                "[[triggers.http]]\npath = \"/a\"\n\n[[triggers.http]]\npath = \"/b\"\nmethods = [\"FETCH\"]\n",
+                &["line 6"][..],
+            ),
+        ] {
+            let error = ManifestLoader::try_load_from_str(manifest)
+                .err()
+                .expect(case);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{case}: kind");
+            let message = error.to_string().to_lowercase();
+            assert!(
+                expected.is_empty() || expected.iter().any(|fragment| message.contains(fragment)),
+                "{case}: {message}",
+            );
+        }
     }
 
     #[test]
@@ -3121,77 +3055,102 @@ ids = []
 
         let env = manifest.environment();
         assert_eq!(env.variables.len(), 1);
+
+        let declared = ManifestLoader::load_from_str(
+            r#"
+[[environment.variables]]
+name = "MY_VAR"
+env = "ACTUAL_ENV_KEY"
+value = "some-value"
+adapters = ["Fastly"]
+
+[[environment.variables]]
+name = "API_KEY"
+value = "secret"
+adapters = ["cloudflare"]
+
+[[environment.variables]]
+name = "COMMON"
+
+[[environment.secrets]]
+name = "DB_PASSWORD"
+description = "Database password for production"
+"#,
+        );
+        for (adapter, name, key, value) in [
+            ("FASTLY", "MY_VAR", "ACTUAL_ENV_KEY", "some-value"),
+            ("Cloudflare", "API_KEY", "API_KEY", "secret"),
+        ] {
+            let resolved = declared.manifest().environment_for(adapter);
+            let shared = resolved
+                .variables
+                .iter()
+                .find(|variable| variable.name == "COMMON");
+            assert!(shared.is_some(), "{adapter}: unfiltered variable");
+            assert_eq!(resolved.variables.len(), 2, "{adapter}: variable count");
+            let specific = resolved
+                .variables
+                .iter()
+                .find(|variable| variable.name == name)
+                .expect(adapter);
+            assert_eq!(specific.env, key, "{adapter}: resolved key for {name}");
+            assert_eq!(
+                specific.value.as_deref(),
+                Some(value),
+                "{adapter}: value for {name}"
+            );
+            assert_eq!(
+                resolved.secrets[0].description.as_deref(),
+                Some("Database password for production"),
+                "{adapter}: secret description"
+            );
+        }
     }
 
     #[test]
-    fn manifest_from_path_sets_root_for_absolute_parent() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("edgezero.toml");
-        fs::write(&path, "").unwrap();
-
-        let loader = ManifestLoader::from_path(&path).expect("manifest");
-        assert_eq!(loader.manifest().root(), Some(dir.path()));
-    }
-
-    #[test]
-    fn manifest_from_path_handles_relative_parent() {
+    fn manifest_from_path_resolves_absolute_nested_and_empty_parents() {
         let cwd = env::current_dir().unwrap();
         let dir = tempdir_in(&cwd).unwrap();
         let path = dir.path().join("edgezero.toml");
         fs::write(&path, "").unwrap();
-
-        let relative = path.strip_prefix(&cwd).unwrap().to_path_buf();
-        let loader = ManifestLoader::from_path(&relative).expect("manifest");
-        let expected = cwd.join(relative.parent().unwrap());
-        assert_eq!(loader.manifest().root(), Some(expected.as_path()));
-    }
-
-    #[test]
-    fn manifest_from_path_uses_cwd_for_empty_parent() {
-        let cwd = env::current_dir().unwrap();
         let file = NamedTempFile::new_in(&cwd).unwrap();
-        fs::write(file.path(), "").unwrap();
-        let file_name = file.path().file_name().unwrap();
-        let path = PathBuf::from(file_name);
-
-        let loader = ManifestLoader::from_path(&path).expect("manifest");
-        assert_eq!(loader.manifest().root(), Some(cwd.as_path()));
+        for (case, input, expected) in [
+            ("absolute", path.as_path(), dir.path()),
+            (
+                "nested relative",
+                path.strip_prefix(&cwd).unwrap(),
+                dir.path(),
+            ),
+            (
+                "basename",
+                Path::new(file.path().file_name().unwrap()),
+                cwd.as_path(),
+            ),
+        ] {
+            let loader = ManifestLoader::from_path(input).expect(case);
+            assert_eq!(loader.manifest().root(), Some(expected), "{case}: root");
+        }
     }
 
     #[test]
-    fn manifest_from_path_uses_cwd_when_parent_is_none() {
-        let cwd = env::current_dir().unwrap();
-        let file_name = format!("edgezero-test-manifest-{}.toml", process::id());
-        let path = cwd.join(&file_name);
-        fs::write(&path, "").unwrap();
-
-        let loader = ManifestLoader::from_path(&PathBuf::from(&file_name)).expect("manifest");
-        assert_eq!(loader.manifest().root(), Some(cwd.as_path()));
-
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn manifest_from_path_reports_missing_file() {
+    fn manifest_from_path_reports_io_parse_and_validation_errors() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("missing.toml");
-
-        let err = ManifestLoader::from_path(&path)
-            .err()
-            .expect("missing manifest");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn manifest_from_path_reports_invalid_data() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("edgezero.toml");
-        fs::write(&path, "[[triggers.http]]\npath = \"\"").unwrap();
-
-        let err = ManifestLoader::from_path(&path)
-            .err()
-            .expect("invalid manifest");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        for (case, source, kind) in [
+            ("missing", None, io::ErrorKind::NotFound),
+            (
+                "invalid manifest",
+                Some("[[triggers.http]]\npath = \"\""),
+                io::ErrorKind::InvalidData,
+            ),
+            ("invalid TOML", Some("not = ["), io::ErrorKind::InvalidData),
+        ] {
+            let path = dir.path().join(case);
+            if let Some(contents) = source {
+                fs::write(&path, contents).expect(case);
+            }
+            let error = ManifestLoader::from_path(&path).err().expect(case);
+            assert_eq!(error.kind(), kind, "{case}: kind");
+        }
     }
 
     #[test]
@@ -3202,102 +3161,48 @@ ids = []
         assert_eq!(root, cwd);
     }
 
-    #[test]
-    fn manifest_from_path_reports_invalid_toml() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("edgezero.toml");
-        fs::write(&path, "not = [").unwrap();
-
-        let err = ManifestLoader::from_path(&path)
-            .err()
-            .expect("invalid manifest");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn log_level_converts_to_level_filter() {
-        let cases = [
-            (LogLevel::Trace, LevelFilter::Trace),
-            (LogLevel::Debug, LevelFilter::Debug),
-            (LogLevel::Info, LevelFilter::Info),
-            (LogLevel::Warn, LevelFilter::Warn),
-            (LogLevel::Error, LevelFilter::Error),
-            (LogLevel::Off, LevelFilter::Off),
-        ];
-
-        for (level, expected) in cases {
-            assert_eq!(log::LevelFilter::from(level), expected);
-        }
-    }
-
     // HttpMethod parsing tests
     #[test]
-    fn http_method_parses_all_variants() {
-        let manifest = r#"
-[[triggers.http]]
-path = "/get"
-methods = ["GET"]
-
-[[triggers.http]]
-path = "/post"
-methods = ["POST"]
-
-[[triggers.http]]
-path = "/put"
-methods = ["PUT"]
-
-[[triggers.http]]
-path = "/delete"
-methods = ["DELETE"]
-
-[[triggers.http]]
-path = "/patch"
-methods = ["PATCH"]
-
-[[triggers.http]]
-path = "/options"
-methods = ["OPTIONS"]
-
-[[triggers.http]]
-path = "/head"
-methods = ["HEAD"]
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        assert_eq!(mfest.triggers.http.len(), 7);
-        assert_eq!(mfest.triggers.http[0].methods(), vec!["GET"]);
-        assert_eq!(mfest.triggers.http[1].methods(), vec!["POST"]);
-        assert_eq!(mfest.triggers.http[2].methods(), vec!["PUT"]);
-        assert_eq!(mfest.triggers.http[3].methods(), vec!["DELETE"]);
-        assert_eq!(mfest.triggers.http[4].methods(), vec!["PATCH"]);
-        assert_eq!(mfest.triggers.http[5].methods(), vec!["OPTIONS"]);
-        assert_eq!(mfest.triggers.http[6].methods(), vec!["HEAD"]);
-    }
-
-    #[test]
-    fn http_method_rejects_invalid_value() {
-        let err = toml::from_str::<ManifestHttpTrigger>("path = \"/\"\nmethods = [\"FETCH\"]")
-            .expect_err("invalid method");
-        assert!(err.to_string().contains("unsupported HTTP method"));
-    }
-
-    #[test]
-    fn http_method_rejects_non_string_value() {
-        let err = toml::from_str::<ManifestHttpTrigger>("path = \"/\"\nmethods = [1]")
-            .expect_err("invalid method");
-        assert!(err.to_string().contains("invalid type"));
-    }
-
-    #[test]
-    fn http_method_is_case_insensitive() {
-        let manifest = r#"
-[[triggers.http]]
-path = "/test"
-methods = ["get", "Post", "PUT"]
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        assert_eq!(mfest.triggers.http[0].methods(), vec!["GET", "POST", "PUT"]);
+    fn http_methods_parse_and_render_without_case_sensitivity() {
+        let methods = [
+            ("GET", HttpMethod::Get),
+            ("POST", HttpMethod::Post),
+            ("PUT", HttpMethod::Put),
+            ("DELETE", HttpMethod::Delete),
+            ("PATCH", HttpMethod::Patch),
+            ("OPTIONS", HttpMethod::Options),
+            ("HEAD", HttpMethod::Head),
+        ];
+        let mut source = String::new();
+        for (name, method) in methods {
+            assert_eq!(method.as_str(), name, "{name}: string form");
+            write!(
+                source,
+                "[[triggers.http]]\npath = \"/{name}\"\nmethods = [\"{name}\"]\n"
+            )
+            .expect(name);
+        }
+        source.push_str(
+            "[[triggers.http]]\npath = \"/mixed\"\nmethods = [\"get\", \"Post\", \"PUT\"]\n",
+        );
+        let loader = ManifestLoader::load_from_str(&source);
+        let triggers = &loader.manifest().triggers.http;
+        assert_eq!(triggers.len(), 8);
+        for ((name, _), trigger) in methods.into_iter().zip(triggers) {
+            assert_eq!(trigger.methods(), [name], "{name}: parsed method");
+        }
+        assert_eq!(triggers[7].methods(), ["GET", "POST", "PUT"], "mixed case");
+        for (case, invalid, expected) in [
+            (
+                "unsupported",
+                "path = \"/\"\nmethods = [\"FETCH\"]",
+                "unsupported HTTP method",
+            ),
+            ("not string", "path = \"/\"\nmethods = [1]", "invalid type"),
+        ] {
+            let error = toml::from_str::<ManifestHttpTrigger>(invalid).expect_err(case);
+            assert!(error.to_string().contains(expected), "{case}: {error}");
+        }
     }
 
     #[test]
@@ -3313,109 +3218,61 @@ path = "/test"
 
     // BodyMode parsing tests
     #[test]
-    fn body_mode_parses_buffered() {
-        let manifest = r#"
-[[triggers.http]]
-path = "/test"
-body-mode = "buffered"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        assert_eq!(mfest.triggers.http[0].body_mode, Some(BodyMode::Buffered));
-    }
-
-    #[test]
-    fn body_mode_parses_stream() {
-        let manifest = r#"
-[[triggers.http]]
-path = "/test"
-body-mode = "stream"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        assert_eq!(mfest.triggers.http[0].body_mode, Some(BodyMode::Stream));
-    }
-
-    #[test]
-    fn body_mode_rejects_invalid_value() {
-        let err = toml::from_str::<ManifestHttpTrigger>("path = \"/\"\nbody-mode = \"chunked\"")
-            .expect_err("invalid body mode");
-        assert!(err.to_string().contains("unsupported body mode"));
-    }
-
-    #[test]
-    fn body_mode_rejects_non_string_value() {
-        let err = toml::from_str::<ManifestHttpTrigger>("path = \"/\"\nbody-mode = 1")
-            .expect_err("invalid body mode");
-        assert!(err.to_string().contains("invalid type"));
+    fn body_mode_parses_supported_strings_and_rejects_other_values() {
+        for (mode, expected) in [
+            ("buffered", BodyMode::Buffered),
+            ("stream", BodyMode::Stream),
+        ] {
+            let source = format!("[[triggers.http]]\npath = \"/test\"\nbody-mode = \"{mode}\"\n");
+            let loader = ManifestLoader::load_from_str(&source);
+            assert_eq!(
+                loader.manifest().triggers.http[0].body_mode,
+                Some(expected),
+                "{mode}: body mode"
+            );
+        }
+        for (case, source, expected) in [
+            (
+                "unsupported",
+                "path = \"/\"\nbody-mode = \"chunked\"",
+                "unsupported body mode",
+            ),
+            ("not string", "path = \"/\"\nbody-mode = 1", "invalid type"),
+        ] {
+            let error = toml::from_str::<ManifestHttpTrigger>(source).expect_err(case);
+            assert!(error.to_string().contains(expected), "{case}: {error}");
+        }
     }
 
     // LogLevel parsing tests
     #[test]
-    fn log_level_parses_all_variants() {
-        let manifest = r#"
-[logging.adapter1]
-level = "trace"
-
-[logging.adapter2]
-level = "debug"
-
-[logging.adapter3]
-level = "info"
-
-[logging.adapter4]
-level = "warn"
-
-[logging.adapter5]
-level = "error"
-
-[logging.adapter6]
-level = "off"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        assert_eq!(
-            mfest.logging_for("adapter1").unwrap().level,
-            LogLevel::Trace
-        );
-        assert_eq!(
-            mfest.logging_for("adapter2").unwrap().level,
-            LogLevel::Debug
-        );
-        assert_eq!(mfest.logging_for("adapter3").unwrap().level, LogLevel::Info);
-        assert_eq!(mfest.logging_for("adapter4").unwrap().level, LogLevel::Warn);
-        assert_eq!(
-            mfest.logging_for("adapter5").unwrap().level,
-            LogLevel::Error
-        );
-        assert_eq!(mfest.logging_for("adapter6").unwrap().level, LogLevel::Off);
-    }
-
-    #[test]
-    fn log_level_rejects_invalid_value() {
-        let err = toml::from_str::<ManifestLoggingConfig>("level = \"loud\"")
-            .expect_err("invalid log level");
-        assert!(
-            err.to_string()
-                .contains("logging level must be trace, debug, info, warn, error, or off")
-        );
-    }
-
-    #[test]
-    fn log_level_rejects_non_string_value() {
-        let err =
-            toml::from_str::<ManifestLoggingConfig>("level = 123").expect_err("invalid log level");
-        assert!(err.to_string().contains("invalid type"));
-    }
-
-    #[test]
-    fn log_level_as_str() {
-        assert_eq!(LogLevel::Trace.as_str(), "trace");
-        assert_eq!(LogLevel::Debug.as_str(), "debug");
-        assert_eq!(LogLevel::Info.as_str(), "info");
-        assert_eq!(LogLevel::Warn.as_str(), "warn");
-        assert_eq!(LogLevel::Error.as_str(), "error");
-        assert_eq!(LogLevel::Off.as_str(), "off");
+    fn log_level_parses_renders_and_maps_supported_levels() {
+        for (name, level, filter) in [
+            ("trace", LogLevel::Trace, LevelFilter::Trace),
+            ("debug", LogLevel::Debug, LevelFilter::Debug),
+            ("info", LogLevel::Info, LevelFilter::Info),
+            ("warn", LogLevel::Warn, LevelFilter::Warn),
+            ("error", LogLevel::Error, LevelFilter::Error),
+            ("off", LogLevel::Off, LevelFilter::Off),
+        ] {
+            let source = format!("[logging.adapter]\nlevel = \"{name}\"\n");
+            let loader = ManifestLoader::load_from_str(&source);
+            let parsed = loader.manifest().logging_for("adapter").expect(name).level;
+            assert_eq!(parsed, level, "{name}: parsed level");
+            assert_eq!(parsed.as_str(), name, "{name}: string form");
+            assert_eq!(LevelFilter::from(parsed), filter, "{name}: filter");
+        }
+        for (case, source, expected) in [
+            (
+                "unknown level",
+                "level = \"loud\"",
+                "logging level must be trace, debug, info, warn, error, or off",
+            ),
+            ("not string", "level = 123", "invalid type"),
+        ] {
+            let error = toml::from_str::<ManifestLoggingConfig>(source).expect_err(case);
+            assert!(error.to_string().contains(expected), "{case}: {error}");
+        }
     }
 
     #[test]
@@ -3520,98 +3377,68 @@ level = "off"
     }
 
     #[test]
-    fn logging_or_default_returns_default_when_missing() {
-        let manifest = r#"
-[app]
-name = "test"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let logging = mfest.logging_or_default("unknown");
-        assert_eq!(logging.level, LogLevel::Info);
-        assert!(logging.endpoint.is_none());
-        assert!(logging.echo_stdout.is_none());
-    }
-
-    #[test]
-    fn resolved_logging_config_applies_level() {
-        let cfg = ManifestLoggingConfig {
-            level: Some(LogLevel::Warn),
-            ..Default::default()
-        };
-        let resolved = ResolvedLoggingConfig::from_manifest(&cfg);
-        assert_eq!(resolved.level, LogLevel::Warn);
-    }
-
-    #[test]
-    fn logging_config_with_endpoint_and_echo() {
-        let manifest = r#"
-[logging.axum]
-level = "debug"
-endpoint = "https://logs.example.com"
-echo_stdout = true
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let logging = mfest.logging_for("axum").unwrap();
-        assert_eq!(logging.level, LogLevel::Debug);
-        assert_eq!(
-            logging.endpoint.as_deref(),
-            Some("https://logs.example.com")
-        );
-        assert_eq!(logging.echo_stdout, Some(true));
-    }
-
-    #[test]
-    fn logging_lookup_matches_adapter_case_insensitively() {
-        let manifest = r#"
-[logging.Fastly]
-level = "debug"
-endpoint = "fastly_logs"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let logging = loader
-            .manifest()
-            .logging_for("fastly")
-            .expect("lowercase adapter lookup must match mixed-case logging key");
-
-        assert_eq!(logging.level, LogLevel::Debug);
-        assert_eq!(logging.endpoint.as_deref(), Some("fastly_logs"));
-    }
-
-    #[test]
-    fn adapter_logging_config_overrides_global() {
-        let manifest = r#"
-[adapters.fastly.logging]
-level = "error"
-endpoint = "fastly_logs"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let logging = mfest.logging_for("fastly").unwrap();
-        assert_eq!(logging.level, LogLevel::Error);
-        assert_eq!(logging.endpoint.as_deref(), Some("fastly_logs"));
-    }
-
-    #[test]
-    fn adapter_logging_config_overrides_differently_cased_global_config() {
-        let manifest = r#"
-[adapters.fastly.logging]
-level = "error"
-endpoint = "adapter_logs"
-
-[logging.FASTLY]
-level = "debug"
-endpoint = "global_logs"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let logging = loader
-            .manifest()
-            .logging_for("FASTLY")
-            .expect("adapter logging must resolve regardless of lookup casing");
-
-        assert_eq!(logging.level, LogLevel::Error);
-        assert_eq!(logging.endpoint.as_deref(), Some("adapter_logs"));
+    fn resolves_logging_defaults_and_adapter_overrides() {
+        for (case, source, adapter, level, endpoint, echo) in [
+            (
+                "absent",
+                "[app]\nname = \"test\"\n",
+                "unknown",
+                LogLevel::Info,
+                None,
+                None,
+            ),
+            (
+                "configured level",
+                "[logging.axum]\nlevel = \"warn\"\n",
+                "axum",
+                LogLevel::Warn,
+                None,
+                None,
+            ),
+            (
+                "endpoint and echo",
+                "[logging.axum]\nlevel = \"debug\"\nendpoint = \"https://logs.example.com\"\necho_stdout = true\n",
+                "axum",
+                LogLevel::Debug,
+                Some("https://logs.example.com"),
+                Some(true),
+            ),
+            (
+                "case-insensitive lookup",
+                "[logging.Fastly]\nlevel = \"debug\"\nendpoint = \"fastly_logs\"\n",
+                "fastly",
+                LogLevel::Debug,
+                Some("fastly_logs"),
+                None,
+            ),
+            (
+                "adapter config only",
+                "[adapters.fastly.logging]\nlevel = \"error\"\nendpoint = \"fastly_logs\"\n",
+                "fastly",
+                LogLevel::Error,
+                Some("fastly_logs"),
+                None,
+            ),
+            (
+                "adapter shadows global",
+                "[adapters.fastly.logging]\nlevel = \"error\"\nendpoint = \"adapter_logs\"\n[logging.FASTLY]\nlevel = \"debug\"\nendpoint = \"global_logs\"\n",
+                "FASTLY",
+                LogLevel::Error,
+                Some("adapter_logs"),
+                None,
+            ),
+        ] {
+            let loader = ManifestLoader::load_from_str(source);
+            let manifest = loader.manifest();
+            let logging = if case == "absent" {
+                manifest.logging_or_default(adapter)
+            } else {
+                manifest.logging_for(adapter).expect(case).clone()
+            };
+            assert_eq!(logging.level, level, "{case}: level");
+            assert_eq!(logging.endpoint.as_deref(), endpoint, "{case}: endpoint");
+            assert_eq!(logging.echo_stdout, echo, "{case}: stdout echo");
+        }
     }
 
     #[test]
@@ -3630,141 +3457,66 @@ endpoint = "global_logs"
         );
     }
 
-    // Environment binding tests
-    #[test]
-    fn environment_binding_uses_env_key_when_specified() {
-        let manifest = r#"
-[[environment.variables]]
-name = "MY_VAR"
-env = "ACTUAL_ENV_KEY"
-value = "some-value"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let env = mfest.environment_for("any-adapter");
-        assert_eq!(env.variables[0].name, "MY_VAR");
-        assert_eq!(env.variables[0].env, "ACTUAL_ENV_KEY");
-        assert_eq!(env.variables[0].value.as_deref(), Some("some-value"));
-    }
-
-    #[test]
-    fn environment_binding_defaults_env_to_name() {
-        let manifest = r#"
-[[environment.variables]]
-name = "API_KEY"
-value = "secret"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let env = mfest.environment_for("any-adapter");
-        assert_eq!(env.variables[0].name, "API_KEY");
-        assert_eq!(env.variables[0].env, "API_KEY");
-    }
-
-    #[test]
-    fn environment_filters_by_adapter_case_insensitive() {
-        let manifest = r#"
-[[environment.variables]]
-name = "VAR1"
-value = "v1"
-adapters = ["Fastly"]
-
-[[environment.variables]]
-name = "VAR2"
-value = "v2"
-adapters = ["cloudflare"]
-
-[[environment.variables]]
-name = "VAR3"
-value = "v3"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-
-        let fastly_env = mfest.environment_for("FASTLY");
-        assert_eq!(fastly_env.variables.len(), 2); // VAR1 and VAR3
-        assert!(fastly_env.variables.iter().any(|var| var.name == "VAR1"));
-        assert!(fastly_env.variables.iter().any(|var| var.name == "VAR3"));
-
-        let cf_env = mfest.environment_for("Cloudflare");
-        assert_eq!(cf_env.variables.len(), 2); // VAR2 and VAR3
-        assert!(cf_env.variables.iter().any(|var| var.name == "VAR2"));
-        assert!(cf_env.variables.iter().any(|var| var.name == "VAR3"));
-    }
-
-    #[test]
-    fn environment_binding_with_description() {
-        let manifest = r#"
-[[environment.secrets]]
-name = "DB_PASSWORD"
-description = "Database password for production"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let env = mfest.environment_for("any");
-        assert_eq!(
-            env.secrets[0].description.as_deref(),
-            Some("Database password for production")
-        );
-    }
-
     // Adapter configuration tests
     #[test]
-    fn adapter_build_config() {
-        let manifest = r#"
+    fn adapter_definition_loads_paths_build_commands_and_provider_options() {
+        let loader = ManifestLoader::load_from_str(
+            r#"
+[adapters.fastly.adapter]
+crate = "crates/fastly-adapter"
+manifest = "fastly.toml"
+
 [adapters.fastly.build]
 target = "wasm32-wasip1"
 profile = "release"
 features = ["feature1", "feature2"]
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let adapter = &mfest.adapters["fastly"];
-        assert_eq!(adapter.build.target.as_deref(), Some("wasm32-wasip1"));
-        assert_eq!(adapter.build.profile.as_deref(), Some("release"));
-        assert_eq!(adapter.build.features, vec!["feature1", "feature2"]);
-    }
 
-    #[test]
-    fn adapter_commands_config() {
-        let manifest = r#"
 [adapters.fastly.commands]
 build = "fastly compute build"
 serve = "fastly compute serve"
 deploy = "fastly compute deploy"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let adapter = &mfest.adapters["fastly"];
+
+[adapters.axum.adapter]
+crate = "crates/axum-adapter"
+host = "0.0.0.0"
+port = 3000
+
+[adapters.spin.adapter]
+crate = "crates/my-app-adapter-spin"
+manifest = "crates/my-app-adapter-spin/spin.toml"
+component = "my-app"
+"#,
+        );
+        let adapters = &loader.manifest().adapters;
+        let fastly = &adapters["fastly"];
         assert_eq!(
-            adapter.commands.build.as_deref(),
+            fastly.adapter.crate_path.as_deref(),
+            Some("crates/fastly-adapter")
+        );
+        assert_eq!(fastly.adapter.manifest.as_deref(), Some("fastly.toml"));
+        assert_eq!(fastly.build.target.as_deref(), Some("wasm32-wasip1"));
+        assert_eq!(fastly.build.profile.as_deref(), Some("release"));
+        assert_eq!(fastly.build.features, ["feature1", "feature2"]);
+        assert_eq!(
+            fastly.commands.build.as_deref(),
             Some("fastly compute build")
         );
         assert_eq!(
-            adapter.commands.serve.as_deref(),
+            fastly.commands.serve.as_deref(),
             Some("fastly compute serve")
         );
         assert_eq!(
-            adapter.commands.deploy.as_deref(),
+            fastly.commands.deploy.as_deref(),
             Some("fastly compute deploy")
         );
-    }
 
-    #[test]
-    fn adapter_definition_config() {
-        let manifest = r#"
-[adapters.fastly.adapter]
-crate = "crates/fastly-adapter"
-manifest = "fastly.toml"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let mfest = loader.manifest();
-        let adapter = &mfest.adapters["fastly"];
+        let axum = &adapters["axum"].adapter;
+        assert_eq!(axum.host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(axum.port, Some(3000));
         assert_eq!(
-            adapter.adapter.crate_path.as_deref(),
-            Some("crates/fastly-adapter")
+            adapters["spin"].adapter.component.as_deref(),
+            Some("my-app")
         );
-        assert_eq!(adapter.adapter.manifest.as_deref(), Some("fastly.toml"));
     }
 
     // Empty/minimal manifest tests
@@ -3777,31 +3529,18 @@ manifest = "fastly.toml"
         assert!(mfest.app.entry.is_none());
         assert!(mfest.triggers.http.is_empty());
         assert!(mfest.adapters.is_empty());
-    }
-
-    #[test]
-    fn manifest_root_is_none_when_loaded_from_str() {
-        let loader = ManifestLoader::load_from_str(SAMPLE);
-        assert!(loader.manifest().root().is_none());
-    }
-
-    // HttpMethod as_str tests
-    #[test]
-    fn http_method_as_str_returns_uppercase() {
-        assert_eq!(HttpMethod::Get.as_str(), "GET");
-        assert_eq!(HttpMethod::Post.as_str(), "POST");
-        assert_eq!(HttpMethod::Put.as_str(), "PUT");
-        assert_eq!(HttpMethod::Delete.as_str(), "DELETE");
-        assert_eq!(HttpMethod::Patch.as_str(), "PATCH");
-        assert_eq!(HttpMethod::Options.as_str(), "OPTIONS");
-        assert_eq!(HttpMethod::Head.as_str(), "HEAD");
+        assert!(mfest.root().is_none());
+        assert!(mfest.stores.config.is_none());
+        assert!(!mfest.secret_store_enabled("fastly"));
+        assert!(!mfest.secret_store_enabled("cloudflare"));
     }
 
     // -- Portable store declarations ---------------------------------------
 
     #[test]
-    fn store_declaration_round_trips() {
-        let toml = r#"
+    fn store_declarations_preserve_portable_ids_and_select_defaults() {
+        let loader = ManifestLoader::load_from_str(
+            r#"
 [stores.kv]
 ids = ["sessions", "cache"]
 default = "sessions"
@@ -3811,70 +3550,126 @@ ids = ["app_config"]
 
 [stores.secrets]
 ids = ["default"]
-"#;
-        let loader = ManifestLoader::load_from_str(toml);
-        let stores = &loader.manifest().stores;
-
-        let kv = stores.kv.as_ref().expect("kv declared");
+"#,
+        );
+        let manifest = loader.manifest();
+        let kv = manifest.stores.kv.as_ref().expect("kv declared");
         assert_eq!(kv.ids, ["sessions", "cache"]);
         assert_eq!(kv.default_id(), "sessions");
-
-        let config = stores.config.as_ref().expect("config declared");
+        let config = manifest.stores.config.as_ref().expect("config declared");
         assert_eq!(config.ids, ["app_config"]);
         assert_eq!(config.default_id(), "app_config");
-
-        let secrets = stores.secrets.as_ref().expect("secrets declared");
+        let secrets = manifest.stores.secrets.as_ref().expect("secrets declared");
         assert_eq!(secrets.default_id(), "default");
-    }
+        assert!(manifest.secret_store_enabled("fastly"));
+        assert!(manifest.secret_store_enabled("cloudflare"));
 
-    #[test]
-    fn store_declaration_default_id_falls_back_to_first_id() {
-        let loader = ManifestLoader::load_from_str("[stores.kv]\nids = [\"only\"]\n");
-        let kv = loader.manifest().stores.kv.as_ref().expect("kv declared");
-        assert!(kv.default.is_none());
-        assert_eq!(kv.default_id(), "only");
-    }
-
-    #[test]
-    fn store_declaration_empty_ids_fails_validation() {
-        let manifest: Manifest = toml::from_str("[stores.kv]\nids = []\n").expect("should parse");
-        assert!(
-            manifest.validate().is_err(),
-            "empty `ids` list should fail validation"
-        );
-    }
-
-    #[test]
-    fn store_declaration_blank_id_fails_validation() {
-        for raw in [
-            "[stores.kv]\nids = [\"\"]\n",
-            "[stores.kv]\nids = [\"   \"]\n",
-            "[stores.kv]\nids = [\"good\", \"\\n\"]\ndefault = \"good\"\n",
+        for (case, ids, default, expected) in [
+            ("implicit default", "[\"only\"]", "", "only"),
+            ("underscores", "[\"app_config\"]", "", "app_config"),
+            (
+                "multiple words",
+                "[\"feature_flags\"]",
+                "default = \"feature_flags\"",
+                "feature_flags",
+            ),
+            ("mixed case", "[\"appConfig\"]", "", "appConfig"),
+            ("digits", "[\"v1\", \"v2\"]", "default = \"v1\"", "v1"),
         ] {
-            let manifest: Manifest = toml::from_str(raw).expect("should parse");
-            let err = manifest
-                .validate()
-                .expect_err("blank/whitespace/control id should fail validation");
-            assert!(
-                err.to_string().contains("non-empty and printable"),
-                "error should mention printable rule, got: {err}"
+            let source = format!("[stores.kv]\nids = {ids}\n{default}\n");
+            let parsed = ManifestLoader::try_load_from_str(&source).expect(case);
+            let store = parsed.manifest().stores.kv.as_ref().expect(case);
+            assert_eq!(store.default_id(), expected, "{case}: resolved default");
+            assert_eq!(
+                store.default.is_none(),
+                default.is_empty(),
+                "{case}: explicit default"
             );
         }
+        ManifestLoader::try_load_from_str("[app]\nname = \"demo\"\n[stores.config]\nids = [\"feature_flags\"]\ndefault = \"feature_flags\"\n[adapters.axum]\n")
+            .expect("underscore-only config store id must be accepted");
     }
 
     #[test]
-    fn store_declaration_duplicate_id_fails_validation() {
-        let manifest: Manifest = toml::from_str(
-            "[stores.kv]\nids = [\"app_config\", \"app_config\"]\ndefault = \"app_config\"\n",
-        )
-        .expect("should parse");
-        let err = manifest
-            .validate()
-            .expect_err("duplicate ids should fail validation");
-        assert!(
-            err.to_string().contains("duplicate id"),
-            "error should mention duplicate, got: {err}"
-        );
+    fn store_declaration_rejects_invalid_ids_and_defaults_after_parse() {
+        for (case, source, any_of) in [
+            ("empty ids", "[stores.kv]\nids = []\n", &[][..]),
+            (
+                "blank id",
+                "[stores.kv]\nids = [\"\"]\n",
+                &["non-empty and printable"][..],
+            ),
+            (
+                "whitespace id",
+                "[stores.kv]\nids = [\"   \"]\n",
+                &["non-empty and printable"][..],
+            ),
+            (
+                "control id",
+                "[stores.kv]\nids = [\"good\", \"\\n\"]\ndefault = \"good\"\n",
+                &["non-empty and printable"][..],
+            ),
+            (
+                "duplicate id",
+                "[stores.kv]\nids = [\"app_config\", \"app_config\"]\ndefault = \"app_config\"\n",
+                &["duplicate id"][..],
+            ),
+            (
+                "path separator",
+                "[stores.kv]\nids = [\"foo/bar\"]\n",
+                &["[A-Za-z0-9_]"][..],
+            ),
+            (
+                "reserved env separator",
+                "[stores.kv]\nids = [\"foo__bar\"]\n",
+                &["POSIX", "env"][..],
+            ),
+            (
+                "case-fold collision",
+                "[stores.kv]\nids = [\"foo\", \"FOO\"]\ndefault = \"foo\"\n",
+                &["case-insensitive duplicate"][..],
+            ),
+            (
+                "missing default",
+                "[stores.kv]\nids = [\"a\", \"b\"]\n",
+                &["default"][..],
+            ),
+            (
+                "undeclared default",
+                "[stores.kv]\nids = [\"a\", \"b\"]\ndefault = \"c\"\n",
+                &["declared `ids`"][..],
+            ),
+        ] {
+            let manifest: Manifest = toml::from_str(source).expect(case);
+            let error = manifest.validate().expect_err(case).to_string();
+            assert!(
+                any_of.is_empty() || any_of.iter().any(|fragment| error.contains(fragment)),
+                "{case}: {error}"
+            );
+        }
+        for (case, id, any_of) in [
+            (
+                "hyphen in config id",
+                "feature-flags",
+                &["POSIX", "env", "hyphen"][..],
+            ),
+            ("reserved separator in config id", "feature__flags", &[][..]),
+        ] {
+            let source = format!(
+                "[app]\nname = \"demo\"\n[stores.config]\nids = [\"{id}\"]\ndefault = \"{id}\"\n[adapters.axum]\n"
+            );
+            let error = ManifestLoader::try_load_from_str(&source)
+                .err()
+                .expect(case)
+                .to_string();
+            if !any_of.is_empty() {
+                assert!(error.contains(id), "{case}: names rejected id: {error}");
+                assert!(
+                    any_of.iter().any(|part| error.contains(part)),
+                    "{case}: explains env rule: {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3956,144 +3751,63 @@ ids = ["default"]
     }
 
     #[test]
-    fn store_declaration_rejects_id_with_path_separator() {
-        // `foo/bar` would let the axum config writer create
-        // `.edgezero/local-config-foo/bar.json`, which traverses
-        // into a subdirectory. Reject at manifest load.
-        let manifest: Manifest =
-            toml::from_str("[stores.kv]\nids = [\"foo/bar\"]\n").expect("should parse");
-        let err = manifest
-            .validate()
-            .expect_err("non-portable id `foo/bar` must fail validation");
-        assert!(
-            err.to_string().contains("[A-Za-z0-9_]"),
-            "error must explain the charset rule: {err}"
-        );
-    }
-
-    #[test]
-    fn store_declaration_rejects_double_underscore_in_id() {
-        // `foo__bar` would collide with `EDGEZERO__STORES__KV__FOO`
-        // + segment `BAR__NAME` parsing on the env-overlay side.
-        let manifest: Manifest =
-            toml::from_str("[stores.kv]\nids = [\"foo__bar\"]\n").expect("should parse");
-        let err = manifest
-            .validate()
-            .expect_err("`__` is reserved as the env-var segment separator");
-        assert!(
-            err.to_string().contains("POSIX") || err.to_string().contains("env"),
-            "error must call out the env-export constraint: {err}"
-        );
-    }
-
-    #[test]
-    fn store_declaration_rejects_case_only_duplicates() {
-        // `foo` and `FOO` upper-case to the same
-        // `EDGEZERO__STORES__KV__FOO` env-var path; reject the
-        // shadow at manifest load instead of letting one silently
-        // win at runtime.
-        let manifest: Manifest =
-            toml::from_str("[stores.kv]\nids = [\"foo\", \"FOO\"]\ndefault = \"foo\"\n")
-                .expect("should parse");
-        let err = manifest
-            .validate()
-            .expect_err("ASCII case-folded duplicates must fail validation");
-        assert!(
-            err.to_string().contains("case-insensitive duplicate"),
-            "error must call out the case-fold collision: {err}"
-        );
-    }
-
-    #[test]
-    fn store_declaration_accepts_portable_alphanumeric_ids() {
-        // Sanity: the new format check doesn't accidentally reject
-        // the canonical scaffold shapes — single underscore, mixed
-        // case, digits.
-        for ids in [
-            "[\"app_config\"]",
-            "[\"feature_flags\"]",
-            "[\"appConfig\"]",
-            "[\"v1\", \"v2\"]\ndefault = \"v1\"",
+    fn legacy_store_and_adapter_schema_are_hard_load_errors() {
+        for (case, source, field) in [
+            ("old store name", "[stores.kv]\nname = \"MY_KV\"\n", None),
+            (
+                "config defaults",
+                "[stores.config]\nids = [\"app_config\"]\n\n[stores.config.defaults]\nkey = \"value\"\n",
+                None,
+            ),
+            (
+                "adapter under stores",
+                "[stores.kv]\nids = [\"sessions\"]\n\n[stores.kv.adapters.spin]\nname = \"label\"\n",
+                None,
+            ),
+            (
+                "enabled flag",
+                "[stores.secrets]\nids = [\"default\"]\nenabled = false\n",
+                None,
+            ),
+            (
+                "KV under adapter",
+                "[adapters.spin.stores.kv.default]\nname = \"EDGEZERO_KV\"\n",
+                None,
+            ),
+            (
+                "config under adapter",
+                "[adapters.fastly.stores.config]\nname = \"app_config\"\n",
+                None,
+            ),
+            (
+                "secrets under adapter",
+                "[adapters.cloudflare.stores.secrets.default]\nname = \"WORKER_SECRETS\"\n",
+                None,
+            ),
+            (
+                "runtime subtable",
+                "[adapters.axum.runtime]\nthreads = 4\n",
+                None,
+            ),
+            (
+                "unknown adapter field",
+                "[adapters.axum.adapter]\ncrate = \"crates/axum-adapter\"\nruntime_threads = 4\n",
+                Some("runtime_threads"),
+            ),
         ] {
-            let toml = format!("[stores.kv]\nids = {ids}\n");
-            let manifest: Manifest = toml::from_str(&toml).expect("should parse");
-            manifest
-                .validate()
-                .unwrap_or_else(|err| panic!("portable ids must validate: {ids} -> {err}"));
-        }
-    }
-
-    #[test]
-    fn store_declaration_requires_default_with_multiple_ids() {
-        let manifest: Manifest =
-            toml::from_str("[stores.kv]\nids = [\"a\", \"b\"]\n").expect("should parse");
-        let err = manifest
-            .validate()
-            .expect_err("missing `default` with >1 id should fail validation");
-        assert!(
-            err.to_string().contains("default"),
-            "error should mention `default`, got: {err}"
-        );
-    }
-
-    #[test]
-    fn store_declaration_default_must_be_a_declared_id() {
-        let manifest: Manifest =
-            toml::from_str("[stores.kv]\nids = [\"a\", \"b\"]\ndefault = \"c\"\n")
-                .expect("should parse");
-        let err = manifest
-            .validate()
-            .expect_err("`default` outside `ids` should fail validation");
-        assert!(
-            err.to_string().contains("declared `ids`"),
-            "error should explain the `default` constraint, got: {err}"
-        );
-    }
-
-    #[test]
-    fn legacy_store_schema_is_a_hard_load_error() {
-        for legacy in [
-            "[stores.kv]\nname = \"MY_KV\"\n",
-            "[stores.config]\nids = [\"app_config\"]\n\n[stores.config.defaults]\nkey = \"value\"\n",
-            "[stores.kv]\nids = [\"sessions\"]\n\n[stores.kv.adapters.spin]\nname = \"label\"\n",
-            "[stores.secrets]\nids = [\"default\"]\nenabled = false\n",
-        ] {
-            let err = ManifestLoader::try_load_from_str(legacy)
-                .err()
-                .unwrap_or_else(|| panic!("legacy manifest must fail to load: {legacy}"));
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let error = ManifestLoader::try_load_from_str(source).err().expect(case);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{case}: kind");
+            let message = error.to_string();
             assert!(
-                err.to_string()
-                    .contains("docs/guide/manifest-store-migration.md"),
-                "legacy-schema error must reference the migration guide, got: {err}"
+                message.contains("docs/guide/manifest-store-migration.md"),
+                "{case}: migration guide: {message}"
             );
-        }
-    }
-
-    #[test]
-    fn legacy_adapter_subtables_are_a_hard_load_error() {
-        // Pre-rewrite manifests carried per-adapter store / runtime tuning
-        // under `[adapters.<name>.<sub>]`. The portable model moved all of
-        // that to `EDGEZERO__*` env vars; stale subtables left in a
-        // migrated manifest must surface as a hard load error rather than
-        // be silently ignored.
-        for legacy in [
-            // legacy per-adapter KV-store override (old [stores.kv.adapters.spin] hoisted)
-            "[adapters.spin.stores.kv.default]\nname = \"EDGEZERO_KV\"\n",
-            "[adapters.fastly.stores.config]\nname = \"app_config\"\n",
-            "[adapters.cloudflare.stores.secrets.default]\nname = \"WORKER_SECRETS\"\n",
-            // legacy runtime-tuning subtable under [adapters.axum]
-            "[adapters.axum.runtime]\nthreads = 4\n",
-        ] {
-            let err = ManifestLoader::try_load_from_str(legacy)
-                .err()
-                .unwrap_or_else(|| panic!("legacy adapter subtable must fail to load: {legacy}"));
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert!(
-                err.to_string()
-                    .contains("docs/guide/manifest-store-migration.md"),
-                "legacy adapter-subtable error must reference the migration guide, got: {err}"
-            );
+            if let Some(unknown) = field {
+                assert!(
+                    message.contains(unknown),
+                    "{case}: unknown field: {message}"
+                );
+            }
         }
     }
 
@@ -4229,12 +3943,6 @@ ids = ["default"]
         }
     }
 
-    #[test]
-    fn empty_manifest_has_no_config_store() {
-        let mfest = ManifestLoader::load_from_str("");
-        assert!(mfest.manifest().stores.config.is_none());
-    }
-
     // Multiple triggers test
     #[test]
     fn triggers_with_all_fields() {
@@ -4280,38 +3988,6 @@ path = "/api/users"
     // -- Secret store config -----------------------------------------------
 
     #[test]
-    fn secret_store_enabled_is_false_when_absent() {
-        let manifest = ManifestLoader::load_from_str("[app]\nname = \"x\"\n");
-        assert!(!manifest.manifest().secret_store_enabled("fastly"));
-        assert!(!manifest.manifest().secret_store_enabled("cloudflare"));
-    }
-
-    #[test]
-    fn secret_store_enabled_is_true_when_declared() {
-        let manifest = ManifestLoader::load_from_str("[stores.secrets]\nids = [\"default\"]\n");
-        assert!(manifest.manifest().stores.secrets.is_some());
-        assert!(manifest.manifest().secret_store_enabled("fastly"));
-        assert!(manifest.manifest().secret_store_enabled("cloudflare"));
-    }
-
-    // -- Adapter host/port config ------------------------------------------
-
-    #[test]
-    fn adapter_definition_with_host_and_port() {
-        let manifest = r#"
-[adapters.axum.adapter]
-crate = "crates/axum-adapter"
-host = "0.0.0.0"
-port = 3000
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let manifest_data = loader.manifest();
-        let adapter = &manifest_data.adapters["axum"];
-        assert_eq!(adapter.adapter.host.as_deref(), Some("0.0.0.0"));
-        assert_eq!(adapter.adapter.port, Some(3000));
-    }
-
-    #[test]
     fn adapter_definition_host_and_port_default_to_none() {
         let manifest = r#"
 [adapters.axum.adapter]
@@ -4322,25 +3998,6 @@ crate = "crates/axum-adapter"
         let adapter = &manifest_data.adapters["axum"];
         assert!(adapter.adapter.host.is_none());
         assert!(adapter.adapter.port.is_none());
-    }
-
-    #[test]
-    fn adapter_definition_accepts_spin_component_field() {
-        // `component` is the Spin component id used by `provision`
-        // and `config push` when `spin.toml` declares multiple
-        // `[component.*]`. Documented in docs/guide/adapters/spin.md and
-        // must round-trip through the manifest model now even though the
-        // runtime ignores it.
-        let manifest = r#"
-[adapters.spin.adapter]
-crate = "crates/my-app-adapter-spin"
-manifest = "crates/my-app-adapter-spin/spin.toml"
-component = "my-app"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest);
-        let manifest_data = loader.manifest();
-        let adapter = &manifest_data.adapters["spin"];
-        assert_eq!(adapter.adapter.component.as_deref(), Some("my-app"));
     }
 
     #[test]
@@ -4361,88 +4018,6 @@ credential_variable = "geo_token"
         );
         let loaded = ManifestLoader::try_load_from_str(&input);
         assert!(loaded.is_ok(), "Spin KV deployment selection must load");
-    }
-
-    #[test]
-    fn adapter_definition_rejects_unknown_field_with_migration_pointer() {
-        // Hard cutoff: the portable manifest enumerates the per-adapter
-        // tuning surface explicitly. Anything else (e.g. a stale
-        // pre-rewrite `runtime` knob, or a typo'd `compnent`) is a load
-        // error rather than a silent drop.
-        let manifest = r#"
-[adapters.axum.adapter]
-crate = "crates/axum-adapter"
-runtime_threads = 4
-"#;
-        let err = ManifestLoader::try_load_from_str(manifest)
-            .err()
-            .expect("unknown adapter-definition field must fail to load");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        let msg = err.to_string();
-        assert!(
-            msg.contains("runtime_threads"),
-            "error should name the offending field, got: {msg}"
-        );
-        assert!(
-            msg.contains("docs/guide/manifest-store-migration.md"),
-            "error should reference the migration guide, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn rejects_hyphenated_store_id() {
-        let manifest = r#"
-[app]
-name = "demo"
-
-[stores.config]
-ids = ["feature-flags"]
-default = "feature-flags"
-
-[adapters.axum]
-"#;
-        let err = ManifestLoader::try_load_from_str(manifest)
-            .err()
-            .expect("hyphenated store id must fail validation");
-        let rendered = format!("{err}");
-        assert!(rendered.contains("feature-flags"), "{rendered}");
-        assert!(
-            rendered.contains("POSIX") || rendered.contains("env") || rendered.contains("hyphen"),
-            "error should mention the env-export constraint; got: {rendered}"
-        );
-    }
-
-    #[test]
-    fn accepts_underscore_only_store_id() {
-        let manifest = r#"
-[app]
-name = "demo"
-
-[stores.config]
-ids = ["feature_flags"]
-default = "feature_flags"
-
-[adapters.axum]
-"#;
-        ManifestLoader::try_load_from_str(manifest)
-            .expect("underscore-only store id must be accepted");
-    }
-
-    #[test]
-    fn rejects_double_underscore_in_store_id() {
-        let manifest = r#"
-[app]
-name = "demo"
-
-[stores.config]
-ids = ["feature__flags"]
-default = "feature__flags"
-
-[adapters.axum]
-"#;
-        ManifestLoader::try_load_from_str(manifest)
-            .err()
-            .expect("double-underscore store id must fail validation");
     }
 
     #[test]
