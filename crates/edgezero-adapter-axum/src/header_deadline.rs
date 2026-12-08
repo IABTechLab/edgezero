@@ -579,5 +579,60 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
         assert!(response.ends_with("payload too large"), "{response}");
         assert_eq!(exit.unwrap(), ConnectionExit::Completed);
+
+        drain_finishes_at_byte_budget_before_peer_eof().await;
+    }
+
+    async fn drain_finishes_at_byte_budget_before_peer_eof() {
+        use std::io::ErrorKind;
+
+        use futures::{FutureExt as _, future::join};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::{pause, sleep_until};
+
+        use super::{HeaderIo, LINGERING_CLOSE_MAX_DURATION, Linger, lingering_idle_deadline};
+        use crate::response::EgressConnection;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = join(TcpStream::connect(address), listener.accept()).await;
+        let mut peer = client.expect("connect peer");
+        let (stream, _) = accepted.expect("accept peer");
+        let mut io = HeaderIo::new(
+            stream,
+            HeaderDeadline::new(Duration::from_secs(1)),
+            EgressConnection::default(),
+        );
+
+        io.stream
+            .shutdown()
+            .await
+            .expect("half-close before draining");
+        // Synchronize the final non-empty read without closing the peer or waiting on a timer.
+        peer.write_all(b"x").await.unwrap();
+        let mut byte = [0_u8; 1];
+        assert_eq!(io.stream.peek(&mut byte).await.unwrap(), 1);
+        assert_eq!(&byte, b"x");
+        pause();
+        let now = Instant::now();
+        let until = now
+            .checked_add(LINGERING_CLOSE_MAX_DURATION)
+            .expect("total drain deadline");
+        io.linger = Linger::Draining {
+            idle: Box::pin(sleep_until(lingering_idle_deadline(now, until))),
+            remaining: 1,
+            until,
+        };
+        io.shutdown()
+            .now_or_never()
+            .expect("byte budget alone completes the drain")
+            .expect("shutdown");
+        assert!(matches!(io.linger, Linger::Closed));
+        assert_eq!(
+            io.stream.try_read(&mut byte).unwrap_err().kind(),
+            ErrorKind::WouldBlock,
+            "the last upload byte was consumed and the peer is still open"
+        );
     }
 }
