@@ -747,67 +747,56 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn framing_receipt_uses_one_complete_write_for_a_ready_sink() {
-        #[derive(Default)]
+    fn framing_receipt_handles_complete_short_and_failed_writes() {
         struct Sink {
             calls: usize,
+            max_write: usize,
             bytes: Vec<u8>,
         }
         impl std::io::Write for Sink {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                 self.calls += 1;
-                self.bytes.extend_from_slice(bytes);
-                Ok(bytes.len())
+                if self.max_write == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let written = bytes.len().min(self.max_write);
+                self.bytes.extend_from_slice(&bytes[..written]);
+                Ok(written)
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
         let receipt = json!({"event":"framing-terminal", "application":"LengthMismatch", "qualification":false});
-        let mut sink = Sink::default();
-        write_framing_receipt(&mut sink, &receipt).unwrap();
-        assert_eq!(sink.calls, 1);
-        assert_eq!(sink.bytes.last(), Some(&b'\n'));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&sink.bytes).unwrap(),
-            receipt
-        );
-    }
-
-    #[test]
-    fn framing_receipt_completes_short_writes_and_propagates_sink_failure() {
-        #[derive(Default)]
-        struct Sink {
-            bytes: Vec<u8>,
-            fail: bool,
-        }
-        impl std::io::Write for Sink {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if self.fail {
-                    return Err(std::io::ErrorKind::BrokenPipe.into());
-                }
-                self.bytes.push(bytes[0]);
-                Ok(1)
+        for (case, max_write) in [
+            ("whole record", usize::MAX),
+            ("short writes", 1),
+            ("broken pipe", 0),
+        ] {
+            let mut sink = Sink {
+                calls: 0,
+                max_write,
+                bytes: Vec::new(),
+            };
+            let result = write_framing_receipt(&mut sink, &receipt);
+            if max_write == 0 {
+                assert_eq!(
+                    result.expect_err(case).kind(),
+                    std::io::ErrorKind::BrokenPipe,
+                    "{case}: error"
+                );
+            } else {
+                result.expect(case);
+                assert_eq!(sink.bytes.last(), Some(&b'\n'), "{case}: terminator");
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&sink.bytes).expect(case),
+                    receipt,
+                    "{case}: receipt"
+                );
+                let expected = if max_write == 1 { sink.bytes.len() } else { 1 };
+                assert_eq!(sink.calls, expected, "{case}: calls");
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
         }
-        let receipt = json!({"event":"framing-terminal", "qualification":false});
-        let mut sink = Sink::default();
-        write_framing_receipt(&mut sink, &receipt).unwrap();
-        assert_eq!(sink.bytes.last(), Some(&b'\n'));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&sink.bytes).unwrap(),
-            receipt
-        );
-        sink.fail = true;
-        assert_eq!(
-            write_framing_receipt(&mut sink, &receipt)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
     }
 
     #[test]
@@ -886,8 +875,8 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn lifetime_pause_reuses_only_the_configured_runtime_timer() {
+    #[tokio::test]
+    async fn lifetime_pause_reuses_only_the_configured_runtime_timer() {
         let runtime = Fake::default();
         let mut ctx =
             RequestContext::new(request("empty", "http://127.0.0.1:1"), Default::default());
@@ -899,12 +888,12 @@ mod tests {
         }));
         let timer = pause(&ctx, Duration::from_millis(100)).unwrap();
         assert!(runtime.0.lock().unwrap().is_empty());
-        block_on(timer);
+        timer.await;
         assert_eq!(*runtime.0.lock().unwrap(), ["wait"]);
     }
 
-    #[test]
-    fn empty_probe_observes_storage_before_transferring_initial_body() {
+    #[tokio::test]
+    async fn empty_probe_observes_storage_before_transferring_initial_body() {
         for (body, streamed, expected) in [
             (Body::empty(), false, 0),
             (Body::from_stream(futures::stream::empty()), true, 0),
@@ -917,9 +906,9 @@ mod tests {
             let router = router(Arc::new(Fake::default()), Value::Null, None);
             let mut input = request("empty", "http://127.0.0.1:1");
             *input.body_mut() = body;
-            let response = block_on(router.oneshot(input)).unwrap();
+            let response = router.oneshot(input).await.unwrap();
             let probe: Value = serde_json::from_slice(
-                &block_on(response.into_body().into_bytes_bounded(4096)).unwrap(),
+                &response.into_body().into_bytes_bounded(4096).await.unwrap(),
             )
             .unwrap();
             assert_eq!(probe["body_kind_before"], "Initial");
@@ -1069,8 +1058,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn relay_batch_exact_cutoff_preserves_preflight_without_io() {
+    #[tokio::test]
+    async fn relay_batch_exact_cutoff_preserves_preflight_without_io() {
         for sibling in ["cutoff", "invalid", "own-timeout"] {
             let time = crate::outbound_test_support::TestTime::default();
             let own_deadline = Deadline::at_instant(time.clock().now());
@@ -1097,7 +1086,10 @@ mod tests {
             };
             let batch =
                 client.start_batch_until(vec![first, second], Deadline::at_instant(entered_at));
-            let results = block_on(batch.collect()).expect("exact cutoff is not driver EOF");
+            let results = batch
+                .collect()
+                .await
+                .expect("exact cutoff is not driver EOF");
             let (collected, termination) = results.into_parts();
             assert_eq!(termination, OutboundBatchTermination::Cutoff);
             assert_eq!(collected.len(), 2);
@@ -1129,8 +1121,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn relay_handoff_preserves_bytes_and_stream_ownership_with_matching_policy() {
+    #[tokio::test]
+    async fn relay_handoff_preserves_bytes_and_stream_ownership_with_matching_policy() {
         for mode in ["streamed", "buffered"] {
             for (choice, status) in [
                 ("original", "200"),
@@ -1152,7 +1144,7 @@ mod tests {
                     let mut request = request(&case, &target);
                     request.extensions_mut().insert(client.clone());
                     let before = polls.load(Ordering::SeqCst);
-                    let response = block_on(router.oneshot(request)).unwrap();
+                    let response = router.oneshot(request).await.unwrap();
                     if prefix == "relay" {
                         assert_eq!(response.status().as_str(), status);
                         assert_eq!(response.headers()["etag"], "\"fixture\"");
@@ -1165,7 +1157,7 @@ mod tests {
                     } else {
                         Bytes::from_static(b"decoded")
                     };
-                    let bytes = block_on(response.into_body().into_bytes_bounded(4096)).unwrap();
+                    let bytes = response.into_body().into_bytes_bounded(4096).await.unwrap();
                     if prefix == "relay" {
                         assert_eq!(bytes, expected);
                     } else {
@@ -1186,8 +1178,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn coding_controls_preserve_negotiation_and_representation_observations() {
+    #[tokio::test]
+    async fn coding_controls_preserve_negotiation_and_representation_observations() {
         for (negotiation, expected) in [("absent", Value::Null), ("gzip, br", json!("gzip, br"))] {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let client = edgezero_core::HttpClient::with_client(RelayClient {
@@ -1201,13 +1193,13 @@ mod tests {
                 .headers_mut()
                 .insert("x-coding-accept", negotiation.parse().unwrap());
             input.extensions_mut().insert(client);
-            let output =
-                block_on(router(Arc::new(Fake::default()), json!({}), None).oneshot(input))
+            let output = router(Arc::new(Fake::default()), json!({}), None)
+                .oneshot(input)
+                .await
+                .unwrap();
+            let report: Value =
+                serde_json::from_slice(&output.into_body().into_bytes_bounded(4096).await.unwrap())
                     .unwrap();
-            let report: Value = serde_json::from_slice(
-                &block_on(output.into_body().into_bytes_bounded(4096)).unwrap(),
-            )
-            .unwrap();
             assert_eq!(calls.lock().unwrap()[0]["accept_encoding"], expected);
             assert_eq!(calls.lock().unwrap()[0]["decoded"], 1);
             assert_eq!(calls.lock().unwrap()[0]["decoder"], 0);
@@ -1217,8 +1209,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn coding_report_rejects_duplicate_representation_and_correlation_fields() {
+    #[tokio::test]
+    async fn coding_report_rejects_duplicate_representation_and_correlation_fields() {
         use edgezero_core::http::{HeaderMap, StatusCode};
         for field in [
             "content-encoding",
@@ -1240,19 +1232,16 @@ mod tests {
                 edgezero_core::ContentTypeProvenance::Unknown,
             );
             assert!(
-                block_on(coding_report(
-                    response,
-                    "control",
-                    ResponseDecoding::Original
-                ))
-                .is_err(),
+                coding_report(response, "control", ResponseDecoding::Original)
+                    .await
+                    .is_err(),
                 "{field}"
             );
         }
     }
 
-    #[test]
-    fn coding_batch_keeps_positional_choices_and_controls_reject_ambiguous_input() {
+    #[tokio::test]
+    async fn coding_batch_keeps_positional_choices_and_controls_reject_ambiguous_input() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let client = edgezero_core::HttpClient::with_client(RelayClient {
             time: crate::outbound_test_support::TestTime::default().pair(),
@@ -1262,10 +1251,12 @@ mod tests {
         let case = "batch-gzip-buffered-200-original";
         let mut input = request(case, "http://127.0.0.1:1234/coding/gzip/200");
         input.extensions_mut().insert(client);
-        let output =
-            block_on(router(Arc::new(Fake::default()), json!({}), None).oneshot(input)).unwrap();
+        let output = router(Arc::new(Fake::default()), json!({}), None)
+            .oneshot(input)
+            .await
+            .unwrap();
         let report: Value =
-            serde_json::from_slice(&block_on(output.into_body().into_bytes_bounded(4096)).unwrap())
+            serde_json::from_slice(&output.into_body().into_bytes_bounded(4096).await.unwrap())
                 .unwrap();
         assert_eq!(report["termination"], "Completed");
         assert_eq!(report["slots"][0]["index"], 0);
@@ -1297,15 +1288,16 @@ mod tests {
                     .headers_mut()
                     .append("x-coding-accept", value.parse().unwrap());
             }
-            let output =
-                block_on(router(Arc::new(Fake::default()), json!({}), None).oneshot(input))
-                    .unwrap();
+            let output = router(Arc::new(Fake::default()), json!({}), None)
+                .oneshot(input)
+                .await
+                .unwrap();
             assert_eq!(output.status(), 400);
         }
     }
 
-    #[test]
-    fn overflow_fixture_routes_exercise_the_real_inbound_reader() {
+    #[tokio::test]
+    async fn overflow_fixture_routes_exercise_the_real_inbound_reader() {
         let router = router(Arc::new(Fake::default()), json!({}), None);
         for len in [1023_usize, 1024, 1025] {
             let request = edgezero_core::http::request_builder()
@@ -1316,9 +1308,9 @@ mod tests {
                     len
                 ])])))
                 .unwrap();
-            let response = block_on(router.oneshot(request)).unwrap();
+            let response = router.oneshot(request).await.unwrap();
             assert_eq!(response.status(), if len > 1024 { 413 } else { 200 });
-            let bytes = block_on(response.into_body().into_bytes_bounded(256)).unwrap();
+            let bytes = response.into_body().into_bytes_bounded(256).await.unwrap();
             let value: Value = serde_json::from_slice(&bytes).unwrap();
             if len > 1024 {
                 assert_eq!(value["error"]["kind"], "payload_too_large");
@@ -1328,30 +1320,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn overflow_fixture_rejects_uncontrolled_targets_before_client_lookup() {
-        let router = router(Arc::new(Fake::default()), json!({}), None);
-        for target in [
-            "https://example.com/overflow/test/buffered-9",
-            "http://127.0.0.1/overflow/test/buffered-9",
-            "http://127.0.0.1:1234/other",
-            "http://127.0.0.1:1234/overflow/test/buffered-9?q=1",
-        ] {
-            let request = edgezero_core::http::request_builder()
-                .method(Method::POST)
-                .uri("/progress/overflow/buffered-9")
-                .header("x-request-token", "test")
-                .header("x-fixture-backend", target)
-                .body(Body::empty())
-                .unwrap();
-            let response = block_on(router.oneshot(request)).unwrap();
-            assert_eq!(response.status(), 400);
-        }
-    }
-
-    #[test]
-    fn relay_rejects_invalid_cases_and_targets_before_client_lookup() {
-        let router = router(Arc::new(Fake::default()), json!({}), None);
+    #[tokio::test]
+    async fn progress_routes_reject_bad_targets_before_any_runtime_work() {
+        let runtime = Fake::default();
+        let app = router(Arc::new(runtime.clone()), json!({}), None);
+        let mut requests = Vec::new();
+        let relay = "relay-gzip-streamed-200-original";
         for target in [
             "https://example.com/coding/gzip/200",
             "http://example.com:1234/coding/gzip/200",
@@ -1359,10 +1333,7 @@ mod tests {
             "http://127.0.0.1:1234/coding/gzip/200?q=1",
             "http://127.0.0.1:1234/other",
         ] {
-            let response =
-                block_on(router.oneshot(request("relay-gzip-streamed-200-original", target)))
-                    .unwrap();
-            assert_eq!(response.status(), 400);
+            requests.push((relay, target, request(relay, target)));
         }
         for case in [
             "relay-gzip-other-200-original",
@@ -1370,20 +1341,44 @@ mod tests {
             "relay-unknown-streamed-200-original",
             "relay-gzip-streamed-200-other",
         ] {
-            let response =
-                block_on(router.oneshot(request(case, "http://127.0.0.1:1234/coding/gzip/200")))
-                    .unwrap();
-            assert_eq!(response.status(), 400);
+            let target = "http://127.0.0.1:1234/coding/gzip/200";
+            requests.push((case, target, request(case, target)));
+        }
+        for target in [
+            "https://example.com/overflow/test/buffered-9",
+            "http://127.0.0.1/overflow/test/buffered-9",
+            "http://127.0.0.1:1234/other",
+            "http://127.0.0.1:1234/overflow/test/buffered-9?q=1",
+        ] {
+            let overflow = edgezero_core::http::request_builder()
+                .method(Method::POST)
+                .uri("/progress/overflow/buffered-9")
+                .header("x-request-token", "test")
+                .header("x-fixture-backend", target)
+                .body(Body::empty())
+                .unwrap();
+            requests.push(("buffered-9", target, overflow));
+        }
+        let remote = "https://example.com/g3/one";
+        requests.push(("eager-single", remote, request("eager-single", remote)));
+        for (case, target, request) in requests {
+            let response = app.oneshot(request).await.expect(case);
+            assert_eq!(response.status(), 400, "{case}: target {target}");
+            assert!(
+                runtime.0.lock().unwrap().is_empty(),
+                "{case}: runtime work for {target}"
+            );
         }
     }
 
-    #[test]
-    fn eager_probe_does_not_consume_jobs_until_after_unrelated_wait() {
+    #[tokio::test]
+    async fn eager_probe_does_not_consume_jobs_until_after_unrelated_wait() {
         let runtime = Fake::default();
         let router = router(Arc::new(runtime.clone()), json!({"source":"test"}), None);
-        let response =
-            block_on(router.oneshot(request("eager-batch", "http://127.0.0.1:1234/g3/one")))
-                .unwrap();
+        let response = router
+            .oneshot(request("eager-batch", "http://127.0.0.1:1234/g3/one"))
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(
             *runtime.0.lock().unwrap(),
@@ -1391,15 +1386,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn response_probe_retains_jobs_until_stream_consumption() {
+    #[tokio::test]
+    async fn response_probe_retains_jobs_until_stream_consumption() {
         let runtime = Fake::default();
         let router = router(Arc::new(runtime.clone()), json!({}), None);
-        let response =
-            block_on(router.oneshot(request("response-owned", "http://127.0.0.1:1234/g3/one")))
-                .unwrap();
+        let response = router
+            .oneshot(request("response-owned", "http://127.0.0.1:1234/g3/one"))
+            .await
+            .unwrap();
         assert_eq!(*runtime.0.lock().unwrap(), ["start", "slot-0", "slot-1"]);
-        let bytes = block_on(response.into_body().into_bytes_bounded(4096)).unwrap();
+        let bytes = response.into_body().into_bytes_bounded(4096).await.unwrap();
         let report: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(report["handler_returned"], true);
         assert_eq!(
@@ -1408,8 +1404,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dropping_unconsumed_response_releases_its_unpolled_jobs_once() {
+    #[tokio::test]
+    async fn dropping_unconsumed_response_releases_its_unpolled_jobs_once() {
         struct Count(Arc<AtomicUsize>);
         impl Drop for Count {
             fn drop(&mut self) {
@@ -1443,9 +1439,10 @@ mod tests {
         }
         let drops = Arc::new(AtomicUsize::new(0));
         let router = router(Arc::new(Runtime(Arc::clone(&drops))), json!({}), None);
-        let response =
-            block_on(router.oneshot(request("response-owned", "http://127.0.0.1:1234/g3/one")))
-                .unwrap();
+        let response = router
+            .oneshot(request("response-owned", "http://127.0.0.1:1234/g3/one"))
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         drop(response);
@@ -1454,8 +1451,8 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn response_controls_do_not_dispatch_or_poll_the_tail_inside_the_handler() {
+    #[tokio::test]
+    async fn response_controls_do_not_dispatch_or_poll_the_tail_inside_the_handler() {
         for case in ["response-owned-ready", "response-owned-timer-only"] {
             let runtime = Fake::default();
             let dispatched = Arc::new(DispatchReturn::default());
@@ -1464,8 +1461,10 @@ mod tests {
                 json!({}),
                 Some(Arc::clone(&dispatched)),
             );
-            let response =
-                block_on(router.oneshot(request(case, "https://example.com/unused"))).unwrap();
+            let response = router
+                .oneshot(request(case, "https://example.com/unused"))
+                .await
+                .unwrap();
             assert_eq!(response.status(), 200);
             assert!(runtime.0.lock().unwrap().is_empty());
             dispatched.mark_returned();
@@ -1473,10 +1472,15 @@ mod tests {
             let BodyPayload::Stream(mut stream) = payload else {
                 panic!("control must stream")
             };
-            let mut bytes = block_on(stream.next()).unwrap().unwrap().to_vec();
+            let mut bytes = stream.next().await.unwrap().unwrap().to_vec();
             assert_eq!(bytes, b" ");
             assert!(runtime.0.lock().unwrap().is_empty());
-            bytes.extend(block_on(Body::from_stream(stream).into_bytes_bounded(4096)).unwrap());
+            bytes.extend(
+                Body::from_stream(stream)
+                    .into_bytes_bounded(4096)
+                    .await
+                    .unwrap(),
+            );
             let report: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(report["case"], case);
             assert_eq!(report["handler_returned_at_first_poll"], true);
@@ -1491,16 +1495,5 @@ mod tests {
             assert_eq!(*runtime.0.lock().unwrap(), expected);
             drop(body_owner);
         }
-    }
-
-    #[test]
-    fn probe_rejects_remote_target_before_any_sdk_work() {
-        let runtime = Fake::default();
-        let router = router(Arc::new(runtime.clone()), json!({}), None);
-        let response =
-            block_on(router.oneshot(request("eager-single", "https://example.com/g3/one")))
-                .unwrap();
-        assert_eq!(response.status(), 400);
-        assert!(runtime.0.lock().unwrap().is_empty());
     }
 }

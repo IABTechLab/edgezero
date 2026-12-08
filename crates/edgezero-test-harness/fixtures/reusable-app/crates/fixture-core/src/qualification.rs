@@ -363,16 +363,16 @@ mod tests {
             && event["message"] == "retained-warning-control"));
     }
 
-    #[test]
-    fn finite_source_releases_once_and_never_polls_after_terminal() {
+    #[tokio::test]
+    async fn finite_source_releases_once_and_never_polls_after_terminal() {
         let trace = test_trace("normal");
         let mut source = ProbeSource::new(Arc::clone(&trace));
         let mut bytes = 0;
-        futures::executor::block_on(async {
+        {
             while let Some(chunk) = source.next().await {
                 bytes += chunk.expect("source chunk").len();
             }
-        });
+        }
         assert_eq!(bytes, 3072);
         drop(source);
         let counters = trace.counters.lock().expect("counters");
