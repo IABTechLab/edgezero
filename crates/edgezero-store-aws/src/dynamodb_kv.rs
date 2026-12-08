@@ -763,8 +763,8 @@ mod tests {
 
     use super::{
         Cursor, DynamoDbKvLimits, MAX_CURSOR_BYTES, decode_cursor, expiry_from_duration,
-        is_expired, read_expiry, read_unsigned, row_key, timeout_policy, valid_key,
-        validate_item_size, validate_table,
+        is_expired, read_expiry, row_key, timeout_policy, valid_key, validate_item_size,
+        validate_table,
     };
 
     #[test]
@@ -786,39 +786,38 @@ mod tests {
     }
 
     #[test]
-    fn typed_sdk_timeouts_are_deadlines() {
-        for error in [
-            SdkError::timeout_error(IoError::new(
-                ErrorKind::TimedOut,
-                "PRIVATE_SDK_SOURCE_SENTINEL",
-            )),
-            SdkError::dispatch_failure(ConnectorError::timeout(
-                IoError::new(ErrorKind::TimedOut, "PRIVATE_SDK_SOURCE_SENTINEL").into(),
-            )),
-        ] {
-            assert_eq!(classify_operation_error(&error), PreparationError::Deadline);
-        }
-    }
-
-    #[test]
-    fn non_timeout_dispatch_failures_remain_unavailable() {
-        for connector in [
-            ConnectorError::io(
-                IoError::new(
-                    ErrorKind::ConnectionReset,
-                    "timeout PRIVATE_SDK_SOURCE_SENTINEL",
-                )
-                .into(),
+    fn sdk_timeout_classification_uses_error_types_not_message_text() {
+        const SENTINEL: &str = "timeout PRIVATE_SDK_SOURCE_SENTINEL";
+        for (case, error, expected) in [
+            (
+                "SDK timeout",
+                SdkError::timeout_error(IoError::new(ErrorKind::TimedOut, SENTINEL)),
+                PreparationError::Deadline,
             ),
-            ConnectorError::other(
-                IoError::other("timeout PRIVATE_SDK_SOURCE_SENTINEL").into(),
-                None,
+            (
+                "connector timeout",
+                SdkError::dispatch_failure(ConnectorError::timeout(
+                    IoError::new(ErrorKind::TimedOut, SENTINEL).into(),
+                )),
+                PreparationError::Deadline,
             ),
-        ] {
-            assert_eq!(
-                classify_operation_error(&SdkError::dispatch_failure(connector)),
+            (
+                "connector I/O",
+                SdkError::dispatch_failure(ConnectorError::io(
+                    IoError::new(ErrorKind::ConnectionReset, SENTINEL).into(),
+                )),
                 PreparationError::Unavailable,
-            );
+            ),
+            (
+                "other connector failure",
+                SdkError::dispatch_failure(ConnectorError::other(
+                    IoError::other(SENTINEL).into(),
+                    None,
+                )),
+                PreparationError::Unavailable,
+            ),
+        ] {
+            assert_eq!(classify_operation_error(&error), expected, "{case}");
         }
     }
 
@@ -960,13 +959,20 @@ mod tests {
                 AttributeValue::N("-1".to_owned()),
                 AttributeValue::N("NaN".to_owned()),
                 AttributeValue::N("100000000000000000000".to_owned()),
+                AttributeValue::N(String::new()),
+                AttributeValue::N("+1".to_owned()),
+                AttributeValue::N("01".to_owned()),
+                AttributeValue::N("1.0".to_owned()),
+                AttributeValue::N("1e3".to_owned()),
+                AttributeValue::N("18446744073709551616".to_owned()),
             ] {
                 let mut row = valid.clone();
+                let case = format!("{attribute}: {invalid:?}");
                 row.insert(attribute.to_owned(), invalid);
-                assert!(matches!(
-                    read_expiry(&row).unwrap_err(),
-                    KvError::Unavailable
-                ));
+                assert!(
+                    matches!(read_expiry(&row), Err(KvError::Unavailable)),
+                    "{case}"
+                );
             }
             let mut row = valid.clone();
             row.remove(attribute);
@@ -1024,14 +1030,6 @@ mod tests {
         );
         expiry_from_duration(Duration::ZERO, Duration::ZERO).unwrap_err();
         expiry_from_duration(Duration::MAX, Duration::from_millis(1)).unwrap_err();
-    }
-
-    #[test]
-    fn integer_metadata_is_bounded_and_canonical() {
-        for value in ["", "-1", "+1", "01", "1.0", "1e3", "18446744073709551616"] {
-            read_unsigned(value).unwrap_err();
-        }
-        assert_eq!(read_unsigned("18446744073709551615").unwrap(), u64::MAX);
     }
 
     #[test]

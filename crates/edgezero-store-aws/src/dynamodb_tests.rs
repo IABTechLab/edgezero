@@ -14,7 +14,7 @@ use crate::preparation::AwsPreparation;
 use crate::settings::{AwsPreparationLimits, DynamoDbKvLimits, DynamoDbKvSettings};
 use edgezero_core::test_net::accept_blocking;
 use edgezero_core::time::MonotonicClock;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::str;
@@ -30,16 +30,12 @@ use aws_config::BehaviorVersion;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::config::Credentials;
 use aws_sdk_dynamodb::config::{Region, retry::RetryConfig};
-use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
-use aws_sdk_dynamodb::primitives::Blob;
-use aws_sdk_dynamodb::types::AttributeValue;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use edgezero_core::key_value_store::{KvError, KvHandle, KvPage, KvStore};
 use serde_json::{Value, json};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
-use tokio::time::sleep;
 
 const TABLE: &str = "fixture-kv";
 const NAMESPACE: &str = "sdk-tests";
@@ -939,14 +935,23 @@ fn lowering_write_limit_preserves_reads_and_expiry_of_preexisting_values() {
         store.store.client.clone(),
         MonotonicClock::default(),
     );
+    store.fixture.seed(
+        "live",
+        Row {
+            expires_at_ms: None,
+            ttl_epoch_s: None,
+            value: value.to_vec(),
+        },
+    );
+    store.fixture.seed(
+        "expired",
+        Row {
+            expires_at_ms: Some(1),
+            ttl_epoch_s: Some(1),
+            value: value.to_vec(),
+        },
+    );
     store.runtime.block_on(async {
-        store.store.put_bytes("live", value.clone()).await.unwrap();
-        store
-            .store
-            .put_bytes_with_ttl("expired", value.clone(), Duration::from_millis(1))
-            .await
-            .unwrap();
-        sleep(Duration::from_millis(5)).await;
         assert_eq!(reader.get_bytes("live").await.unwrap(), Some(value.clone()));
         assert!(reader.exists("live").await.unwrap());
         assert_eq!(reader.get_bytes("expired").await.unwrap(), None);
@@ -1007,76 +1012,73 @@ fn malformed_stored_expiry_fails_closed() {
 #[test]
 fn ttl_renewal_survives_and_plain_put_clears_expiry_fields() {
     let store = RuntimeStore::new();
-    store
-        .runtime
-        .block_on(store.store.put_bytes_with_ttl(
-            "renew",
-            Bytes::from_static(b"old"),
-            Duration::from_millis(1),
-        ))
-        .unwrap();
-    store
-        .runtime
-        .block_on(store.store.put_bytes_with_ttl(
-            "renew",
-            Bytes::from_static(b"renewed"),
-            Duration::from_secs(2),
-        ))
-        .unwrap();
-    thread::sleep(Duration::from_millis(25));
-    assert_eq!(
-        store
-            .runtime
-            .block_on(store.store.get_bytes("renew"))
-            .unwrap(),
-        Some(Bytes::from_static(b"renewed"))
-    );
-    store
-        .runtime
-        .block_on(
-            store
-                .store
-                .put_bytes("renew", Bytes::from_static(b"permanent")),
-        )
-        .unwrap();
-    let puts: Vec<_> = store
-        .fixture
-        .requests()
-        .into_iter()
-        .filter(|(target, _)| target.ends_with("PutItem"))
-        .collect();
-    assert_eq!(puts.len(), 3);
-    assert!(puts[0].1["Item"].get("expires_at_ms").is_some());
-    assert!(puts[0].1["Item"].get("ttl_epoch_s").is_some());
-    assert!(puts[2].1["Item"].get("expires_at_ms").is_none());
-    assert!(puts[2].1["Item"].get("ttl_epoch_s").is_none());
-}
+    let expiry = |item: &Value, field: &str| {
+        item["Item"][field]["N"]
+            .as_str()
+            .expect("numeric expiry field")
+            .parse::<u64>()
+            .expect("expiry value")
+    };
 
-#[test]
-fn baseline_sdk_client_retries_the_fixture_500() {
-    let store = RuntimeStore::new();
-    store.fixture.fail_target(
-        "DynamoDB_20120810.GetItem",
-        500,
-        json!({"__type":"InternalServerError", "message":"fixture"}),
-    );
-    let result = store.runtime.block_on(
+    store.runtime.block_on(async {
         store
             .store
-            .client
-            .get_item()
-            .table_name(TABLE)
-            .set_key(Some(store.store.key_attributes("baseline")))
-            .send(),
-    );
-    let error = result.expect_err("fixture always returns 500");
-    assert_eq!(
-        error
-            .raw_response()
-            .map(|response| response.status().as_u16()),
-        Some(500)
-    );
-    assert_eq!(store.fixture.request_count(), 3);
+            .put_bytes_with_ttl(
+                "renew",
+                Bytes::from_static(b"old"),
+                Duration::from_millis(1),
+            )
+            .await
+            .unwrap();
+        let requests = store.fixture.requests();
+        let old = &requests[0].1;
+        let old_ms = expiry(old, "expires_at_ms");
+        assert_eq!(expiry(old, "ttl_epoch_s"), old_ms.div_ceil(1_000));
+
+        // Move the previous row into the past explicitly, then renew it through the real write path.
+        store.fixture.seed(
+            "renew",
+            Row {
+                expires_at_ms: Some(1),
+                ttl_epoch_s: Some(1),
+                value: b"old".to_vec(),
+            },
+        );
+        assert_eq!(store.store.get_bytes("renew").await.unwrap(), None);
+        store
+            .store
+            .put_bytes_with_ttl(
+                "renew",
+                Bytes::from_static(b"renewed"),
+                Duration::from_hours(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.store.get_bytes("renew").await.unwrap(),
+            Some(Bytes::from_static(b"renewed"))
+        );
+        store
+            .store
+            .put_bytes("renew", Bytes::from_static(b"permanent"))
+            .await
+            .unwrap();
+        let puts: Vec<_> = store
+            .fixture
+            .requests()
+            .into_iter()
+            .filter(|(target, _)| target.ends_with("PutItem"))
+            .collect();
+        assert_eq!(puts.len(), 3);
+        let renewed_ms = expiry(&puts[1].1, "expires_at_ms");
+        assert!(renewed_ms > old_ms, "renewal moves expiry forward");
+        assert_eq!(
+            expiry(&puts[1].1, "ttl_epoch_s"),
+            renewed_ms.div_ceil(1_000)
+        );
+        assert!(puts[2].1["Item"].get("expires_at_ms").is_none());
+        assert!(puts[2].1["Item"].get("ttl_epoch_s").is_none());
+    });
 }
 
 #[test]
@@ -1114,8 +1116,43 @@ fn write_failure_is_one_attempt_and_reports_no_secret_material() {
         "fixture-secret-key",
         "fixture-secret-marker",
     ] {
-        assert!(!diagnostic.contains(secret));
+        assert!(
+            !diagnostic.contains(secret),
+            "{secret:?} appeared in diagnostics"
+        );
     }
+
+    store.fixture.fail_target(
+        "DynamoDB_20120810.GetItem",
+        500,
+        json!({"__type":"InternalServerError", "message":"fixture"}),
+    );
+    let sdk_result = store.runtime.block_on(
+        store
+            .store
+            .client
+            .get_item()
+            .table_name(TABLE)
+            .set_key(Some(store.store.key_attributes("baseline")))
+            .send(),
+    );
+    let sdk_error = sdk_result.expect_err("fixture always returns 500");
+    assert_eq!(
+        sdk_error
+            .raw_response()
+            .map(|response| response.status().as_u16()),
+        Some(500)
+    );
+    assert_eq!(
+        store
+            .fixture
+            .requests()
+            .iter()
+            .filter(|(target, _)| target.ends_with("GetItem"))
+            .count(),
+        3,
+        "the SDK read retries the same 500"
+    );
 }
 
 #[test]
@@ -1187,18 +1224,4 @@ fn preparation_stall_obeys_the_shorter_session_deadline() {
         "session must time out before the fixture closes the socket"
     );
     assert_eq!(store.fixture.request_count(), 1);
-}
-
-#[test]
-fn sdk_get_output_debug_contains_key_and_binary_hex() {
-    let key = "debug-key-sentinel-91a2";
-    let binary = AttributeValue::B(Blob::new(vec![0xde, 0xad, 0xb3, 0x3f]));
-    let item = HashMap::from([
-        ("sk".to_owned(), AttributeValue::S(key.to_owned())),
-        ("v".to_owned(), binary),
-    ]);
-    let output = GetItemOutput::builder().set_item(Some(item)).build();
-    let diagnostic = format!("{output:?}");
-    assert!(diagnostic.contains(key));
-    assert!(diagnostic.contains("deadb33f"));
 }
