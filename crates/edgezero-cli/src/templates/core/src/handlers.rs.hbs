@@ -1191,21 +1191,29 @@ mod tests {
     }
 
     #[test]
-    fn fanout_with_empty_input_returns_an_empty_array() {
-        let ctx = fanout_context(&serde_json::json!({"paths": []}).to_string());
-        let response = block_on(fanout(ctx)).expect("fanout response");
-        let payload: serde_json::Value = response.body().to_json().expect("json");
-        assert_eq!(payload, serde_json::json!([]));
-    }
-
-    #[test]
-    fn fanout_rejects_more_than_eight_paths() {
-        let ctx = fanout_context(
-            &serde_json::json!({"paths": ["1", "2", "3", "4", "5", "6", "7", "8", "9"]})
-                .to_string(),
-        );
-        let error = block_on(fanout(ctx)).expect_err("oversized fanout must fail");
-        assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    fn fanout_accepts_empty_and_rejects_oversized_input() {
+        for (case, paths, within_limit) in [
+            ("empty", &[][..], true),
+            (
+                "nine paths",
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9"][..],
+                false,
+            ),
+        ] {
+            let ctx = fanout_context(&serde_json::json!({"paths": paths}).to_string());
+            let result = block_on(fanout(ctx));
+            if within_limit {
+                let response = result.expect(case);
+                let payload: serde_json::Value = response.body().to_json().expect(case);
+                assert_eq!(payload, serde_json::json!([]), "{case}");
+            } else {
+                assert_eq!(
+                    result.expect_err(case).status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]

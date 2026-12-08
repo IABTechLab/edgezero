@@ -2267,18 +2267,22 @@ mod tests {
     /// requires an explicit `--older-than`. The check runs before any manifest
     /// or store access, so it is testable in isolation.
     #[test]
-    fn config_gc_yes_requires_explicit_older_than() {
-        let args = ConfigGcArgs {
-            adapter: "fastly".to_owned(),
-            yes: true,
-            older_than: None,
-            ..ConfigGcArgs::default()
-        };
-        let err = run_config_gc(&args).expect_err("--yes without --older-than must be rejected");
-        assert!(
-            err.contains("requires an explicit"),
-            "must explain the requirement: {err}"
-        );
+    fn config_gc_yes_requires_explicit_nonzero_age() {
+        for (older_than, expected) in [
+            (None, "requires an explicit"),
+            (Some("0"), "resolves to 0 seconds"),
+            (Some("0s"), "resolves to 0 seconds"),
+            (Some("0d"), "resolves to 0 seconds"),
+        ] {
+            let args = ConfigGcArgs {
+                adapter: "fastly".to_owned(),
+                yes: true,
+                older_than: older_than.map(str::to_owned),
+                ..ConfigGcArgs::default()
+            };
+            let err = run_config_gc(&args).expect_err("destructive GC needs a nonzero age");
+            assert!(err.contains(expected), "older_than={older_than:?}: {err}");
+        }
     }
 
     /// The PUBLIC runner rejects `dry_run` + `yes` together, not only clap: a
@@ -2313,28 +2317,6 @@ mod tests {
             assert!(
                 err.contains("mutually exclusive"),
                 "conflict must win over the threshold for older_than={older_than:?}: {err}"
-            );
-        }
-    }
-
-    /// `--older-than 0 --yes` parses, but asserts NOTHING --
-    /// it makes every orphan eligible, including one superseded a second ago whose
-    /// pointer POPs still serve. A destructive run must reject it (a dry-run may
-    /// still preview at zero — see `config_gc_dry_run_allows_missing_older_than`).
-    #[test]
-    fn config_gc_yes_rejects_zero_older_than() {
-        for raw in ["0", "0s", "0d"] {
-            let args = ConfigGcArgs {
-                adapter: "fastly".to_owned(),
-                yes: true,
-                older_than: Some(raw.to_owned()),
-                ..ConfigGcArgs::default()
-            };
-            let err = run_config_gc(&args)
-                .expect_err("a zero window on a destructive run must be rejected");
-            assert!(
-                err.contains("resolves to 0 seconds"),
-                "`--older-than {raw}` must be rejected as a no-op assertion, got: {err}"
             );
         }
     }

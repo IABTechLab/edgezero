@@ -796,38 +796,18 @@ mod tests {
 
     #[test]
     fn env_prefix_from_name_matches_runtime_app_name_prefix_exactly() {
-        // The scaffold's documentation has to advertise the exact
-        // env-var spelling the runtime reads, not the source-form
-        // lowercase. Mirror `edgezero_core::app_config::app_name_prefix`
-        // EXACTLY: uppercase, `-`→`_`. A drift here would teach
-        // operators to set `my-app__SERVICE__TIMEOUT_MS=...` which
-        // the runtime silently ignores.
-        assert_eq!(env_prefix_from_name("my-app"), "MY_APP");
-        assert_eq!(env_prefix_from_name("app-demo"), "APP_DEMO");
-        assert_eq!(env_prefix_from_name("foo"), "FOO");
-        assert_eq!(env_prefix_from_name("a_b-c"), "A_B_C");
-        // Digit-leading: sanitize_crate_name emits `_123app` -- the
-        // underscore is preserved and the uppercase form is correct
-        // for the runtime overlay.
-        assert_eq!(env_prefix_from_name("_123app"), "_123APP");
-    }
-
-    #[test]
-    fn env_prefix_from_name_agrees_with_runtime_app_name_prefix() {
-        // Pin agreement with the runtime by calling the actual
-        // runtime function. If a future change to
-        // `edgezero_core::app_config::app_name_prefix` updates the
-        // normalisation rule (adds character handling, strips a
-        // prefix, etc.) without a matching change here, this test
-        // catches the drift immediately and the scaffold's
-        // documentation stays correct.
-        for name in ["app-demo", "my-app", "foo", "a-b-c", "x", "_123app"] {
-            let runtime_shape = app_name_prefix(name);
-            assert_eq!(
-                env_prefix_from_name(name),
-                runtime_shape,
-                "scaffold env_prefix_from_name drifted from runtime app_name_prefix for {name:?}"
-            );
+        for (name, expected) in [
+            ("my-app", "MY_APP"),
+            ("app-demo", "APP_DEMO"),
+            ("foo", "FOO"),
+            ("a_b-c", "A_B_C"),
+            ("_123app", "_123APP"),
+            ("a-b-c", "A_B_C"),
+            ("x", "X"),
+        ] {
+            let prefix = env_prefix_from_name(name);
+            assert_eq!(prefix, expected, "{name}: expected prefix");
+            assert_eq!(prefix, app_name_prefix(name), "{name}: runtime agreement");
         }
     }
 
