@@ -1159,27 +1159,6 @@ mod tests {
     }
 
     #[test]
-    fn bad_gateway_and_gateway_timeout_surface() {
-        for (err, code, msg) in [
-            (
-                EdgeError::bad_gateway("upstream refused"),
-                StatusCode::BAD_GATEWAY,
-                "upstream refused",
-            ),
-            (
-                EdgeError::gateway_timeout("deadline expired"),
-                StatusCode::GATEWAY_TIMEOUT,
-                "deadline expired",
-            ),
-        ] {
-            assert_eq!(err.status(), code);
-            assert_eq!(err.message(), msg);
-            assert!(err.inner().is_none());
-            assert!(err.to_string().contains(msg));
-        }
-    }
-
-    #[test]
     fn bad_gateway_and_gateway_timeout_json_shape() {
         for (err, code, kind, msg) in [
             (
@@ -1231,24 +1210,26 @@ mod tests {
                 "gateway timeout",
             ),
         ] {
-            let response = err.into_response().expect("response");
-            assert_eq!(response.status().as_u16(), code);
+            let original = if code == 502 { "nope" } else { "late" };
+            assert_eq!(err.status().as_u16(), code, "{kind}: status");
+            assert_eq!(err.message(), original, "{kind}: diagnostic message");
+            assert!(err.inner().is_none(), "{kind}: no inner error");
+            assert!(
+                err.to_string().contains(original),
+                "{kind}: Display diagnostic"
+            );
+            let response = err.into_response().expect(kind);
+            assert_eq!(response.status().as_u16(), code, "{kind}: response status");
             let body_json = parse_body(response);
-            assert_eq!(body_json["error"]["status"], code);
-            assert_eq!(body_json["error"]["kind"], serde_json::Value::from(kind));
-            assert_eq!(body_json["error"]["message"], serde_json::Value::from(msg));
-            assert!(
-                body_json["error"].get("field_path").is_none(),
-                "502/504 carry no field_path"
-            );
-            assert!(
-                body_json["error"].get("reason").is_none(),
-                "reason is not part of the wire shape"
-            );
-            assert!(
-                body_json["error"].get("cause").is_none(),
-                "cause is not part of the wire shape"
-            );
+            assert_eq!(body_json["error"]["status"], code, "{kind}: body status");
+            assert_eq!(body_json["error"]["kind"], kind, "{kind}: body kind");
+            assert_eq!(body_json["error"]["message"], msg, "{kind}: public message");
+            for field in ["field_path", "reason", "cause"] {
+                assert!(
+                    body_json["error"].get(field).is_none(),
+                    "{kind}: {field} is not public"
+                );
+            }
         }
     }
 
@@ -1439,13 +1420,6 @@ mod tests {
     }
 
     #[test]
-    fn bad_request_sets_status_and_message() {
-        let err = EdgeError::bad_request("oops");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(err.message(), "oops");
-    }
-
-    #[test]
     fn bare_gateway_timeout_is_unspecified() {
         let EdgeError::GatewayTimeout { cause, .. } = EdgeError::gateway_timeout("x") else {
             panic!("expected GatewayTimeout");
@@ -1455,50 +1429,54 @@ mod tests {
 
     #[test]
     fn config_out_of_date_constructor_round_trips() {
-        let err = EdgeError::config_out_of_date("missing field", "feature.new_checkout");
-        match err {
-            EdgeError::ConfigOutOfDate {
+        for (case, field_path) in [("anchored", "feature.new_checkout"), ("unanchored", "")] {
+            let error = EdgeError::config_out_of_date("missing field", field_path);
+            assert_eq!(
+                error.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}: status"
+            );
+            assert_eq!(error.message(), "missing field", "{case}: message");
+            assert!(error.inner().is_none(), "{case}: no inner error");
+            let EdgeError::ConfigOutOfDate {
                 message,
-                field_path,
-            } => {
-                assert_eq!(message, "missing field");
-                assert_eq!(field_path, "feature.new_checkout");
+                field_path: stored,
+            } = &error
+            else {
+                panic!("{case}: expected ConfigOutOfDate");
+            };
+            assert_eq!(message, "missing field", "{case}: constructor message");
+            assert_eq!(stored, field_path, "{case}: constructor field");
+            let body = parse_body(error.into_response().expect(case));
+            assert_eq!(
+                body["error"]["kind"], "config_out_of_date",
+                "{case}: body kind"
+            );
+            if field_path.is_empty() {
+                assert!(
+                    body["error"].get("field_path").is_none(),
+                    "{case}: omitted field"
+                );
+            } else {
+                assert_eq!(
+                    body["error"]["field_path"], field_path,
+                    "{case}: body field"
+                );
             }
-            EdgeError::BadGateway { .. }
-            | EdgeError::BadRequest { .. }
-            | EdgeError::GatewayTimeout { .. }
-            | EdgeError::Internal { .. }
-            | EdgeError::MethodNotAllowed { .. }
-            | EdgeError::NotFound { .. }
-            | EdgeError::NotImplemented { .. }
-            | EdgeError::RequestHeaderFieldsTooLarge { .. }
-            | EdgeError::RequestTimeout { .. }
-            | EdgeError::ResponseTooLarge { .. }
-            | EdgeError::ServiceUnavailable { .. }
-            | EdgeError::ClientIdentity { .. }
-            | EdgeError::StoreExtraction { .. }
-            | EdgeError::UriTooLong { .. }
-            | EdgeError::PayloadTooLarge { .. }
-            | EdgeError::Validation { .. } => panic!("expected ConfigOutOfDate"),
         }
     }
 
     #[test]
-    fn config_out_of_date_sets_status_and_message() {
-        let err = EdgeError::config_out_of_date("schema mismatch", "service.timeout_ms");
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.message(), "schema mismatch");
-        assert!(err.inner().is_none());
-    }
-
-    #[test]
-    fn store_deserialization_from_serde_extracts_path_and_message() {
+    fn store_deserialization_from_serde_preserves_path_structure_and_redacts_keys() {
         use serde::Deserialize;
+        use std::collections::BTreeMap;
 
         #[derive(Debug, Deserialize)]
         struct Outer {
             #[expect(dead_code, reason = "only used to drive deserialization")]
-            service: Inner,
+            items: Option<BTreeMap<String, Inner>>,
+            #[expect(dead_code, reason = "only used to drive deserialization")]
+            service: Option<Inner>,
         }
 
         #[derive(Debug, Deserialize)]
@@ -1507,132 +1485,80 @@ mod tests {
             timeout_ms: u32,
         }
 
-        // Feed JSON that puts a string where u32 is expected to force a
-        // type-mismatch error at path `service.timeout_ms`.
-        let json = json!({"service": {"timeout_ms": "not-a-number"}}).to_string();
-        let de = &mut serde_json::Deserializer::from_str(&json);
-        let result: Result<Outer, _> = serde_path_to_error::deserialize(de);
-        let serde_err = result.expect_err("expected deserialization error");
-
-        let err = EdgeError::store_deserialization_from_serde(&serde_err);
-
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!err.message().is_empty());
-        let EdgeError::StoreExtraction {
-            field_path: Some(field_path),
-            reason: StoreExtractionReason::Deserialization,
-            ..
-        } = err
-        else {
-            panic!("expected deserialization store extraction");
-        };
-        // String segments redacted, structure preserved.
-        assert_eq!(field_path, "<redacted>.<redacted>");
-    }
-
-    #[test]
-    fn store_deserialization_from_serde_redacts_map_key_from_path_and_message() {
-        use serde::Deserialize;
-        use std::collections::BTreeMap;
-
-        #[derive(Debug, Deserialize)]
-        struct Outer {
-            #[expect(dead_code, reason = "only used to drive deserialization")]
-            items: BTreeMap<String, Inner>,
-        }
-        #[derive(Debug, Deserialize)]
-        struct Inner {
-            #[expect(dead_code, reason = "only used to drive deserialization")]
-            port: u32,
-        }
-
-        // A MAP KEY holding a secret. The type error is under that key, so the
-        // serde path is `items.SECRET_MAP_KEY.port`. It must reach NEITHER the
-        // message NOR the field_path: a map key is indistinguishable from a struct
-        // field in the serde path, so every string segment is redacted (structure
-        // kept).
         const SENTINEL: &str = "SUPER_SECRET_MAP_KEY";
-        let json = json!({"items": {(SENTINEL): {"port": "nope"}}}).to_string();
-        let de = &mut serde_json::Deserializer::from_str(&json);
-        let result: Result<Outer, _> = serde_path_to_error::deserialize(de);
-        let serde_err = result.expect_err("expected deserialization error");
-
-        let err = EdgeError::store_deserialization_from_serde(&serde_err);
-        let EdgeError::StoreExtraction {
-            field_path: Some(field_path),
-            message,
-            reason: StoreExtractionReason::Deserialization,
-        } = err
-        else {
-            panic!("expected deserialization store extraction");
-        };
-        assert!(
-            !message.contains(SENTINEL),
-            "a stored map key must never reach the message: {message}"
-        );
-        assert!(
-            !field_path.contains(SENTINEL),
-            "a stored map key must never reach the field_path: {field_path}"
-        );
-        // Structure is preserved (items.<key>.port -> redacted, dotted).
-        assert_eq!(field_path, "<redacted>.<redacted>.<redacted>");
-    }
-
-    #[test]
-    fn store_deserialization_from_serde_root_error_passes_through_sentinel() {
-        use serde::Deserialize;
-
-        #[derive(Debug, Deserialize)]
-        struct Root {
-            #[expect(dead_code, reason = "only used to drive deserialization")]
-            value: u32,
+        for (case, input, expected) in [
+            (
+                "struct member",
+                json!({"service": {"timeout_ms": "not-a-number"}}),
+                "<redacted>.<redacted>",
+            ),
+            (
+                "private map key",
+                json!({"items": {(SENTINEL): {"timeout_ms": "nope"}}}),
+                "<redacted>.<redacted>.<redacted>",
+            ),
+            ("root sentinel", json!("not-an-object"), "."),
+        ] {
+            let input_text = input.to_string();
+            let decoder = &mut serde_json::Deserializer::from_str(&input_text);
+            let result: Result<Outer, _> = serde_path_to_error::deserialize(decoder);
+            let source = result.expect_err(case);
+            let error = EdgeError::store_deserialization_from_serde(&source);
+            assert_eq!(
+                error.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}: status"
+            );
+            let EdgeError::StoreExtraction {
+                field_path: Some(path),
+                message,
+                reason: StoreExtractionReason::Deserialization,
+            } = error
+            else {
+                panic!("{case}: expected deserialization store extraction");
+            };
+            assert_eq!(path, expected, "{case}: structured path");
+            assert!(
+                !message.is_empty() && !message.contains(SENTINEL),
+                "{case}: redacted message"
+            );
+            assert!(!path.contains(SENTINEL), "{case}: redacted path");
+            if expected == "." {
+                assert_eq!(path, source.path().to_string(), "{case}: library sentinel");
+            }
         }
-
-        // A valid JSON string instead of an object causes a root-level error. serde_path_to_error
-        // returns "." as the path sentinel in this case.
-        let json = json!("not-an-object").to_string();
-        let de = &mut serde_json::Deserializer::from_str(&json);
-        let result: Result<Root, _> = serde_path_to_error::deserialize(de);
-        let serde_err = result.expect_err("expected deserialization error");
-
-        let expected_path = serde_err.path().to_string();
-        let err = EdgeError::store_deserialization_from_serde(&serde_err);
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let EdgeError::StoreExtraction {
-            field_path: Some(field_path),
-            reason: StoreExtractionReason::Deserialization,
-            ..
-        } = err
-        else {
-            panic!("expected deserialization store extraction");
-        };
-        // The serde constructor passes the library's path through verbatim;
-        // for root-level errors that is ".".
-        assert_eq!(
-            field_path, expected_path,
-            "field_path should match serde_path_to_error sentinel"
-        );
     }
 
     #[test]
-    fn config_store_error_internal_maps_to_internal_server_error() {
-        let err = EdgeError::from(ConfigStoreError::internal(anyhow::anyhow!("boom")));
-        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(err.message().contains("boom"));
-    }
-
-    #[test]
-    fn config_store_error_invalid_key_maps_to_bad_request() {
-        let err = EdgeError::from(ConfigStoreError::invalid_key("invalid config key"));
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(err.message(), "config store rejected the requested key");
-    }
-
-    #[test]
-    fn config_store_error_unavailable_maps_to_service_unavailable() {
-        let err = EdgeError::from(ConfigStoreError::unavailable("backend offline"));
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.message(), "config store is unavailable");
+    fn config_store_error_maps_status_and_message() {
+        for (case, source, status, message) in [
+            (
+                "internal",
+                ConfigStoreError::internal(anyhow::anyhow!("boom")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "boom",
+            ),
+            (
+                "invalid key",
+                ConfigStoreError::invalid_key("invalid config key"),
+                StatusCode::BAD_REQUEST,
+                "config store rejected the requested key",
+            ),
+            (
+                "unavailable",
+                ConfigStoreError::unavailable("backend offline"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "config store is unavailable",
+            ),
+        ] {
+            let error = EdgeError::from(source);
+            assert_eq!(error.status(), status, "{case}: status");
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
+                assert!(error.message().contains(message), "{case}: cause");
+            } else {
+                assert_eq!(error.message(), message, "{case}: safe message");
+            }
+        }
     }
 
     #[test]
@@ -1704,66 +1630,51 @@ mod tests {
     }
 
     #[test]
-    fn method_not_allowed_handles_empty_allowed_list() {
-        let err = EdgeError::method_not_allowed(&Method::GET, &[]);
-        assert_eq!(err.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert!(err.message().contains("(none)"));
-    }
-
-    #[test]
-    fn method_not_allowed_lists_methods_sorted() {
-        let err = EdgeError::method_not_allowed(
-            &Method::POST,
-            &[Method::GET, Method::DELETE, Method::GET],
-        );
-        assert_eq!(err.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert!(err.message().contains("allowed: DELETE, GET"));
-        assert_eq!(
-            err.to_string(),
-            "method POST not allowed; allowed: DELETE, GET"
-        );
-        let EdgeError::MethodNotAllowed { allowed, .. } = err else {
-            panic!("expected MethodNotAllowed");
-        };
-        assert_eq!(allowed, vec![Method::DELETE, Method::GET]);
-    }
-
-    #[test]
-    fn method_not_allowed_response_emits_sorted_deduplicated_allow_header() {
-        let response = EdgeError::method_not_allowed(
-            &Method::POST,
-            &[Method::GET, Method::DELETE, Method::GET],
-        )
-        .into_response()
-        .expect("response");
-
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(
-            response.headers().get(ALLOW).expect("Allow header"),
-            "DELETE, GET"
-        );
-    }
-
-    #[test]
-    fn not_found_sets_status_and_message() {
-        let err = EdgeError::not_found("/missing");
-        assert_eq!(err.status(), StatusCode::NOT_FOUND);
-        assert!(err.message().contains("/missing"));
-    }
-
-    #[test]
-    fn service_unavailable_sets_status_and_message() {
-        let err = EdgeError::service_unavailable("config store unavailable");
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.message(), "config store unavailable");
-    }
-
-    #[test]
-    fn validation_sets_status_and_message() {
-        let err = EdgeError::validation("invalid input");
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(err.message(), "invalid input");
-        assert!(err.inner().is_none());
+    fn method_not_allowed_preserves_sorted_unique_methods_in_message_and_response() {
+        for (case, attempted, supplied, expected, message, header) in [
+            ("empty", Method::GET, &[][..], &[][..], "(none)", Some("")),
+            (
+                "unsorted with duplicate",
+                Method::POST,
+                &[Method::GET, Method::DELETE, Method::GET][..],
+                &[Method::DELETE, Method::GET][..],
+                "allowed: DELETE, GET",
+                Some("DELETE, GET"),
+            ),
+        ] {
+            let error = EdgeError::method_not_allowed(&attempted, supplied);
+            assert_eq!(
+                error.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{case}: status"
+            );
+            assert!(error.message().contains(message), "{case}: diagnostic");
+            let EdgeError::MethodNotAllowed { allowed, .. } = &error else {
+                panic!("{case}: wrong variant");
+            };
+            assert_eq!(allowed, expected, "{case}: normalized methods");
+            if !supplied.is_empty() {
+                assert_eq!(
+                    error.to_string(),
+                    "method POST not allowed; allowed: DELETE, GET",
+                    "{case}: Display"
+                );
+            }
+            let response = error.into_response().expect(case);
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{case}: response status"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(ALLOW)
+                    .map(|value| value.to_str().expect(case)),
+                header,
+                "{case}: Allow"
+            );
+        }
     }
 
     fn parse_body(response: Response) -> serde_json::Value {
@@ -1775,55 +1686,92 @@ mod tests {
 
     #[test]
     fn kind_strings_per_variant() {
-        macro_rules! assert_kind {
-            ($err:expr, $expected_kind:literal, $expected_status:literal) => {{
-                let response = $err.into_response().expect("response");
-                assert_eq!(
-                    response.status().as_u16(),
-                    $expected_status,
-                    "status mismatch for kind {}",
-                    $expected_kind
+        for (error, kind, status, message) in [
+            (EdgeError::bad_gateway("x"), "bad_gateway", 502_u16, None),
+            (
+                EdgeError::bad_request("oops"),
+                "bad_request",
+                400,
+                Some("oops"),
+            ),
+            (
+                EdgeError::config_out_of_date("x", "f"),
+                "config_out_of_date",
+                503,
+                None,
+            ),
+            (
+                EdgeError::internal(anyhow::anyhow!("x")),
+                "internal",
+                500,
+                None,
+            ),
+            (
+                EdgeError::method_not_allowed(&Method::GET, &[]),
+                "method_not_allowed",
+                405,
+                None,
+            ),
+            (EdgeError::not_found("/missing"), "not_found", 404, None),
+            (
+                EdgeError::not_implemented("x"),
+                "not_implemented",
+                501,
+                None,
+            ),
+            (
+                EdgeError::response_too_large("x"),
+                "response_too_large",
+                502,
+                None,
+            ),
+            (
+                EdgeError::gateway_timeout("x"),
+                "gateway_timeout",
+                504,
+                None,
+            ),
+            (
+                EdgeError::service_unavailable("config store unavailable"),
+                "service_unavailable",
+                503,
+                Some("config store unavailable"),
+            ),
+            (
+                EdgeError::validation("invalid input"),
+                "validation",
+                422,
+                Some("invalid input"),
+            ),
+        ] {
+            assert_eq!(error.status().as_u16(), status, "{kind}: status");
+            if let Some(expected) = message {
+                assert_eq!(error.message(), expected, "{kind}: diagnostic");
+            }
+            if kind == "not_found" {
+                assert!(
+                    error.message().contains("/missing"),
+                    "{kind}: requested path"
                 );
-                let body = parse_body(response);
-                assert_eq!(
-                    body["error"]["kind"],
-                    serde_json::Value::from($expected_kind),
-                    "kind mismatch"
+            }
+            if kind == "validation" {
+                assert!(error.inner().is_none(), "{kind}: no inner error");
+            }
+            let response = error.into_response().expect(kind);
+            assert_eq!(
+                response.status().as_u16(),
+                status,
+                "{kind}: response status"
+            );
+            let body = parse_body(response);
+            assert_eq!(body["error"]["kind"], kind, "{kind}: body kind");
+            if kind != "config_out_of_date" {
+                assert!(
+                    body["error"].get("field_path").is_none(),
+                    "{kind}: no field path"
                 );
-            }};
+            }
         }
-
-        assert_kind!(EdgeError::bad_gateway("x"), "bad_gateway", 502_u16);
-        assert_kind!(EdgeError::bad_request("x"), "bad_request", 400_u16);
-        assert_kind!(
-            EdgeError::config_out_of_date("x", "f"),
-            "config_out_of_date",
-            503_u16
-        );
-        assert_kind!(
-            EdgeError::internal(anyhow::anyhow!("x")),
-            "internal",
-            500_u16
-        );
-        assert_kind!(
-            EdgeError::method_not_allowed(&Method::GET, &[]),
-            "method_not_allowed",
-            405_u16
-        );
-        assert_kind!(EdgeError::not_found("/x"), "not_found", 404_u16);
-        assert_kind!(EdgeError::not_implemented("x"), "not_implemented", 501_u16);
-        assert_kind!(
-            EdgeError::response_too_large("x"),
-            "response_too_large",
-            502_u16
-        );
-        assert_kind!(EdgeError::gateway_timeout("x"), "gateway_timeout", 504_u16);
-        assert_kind!(
-            EdgeError::service_unavailable("x"),
-            "service_unavailable",
-            503_u16
-        );
-        assert_kind!(EdgeError::validation("x"), "validation", 422_u16);
     }
 
     #[test]
@@ -1851,25 +1799,15 @@ mod tests {
     }
 
     #[test]
-    fn response_too_large_constructors_preserve_unspecified_and_specific_reason() {
-        let EdgeError::ResponseTooLarge { reason, .. } = EdgeError::response_too_large("large")
-        else {
-            panic!("expected ResponseTooLarge");
-        };
-        assert_eq!(reason, ResponseLimitReason::Unspecified);
-
-        let EdgeError::ResponseTooLarge {
-            reason: specific_reason,
-            ..
-        } = EdgeError::response_too_large_with_reason("large", ResponseLimitReason::EncodedBody)
-        else {
-            panic!("expected ResponseTooLarge");
-        };
-        assert_eq!(specific_reason, ResponseLimitReason::EncodedBody);
-    }
-
-    #[test]
     fn response_too_large_preserves_every_reason_without_serializing_it() {
+        let bare = EdgeError::response_too_large("large");
+        assert!(matches!(
+            bare,
+            EdgeError::ResponseTooLarge {
+                reason: ResponseLimitReason::Unspecified,
+                ..
+            }
+        ));
         for reason in [
             ResponseLimitReason::BrotliWindow,
             ResponseLimitReason::BufferedBody,
@@ -2067,43 +2005,5 @@ mod tests {
             assert_eq!(body["error"]["kind"], kind);
             assert!(body["error"].get("field_path").is_none());
         }
-    }
-
-    #[test]
-    fn field_path_only_on_config_out_of_date() {
-        for err in [EdgeError::bad_gateway("x"), EdgeError::gateway_timeout("x")] {
-            let body = parse_body(err.into_response().expect("response"));
-            assert!(
-                body["error"].get("field_path").is_none(),
-                "field_path should be absent for gateway errors"
-            );
-        }
-
-        let bad_req_err = EdgeError::bad_request("x");
-        let bad_req_body = parse_body(bad_req_err.into_response().expect("response"));
-        assert!(
-            bad_req_body["error"].get("field_path").is_none(),
-            "field_path should be absent for BadRequest"
-        );
-
-        let cod_err = EdgeError::config_out_of_date("x", "feature.new_checkout");
-        let cod_body = parse_body(cod_err.into_response().expect("response"));
-        assert_eq!(
-            cod_body["error"]["field_path"],
-            serde_json::Value::from("feature.new_checkout")
-        );
-
-        // Phase-B-review Important: empty `field_path` must OMIT the
-        // key entirely, not emit `"field_path": ""`. The missing-blob path
-        // constructs `ConfigOutOfDate { field_path: String::new(), .. }`
-        // and the spec 6.3.1 response shape says omit when no field
-        // is anchored.
-        let empty_cod_err = EdgeError::config_out_of_date("no remote blob", "");
-        let empty_cod_body = parse_body(empty_cod_err.into_response().expect("response"));
-        assert!(
-            empty_cod_body["error"].get("field_path").is_none(),
-            "field_path key must be absent (not empty string) when ConfigOutOfDate has no anchor: {empty_cod_body}",
-        );
-        assert_eq!(empty_cod_body["error"]["kind"], "config_out_of_date");
     }
 }
