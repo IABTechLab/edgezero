@@ -806,59 +806,36 @@ timeout_ms = 1500
     }
 
     #[test]
-    fn load_app_config_errors_with_io_variant_for_missing_file() {
-        let path = PathBuf::from("/definitely/not/a/real/path/app.toml");
-        let err = load_app_config::<FixtureConfig>(&path, "fixture")
-            .expect_err("missing file must error");
-        assert!(
-            matches!(err, AppConfigError::Io { .. }),
-            "expected Io variant, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn load_app_config_errors_with_parse_variant_for_bad_toml() {
-        let file = write_fixture("{not toml");
-        let err = load_app_config::<FixtureConfig>(file.path(), "fixture")
-            .expect_err("bad TOML must error");
-        assert!(
-            matches!(err, AppConfigError::Parse { .. }),
-            "expected Parse variant, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn load_app_config_errors_with_deserialize_variant_for_unknown_fields() {
-        let file = write_fixture(
-            r#"
-greeting = "hello"
-timeout_ms = 1500
-extra_unknown = "rejected by deny_unknown_fields"
-"#,
-        );
-        let err = load_app_config::<FixtureConfig>(file.path(), "fixture")
-            .expect_err("unknown field must error");
-        assert!(
-            matches!(err, AppConfigError::Deserialize { .. }),
-            "expected Deserialize variant, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn load_app_config_errors_with_validation_variant() {
-        // `timeout_ms = 99` violates `range(min = 100, ..)`.
-        let file = write_fixture(
-            r#"
-greeting = "hello"
-timeout_ms = 99
-"#,
-        );
-        let err = load_app_config::<FixtureConfig>(file.path(), "fixture")
-            .expect_err("validation must error");
-        assert!(
-            matches!(err, AppConfigError::Validation { .. }),
-            "expected Validation variant, got {err:?}"
-        );
+    fn load_app_config_preserves_failure_stage() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join("fixture.toml");
+        for (case, contents) in [
+            ("missing file", None),
+            ("invalid syntax", Some("{not toml")),
+            (
+                "unknown field",
+                Some("greeting = 'hello'\ntimeout_ms = 1500\nextra_unknown = 'denied'"),
+            ),
+            (
+                "invalid field value",
+                Some("greeting = 'hello'\ntimeout_ms = 99"),
+            ),
+        ] {
+            if let Some(text) = contents {
+                fs::write(&path, text).expect(case);
+            }
+            let error = load_app_config::<FixtureConfig>(&path, "fixture").expect_err(case);
+            assert!(
+                matches!(
+                    (case, &error),
+                    ("missing file", AppConfigError::Io { .. })
+                        | ("invalid syntax", AppConfigError::Parse { .. })
+                        | ("unknown field", AppConfigError::Deserialize { .. })
+                        | ("invalid field value", AppConfigError::Validation { .. })
+                ),
+                "{case}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -911,59 +888,46 @@ timeout_ms = 1500
     }
 
     #[test]
-    fn env_overlay_overrides_top_level_string() {
-        let mut table = parse_root_table(
-            r#"
-greeting = "hello"
-"#,
-        );
-        overlay_with_lookup(&mut table, "app-demo", &[("APP_DEMO__GREETING", "hola")])
-            .expect("overlay");
-        assert_eq!(table.get("greeting").and_then(Value::as_str), Some("hola"));
-    }
-
-    #[test]
-    fn env_overlay_overrides_nested_integer_with_coercion() {
-        let mut table = parse_root_table(
-            "
-[service]
-timeout_ms = 1500
-",
-        );
-        overlay_with_lookup(
-            &mut table,
-            "app-demo",
-            &[("APP_DEMO__SERVICE__TIMEOUT_MS", "3000")],
-        )
-        .expect("overlay");
-        assert_eq!(
-            table
-                .get("service")
-                .and_then(Value::as_table)
-                .and_then(|service| service.get("timeout_ms"))
-                .and_then(Value::as_integer),
-            Some(3000)
-        );
-    }
-
-    #[test]
-    fn env_overlay_coerces_boolean_from_true_false_or_numeric() {
-        for (raw, expected) in [("true", true), ("false", false), ("1", true), ("0", false)] {
-            let mut table = parse_root_table(
-                "
-feature_new_checkout = false
-",
-            );
+    fn env_overlay_updates_existing_scalar_types() {
+        let fixture = "greeting = 'hello'\nfeature_new_checkout = false\n[service]\ntimeout_ms = 1500\nratio = 1.5";
+        for (case, raw, expected) in [
+            ("true", "true", true),
+            ("false", "false", false),
+            ("numeric true", "1", true),
+            ("numeric false", "0", false),
+        ] {
+            let mut table = parse_root_table(fixture);
             overlay_with_lookup(
                 &mut table,
                 "app-demo",
-                &[("APP_DEMO__FEATURE_NEW_CHECKOUT", raw)],
+                &[
+                    ("APP_DEMO__GREETING", "hola"),
+                    ("APP_DEMO__SERVICE__TIMEOUT_MS", "3000"),
+                    ("APP_DEMO__FEATURE_NEW_CHECKOUT", raw),
+                    ("APP_DEMO__SERVICE__RATIO", "2.5"),
+                ],
             )
-            .expect("overlay");
+            .expect(case);
+            assert_eq!(
+                table.get("greeting").and_then(Value::as_str),
+                Some("hola"),
+                "{case}: string"
+            );
             assert_eq!(
                 table.get("feature_new_checkout").and_then(Value::as_bool),
                 Some(expected),
-                "raw={raw:?}"
+                "{case}: bool"
+            );
+            let service = table.get("service").and_then(Value::as_table).expect(case);
+            assert_eq!(
+                service.get("timeout_ms").and_then(Value::as_integer),
+                Some(3000),
+                "{case}: integral coercion"
+            );
+            let ratio = service.get("ratio").and_then(Value::as_float).expect(case);
+            assert!(
+                (ratio - 2.5_f64).abs() < f64::EPSILON,
+                "{case}: finite float {ratio}"
             );
         }
     }
@@ -1026,52 +990,26 @@ GREETING_A = "upper"
     }
 
     #[test]
-    fn env_overlay_rejects_scalar_key_containing_double_underscore() {
-        // PR #269 round 4 / F3: `foo__bar` (scalar) and
-        // `[foo] bar` (nested) both build env path
-        // `<PREFIX>__FOO__BAR`. A single env var would
-        // ambiguously override both, so reject at the source.
-        let mut table = parse_root_table(
-            r#"
-foo__bar = "ambiguous"
-"#,
-        );
-        let err = overlay_with_lookup(&mut table, "app-demo", &[])
-            .expect_err("`__` in a config key must error");
-        match err {
-            AppConfigError::EnvOverlay { message, .. } => {
-                assert!(
-                    message.contains("`foo__bar`")
-                        && message.contains("reserved")
-                        && message.contains("env-overlay segment separator"),
-                    "must explain the `__` collision: {message}"
-                );
-            }
-            other => panic!("expected EnvOverlay variant, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn env_overlay_rejects_double_underscore_in_nested_table_key_too() {
-        // The rule applies at every level, not just the root. A
-        // nested `[outer] inner__key` would alias
-        // `[outer.inner] key` under the same env path.
-        let mut table = parse_root_table(
-            r#"
-[outer]
-inner__key = "x"
-"#,
-        );
-        let err = overlay_with_lookup(&mut table, "app-demo", &[])
-            .expect_err("nested `__` keys must also error");
-        match err {
-            AppConfigError::EnvOverlay { message, .. } => {
-                assert!(
-                    message.contains("`inner__key`"),
-                    "must name the offending nested key: {message}"
-                );
-            }
-            other => panic!("expected EnvOverlay variant, got {other:?}"),
+    fn env_overlay_rejects_double_underscore_in_any_key_segment() {
+        // A literal separator aliases the corresponding nested path.
+        for (case, fixture, name) in [
+            ("root", "foo__bar = 'ambiguous'", "`foo__bar`"),
+            (
+                "nested",
+                "[outer]\ninner__key = 'ambiguous'",
+                "`inner__key`",
+            ),
+        ] {
+            let mut table = parse_root_table(fixture);
+            let error = overlay_with_lookup(&mut table, "app-demo", &[]).expect_err(case);
+            let AppConfigError::EnvOverlay { message, .. } = error else {
+                panic!("{case}: expected env overlay error, got {error:?}");
+            };
+            assert!(message.contains(name), "{case}: missing key in {message}");
+            assert!(
+                message.contains("reserved") && message.contains("env-overlay segment separator"),
+                "{case}: {message}"
+            );
         }
     }
 
@@ -1228,28 +1166,6 @@ greeting = "hello"
                 other => panic!("expected InvalidValue for env {env_val}, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn finite_env_overlay_succeeds() {
-        // Spec 12.1 family 3: TOML 1.5 + env override 2.5 both finite => Ok.
-        // The rule rejects non-finite values, not any specific magnitude.
-        let path = Path::new("fixture.toml");
-        let prefix = app_name_prefix("test");
-        let lookup = EnvLookup::from_pairs([("TEST__SERVICE__RATIO", "2.5")]);
-        let mut table: Value = toml::from_str("[service]\nratio = 1.5\n").unwrap();
-        walk_and_overlay(&mut table, &prefix, "", &lookup, path)
-            .expect("finite overlay should succeed");
-        // Confirm the overlay landed: the table's service.ratio is now 2.5.
-        let actual = table
-            .get("service")
-            .and_then(|svc| svc.get("ratio"))
-            .and_then(Value::as_float)
-            .expect("service.ratio should be a float");
-        assert!(
-            (actual - 2.5_f64).abs() < f64::EPSILON,
-            "expected 2.5, got {actual}"
-        );
     }
 
     #[test]
