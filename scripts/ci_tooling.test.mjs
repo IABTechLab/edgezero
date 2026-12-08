@@ -156,7 +156,11 @@ test(yamlContractName, () => {
   assert.equal(toolchain.with.cache, "false");
   assert.equal(
     tests.concurrency.group,
-    "${{ github.workflow }}-${{ github.ref }}",
+    "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+  );
+  assert.equal(
+    tests.concurrency["cancel-in-progress"],
+    "${{ github.event_name == 'pull_request' }}",
   );
   const fetch = host.steps.find(
     (step) => step.name === "Fetch dependencies (locked)",
