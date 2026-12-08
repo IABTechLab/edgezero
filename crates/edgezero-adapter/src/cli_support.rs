@@ -528,7 +528,7 @@ pub fn read_crate_name_at(
 /// nested paths like `crates/server/config/axum.toml` — so a
 /// parent-only lookup misses the crate's actual Cargo.toml when the
 /// operator organises manifests under a sub-directory (spec
-/// §"[adapters.<name>.adapter]").
+/// §`[adapters.<name>.adapter]`).
 ///
 /// Used by `Adapter::synthesise_baseline_manifest` impls to write
 /// runtime-authoritative fields — Axum's `[adapter].crate`, the

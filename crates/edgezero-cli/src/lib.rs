@@ -28,7 +28,6 @@ mod adapter;
 mod auth;
 #[cfg(feature = "cli")]
 mod config;
-#[cfg(feature = "cli")]
 #[cfg(all(feature = "cli", feature = "demo-example"))]
 mod demo_server;
 #[cfg(feature = "cli")]
@@ -37,6 +36,7 @@ mod diff;
 mod env_file;
 #[cfg(feature = "cli")]
 mod generator;
+#[cfg(feature = "cli")]
 mod manifest_source;
 #[cfg(feature = "cli")]
 mod path_safety;
