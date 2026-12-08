@@ -335,56 +335,37 @@ mod tests {
 
     use super::*;
     use edgezero_core::{Deadline, MonotonicClock, MonotonicInstant};
-    use futures::executor::block_on;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     use tempfile::tempdir;
 
-    #[test]
-    fn bounded_get_shares_payload_across_reads() {
+    #[tokio::test]
+    async fn bounded_get_shares_payload_across_reads() {
         let store = AxumConfigStore::from_map(
-            [("key".to_owned(), "payload".to_owned())],
+            [("greeting".to_owned(), "hello".to_owned())],
             ConfigStoreLimits::default(),
         )
         .expect("snapshot");
         let clock = MonotonicClock::default();
         let deadline = Deadline::after(Duration::from_secs(1));
-        let first = block_on(store.get_bounded("key", &clock, deadline, 7, 7))
-            .expect("first read")
-            .value
-            .expect("first value");
-        let second = block_on(store.get_bounded("key", &clock, deadline, 7, 7))
-            .expect("second read")
+        let first = store
+            .get_bounded("greeting", &clock, deadline, 5, 5)
+            .await
+            .expect("first read at exact caps");
+        assert_eq!(first.backend_bytes, 5);
+        assert_eq!(first.value.as_deref(), Some("hello"));
+        let first_value = first.value.expect("first value");
+        let second = store
+            .get_bounded("greeting", &clock, deadline, 5, 5)
+            .await
+            .expect("second read at exact caps")
             .value
             .expect("second value");
         assert_eq!(
-            first.as_ptr(),
+            first_value.as_ptr(),
             second.as_ptr(),
             "reads must share the snapshot payload"
         );
-    }
-
-    #[test]
-    fn startup_rejects_keys_over_the_default_allocation_limit() {
-        let temp = tempdir().expect("tempdir");
-        let path = temp.path().join("config.json");
-        let key = "k".repeat(1025);
-        fs::write(&path, serde_json::json!({key: "value"}).to_string()).expect("write");
-        assert!(matches!(
-            AxumConfigStore::from_path(&path, ConfigStoreLimits::default()),
-            Err(ConfigStoreError::ValueTooLarge)
-        ));
-    }
-
-    #[test]
-    fn startup_rejects_duplicate_keys_instead_of_overwriting() {
-        let temp = tempdir().expect("tempdir");
-        let path = temp.path().join("config.json");
-        fs::write(&path, r#"{"key":"first","key":"second"}"#).expect("write duplicate-key fixture");
-        assert!(matches!(
-            AxumConfigStore::from_path(&path, ConfigStoreLimits::default()),
-            Err(ConfigStoreError::Unavailable { .. })
-        ));
     }
 
     #[cfg(unix)]
@@ -426,30 +407,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn bounded_get_accepts_exact_caps_and_reports_exact_backend_bytes() {
-        let cs = AxumConfigStore::from_map(
-            [("greeting".to_owned(), "hello".to_owned())],
-            ConfigStoreLimits::default(),
-        )
-        .expect("snapshot");
-        let clock = MonotonicClock::default();
-
-        let read = block_on(cs.get_bounded(
-            "greeting",
-            &clock,
-            Deadline::after(Duration::from_secs(1)),
-            5,
-            5,
-        ))
-        .expect("exact cap must succeed");
-
-        assert_eq!(read.backend_bytes, 5);
-        assert_eq!(read.value.as_deref(), Some("hello"));
-    }
-
-    #[test]
-    fn bounded_get_rejects_either_cap_without_using_cloning_get() {
+    #[tokio::test]
+    async fn bounded_get_rejects_either_cap_without_using_cloning_get() {
         for (max_backend_bytes, max_value_bytes) in [(4, 5), (5, 4)] {
             let cs = AxumConfigStore::from_map(
                 [("greeting".to_owned(), "hello".to_owned())],
@@ -458,22 +417,24 @@ mod tests {
             .expect("snapshot");
             let clock = MonotonicClock::default();
 
-            let error = block_on(cs.get_bounded(
-                "greeting",
-                &clock,
-                Deadline::after(Duration::from_secs(1)),
-                max_backend_bytes,
-                max_value_bytes,
-            ))
-            .expect_err("over-cap value must fail");
+            let error = cs
+                .get_bounded(
+                    "greeting",
+                    &clock,
+                    Deadline::after(Duration::from_secs(1)),
+                    max_backend_bytes,
+                    max_value_bytes,
+                )
+                .await
+                .expect_err("over-cap value must fail");
 
             assert!(matches!(error, ConfigStoreError::ValueTooLarge));
             assert_eq!(cs.unbounded_get_calls.load(Ordering::Relaxed), 0);
         }
     }
 
-    #[test]
-    fn bounded_get_rejects_an_expired_deadline_before_reading() {
+    #[tokio::test]
+    async fn bounded_get_rejects_an_expired_deadline_before_reading() {
         let cs = AxumConfigStore::from_map(
             [("greeting".to_owned(), "hello".to_owned())],
             ConfigStoreLimits::default(),
@@ -482,15 +443,17 @@ mod tests {
         let expired = Deadline::at_instant(MonotonicInstant::now());
         let clock = MonotonicClock::default();
 
-        let error = block_on(cs.get_bounded("greeting", &clock, expired, 5, 5))
+        let error = cs
+            .get_bounded("greeting", &clock, expired, 5, 5)
+            .await
             .expect_err("expired deadline must fail");
 
         assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
         assert_eq!(cs.unbounded_get_calls.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn bounded_config_read_uses_injected_clock() {
+    #[tokio::test]
+    async fn bounded_config_read_uses_injected_clock() {
         let cs = AxumConfigStore::from_map(
             [("greeting".to_owned(), "hello".to_owned())],
             ConfigStoreLimits::default(),
@@ -507,98 +470,66 @@ mod tests {
                 .expect("deadline instant"),
         );
 
-        let read = block_on(cs.get_bounded("greeting", &clock, deadline, 5, 5))
+        let read = cs
+            .get_bounded("greeting", &clock, deadline, 5, 5)
+            .await
             .expect("the application clock is still before its deadline");
 
         assert_eq!(read.value.as_deref(), Some("hello"));
     }
 
-    #[test]
-    fn axum_config_store_from_map_returns_values() {
+    #[tokio::test]
+    async fn axum_config_store_from_map_returns_values() {
         let cs = AxumConfigStore::from_map(
             [("greeting".to_owned(), "hello".to_owned())],
             ConfigStoreLimits::default(),
         )
         .expect("snapshot");
         assert_eq!(
-            block_on(cs.get("greeting")).expect("config value"),
+            cs.get("greeting").await.expect("config value"),
             Some(edgezero_core::ConfigValue::from("hello"))
         );
-        assert_eq!(block_on(cs.get("missing")).expect("missing config"), None);
+        assert_eq!(cs.get("missing").await.expect("missing config"), None);
     }
 
     #[test]
-    fn find_project_root_dir_from_returns_none_when_no_edgezero_toml_in_ancestors() {
-        // Regression for the push/serve cwd mismatch: when the
-        // launch cwd has no `edgezero.toml` anywhere up the chain
-        // (e.g. a deployed binary in an isolated runtime image),
-        // discovery must return None so `local_path` falls back to
-        // cwd-relative `.edgezero/`. Pre-fix the runtime
-        // unconditionally used `.edgezero/` relative to cwd, which
-        // worked here too — confirm the fallback path is preserved.
-        let temp = tempdir().expect("tempdir");
-        assert!(
-            find_project_root_dir_from(temp.path()).is_none(),
-            "tempdir with no edgezero.toml must NOT match"
-        );
+    fn find_project_root_dir_from_selects_closest_ancestor() {
+        for (case, outer, inner, expected) in [
+            ("no ancestor manifest", false, false, None),
+            ("outer manifest", true, false, Some("")),
+            ("closest manifest", true, true, Some("inner")),
+        ] {
+            let temp = tempdir().expect(case);
+            let nested = temp.path().join("inner/deeper");
+            fs::create_dir_all(&nested).expect(case);
+            if outer {
+                fs::write(temp.path().join("edgezero.toml"), "outer").expect(case);
+            }
+            if inner {
+                fs::write(temp.path().join("inner/edgezero.toml"), "inner").expect(case);
+            }
+            // Canonicalize both sides: /tmp is a symlink on macOS.
+            let resolved =
+                find_project_root_dir_from(&nested).map(|root| fs::canonicalize(root).expect(case));
+            let baseline =
+                expected.map(|root| fs::canonicalize(temp.path().join(root)).expect(case));
+            assert_eq!(resolved, baseline, "{case}");
+        }
     }
 
-    #[test]
-    fn find_project_root_dir_from_finds_ancestor_with_edgezero_toml() {
-        // The fix: when an ancestor contains `edgezero.toml`,
-        // discovery returns it. This is the case that breaks pre-
-        // fix when serve runs from a crate dir but push wrote to
-        // the workspace root.
-        let temp = tempdir().expect("tempdir");
-        fs::write(temp.path().join("edgezero.toml"), "").expect("write marker");
-        // Simulate cwd two levels deep inside the project.
-        let nested = temp.path().join("crates").join("my-app-adapter-axum");
-        fs::create_dir_all(&nested).expect("nested dir");
-
-        let resolved =
-            find_project_root_dir_from(&nested).expect("ancestor with edgezero.toml must match");
-        // Canonicalize both sides — on macOS `/tmp` is a symlink to
-        // `/private/tmp`, which makes the raw tempdir path and the
-        // resolved ancestor inequal byte-for-byte.
-        assert_eq!(
-            fs::canonicalize(&resolved).expect("canonicalize resolved"),
-            fs::canonicalize(temp.path()).expect("canonicalize tempdir")
-        );
-    }
-
-    #[test]
-    fn find_project_root_dir_from_stops_at_first_match() {
-        // If two ancestors both have `edgezero.toml`, pick the
-        // nearest one — analogous to how cargo resolves
-        // `Cargo.toml` workspace vs. package roots.
-        let temp = tempdir().expect("tempdir");
-        fs::write(temp.path().join("edgezero.toml"), "outer").expect("outer");
-        let inner = temp.path().join("inner");
-        fs::create_dir_all(&inner).expect("inner dir");
-        fs::write(inner.join("edgezero.toml"), "inner").expect("inner marker");
-        let nested = inner.join("deeper");
-        fs::create_dir_all(&nested).expect("nested dir");
-
-        let resolved = find_project_root_dir_from(&nested).expect("match");
-        assert_eq!(
-            fs::canonicalize(&resolved).expect("canonicalize resolved"),
-            fs::canonicalize(&inner).expect("canonicalize inner")
-        );
-    }
-
-    #[test]
-    fn axum_config_store_from_path_returns_empty_for_missing_file() {
+    #[tokio::test]
+    async fn axum_config_store_from_path_returns_empty_for_missing_file() {
         let temp = tempdir().expect("tempdir");
         let cs = AxumConfigStore::from_path(
             &temp.path().join("nope.json"),
             ConfigStoreLimits::default(),
         )
         .expect("missing file is permissive");
-        assert_eq!(block_on(cs.get("anything")).expect("empty store"), None);
+        assert_eq!(cs.get("anything").await.expect("empty store"), None);
     }
 
-    #[test]
-    fn axum_config_store_from_path_reads_flat_json() {
+    #[tokio::test]
+    async fn axum_config_store_from_path_reads_flat_json() {
         let temp = tempdir().expect("tempdir");
         let path = temp.path().join("local-config-app_config.json");
         fs::write(
@@ -611,39 +542,52 @@ mod tests {
         let cs =
             AxumConfigStore::from_path(&path, ConfigStoreLimits::default()).expect("parse json");
         assert_eq!(
-            block_on(cs.get("greeting")).expect("value"),
+            cs.get("greeting").await.expect("value"),
             Some(edgezero_core::ConfigValue::from("hello from file"))
         );
         assert_eq!(
-            block_on(cs.get("feature.new_checkout")).expect("dotted value"),
+            cs.get("feature.new_checkout").await.expect("dotted value"),
             Some(edgezero_core::ConfigValue::from("false"))
         );
-        assert_eq!(block_on(cs.get("missing")).expect("missing"), None);
+        assert_eq!(cs.get("missing").await.expect("missing"), None);
     }
 
     #[test]
-    fn axum_config_store_from_path_rejects_malformed_json() {
-        let temp = tempdir().expect("tempdir");
-        let path = temp.path().join("local-config-bad.json");
-        fs::write(&path, "{not json}").expect("write");
-
-        match AxumConfigStore::from_path(&path, ConfigStoreLimits::default()) {
-            Err(ConfigStoreError::Unavailable { .. }) => {}
-            Err(other) => panic!("expected Unavailable, got {other:?}"),
-            Ok(_) => panic!("malformed JSON must surface as error"),
-        }
-    }
-
-    #[test]
-    fn axum_config_store_from_path_rejects_non_string_values() {
-        let temp = tempdir().expect("tempdir");
-        let path = temp.path().join("local-config-numeric.json");
-        fs::write(&path, serde_json::json!({"greeting": 42_u32}).to_string()).expect("write");
-
-        match AxumConfigStore::from_path(&path, ConfigStoreLimits::default()) {
-            Err(ConfigStoreError::Unavailable { .. }) => {}
-            Err(other) => panic!("expected Unavailable, got {other:?}"),
-            Ok(_) => panic!("non-string values must surface as error"),
+    fn axum_config_store_from_path_rejects_invalid_snapshots() {
+        let key = "k".repeat(1025);
+        for (case, raw, too_large) in [
+            ("malformed JSON", "{not json}".to_owned(), false),
+            (
+                "overlong key",
+                serde_json::json!({key: "value"}).to_string(),
+                true,
+            ),
+            (
+                "duplicate key",
+                r#"{"key":"first","key":"second"}"#.to_owned(),
+                false,
+            ),
+            (
+                "non-string value",
+                serde_json::json!({"greeting": 42_u32}).to_string(),
+                false,
+            ),
+        ] {
+            let temp = tempdir().expect(case);
+            let path = temp.path().join("config.json");
+            fs::write(&path, raw).expect(case);
+            let result = AxumConfigStore::from_path(&path, ConfigStoreLimits::default());
+            let Err(err) = result else {
+                panic!("{case}: malformed snapshot accepted");
+            };
+            assert!(
+                matches!(
+                    (too_large, &err),
+                    (true, ConfigStoreError::ValueTooLarge)
+                        | (false, ConfigStoreError::Unavailable { .. })
+                ),
+                "{case}: {err:?}"
+            );
         }
     }
 

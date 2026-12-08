@@ -738,31 +738,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_nonexistent_is_ok() {
-        let (kv_store, _dir) = store();
-        kv_store.delete("nope").await.unwrap();
-    }
-
-    #[tokio::test]
     async fn delete_removes_key() {
         let (kv_store, _dir) = store();
+        kv_store.delete("nope").await.unwrap();
+        assert_eq!(kv_store.get_bytes("missing").await.unwrap(), None);
         kv_store.put_bytes("k", Bytes::from("v")).await.unwrap();
         kv_store.delete("k").await.unwrap();
         assert_eq!(kv_store.get_bytes("k").await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn exists_helper() {
-        let (kv_store, _dir) = store();
-        assert!(!kv_store.exists("nope").await.unwrap());
-        kv_store.put_bytes("k", Bytes::from("v")).await.unwrap();
-        assert!(kv_store.exists("k").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn get_missing_key_returns_none() {
-        let (kv_store, _dir) = store();
-        assert_eq!(kv_store.get_bytes("missing").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -844,25 +826,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_store_is_empty() {
-        let (kv_store, _dir) = store();
-        assert!(!kv_store.exists("anything").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn put_and_get_bytes() {
+    async fn put_overwrites_existing() {
         let (kv_store, _dir) = store();
         kv_store.put_bytes("k", Bytes::from("hello")).await.unwrap();
         assert_eq!(
             kv_store.get_bytes("k").await.unwrap(),
             Some(Bytes::from("hello"))
         );
-    }
-
-    #[tokio::test]
-    async fn put_overwrites_existing() {
-        let (kv_store, _dir) = store();
-        kv_store.put_bytes("k", Bytes::from("first")).await.unwrap();
         kv_store
             .put_bytes("k", Bytes::from("second"))
             .await
@@ -902,8 +872,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typed_roundtrip() {
+    async fn update_helper() {
         let (kv_store, _dir) = store();
+        assert!(!kv_store.exists("nope").await.unwrap());
+        kv_store.put_bytes("k", Bytes::from("v")).await.unwrap();
+        assert!(kv_store.exists("k").await.unwrap());
         let cfg = Config {
             enabled: true,
             name: "test".into(),
@@ -911,11 +884,6 @@ mod tests {
         kv_store.put("config", &cfg).await.unwrap();
         let out: Option<Config> = kv_store.get("config").await.unwrap();
         assert_eq!(out, Some(cfg));
-    }
-
-    #[tokio::test]
-    async fn update_helper() {
-        let (kv_store, _dir) = store();
         kv_store.put("counter", &0_i32).await.unwrap();
         let val = kv_store
             .read_modify_write("counter", 0_i32, |num| num + 5_i32)

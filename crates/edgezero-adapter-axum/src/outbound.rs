@@ -909,8 +909,8 @@ mod clock_tests {
         assert_eq!(polls.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn supplied_timer_setup_error_precedes_upload_polling() {
+    #[tokio::test]
+    async fn supplied_timer_setup_error_precedes_upload_polling() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
         let reads = Arc::new(AtomicUsize::new(0));
@@ -932,7 +932,7 @@ mod clock_tests {
         let request = OutboundRequest::post("http://127.0.0.1:9/upload")
             .unwrap()
             .body(Body::from_stream(source));
-        let error = block_on(client.send(request)).expect_err("timer setup");
+        let error = client.send(request).await.expect_err("timer setup");
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
@@ -1262,15 +1262,16 @@ mod clock_tests {
         );
     }
 
-    #[test]
-    fn zero_connect_timeout_rejects_before_transport() {
+    #[tokio::test]
+    async fn zero_connect_timeout_rejects_before_transport() {
         use edgezero_core::outbound::test_support::check_zero_connect_timeout_preflight;
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
 
-        block_on(check_zero_connect_timeout_preflight(|time| {
+        check_zero_connect_timeout_preflight(|time| {
             AxumOutboundClient::try_with_time(executor_handle.clone(), time).expect("client")
-        }))
+        })
+        .await
         .expect("zero connect timeout conformance");
     }
 
@@ -1296,14 +1297,13 @@ mod clock_tests {
         );
     }
 
-    #[test]
-    fn unsupported_optimizer_precedes_expiry_without_transport() {
+    #[tokio::test]
+    async fn unsupported_optimizer_precedes_expiry_without_transport() {
         use edgezero_core::outbound::test_support::check_unsupported_image_optimizer_preflight;
-        use futures::executor::block_on;
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
 
-        block_on(check_unsupported_image_optimizer_preflight(
+        check_unsupported_image_optimizer_preflight(
             |time| {
                 AxumOutboundClient::try_with_time(executor_handle.clone(), time).expect("client")
             },
@@ -1314,14 +1314,14 @@ mod clock_tests {
                 OutboundSendMode::Begin,
                 OutboundSendMode::Batch,
             ],
-        ))
+        )
+        .await
         .expect("unsupported-mode conformance");
     }
 
-    #[test]
-    fn image_optimizer_rejection_precedes_pending_body_and_expired_budget() {
+    #[tokio::test]
+    async fn image_optimizer_rejection_precedes_pending_body_and_expired_budget() {
         use edgezero_core::OutboundImageOptimizerOptions;
-        use futures::executor::block_on;
         use std::cell::Cell;
         use std::rc::Rc;
         let executor_owner = AxumOutboundExecutor::new();
@@ -1340,7 +1340,7 @@ mod clock_tests {
             .timeout(Duration::ZERO);
         let client =
             HttpClient::with_client(AxumOutboundClient::try_new(executor_handle.clone()).unwrap());
-        let error = block_on(client.send(request)).expect_err("unsupported");
+        let error = client.send(request).await.expect_err("unsupported");
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(error.message().contains("image_optimizer"));
@@ -2477,15 +2477,15 @@ mod clock_tests {
         );
     }
 
-    #[test]
-    fn paired_timer_rejects_final_expiry_before_transport_poll() {
+    #[tokio::test]
+    async fn paired_timer_rejects_final_expiry_before_transport_poll() {
         let start = MonotonicInstant::now();
         let budget = test_budget(start, Duration::from_millis(10));
         let clock = MonotonicClock::new(move || budget.deadline.instant());
         let time = native_time(clock);
         let mut previous = start;
         let mut timer = time.wait_until(budget.deadline);
-        let error = block_on(race_with_timer(
+        let error = race_with_timer(
             async {},
             budget,
             &time,
@@ -2493,7 +2493,8 @@ mod clock_tests {
             &mut previous,
             None,
             |()| None,
-        ))
+        )
+        .await
         .expect_err("dispatch sample must reject equality expiry without a runtime");
 
         assert!(matches!(error, EdgeError::GatewayTimeout { .. }));

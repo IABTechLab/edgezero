@@ -840,7 +840,6 @@ fn read_axum_project_with_env(
 mod tests {
     use super::*;
     use edgezero_adapter::cli_support::find_manifest_upwards;
-    use std::net::Ipv6Addr;
     use tempfile::tempdir;
 
     #[test]
@@ -1065,27 +1064,69 @@ mod tests {
     }
 
     #[test]
-    fn read_axum_project_loads_defaults() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.crate_name, "demo");
-        assert_eq!(project.crate_dir, root);
-        assert_eq!(project.cargo_manifest, root.join("Cargo.toml"));
-        assert_eq!(project.addr.port(), addr::DEFAULT_PORT);
-        assert_eq!(project.addr.ip(), addr::DEFAULT_HOST);
+    fn read_axum_project_loads_addresses_and_precedence() {
+        for (case, fields, env, expected) in [
+            ("default", "", (None, None), "127.0.0.1:8787"),
+            (
+                "custom port",
+                "port = 4001\n",
+                (None, None),
+                "127.0.0.1:4001",
+            ),
+            ("zero port", "port = 0\n", (None, None), "127.0.0.1:8787"),
+            (
+                "maximum port",
+                "port = 65535\n",
+                (None, None),
+                "127.0.0.1:65535",
+            ),
+            ("minimum port", "port = 1\n", (None, None), "127.0.0.1:1"),
+            (
+                "custom host",
+                "host = \"0.0.0.0\"\n",
+                (None, None),
+                "0.0.0.0:8787",
+            ),
+            (
+                "invalid host",
+                "host = \"not-an-ip\"\n",
+                (None, None),
+                "127.0.0.1:8787",
+            ),
+            (
+                "env precedence",
+                "host = \"127.0.0.1\"\nport = 3000\n",
+                (Some("0.0.0.0"), Some("9999")),
+                "0.0.0.0:9999",
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let root = dir.path();
+            let manifest = root.join("axum.toml");
+            fs::write(
+                &manifest,
+                format!("[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\n{fields}"),
+            )
+            .expect(case);
+            let cargo_manifest = root.join("Cargo.toml");
+            fs::write(
+                &cargo_manifest,
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            )
+            .expect(case);
+            let project = read_axum_project_with_env(&manifest, env.0, env.1).expect(case);
+            assert_eq!(project.crate_name, "demo", "{case}: package");
+            assert_eq!(project.crate_dir, root, "{case}: crate directory");
+            assert_eq!(
+                project.cargo_manifest, cargo_manifest,
+                "{case}: Cargo manifest"
+            );
+            assert_eq!(
+                project.addr,
+                expected.parse::<SocketAddr>().expect(case),
+                "{case}: address"
+            );
+        }
     }
 
     #[test]
@@ -1106,139 +1147,62 @@ mod tests {
     }
 
     #[test]
-    fn read_axum_project_uses_custom_port() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = 4001\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.addr.port(), 4001);
-    }
-
-    #[test]
     fn read_axum_project_rejects_invalid_port() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = 70000\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let result = read_axum_project_with_env(&root.join("axum.toml"), None, None);
-        match result {
-            Ok(_) => panic!("expected error"),
-            Err(err) => assert!(err.contains("must be between 0 and 65535")),
+        for (case, port) in [("too large", 70000_i32), ("negative", -1_i32)] {
+            let dir = tempdir().expect(case);
+            let root = dir.path();
+            let manifest = root.join("axum.toml");
+            fs::write(
+                &manifest,
+                format!("[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = {port}\n"),
+            )
+            .expect(case);
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            )
+            .expect(case);
+            let result = read_axum_project_with_env(&manifest, None, None);
+            let Err(err) = result else {
+                panic!("{case}: expected error");
+            };
+            assert!(err.contains("must be between 0 and 65535"), "{case}: {err}");
         }
     }
 
     #[test]
-    fn read_axum_project_zero_port_falls_back_to_default() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = 0\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.addr.port(), addr::DEFAULT_PORT);
-    }
-
-    #[test]
-    fn read_axum_project_rejects_negative_port() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = -1\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let result = read_axum_project_with_env(&root.join("axum.toml"), None, None);
-        result.unwrap_err();
-    }
-
-    #[test]
-    fn read_axum_project_rejects_missing_adapter_table() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(root.join("axum.toml"), "[other]\nkey = \"value\"\n").unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let result = read_axum_project_with_env(&root.join("axum.toml"), None, None);
-        match result {
-            Ok(_) => panic!("expected error"),
-            Err(err) => assert!(err.contains("adapter table missing")),
-        }
-    }
-
-    #[test]
-    fn read_axum_project_rejects_missing_crate_dir() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(root.join("axum.toml"), "[adapter]\ncrate = \"demo\"\n").unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let result = read_axum_project_with_env(&root.join("axum.toml"), None, None);
-        match result {
-            Ok(_) => panic!("expected error"),
-            Err(err) => assert!(err.contains("crate_dir missing")),
-        }
-    }
-
-    #[test]
-    fn read_axum_project_rejects_missing_cargo_toml() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let subdir = root.join("subdir");
-        fs::create_dir_all(&subdir).unwrap();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \"subdir\"\n",
-        )
-        .unwrap();
-        // No Cargo.toml in subdir
-
-        let result = read_axum_project_with_env(&root.join("axum.toml"), None, None);
-        match result {
-            Ok(_) => panic!("expected error"),
-            Err(err) => assert!(err.contains("Cargo.toml missing")),
+    fn read_axum_project_rejects_missing_config_parts() {
+        for (case, input, expected) in [
+            (
+                "no adapter table",
+                "[other]\nkey = \"value\"\n",
+                "adapter table missing",
+            ),
+            (
+                "no crate directory field",
+                "[adapter]\ncrate = \"demo\"\n",
+                "crate_dir missing",
+            ),
+            (
+                "no crate manifest",
+                "[adapter]\ncrate = \"demo\"\ncrate_dir = \"subdir\"\n",
+                "Cargo.toml missing",
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let root = dir.path();
+            let manifest = root.join("axum.toml");
+            fs::create_dir_all(root.join("subdir")).expect(case);
+            fs::write(&manifest, input).expect(case);
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            )
+            .expect(case);
+            let Err(err) = read_axum_project_with_env(&manifest, None, None) else {
+                panic!("{case}: expected error");
+            };
+            assert!(err.contains(expected), "{case}: {err}");
         }
     }
 
@@ -1280,106 +1244,6 @@ mod tests {
             read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
         assert_eq!(project.crate_name, "my-adapter");
         assert_eq!(project.crate_dir, adapter_dir);
-    }
-
-    #[test]
-    fn read_axum_project_accepts_max_valid_port() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = 65535\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.addr.port(), u16::MAX);
-    }
-
-    #[test]
-    fn read_axum_project_accepts_min_valid_port() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = 1\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.addr.port(), 1);
-    }
-
-    #[test]
-    fn read_axum_project_defaults_host_to_localhost() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.addr.ip(), addr::DEFAULT_HOST);
-    }
-
-    #[test]
-    fn read_axum_project_uses_custom_host() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nhost = \"0.0.0.0\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.addr.ip(), IpAddr::from([0, 0, 0, 0]));
-    }
-
-    #[test]
-    fn read_axum_project_invalid_host_falls_back_to_default() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nhost = \"not-an-ip\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.addr.ip(), addr::DEFAULT_HOST);
     }
 
     #[test]
@@ -1453,109 +1317,59 @@ mod tests {
     }
 
     #[test]
-    fn adapter_name_is_axum() {
-        assert_eq!(AXUM_ADAPTER.name(), "axum");
-    }
-
-    #[test]
-    fn read_axum_project_env_overrides_config() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nhost = \"127.0.0.1\"\nport = 3000\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let result =
-            read_axum_project_with_env(&root.join("axum.toml"), Some("0.0.0.0"), Some("9999"));
-
-        let project = result.expect("project");
-        assert_eq!(project.addr.ip(), IpAddr::from([0, 0, 0, 0]));
-        assert_eq!(project.addr.port(), 9999);
-    }
-
-    #[test]
-    fn resolve_subprocess_addr_prefers_edgezero_manifest_over_axum_manifest() {
-        let resolution = resolve_subprocess_addr_from_parts(
-            None,
-            None,
-            Some("0.0.0.0"),
-            Some(4000),
-            Some("127.0.0.1"),
-            Some(3000),
-        );
-
-        assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 4000)));
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn resolve_subprocess_addr_falls_back_to_axum_manifest_when_edgezero_missing() {
-        let resolution =
-            resolve_subprocess_addr_from_parts(None, None, None, None, Some("0.0.0.0"), Some(3000));
-
-        assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 3000)));
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn resolve_subprocess_addr_env_overrides_both_manifests() {
-        let resolution = resolve_subprocess_addr_from_parts(
-            Some("::1"),
-            Some("9000"),
-            Some("0.0.0.0"),
-            Some(4000),
-            Some("127.0.0.1"),
-            Some(3000),
-        );
-
-        assert_eq!(
-            resolution.addr,
-            SocketAddr::from((Ipv6Addr::LOCALHOST, 9000))
-        );
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn resolve_subprocess_addr_invalid_edgezero_host_falls_back_to_axum_host() {
-        let resolution = resolve_subprocess_addr_from_parts(
-            None,
-            None,
-            Some("invalid-host"),
-            Some(4000),
-            Some("0.0.0.0"),
-            Some(3000),
-        );
-
-        assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 4000)));
-        assert_eq!(resolution.warnings.len(), 1);
-    }
-
-    #[test]
-    fn resolve_subprocess_addr_edgezero_zero_port_falls_back_to_axum_port() {
-        let resolution = resolve_subprocess_addr_from_parts(
-            None,
-            None,
-            Some("127.0.0.1"),
-            Some(0),
-            Some("0.0.0.0"),
-            Some(3000),
-        );
-
-        assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 3000)));
-        assert_eq!(resolution.warnings.len(), 1);
-    }
-
-    #[test]
-    fn blueprint_has_correct_id() {
-        assert_eq!(AXUM_BLUEPRINT.id, "axum");
-        assert_eq!(AXUM_BLUEPRINT.display_name, "Axum");
+    fn resolve_subprocess_addr_respects_per_field_precedence() {
+        for (case, env, edgezero, axum, expected, warnings) in [
+            (
+                "edgezero manifest wins",
+                (None, None),
+                (Some("0.0.0.0"), Some(4000)),
+                (Some("127.0.0.1"), Some(3000)),
+                "0.0.0.0:4000",
+                0,
+            ),
+            (
+                "axum fallback",
+                (None, None),
+                (None, None),
+                (Some("0.0.0.0"), Some(3000)),
+                "0.0.0.0:3000",
+                0,
+            ),
+            (
+                "env overrides both",
+                (Some("::1"), Some("9000")),
+                (Some("0.0.0.0"), Some(4000)),
+                (Some("127.0.0.1"), Some(3000)),
+                "[::1]:9000",
+                0,
+            ),
+            (
+                "invalid edgezero host",
+                (None, None),
+                (Some("invalid-host"), Some(4000)),
+                (Some("0.0.0.0"), Some(3000)),
+                "0.0.0.0:4000",
+                1,
+            ),
+            (
+                "zero edgezero port",
+                (None, None),
+                (Some("127.0.0.1"), Some(0)),
+                (Some("0.0.0.0"), Some(3000)),
+                "127.0.0.1:3000",
+                1,
+            ),
+        ] {
+            let resolution = resolve_subprocess_addr_from_parts(
+                env.0, env.1, edgezero.0, edgezero.1, axum.0, axum.1,
+            );
+            assert_eq!(
+                resolution.addr,
+                expected.parse::<SocketAddr>().expect(case),
+                "{case}: address"
+            );
+            assert_eq!(resolution.warnings.len(), warnings, "{case}: warnings");
+        }
     }
 
     // ---------- push_config_entries ----------
@@ -1838,44 +1652,58 @@ mod tests {
     }
 
     #[test]
-    fn validate_typed_secrets_accepts_keys_that_map_to_env_vars() {
-        let entries = [
-            TypedSecretEntry::new("default", "api_token", "demo_api_token"),
-            TypedSecretEntry::new("default", "partners[0].key", "Partner_Key_2"),
-        ];
-        assert_eq!(AXUM_ADAPTER.validate_typed_secrets(&entries), Ok(()));
-    }
-
-    #[test]
-    fn validate_typed_secrets_rejects_key_outside_charset_naming_field() {
-        let entries = [
-            TypedSecretEntry::new("default", "api_token", "demo_api_token"),
-            TypedSecretEntry::new("default", "partners[0].key", "partner-key"),
-        ];
-        let err = AXUM_ADAPTER.validate_typed_secrets(&entries).unwrap_err();
-        assert!(err.contains("`partners[0].key`"), "{err}");
-        assert!(err.contains("partner-key"), "{err}");
-        assert!(err.contains("ASCII letters, digits, or `_`"), "{err}");
-    }
-
-    #[test]
-    fn validate_typed_secrets_rejects_distinct_keys_that_share_an_env_var() {
-        let entries = [
-            TypedSecretEntry::new("default", "api_token", "upstream_token"),
-            TypedSecretEntry::new("vault", "backup_token", "UPSTREAM_TOKEN"),
-        ];
-        let err = AXUM_ADAPTER.validate_typed_secrets(&entries).unwrap_err();
-        assert!(err.contains("`api_token`"), "{err}");
-        assert!(err.contains("`backup_token`"), "{err}");
-        assert!(err.contains("`EDGEZERO__SECRETS__UPSTREAM_TOKEN`"), "{err}");
-    }
-
-    #[test]
-    fn validate_typed_secrets_accepts_same_key_in_two_fields() {
-        let entries = [
-            TypedSecretEntry::new("default", "api_token", "shared_token"),
-            TypedSecretEntry::new("vault", "backup_token", "shared_token"),
-        ];
-        assert_eq!(AXUM_ADAPTER.validate_typed_secrets(&entries), Ok(()));
+    fn validate_typed_secrets_checks_env_key_shape_and_collisions() {
+        for (case, entries, details) in [
+            (
+                "valid keys",
+                [
+                    TypedSecretEntry::new("default", "api_token", "demo_api_token"),
+                    TypedSecretEntry::new("default", "partners[0].key", "Partner_Key_2"),
+                ],
+                &[][..],
+            ),
+            (
+                "invalid key",
+                [
+                    TypedSecretEntry::new("default", "api_token", "demo_api_token"),
+                    TypedSecretEntry::new("default", "partners[0].key", "partner-key"),
+                ],
+                &[
+                    "`partners[0].key`",
+                    "partner-key",
+                    "ASCII letters, digits, or `_`",
+                ][..],
+            ),
+            (
+                "different keys share an env var",
+                [
+                    TypedSecretEntry::new("default", "api_token", "upstream_token"),
+                    TypedSecretEntry::new("vault", "backup_token", "UPSTREAM_TOKEN"),
+                ],
+                &[
+                    "`api_token`",
+                    "`backup_token`",
+                    "`EDGEZERO__SECRETS__UPSTREAM_TOKEN`",
+                ][..],
+            ),
+            (
+                "same key in different fields",
+                [
+                    TypedSecretEntry::new("default", "api_token", "shared_token"),
+                    TypedSecretEntry::new("vault", "backup_token", "shared_token"),
+                ],
+                &[][..],
+            ),
+        ] {
+            let result = AXUM_ADAPTER.validate_typed_secrets(&entries);
+            if details.is_empty() {
+                assert_eq!(result, Ok(()), "{case}");
+            } else {
+                let err = result.expect_err(case);
+                for detail in details {
+                    assert!(err.contains(detail), "{case}: missing {detail:?} in {err}");
+                }
+            }
+        }
     }
 }

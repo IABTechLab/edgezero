@@ -553,36 +553,56 @@ mod tests {
     async fn converts_request_and_records_connect_info() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/demo")
-            .header("x-test", "1")
-            .body(AxumBody::from("payload"))
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(ConnectInfo::<SocketAddr>("127.0.0.1:4000".parse().unwrap()));
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-        assert_eq!(core_request.method(), &Method::POST);
-        assert_eq!(core_request.uri().path(), "/demo");
-        assert_eq!(core_request.headers()["x-test"], "1");
-        assert!(
-            core_request.body().is_stream(),
-            "body should remain streaming"
-        );
-
-        let context = AxumRequestContext::get(&core_request).expect("context");
-        assert_eq!(context.remote_addr, Some("127.0.0.1:4000".parse().unwrap()));
-        assert!(
-            core_request
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .is_none()
-        );
-        assert!(core_request.extensions().get::<HttpClient>().is_some());
+        let remote = "127.0.0.1:4000"
+            .parse::<SocketAddr>()
+            .expect("socket address");
+        for (case, peer, method, body) in [
+            (
+                "known peer",
+                Some(remote),
+                Method::POST,
+                AxumBody::from("payload"),
+            ),
+            ("unknown peer", None, Method::GET, AxumBody::empty()),
+        ] {
+            let builder = Request::builder().method(method.clone()).uri("/demo");
+            let mut request = if peer.is_some() {
+                builder.header("x-test", "1").body(body).expect(case)
+            } else {
+                builder.body(body).expect(case)
+            };
+            if let Some(addr) = peer {
+                request.extensions_mut().insert(ConnectInfo(addr));
+            }
+            let core_request = into_core_request(request, executor_handle.clone())
+                .await
+                .expect(case);
+            assert_eq!(core_request.method(), &method, "{case}: method");
+            assert_eq!(core_request.uri().path(), "/demo", "{case}: path");
+            let context = AxumRequestContext::get(&core_request);
+            if peer.is_some() {
+                assert_eq!(core_request.headers()["x-test"], "1", "{case}: header");
+                assert!(core_request.body().is_stream(), "{case}: streaming body");
+                assert_eq!(
+                    context.expect(case).remote_addr,
+                    peer,
+                    "{case}: peer address"
+                );
+            } else {
+                assert!(context.is_none(), "{case}: no context");
+            }
+            assert!(
+                core_request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .is_none(),
+                "{case}: raw ConnectInfo forwarded"
+            );
+            assert!(
+                core_request.extensions().get::<HttpClient>().is_some(),
+                "{case}: client missing"
+            );
+        }
     }
 
     #[tokio::test]
@@ -609,22 +629,6 @@ mod tests {
                 .expect("supplied client")
                 .proxy_marker_enabled()
         );
-    }
-
-    #[tokio::test]
-    async fn missing_connect_info_is_handled_gracefully() {
-        let executor_owner = AxumOutboundExecutor::new();
-        let executor_handle = executor_owner.handle();
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri("/demo")
-            .body(AxumBody::empty())
-            .expect("request");
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-        assert!(AxumRequestContext::get(&core_request).is_none());
     }
 
     #[test]
@@ -678,41 +682,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json_content_type_stays_streaming() {
+    async fn json_and_non_json_content_types_stay_streaming() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
-        let json_payload = serde_json::json!({"name": "test"}).to_string();
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/test")
-            .header("content-type", "application/json")
-            .body(AxumBody::from(json_payload))
-            .expect("request");
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-        assert_eq!(core_request.method(), &Method::POST);
-
-        assert!(core_request.body().is_stream());
-    }
-
-    #[tokio::test]
-    async fn non_json_content_type_streams_body() {
-        let executor_owner = AxumOutboundExecutor::new();
-        let executor_handle = executor_owner.handle();
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/upload")
-            .header("content-type", "application/octet-stream")
-            .body(AxumBody::from("binary data"))
-            .expect("request");
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-
-        assert!(core_request.body().is_stream());
+        for (path, content_type, payload) in [
+            (
+                "/api/test",
+                "application/json",
+                serde_json::json!({"name": "test"}).to_string(),
+            ),
+            (
+                "/upload",
+                "application/octet-stream",
+                "binary data".to_owned(),
+            ),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("content-type", content_type)
+                .body(AxumBody::from(payload))
+                .expect(path);
+            let core_request = into_core_request(request, executor_handle.clone())
+                .await
+                .expect(path);
+            assert_eq!(core_request.method(), &Method::POST, "{content_type}");
+            assert!(core_request.body().is_stream(), "{content_type}");
+        }
     }
 }
 
