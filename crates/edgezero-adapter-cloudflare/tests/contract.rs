@@ -2520,24 +2520,38 @@ mod native_tests {
         };
         use edgezero_core::body::Body;
         use edgezero_core::error::{BadGatewayReason, BudgetSource, EdgeError};
-        use edgezero_core::outbound::OutboundRequest;
+        use edgezero_core::http::HeaderValue;
+        use edgezero_core::outbound::{OutboundCachePolicy, OutboundRequest};
         use futures_util::stream;
         use std::time::Duration;
 
         #[test]
-        fn client_identity_is_unsupported_before_other_preflight() {
-            let request = OutboundRequest::get("https://example.com/mtls")
-                .unwrap()
-                .client_identity(edgezero_core::ClientIdentityName::new("mtls").unwrap())
-                .body(Body::from_stream(stream::pending()))
-                .timeout(Duration::ZERO);
-            let error = validate_batch_request_for_test(&request).expect_err("unsupported");
-            assert_eq!(
-                error.client_identity_error(),
-                Some(&edgezero_core::ClientIdentityError::Unsupported {
-                    adapter: "cloudflare"
-                })
-            );
+        fn client_identity_rejects_incompatible_options_before_other_preflight() {
+            let identity_request = || {
+                OutboundRequest::get("https://example.com/mtls")
+                    .unwrap()
+                    .client_identity(edgezero_core::ClientIdentityName::new("mtls").unwrap())
+                    .body(Body::from_stream(stream::pending()))
+                    .timeout(Duration::ZERO)
+            };
+            for request in [
+                identity_request()
+                    .image_optimizer(edgezero_core::OutboundImageOptimizerOptions::new()),
+                identity_request().cache_policy(
+                    OutboundCachePolicy::PlatformDefaultWithSurrogateKey(HeaderValue::from_static(
+                        "tag",
+                    )),
+                ),
+            ] {
+                let error =
+                    validate_batch_request_for_test(&request).expect_err("unsupported combination");
+                assert_eq!(
+                    error.client_identity_error(),
+                    Some(&edgezero_core::ClientIdentityError::Unsupported {
+                        adapter: "cloudflare"
+                    })
+                );
+            }
         }
 
         #[test]
