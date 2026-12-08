@@ -129,7 +129,6 @@ mod tests {
     use crate::http::{Method, Response, StatusCode, request_builder};
     use crate::params::PathParams;
     use crate::response::response_with_body;
-    use futures::executor::block_on;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -172,46 +171,45 @@ mod tests {
         response_with_body(StatusCode::OK, Body::empty())
     }
 
-    #[test]
-    fn middleware_can_short_circuit() {
+    #[tokio::test]
+    async fn middleware_can_short_circuit() {
         let handler = ok_handler.into_handler();
-
         let middlewares: Vec<BoxMiddleware> = vec![Arc::new(ShortCircuit)];
-        let response = block_on(Next::new(&middlewares, handler.as_ref()).run(empty_context()))
+        let response = Next::new(&middlewares, handler.as_ref())
+            .run(empty_context())
+            .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    #[test]
-    fn middleware_chain_runs_in_order() {
-        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let first = RecordingMiddleware {
-            log: Arc::clone(&log),
-            name: "first",
-        };
-        let second = RecordingMiddleware {
-            log: Arc::clone(&log),
-            name: "second",
-        };
-
-        let handler = (|_ctx: RequestContext| async move {
-            response_with_body(StatusCode::OK, Body::empty())
-        })
-        .into_handler();
-
-        let middlewares: Vec<BoxMiddleware> = vec![Arc::new(first), Arc::new(second)];
-
-        let result = block_on(Next::new(&middlewares, handler.as_ref()).run(empty_context()))
-            .expect("response");
-        assert_eq!(result.status(), StatusCode::OK);
-
-        let calls = log.lock().unwrap().clone();
-        assert_eq!(calls, vec!["first".to_owned(), "second".to_owned()]);
+    #[tokio::test]
+    async fn middleware_chain_runs_in_order() {
+        let handler = ok_handler.into_handler();
+        for (case, names) in [
+            ("two middlewares", &["first", "second"][..]),
+            ("no middleware", &[][..]),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let middlewares: Vec<BoxMiddleware> = names
+                .iter()
+                .map(|&name| -> BoxMiddleware {
+                    Arc::new(RecordingMiddleware {
+                        log: Arc::clone(&log),
+                        name,
+                    })
+                })
+                .collect();
+            let result = Next::new(&middlewares, handler.as_ref())
+                .run(empty_context())
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(result.status(), StatusCode::OK, "{case}: status");
+            assert_eq!(*log.lock().expect("log"), names, "{case}: middleware calls");
+        }
     }
 
-    #[test]
-    fn middleware_fn_executes_closure() {
+    #[tokio::test]
+    async fn middleware_fn_executes_closure() {
         let called = Arc::new(AtomicBool::new(false));
         let outer_flag = Arc::clone(&called);
         let middleware = middleware_fn(move |_ctx, _next| {
@@ -224,37 +222,38 @@ mod tests {
 
         let handler = ok_handler.into_handler();
         let middlewares: Vec<BoxMiddleware> = vec![Arc::new(middleware)];
-        let response = block_on(Next::new(&middlewares, handler.as_ref()).run(empty_context()))
+        let response = Next::new(&middlewares, handler.as_ref())
+            .run(empty_context())
+            .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         assert!(called.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn next_runs_handler_without_middlewares() {
-        let handler = ok_handler.into_handler();
-        let response =
-            block_on(Next::new(&[], handler.as_ref()).run(empty_context())).expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn request_logger_passes_through_success() {
-        let handler = ok_handler.into_handler();
-        let response =
-            block_on(RequestLogger.handle(empty_context(), Next::new(&[], handler.as_ref())))
-                .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn request_logger_propagates_error() {
-        let handler = (|_ctx: RequestContext| async move {
-            Err::<Response, EdgeError>(EdgeError::bad_request("boom"))
-        })
-        .into_handler();
-        let err = block_on(RequestLogger.handle(empty_context(), Next::new(&[], handler.as_ref())))
-            .expect_err("error");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    #[tokio::test]
+    async fn request_logger_preserves_handler_outcomes() {
+        for (case, error, status) in [
+            ("success", false, StatusCode::OK),
+            ("error", true, StatusCode::BAD_REQUEST),
+        ] {
+            let handler = (move |_ctx: RequestContext| async move {
+                if error {
+                    Err(EdgeError::bad_request("boom"))
+                } else {
+                    response_with_body(StatusCode::OK, Body::empty())
+                }
+            })
+            .into_handler();
+            let outcome = RequestLogger
+                .handle(empty_context(), Next::new(&[], handler.as_ref()))
+                .await;
+            match (error, outcome) {
+                (false, Ok(response)) => {
+                    assert_eq!(response.status(), status, "{case}: response status");
+                }
+                (true, Err(err)) => assert_eq!(err.status(), status, "{case}: error status"),
+                _ => panic!("{case}: unexpected logger outcome"),
+            }
+        }
     }
 }

@@ -102,105 +102,105 @@ fn resolve_port(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
-
     #[test]
-    fn defaults_when_nothing_provided() {
-        let resolution = resolve_bind_addr(None, None, None, None);
-        assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn config_overrides_defaults() {
-        let resolution = resolve_bind_addr(None, None, Some("0.0.0.0"), Some(3000));
-        assert_eq!(resolution.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(resolution.addr.port(), 3000);
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn env_overrides_config() {
-        let resolution =
-            resolve_bind_addr(Some("0.0.0.0"), Some("4000"), Some("127.0.0.1"), Some(3000));
-        assert_eq!(resolution.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(resolution.addr.port(), 4000);
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn partial_env_override_host_only() {
-        let resolution = resolve_bind_addr(Some("0.0.0.0"), None, None, Some(5000));
-        assert_eq!(resolution.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(resolution.addr.port(), 5000);
-    }
-
-    #[test]
-    fn partial_env_override_port_only() {
-        let resolution = resolve_bind_addr(None, Some("9000"), Some("0.0.0.0"), None);
-        assert_eq!(resolution.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(resolution.addr.port(), 9000);
-    }
-
-    #[test]
-    fn invalid_env_host_falls_back_to_config() {
-        let resolution = resolve_bind_addr(Some("not-an-ip"), None, Some("0.0.0.0"), None);
-        assert_eq!(resolution.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(resolution.warnings.len(), 1);
-        assert!(resolution.warnings[0].contains("EDGEZERO__ADAPTER__HOST"));
-        assert!(resolution.warnings[0].contains("not a valid IP address"));
-    }
-
-    #[test]
-    fn invalid_env_port_falls_back_to_config() {
-        let resolution = resolve_bind_addr(None, Some("abc"), None, Some(3000));
-        assert_eq!(resolution.addr.port(), 3000);
-        assert_eq!(resolution.warnings.len(), 1);
-        assert!(resolution.warnings[0].contains("EDGEZERO__ADAPTER__PORT"));
-        assert!(resolution.warnings[0].contains("not a valid port number"));
-    }
-
-    #[test]
-    fn invalid_config_host_falls_back_to_default() {
-        let resolution = resolve_bind_addr(None, None, Some("not-an-ip"), None);
-        assert_eq!(resolution.addr.ip(), DEFAULT_HOST);
-        assert_eq!(resolution.warnings.len(), 1);
-        assert!(resolution.warnings[0].contains("configured host"));
-    }
-
-    #[test]
-    fn port_zero_from_env_falls_back_to_config() {
-        let resolution = resolve_bind_addr(None, Some("0"), None, Some(3000));
-        assert_eq!(resolution.addr.port(), 3000);
-        assert_eq!(resolution.warnings.len(), 1);
-        assert!(resolution.warnings[0].contains("port); falling back"));
-    }
-
-    #[test]
-    fn port_zero_from_config_falls_back_to_default() {
-        let resolution = resolve_bind_addr(None, None, None, Some(0));
-        assert_eq!(resolution.addr.port(), DEFAULT_PORT);
-        assert_eq!(resolution.warnings.len(), 1);
-        assert!(resolution.warnings[0].contains("configured port=0"));
-    }
-
-    #[test]
-    fn invalid_env_and_config_port_fall_back_to_default() {
-        let resolution = resolve_bind_addr(None, Some("abc"), None, Some(0));
-        assert_eq!(resolution.addr.port(), DEFAULT_PORT);
-        assert_eq!(resolution.warnings.len(), 2);
-    }
-
-    #[test]
-    fn ipv6_host_from_env() {
-        let resolution = resolve_bind_addr(Some("::1"), None, None, None);
-        assert_eq!(resolution.addr.ip(), "::1".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn ipv6_host_from_config() {
-        let resolution = resolve_bind_addr(None, None, Some("::"), Some(3000));
-        assert_eq!(resolution.addr.ip(), "::".parse::<IpAddr>().unwrap());
-        assert_eq!(resolution.addr.port(), 3000);
+    fn resolves_bind_address_with_precedence_and_fallback() {
+        let no_warnings: &[&[&str]] = &[];
+        let cases = [
+            (
+                "defaults",
+                (None, None, None, None),
+                "127.0.0.1:8787",
+                no_warnings,
+            ),
+            (
+                "config",
+                (None, None, Some("0.0.0.0"), Some(3000)),
+                "0.0.0.0:3000",
+                &[],
+            ),
+            (
+                "env",
+                (Some("0.0.0.0"), Some("4000"), Some("127.0.0.1"), Some(3000)),
+                "0.0.0.0:4000",
+                &[],
+            ),
+            (
+                "env host only",
+                (Some("0.0.0.0"), None, None, Some(5000)),
+                "0.0.0.0:5000",
+                &[],
+            ),
+            (
+                "env port only",
+                (None, Some("9000"), Some("0.0.0.0"), None),
+                "0.0.0.0:9000",
+                &[],
+            ),
+            (
+                "invalid env host",
+                (Some("not-an-ip"), None, Some("0.0.0.0"), None),
+                "0.0.0.0:8787",
+                &[&["EDGEZERO__ADAPTER__HOST", "not a valid IP address"]],
+            ),
+            (
+                "invalid env port",
+                (None, Some("abc"), None, Some(3000)),
+                "127.0.0.1:3000",
+                &[&["EDGEZERO__ADAPTER__PORT", "not a valid port number"]],
+            ),
+            (
+                "invalid config host",
+                (None, None, Some("not-an-ip"), None),
+                "127.0.0.1:8787",
+                &[&["configured host"]],
+            ),
+            (
+                "zero env port",
+                (None, Some("0"), None, Some(3000)),
+                "127.0.0.1:3000",
+                &[&["port); falling back"]],
+            ),
+            (
+                "zero config port",
+                (None, None, None, Some(0)),
+                "127.0.0.1:8787",
+                &[&["configured port=0"]],
+            ),
+            (
+                "invalid env and config ports",
+                (None, Some("abc"), None, Some(0)),
+                "127.0.0.1:8787",
+                &[&["EDGEZERO__ADAPTER__PORT"], &["configured port=0"]],
+            ),
+            (
+                "IPv6 env host",
+                (Some("::1"), None, None, None),
+                "[::1]:8787",
+                &[],
+            ),
+            (
+                "IPv6 config host",
+                (None, None, Some("::"), Some(3000)),
+                "[::]:3000",
+                &[],
+            ),
+        ];
+        for (case, (env_host, env_port, config_host, config_port), addr, warnings) in cases {
+            let resolution = resolve_bind_addr(env_host, env_port, config_host, config_port);
+            assert_eq!(resolution.addr.to_string(), addr, "{case}: address");
+            assert_eq!(
+                resolution.warnings.len(),
+                warnings.len(),
+                "{case}: warning count"
+            );
+            for (warning, fragments) in resolution.warnings.iter().zip(warnings) {
+                for &fragment in *fragments {
+                    assert!(
+                        warning.contains(fragment),
+                        "{case}: {warning:?} lacks {fragment:?}"
+                    );
+                }
+            }
+        }
     }
 }
