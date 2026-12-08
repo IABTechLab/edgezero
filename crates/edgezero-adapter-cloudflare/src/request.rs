@@ -50,8 +50,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 use worker::js_sys::Reflect;
 use worker::wasm_bindgen::JsValue;
 use worker::{
-    Cf, Context, Delay, Env, Error as WorkerError, Method, Request as CfRequest,
-    Response as CfResponse,
+    Cf, Context, Delay, Env, Error as WorkerError, Request as CfRequest, Response as CfResponse,
 };
 
 use crate::after_response;
@@ -1003,17 +1002,6 @@ fn edge_error_to_worker(err: &EdgeError) -> WorkerError {
     WorkerError::RustError(err.to_string())
 }
 
-fn into_core_method(method: &Method) -> CoreMethod {
-    let bytes = method.as_ref().as_bytes();
-    CoreMethod::from_bytes(bytes).unwrap_or_else(|_| {
-        log::warn!(
-            "unknown HTTP method {:?}, defaulting to GET",
-            method.as_ref()
-        );
-        CoreMethod::GET
-    })
-}
-
 /// Begins canonical detached delivery of an assembly error without a configured app.
 ///
 /// Releases the unread request after capturing its method and abort signal. The caller supplies
@@ -1029,7 +1017,7 @@ pub fn send_assembly_error(
     request_start: MonotonicInstant,
     clock: MonotonicClock,
 ) -> Result<CfResponse, WorkerError> {
-    let method = into_core_method(&req.method());
+    let method = CoreMethod::from_bytes(req.inner().method().as_bytes()).unwrap_or(CoreMethod::GET);
     let runtime = CloudflareEgressRuntime::new(req.inner().signal(), Arc::new(ctx));
     drop(req);
     from_egress_response(
@@ -1165,6 +1153,7 @@ mod tests {
     use futures_util::stream::empty;
     use futures_util::stream::{once, poll_fn};
     use wasm_bindgen_test::wasm_bindgen_test;
+    use worker::Method;
     use worker::js_sys::{Function, Object, Reflect, Uint8Array};
     use worker::wasm_bindgen::JsCast as _;
     use worker::wasm_bindgen::JsValue;
@@ -2414,17 +2403,43 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn into_http_method_defaults_unknown_to_get() {
-        let method = Method::from("FOO".to_owned());
-        assert_eq!(into_core_method(&method), CoreMethod::GET);
-    }
-
-    #[wasm_bindgen_test]
-    fn into_http_method_maps_known_methods() {
-        assert_eq!(into_core_method(&Method::Get), CoreMethod::GET);
-        assert_eq!(into_core_method(&Method::Post), CoreMethod::POST);
-        assert_eq!(into_core_method(&Method::Put), CoreMethod::PUT);
-        assert_eq!(into_core_method(&Method::Delete), CoreMethod::DELETE);
+    async fn assembly_error_egress_suppresses_head_body() {
+        let _timers = NumericTimeoutGuard::install();
+        for (case, method, expected) in [
+            ("GET", Method::Get, "assembly failed"),
+            ("HEAD", Method::Head, ""),
+            ("POST", Method::Post, "assembly failed"),
+            ("PUT", Method::Put, "assembly failed"),
+            ("DELETE", Method::Delete, "assembly failed"),
+        ] {
+            let (_, context) = env_context();
+            let mut response = send_assembly_error(
+                native_request(method, "/", None),
+                EdgeError::bad_request("assembly failed"),
+                context,
+                MonotonicInstant::now(),
+                MonotonicClock::default(),
+            )
+            .expect(case);
+            assert_eq!(
+                response.status_code(),
+                StatusCode::BAD_REQUEST.as_u16(),
+                "{case}"
+            );
+            let text = response.text().await.expect(case);
+            if expected.is_empty() {
+                assert!(text.is_empty(), "{case}: unexpected response body");
+            } else {
+                let json: serde_json::Value = serde_json::from_str(&text).expect(case);
+                assert_eq!(json["error"]["kind"], "bad_request", "{case}");
+                assert_eq!(
+                    json["error"]["status"],
+                    StatusCode::BAD_REQUEST.as_u16(),
+                    "{case}"
+                );
+                assert_eq!(json["error"]["message"], expected, "{case}");
+            }
+        }
     }
 
     #[wasm_bindgen_test]

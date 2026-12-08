@@ -1211,6 +1211,7 @@ mod platform {
         }
 
         async fn assert_status_handoff(status: u16, streamed: bool, method: &Method) {
+            let case = format!("{status}, streamed={streamed}, {method}");
             let _timers = NumericTimeoutGuard::install();
             Function::new_no_args(include_str!("../tests/worker_runtime.js"))
                 .call0(&JsValue::UNDEFINED)
@@ -1248,17 +1249,17 @@ mod platform {
             ) {
                 StartOutcome::Started(response) => response,
                 StartOutcome::Precommit { attempt, cause } => {
-                    assert_eq!(cause, ResponseEgressOutcome::ConversionError);
-                    assert_eq!(polls.get(), 0);
-                    assert!(retained.upgrade().is_none());
-                    assert!(fixture.completed.reports().is_empty());
-                    assert!(fixture.observed.reports().is_empty());
+                    assert_eq!(cause, ResponseEgressOutcome::ConversionError, "{case}");
+                    assert_eq!(polls.get(), 0, "{case}");
+                    assert!(retained.upgrade().is_none(), "{case}");
+                    assert!(fixture.completed.reports().is_empty(), "{case}");
+                    assert!(fixture.observed.reports().is_empty(), "{case}");
                     start_fallback(method, cause, *attempt, &fixture.clock, &mut committer)
                         .expect("status conversion fallback")
                 }
             };
             let Ok(raw) = worker::IntoResponse::into_raw(response) else {
-                panic!("SDK native response conversion must succeed");
+                panic!("{case}: SDK native response conversion must succeed");
             };
             let bytes = Uint8Array::new(
                 &JsFuture::from(raw.array_buffer().expect("JS response body"))
@@ -1270,7 +1271,7 @@ mod platform {
                 .await
                 .expect("response writer tasks");
             let rejected = status != 599;
-            assert_eq!(raw.status(), if rejected { 500 } else { status });
+            assert_eq!(raw.status(), if rejected { 500 } else { status }, "{case}");
             let expected_body = if *method == Method::HEAD {
                 b"".as_slice()
             } else if rejected {
@@ -1278,13 +1279,15 @@ mod platform {
             } else {
                 b"application body".as_slice()
             };
-            assert_eq!(bytes, expected_body);
+            assert_eq!(bytes, expected_body, "{case}");
             assert_eq!(
                 polls.get(),
-                usize::from(streamed && !rejected && *method != Method::HEAD)
+                usize::from(streamed && !rejected && *method != Method::HEAD),
+                "{case}"
             );
-            assert!(retained.upgrade().is_none());
+            assert!(retained.upgrade().is_none(), "{case}");
             assert_status_report(
+                &case,
                 &fixture.completed,
                 &fixture.observed,
                 rejected,
@@ -1293,25 +1296,28 @@ mod platform {
         }
 
         fn assert_status_report(
+            case: &str,
             completed: &RecordingObserver,
             observed: &RecordingObserver,
             rejected: bool,
             expected_bytes: usize,
         ) {
             let reports = observed.reports();
-            assert_eq!(reports.len(), 1);
-            assert_eq!(completed.reports(), reports);
+            assert_eq!(reports.len(), 1, "{case}");
+            assert_eq!(completed.reports(), reports, "{case}");
             assert_eq!(
                 reports[0].outcome,
                 if rejected {
                     ResponseEgressOutcome::ConversionError
                 } else {
                     ResponseEgressOutcome::HostHandoff
-                }
+                },
+                "{case}"
             );
             assert_eq!(
                 reports[0].fallback_disposition,
-                rejected.then_some(ResponseEgressFallbackDisposition::Completed)
+                rejected.then_some(ResponseEgressFallbackDisposition::Completed),
+                "{case}"
             );
             assert_eq!(
                 reports[0].body_kind,
@@ -1319,14 +1325,16 @@ mod platform {
                     ResponseEgressBodyKind::Fallback
                 } else {
                     ResponseEgressBodyKind::Application
-                }
+                },
+                "{case}"
             );
             assert_eq!(
                 reports[0].bytes_written,
-                u64::try_from(expected_bytes).expect("byte count")
+                u64::try_from(expected_bytes).expect("byte count"),
+                "{case}"
             );
-            assert_eq!(reports[0].framing_failures.application(), None);
-            assert_eq!(reports[0].framing_failures.fallback(), None);
+            assert_eq!(reports[0].framing_failures.application(), None, "{case}");
+            assert_eq!(reports[0].framing_failures.fallback(), None, "{case}");
         }
 
         #[wasm_bindgen_test]
@@ -1614,43 +1622,14 @@ mod platform {
         }
 
         #[wasm_bindgen_test]
-        async fn status_600_buffered_get_uses_conversion_fallback() {
-            assert_status_handoff(600, false, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_600_streamed_get_uses_conversion_fallback() {
-            assert_status_handoff(600, true, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_600_buffered_head_uses_conversion_fallback() {
-            assert_status_handoff(600, false, &Method::HEAD).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_600_streamed_head_uses_conversion_fallback() {
-            assert_status_handoff(600, true, &Method::HEAD).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_buffered_get_uses_conversion_fallback() {
-            assert_status_handoff(999, false, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_streamed_get_uses_conversion_fallback() {
-            assert_status_handoff(999, true, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_buffered_head_uses_conversion_fallback() {
-            assert_status_handoff(999, false, &Method::HEAD).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_streamed_head_uses_conversion_fallback() {
-            assert_status_handoff(999, true, &Method::HEAD).await;
+        async fn unsupported_status_uses_conversion_fallback() {
+            for status in [600, 999] {
+                for streamed in [false, true] {
+                    for method in [Method::GET, Method::HEAD] {
+                        assert_status_handoff(status, streamed, &method).await;
+                    }
+                }
+            }
         }
 
         #[wasm_bindgen_test]
@@ -1819,16 +1798,13 @@ mod platform {
         }
 
         #[wasm_bindgen_test]
-        fn response_egress_deadline_includes_operation_factory_work() {
-            assert_pending_operation_expiry(true);
+        fn response_egress_deadline_includes_operation_setup_and_poll() {
+            for (case, condition) in [("factory", true), ("pending operation", false)] {
+                assert_pending_operation_expiry(case, condition);
+            }
         }
 
-        #[wasm_bindgen_test]
-        fn response_egress_deadline_includes_pending_operation_work() {
-            assert_pending_operation_expiry(false);
-        }
-
-        fn assert_pending_operation_expiry(expire_in_factory: bool) {
+        fn assert_pending_operation_expiry(case: &str, expire_in_factory: bool) {
             let _timers = NumericTimeoutGuard::install();
             let controller = web_sys::AbortController::new().expect("abort controller");
             let signal: AbortSignal = controller.signal().into();
@@ -1849,7 +1825,7 @@ mod platform {
                         *now.lock().expect("factory clock") = until;
                     }
                     poll_fn(move |_context| {
-                        assert_eq!(Rc::strong_count(&resource), 1);
+                        assert_eq!(Rc::strong_count(&resource), 1, "{case}");
                         observed.set(observed.get().checked_add(1).expect("poll count"));
                         *now.lock().expect("operation clock") = until;
                         Poll::<()>::Pending
@@ -1866,22 +1842,22 @@ mod platform {
                 .poll(&mut TaskContext::from_waker(Waker::noop()));
             let released_at_terminal = released.upgrade().is_none();
             drop(operation);
-            assert!(matches!(outcome, Poll::Ready(RaceEvent::Deadline)));
-            assert_eq!(polls.get(), usize::from(!expire_in_factory));
-            assert!(released_at_terminal);
+            assert!(
+                matches!(outcome, Poll::Ready(RaceEvent::Deadline)),
+                "{case}"
+            );
+            assert_eq!(polls.get(), usize::from(!expire_in_factory), "{case}");
+            assert!(released_at_terminal, "{case}");
         }
 
         #[wasm_bindgen_test]
-        fn response_egress_rechecks_deadline_without_timer_notification() {
-            assert_response_egress_repoll(false);
+        fn response_egress_rechecks_deadline_and_cancellation_without_timer_notification() {
+            for (case, condition) in [("deadline", false), ("cancellation", true)] {
+                assert_response_egress_repoll(case, condition);
+            }
         }
 
-        #[wasm_bindgen_test]
-        fn response_egress_cancellation_wins_expiry_without_timer_notification() {
-            assert_response_egress_repoll(true);
-        }
-
-        fn assert_response_egress_repoll(cancel: bool) {
+        fn assert_response_egress_repoll(case: &str, cancel: bool) {
             let _timers = NumericTimeoutGuard::install();
             let controller = web_sys::AbortController::new().expect("abort controller");
             let signal: AbortSignal = controller.signal().into();
@@ -1908,19 +1884,22 @@ mod platform {
                 None,
             ));
             let mut context = TaskContext::from_waker(Waker::noop());
-            assert!(operation.as_mut().poll(&mut context).is_pending());
+            assert!(operation.as_mut().poll(&mut context).is_pending(), "{case}");
             *now.lock().expect("advance clock") = until;
             if cancel {
                 controller.abort();
             }
             let outcome = operation.as_mut().poll(&mut context);
             drop(operation);
-            assert!(matches!(
-                (cancel, outcome),
-                (true, Poll::Ready(RaceEvent::Cancelled))
-                    | (false, Poll::Ready(RaceEvent::Deadline))
-            ));
-            assert_eq!(polls.get(), 1);
+            assert!(
+                matches!(
+                    (cancel, outcome),
+                    (true, Poll::Ready(RaceEvent::Cancelled))
+                        | (false, Poll::Ready(RaceEvent::Deadline))
+                ),
+                "{case}"
+            );
+            assert_eq!(polls.get(), 1, "{case}");
         }
 
         #[wasm_bindgen_test]
@@ -1981,16 +1960,13 @@ mod platform {
         }
 
         #[wasm_bindgen_test]
-        fn response_egress_deadline_timer_failure_is_transport_failure() {
-            assert_response_egress_timer_failure(false);
+        fn response_egress_timer_failure_preserves_cancellation_precedence() {
+            for (case, condition) in [("transport failure", false), ("cancellation", true)] {
+                assert_response_egress_timer_failure(case, condition);
+            }
         }
 
-        #[wasm_bindgen_test]
-        fn response_egress_cancellation_during_timer_failure_keeps_precedence() {
-            assert_response_egress_timer_failure(true);
-        }
-
-        fn assert_response_egress_timer_failure(cancel: bool) {
+        fn assert_response_egress_timer_failure(case: &str, cancel: bool) {
             let _timers = NumericTimeoutGuard::install();
             let controller = web_sys::AbortController::new().expect("abort controller");
             let signal: AbortSignal = controller.signal().into();
@@ -2010,7 +1986,8 @@ mod platform {
             .expect("failing deadline timer");
             assert!(
                 Reflect::set(&scope, &JsValue::from_str("setTimeout"), &failing,)
-                    .expect("install timer failure")
+                    .expect("install timer failure"),
+                "{case}"
             );
             let start = MonotonicInstant::now();
             let clock = MonotonicClock::new(move || start);
@@ -2021,7 +1998,7 @@ mod platform {
             let mut operation = Box::pin(race_operation(
                 move || {
                     poll_fn(move |_context| {
-                        assert_eq!(Rc::strong_count(&resource), 1);
+                        assert_eq!(Rc::strong_count(&resource), 1, "{case}");
                         observed.set(observed.get().checked_add(1).expect("poll count"));
                         Poll::<()>::Pending
                     })
@@ -2037,13 +2014,16 @@ mod platform {
                 .poll(&mut TaskContext::from_waker(Waker::noop()));
             let released_at_terminal = released.upgrade().is_none();
             drop(operation);
-            assert!(matches!(
-                (cancel, outcome),
-                (true, Poll::Ready(RaceEvent::Cancelled))
-                    | (false, Poll::Ready(RaceEvent::TransportFailed))
-            ));
-            assert_eq!(polls.get(), 0);
-            assert!(released_at_terminal);
+            assert!(
+                matches!(
+                    (cancel, outcome),
+                    (true, Poll::Ready(RaceEvent::Cancelled))
+                        | (false, Poll::Ready(RaceEvent::TransportFailed))
+                ),
+                "{case}"
+            );
+            assert_eq!(polls.get(), 0, "{case}");
+            assert!(released_at_terminal, "{case}");
         }
 
         #[wasm_bindgen_test]
@@ -2628,14 +2608,14 @@ mod tests {
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-    #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn framing_observer_preserves_each_typed_reason() {
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn framing_observer_preserves_each_typed_reason() {
         use edgezero_core::response_egress_framing::test_support::{
             FRAMING_RULES, framing_fixture, has_full_synthesized_fixture_headers,
         };
         for reason in FRAMING_RULES {
             for detached in [false, true] {
-                let fixture = block_on(framing_fixture(reason, detached)).expect("fixture");
+                let fixture = framing_fixture(reason, detached).await.expect("fixture");
                 let method = fixture.envelope.request_method().clone();
                 let Err(failure) = fixture
                     .envelope
@@ -2714,8 +2694,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn provider_diagnostics_reach_response_observer_before_deadline_arbitration() {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn provider_diagnostics_reach_response_observer_before_deadline_arbitration() {
         use edgezero_core::error::BadGatewayReason;
         use edgezero_core::error_detail::{
             CloudflareFailureCause, ProviderFailureDetail, ProviderFailurePhase,
@@ -2765,14 +2746,15 @@ mod tests {
                     state: Rc::clone(&state),
                     writes: committer.writes,
                 };
-                let result = block_on(transmit_committed(
+                let result = transmit_committed(
                     body,
                     policy(deadline),
                     attempt,
                     clock,
                     EgressKind::Application,
                     io,
-                ));
+                )
+                .await;
                 assert!(result.is_err());
                 let reports = observer.reports();
                 assert_eq!(reports.len(), 1);
@@ -2928,8 +2910,9 @@ mod tests {
         assert_eq!(observer.reports()[0].outcome, cause);
     }
 
-    #[test]
-    fn owned_headers_and_overflow_retry_precedence() {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn owned_headers_and_overflow_retry_precedence() {
         use edgezero_core::RequestBodyOverflowOrigin;
         use edgezero_core::response_egress_framing::test_support::{
             ordinary_413_fixture, synthesized_error_fixture,
@@ -2969,7 +2952,7 @@ mod tests {
                 .is_some_and(|value| value.status() == StatusCode::METHOD_NOT_ALLOWED);
             let envelope = match error {
                 Some(value) => synthesized_error_fixture(value).expect("fixture"),
-                None => block_on(ordinary_413_fixture()).expect("ordinary response"),
+                None => ordinary_413_fixture().await.expect("ordinary response"),
             };
             let Ok((prepared, policy, attempt, clock)) =
                 envelope.begin(ResponseEgressFramingMode::ExplicitBufferedLength)
