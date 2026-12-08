@@ -16,21 +16,13 @@ mod tests {
     use edgezero_core::app::Hooks as _;
     use edgezero_core::manifest::LogLevel;
     use edgezero_core::router::RouterService;
-
     #[test]
-    fn app_macro_emits_owns_logging_true() {
+    fn app_macro_bakes_adapter_logging_from_the_manifest() {
         assert!(super::OwnedLoggingApp::owns_logging());
-    }
-
-    #[test]
-    fn app_macro_routes_and_generated_builder_are_fallible() {
         let routes: Result<RouterService, EdgeError> = super::OwnedLoggingApp::routes();
         let built: Result<RouterService, EdgeError> = super::build_router();
         assert_eq!(routes.unwrap().routes(), built.unwrap().routes());
-    }
 
-    #[test]
-    fn app_macro_bakes_adapter_logging_from_the_manifest() {
         let logging = super::OwnedLoggingApp::logging_for("FASTLY");
         assert_eq!(logging.endpoint.as_deref(), Some("fixture_logs"));
         assert_eq!(logging.level, LogLevel::Debug);
@@ -58,8 +50,7 @@ mod caller_shadowing {
             configure = configure
         );
 
-        #[test]
-        fn caller_ok_name_is_deliberately_an_error_variant() {
+        pub(super) fn assert_caller_ok_is_an_error_variant() {
             assert!(matches!(Ok::<(), _>(42_u8), Err(42_u8)));
         }
     }
@@ -76,6 +67,7 @@ mod caller_shadowing {
     #[test]
     fn generated_signatures_and_constructors_ignore_caller_names() {
         assert!(matches!(Ok::<(), _>(42_u8), Err(42_u8)));
+        configured::assert_caller_ok_is_an_error_variant();
         let result: Result<_> = ShadowedApp::routes();
         result.unwrap();
         App::build::<ShadowedApp>(edgezero_core::PlatformMetadata::default()).unwrap();

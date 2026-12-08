@@ -509,7 +509,7 @@ fn route_for_method(
 
 #[cfg(test)]
 mod tests {
-    use super::{AppArgs, Manifest, build_route_tokens, parse_handler_path};
+    use super::{AppArgs, Manifest, build_route_tokens};
     use std::path::Path;
     use syn::parse_str;
 
@@ -539,268 +539,199 @@ mod tests {
     }
 
     #[test]
-    fn app_args_parses_app_ident_then_keyword() {
-        let args: AppArgs =
-            parse_str(r#""edgezero.toml", MyApp, owns_logging = false"#).expect("parse");
-        assert_eq!(
-            args.app_ident.map(|ident| ident.to_string()),
-            Some("MyApp".to_owned())
-        );
-        assert_eq!(args.owns_logging, Some(false));
-    }
+    fn app_args_parse_defaults_positions_and_keyword_combinations() {
+        use syn::Expr;
 
-    #[test]
-    fn app_args_parses_owns_logging_true() {
-        let args: AppArgs = parse_str(r#""edgezero.toml", owns_logging = true"#).expect("parse");
-        assert_eq!(args.owns_logging, Some(true));
-        assert!(args.app_ident.is_none());
-    }
-
-    #[test]
-    fn app_args_parses_path_and_app_ident() {
-        let args: AppArgs = parse_str(r#""edgezero.toml", MyApp"#).expect("parse");
-        assert_eq!(
-            args.app_ident.map(|ident| ident.to_string()),
-            Some("MyApp".to_owned())
-        );
-        assert_eq!(args.owns_logging, None);
-    }
-
-    #[test]
-    fn app_args_parses_path_only() {
-        let args: AppArgs = parse_str(r#""edgezero.toml""#).expect("parse");
-        assert_eq!(args.path.value(), "edgezero.toml");
-        assert!(args.app_ident.is_none());
-        assert_eq!(args.owns_logging, None);
-        assert!(args.state.is_none());
-    }
-
-    #[test]
-    fn app_args_parses_state_expr() {
-        let args: AppArgs =
-            parse_str(r#""edgezero.toml", state = crate::app_state()"#).expect("parse");
-        let rendered = args.state.map(|expr| quote::quote!(#expr).to_string());
-        assert_eq!(rendered, Some("crate :: app_state ()".to_owned()));
-        assert!(args.app_ident.is_none());
-        assert_eq!(args.owns_logging, None);
-    }
-
-    #[test]
-    fn app_args_parses_configure_expr() {
-        let args: AppArgs =
-            parse_str(r#""edgezero.toml", configure = crate::configure_app"#).expect("parse");
-        let rendered = args.configure.map(|expr| quote::quote!(#expr).to_string());
-        assert_eq!(rendered, Some("crate :: configure_app".to_owned()));
-    }
-
-    #[test]
-    fn app_args_parses_configure_with_other_keywords() {
-        let args: AppArgs = parse_str(
-            r#""edgezero.toml", MyApp, state = crate::app_state(), configure = crate::configure_app, owns_logging = true"#,
-        )
-        .expect("parse");
-        assert!(args.configure.is_some());
-        assert!(args.state.is_some());
-        assert_eq!(args.owns_logging, Some(true));
-    }
-
-    #[test]
-    fn app_args_parses_state_with_app_ident_and_owns_logging() {
-        let args: AppArgs =
-            parse_str(r#""edgezero.toml", MyApp, state = crate::app_state(), owns_logging = true"#)
-                .expect("parse");
-        assert_eq!(
-            args.app_ident.map(|ident| ident.to_string()),
-            Some("MyApp".to_owned())
-        );
-        assert_eq!(args.owns_logging, Some(true));
-        assert!(args.state.is_some());
-    }
-
-    #[test]
-    fn app_args_rejects_duplicate_state() {
-        let err = parse_str::<AppArgs>(r#""edgezero.toml", state = a(), state = b()"#)
-            .expect_err("duplicate state");
-        assert!(err.to_string().contains("duplicate `state`"), "got: {err}");
-    }
-
-    #[test]
-    fn app_args_rejects_duplicate_configure() {
-        let err = parse_str::<AppArgs>(
-            r#""edgezero.toml", configure = crate::first, configure = crate::second"#,
-        )
-        .expect_err("duplicate configure");
-        assert!(
-            err.to_string().contains("duplicate `configure`"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn app_args_rejects_duplicate_key() {
-        let err =
-            parse_str::<AppArgs>(r#""edgezero.toml", owns_logging = true, owns_logging = false"#)
-                .expect_err("duplicate");
-        assert!(
-            err.to_string().contains("duplicate `owns_logging`"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn app_args_rejects_ident_after_keyword() {
-        let err = parse_str::<AppArgs>(r#""edgezero.toml", owns_logging = true, MyApp"#)
-            .expect_err("ident after keyword");
-        assert!(
-            err.to_string()
-                .contains("must come immediately after the manifest path"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn app_args_rejects_unknown_key() {
-        let err =
-            parse_str::<AppArgs>(r#""edgezero.toml", bogus = true"#).expect_err("unknown key");
-        assert!(
-            err.to_string().contains("unknown `app!` argument `bogus`"),
-            "got: {err}"
-        );
-        assert!(err.to_string().contains("`configure`"), "got: {err}");
-    }
-
-    #[test]
-    fn parse_handler_path_accepts_absolute_crate_path() {
-        let parsed =
-            parse_handler_path("crate::handlers::root").expect("valid handler path should parse");
-        let rendered = quote::quote!(#parsed).to_string();
-        assert_eq!(rendered, "crate :: handlers :: root");
-    }
-
-    #[test]
-    fn parse_handler_path_rejects_invalid_syntax_with_message() {
-        let err = parse_handler_path("not a valid path!").expect_err("expected parse failure");
-        assert!(
-            err.contains("invalid handler path"),
-            "error message should name the failure, got: {err}"
-        );
-        assert!(
-            err.contains("not a valid path!"),
-            "error message should echo the offending input, got: {err}"
-        );
-    }
-
-    #[test]
-    fn build_route_tokens_propagates_invalid_handler_path() {
-        // A manifest that parses cleanly but declares a handler whose
-        // Rust path is invalid: `build_route_tokens` must surface the
-        // `parse_handler_path` error rather than panic or silently skip.
-        let manifest: Manifest = toml::from_str(
-            r#"
-[app]
-name = "demo"
-entry = "crates/demo-core"
-
-[[triggers.http]]
-path = "/"
-methods = ["GET"]
-handler = "1bad::handler"
-"#,
-        )
-        .expect("manifest TOML should parse");
-        let err = build_route_tokens(&manifest).expect_err("invalid handler must error");
-        assert!(
-            err.contains("invalid handler path"),
-            "error should propagate from parse_handler_path, got: {err}"
-        );
-    }
-
-    #[test]
-    fn build_route_tokens_emits_one_token_per_method() {
-        let manifest: Manifest = toml::from_str(
-            r#"
-[app]
-name = "demo"
-entry = "crates/demo-core"
-
-[[triggers.http]]
-path = "/"
-methods = ["GET", "POST", "PUT"]
-handler = "crate::handlers::root"
-"#,
-        )
-        .expect("manifest TOML should parse");
-        let tokens = build_route_tokens(&manifest).expect("valid manifest builds routes");
-        // One route token per (trigger × method): 1 trigger × 3 methods.
-        assert_eq!(tokens.len(), 3);
-    }
-
-    #[test]
-    fn build_route_tokens_propagates_manifest_route_class() {
-        let manifest: Manifest = toml::from_str(
-            r#"
-[app]
-name = "demo"
-entry = "crates/demo-core"
-
-[[triggers.http]]
-class = "auction"
-path = "/bid"
-methods = ["GET", "POST"]
-handler = "crate::handlers::bid"
-"#,
-        )
-        .expect("manifest TOML should parse");
-        let tokens = build_route_tokens(&manifest).expect("valid manifest builds routes");
-        assert_eq!(tokens.len(), 2);
-        for token in tokens {
-            let rendered = token.to_string();
-            assert!(rendered.contains("route_with_class"), "{rendered}");
-            assert!(rendered.contains("auction"), "{rendered}");
+        for (case, suffix, name, logging, state, configure) in [
+            ("path only", "", None, None, false, false),
+            ("name only", ", MyApp", Some("MyApp"), None, false, false),
+            (
+                "positional then keyword",
+                ", MyApp, owns_logging = false",
+                Some("MyApp"),
+                Some(false),
+                false,
+                false,
+            ),
+            (
+                "logging only",
+                ", owns_logging = true",
+                None,
+                Some(true),
+                false,
+                false,
+            ),
+            (
+                "state only",
+                ", state = crate::app_state()",
+                None,
+                None,
+                true,
+                false,
+            ),
+            (
+                "configure only",
+                ", configure = crate::configure_app",
+                None,
+                None,
+                false,
+                true,
+            ),
+            (
+                "all keywords",
+                ", MyApp, state = crate::app_state(), configure = crate::configure_app, owns_logging = true",
+                Some("MyApp"),
+                Some(true),
+                true,
+                true,
+            ),
+            (
+                "state and logging",
+                ", MyApp, state = crate::app_state(), owns_logging = true",
+                Some("MyApp"),
+                Some(true),
+                true,
+                false,
+            ),
+        ] {
+            let args: AppArgs = parse_str(&format!(r#""edgezero.toml"{suffix}"#)).expect(case);
+            assert_eq!(args.path.value(), "edgezero.toml", "{case}: manifest path");
+            assert_eq!(
+                args.app_ident.map(|ident| ident.to_string()).as_deref(),
+                name,
+                "{case}: app name"
+            );
+            assert_eq!(args.owns_logging, logging, "{case}: logging");
+            assert_eq!(args.state.is_some(), state, "{case}: state present");
+            assert_eq!(
+                args.configure.is_some(),
+                configure,
+                "{case}: configure present"
+            );
+            if let Some(value) = args.state {
+                let Expr::Call(call) = value else {
+                    panic!("{case}: state is a call")
+                };
+                let Expr::Path(func) = *call.func else {
+                    panic!("{case}: state calls a path")
+                };
+                let path: Vec<_> = func
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                assert_eq!(path, ["crate", "app_state"], "{case}: state path");
+                assert!(call.args.is_empty(), "{case}: state arguments");
+            }
+            if let Some(value) = args.configure {
+                let Expr::Path(func) = value else {
+                    panic!("{case}: configure is a path")
+                };
+                let path: Vec<_> = func
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                assert_eq!(path, ["crate", "configure_app"], "{case}: configure path");
+            }
         }
     }
 
     #[test]
-    fn build_route_tokens_skips_trigger_without_handler() {
-        let manifest: Manifest = toml::from_str(
-            r#"
-[app]
-name = "demo"
-entry = "crates/demo-core"
-
-[[triggers.http]]
-path = "/has"
-methods = ["GET"]
-handler = "crate::handlers::root"
-
-[[triggers.http]]
-path = "/none"
-methods = ["GET"]
-"#,
-        )
-        .expect("manifest TOML should parse");
-        let tokens = build_route_tokens(&manifest).expect("builds");
-        // The handler-less trigger hits the `else { continue }` and
-        // contributes no routes.
-        assert_eq!(tokens.len(), 1);
+    fn app_args_reject_duplicate_misordered_and_unknown_arguments() {
+        for (case, suffix, expected) in [
+            (
+                "duplicate state",
+                ", state = a(), state = b()",
+                &["duplicate `state`"][..],
+            ),
+            (
+                "duplicate configure",
+                ", configure = crate::first, configure = crate::second",
+                &["duplicate `configure`"][..],
+            ),
+            (
+                "duplicate logging",
+                ", owns_logging = true, owns_logging = false",
+                &["duplicate `owns_logging`"][..],
+            ),
+            (
+                "misplaced name",
+                ", owns_logging = true, MyApp",
+                &["must come immediately after the manifest path"][..],
+            ),
+            (
+                "unknown keyword",
+                ", bogus = true",
+                &["unknown `app!` argument `bogus`", "`configure`"][..],
+            ),
+        ] {
+            let error =
+                parse_str::<AppArgs>(&format!(r#""edgezero.toml"{suffix}"#)).expect_err(case);
+            let message = error.to_string();
+            for fragment in expected {
+                assert!(message.contains(fragment), "{case}: {message}");
+            }
+        }
     }
 
     #[test]
-    fn build_route_tokens_defaults_to_get_when_methods_absent() {
-        let manifest: Manifest = toml::from_str(
-            r#"
-[app]
-name = "demo"
-entry = "crates/demo-core"
+    fn build_route_tokens_propagates_invalid_handler_path() {
+        for handler in ["1bad::handler", "not a valid path!"] {
+            let manifest: Manifest = toml::from_str(&format!(
+                "[[triggers.http]]\npath = \"/\"\nmethods = [\"GET\"]\nhandler = {handler:?}",
+            ))
+            .expect(handler);
+            let error = build_route_tokens(&manifest).expect_err(handler);
+            assert!(error.contains("invalid handler path"), "{handler}: {error}");
+            assert!(error.contains(handler), "{handler}: {error}");
+        }
+    }
 
-[[triggers.http]]
-path = "/"
-handler = "crate::handlers::root"
-"#,
-        )
-        .expect("manifest TOML should parse");
-        let tokens = build_route_tokens(&manifest).expect("builds");
-        // No `methods` key → `Trigger::methods()` defaults to `["GET"]`.
-        assert_eq!(tokens.len(), 1);
+    #[test]
+    fn build_route_tokens_preserves_methods_classes_and_handler_selection() {
+        use syn::{Expr, Lit, Stmt, parse2};
+
+        for (case, triggers, expected, class) in [
+            (
+                "explicit methods",
+                "methods = [\"GET\", \"POST\", \"PUT\"]",
+                &["get", "post", "put"][..],
+                None,
+            ),
+            (
+                "class",
+                "class = \"auction\"\nmethods = [\"GET\", \"POST\"]",
+                &["route_with_class", "route_with_class"][..],
+                Some("auction"),
+            ),
+            ("default method", "", &["get"][..], None),
+        ] {
+            let manifest: Manifest = toml::from_str(&format!(
+                "[[triggers.http]]\npath = \"/\"\nhandler = \"crate::handlers::root\"\n{triggers}\n[[triggers.http]]\npath = \"/no-handler\"\nmethods = [\"GET\"]\n"
+            )).expect(case);
+            let tokens = build_route_tokens(&manifest).expect(case);
+            assert_eq!(tokens.len(), expected.len(), "{case}: number of routes");
+            for (token, method) in tokens.into_iter().zip(expected) {
+                let Stmt::Expr(Expr::Assign(assign), _) = parse2(token).expect(case) else {
+                    panic!("{case}: builder assignment");
+                };
+                let Expr::MethodCall(call) = *assign.right else {
+                    panic!("{case}: builder method");
+                };
+                assert_eq!(call.method, *method, "{case}: method");
+                if let Some(expected_class) = class {
+                    let Expr::Lit(arg) = &call.args[2] else {
+                        panic!("{case}: class argument")
+                    };
+                    let Lit::Str(name) = &arg.lit else {
+                        panic!("{case}: class literal")
+                    };
+                    assert_eq!(name.value(), expected_class, "{case}: class");
+                }
+            }
+        }
     }
 }

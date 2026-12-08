@@ -22,7 +22,6 @@ mod tests {
     use edgezero_core::middleware::{Middleware, Next};
     use edgezero_core::router::{PreDispatchHook, RouterService};
     use edgezero_core::{PreDispatchRequest, action};
-    use futures::executor::block_on;
     use std::sync::{Arc, LazyLock};
 
     use manifest_app::App as ManifestApp;
@@ -139,66 +138,64 @@ mod tests {
         assert_eq!(actual.echo_stdout, expected.echo_stdout);
     }
 
-    #[test]
-    fn manual_router_preserves_continuation_and_terminal_hook_boundaries() {
-        block_on(async {
-            let app = App::build::<HookedApp>(edgezero_core::PlatformMetadata::default())
-                .expect("build hooked app");
-            assert_eq!(app.name(), "hooked-manifest-app");
-            let router = app.router();
-            let continued = router
-                .oneshot(
-                    request_builder()
-                        .uri("/ordinary")
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(continued.status(), 200);
-            assert_eq!(continued.headers()["x-middleware"], "present");
-            let generated = App::build::<ManifestApp>(edgezero_core::PlatformMetadata::default())
-                .expect("build manifest app")
-                .into_router()
-                .oneshot(
-                    request_builder()
-                        .uri("/ordinary")
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("macro response");
-            assert_eq!(generated.status(), 200);
-            assert_eq!(generated.headers()["x-middleware"], "present");
-            assert_eq!(
-                continued.body().as_bytes().expect("buffered manifest"),
-                generated.body().as_bytes().expect("macro manifest"),
-                "manifest retained byte for byte"
-            );
-            let terminal = router
-                .oneshot(
-                    request_builder()
-                        .method("EXAMPLE-METHOD")
-                        .uri("/reserved")
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(terminal.status(), 204);
-            assert!(terminal.headers().get("x-middleware").is_none());
-            let matched_terminal = router
-                .oneshot(
-                    request_builder()
-                        .uri("/ordinary")
-                        .header("x-example-stop", "true")
-                        .body(Body::empty())
-                        .expect("matched request"),
-                )
-                .await
-                .expect("matched_terminal response on matched route");
-            assert_eq!(matched_terminal.status(), 204);
-            assert!(matched_terminal.headers().get("x-middleware").is_none());
-        });
+    #[tokio::test]
+    async fn manual_router_preserves_continuation_and_terminal_hook_boundaries() {
+        let app = App::build::<HookedApp>(edgezero_core::PlatformMetadata::default())
+            .expect("build hooked app");
+        assert_eq!(app.name(), "hooked-manifest-app");
+        let router = app.router();
+        let continued = router
+            .oneshot(
+                request_builder()
+                    .uri("/ordinary")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(continued.status(), 200);
+        assert_eq!(continued.headers()["x-middleware"], "present");
+        let generated = App::build::<ManifestApp>(edgezero_core::PlatformMetadata::default())
+            .expect("build manifest app")
+            .into_router()
+            .oneshot(
+                request_builder()
+                    .uri("/ordinary")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("macro response");
+        assert_eq!(generated.status(), 200);
+        assert_eq!(generated.headers()["x-middleware"], "present");
+        assert_eq!(
+            continued.body().as_bytes().expect("buffered manifest"),
+            generated.body().as_bytes().expect("macro manifest"),
+            "manifest retained byte for byte"
+        );
+        let terminal = router
+            .oneshot(
+                request_builder()
+                    .method("EXAMPLE-METHOD")
+                    .uri("/reserved")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(terminal.status(), 204);
+        assert!(terminal.headers().get("x-middleware").is_none());
+        let matched_terminal = router
+            .oneshot(
+                request_builder()
+                    .uri("/ordinary")
+                    .header("x-example-stop", "true")
+                    .body(Body::empty())
+                    .expect("matched request"),
+            )
+            .await
+            .expect("matched_terminal response on matched route");
+        assert_eq!(matched_terminal.status(), 204);
+        assert!(matched_terminal.headers().get("x-middleware").is_none());
     }
 }

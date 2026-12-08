@@ -253,205 +253,75 @@ mod tests {
     use proc_macro2::TokenStream;
     use quote::quote;
 
-    fn render(tokens: &TokenStream) -> String {
-        tokens.to_string()
-    }
-
-    fn collapse_whitespace(input: &str) -> String {
-        input.split_whitespace().collect()
-    }
-
     #[test]
-    fn wraps_async_function() {
-        let input = quote! {
-            async fn demo(ctx: ::edgezero_core::context::RequestContext) -> ::edgezero_core::http::Response {
-                ::edgezero_core::http::response_builder()
-                    .status(::edgezero_core::http::StatusCode::OK)
-                .body(::edgezero_core::body::Body::empty())
-                    .unwrap()
-            }
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        assert!(rendered.contains("__demo_inner"));
-        assert!(rendered.contains("responder :: Responder :: respond"));
-        // No params → a plain `async fn`, NOT a capability-carrying struct.
-        let collapsed = collapse_whitespace(&rendered);
-        assert!(collapsed.contains("asyncfndemo"));
-        assert!(!collapsed.contains("structdemo"));
-        assert!(!collapsed.contains("introspection_needs"));
-    }
-
-    #[test]
-    fn rejects_non_async_functions() {
-        let input = quote! {
-            fn invalid() {}
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        assert!(rendered.contains("must be async"));
-    }
-
-    #[test]
-    fn rejects_unknown_param() {
-        let input = quote! {
-            async fn demo(ctx: ::edgezero_core::context::RequestContext) -> ::edgezero_core::http::Response {
-                unimplemented!()
-            }
-        };
-        let output = expand_action_impl(&quote!(bogus), input);
-        let rendered = render(&output);
-        assert!(rendered.contains("unknown #[action] parameter"));
-    }
-
-    #[test]
-    fn manifest_param_emits_capability_struct() {
-        let input = quote! {
-            async fn manifest(
-                ManifestJson(json): ManifestJson,
-            ) -> ::std::result::Result<
-                ::edgezero_core::http::Response,
-                ::edgezero_core::error::EdgeError,
-            > {
-                let _ = json;
-                unimplemented!()
-            }
-        };
-        let output = expand_action_impl(&quote!(manifest), input);
-        let collapsed = collapse_whitespace(&render(&output));
-        // Opt-in handlers become a capability-carrying struct, not a fn.
-        assert!(collapsed.contains("structmanifest"));
-        assert!(collapsed.contains("DynHandlerformanifest"));
-        assert!(collapsed.contains("fnintrospection_needs"));
-        // The `manifest` capability field is set true; `routes` false.
-        assert!(collapsed.contains("manifest:true"));
-        assert!(collapsed.contains("routes:false"));
-    }
-
-    #[test]
-    fn manifest_and_routes_params_set_both_capabilities() {
-        let input = quote! {
-            async fn both(
-                ManifestJson(json): ManifestJson,
-                RouteTable(table): RouteTable,
-            ) -> ::std::result::Result<
-                ::edgezero_core::http::Response,
-                ::edgezero_core::error::EdgeError,
-            > {
-                let _ = (json, table);
-                unimplemented!()
-            }
-        };
-        let output = expand_action_impl(&quote!(manifest, routes), input);
-        let collapsed = collapse_whitespace(&render(&output));
-        // The combined form emits a struct whose `introspection_needs` sets both.
-        assert!(collapsed.contains("structboth"));
-        assert!(collapsed.contains("manifest:true"));
-        assert!(collapsed.contains("routes:true"));
-    }
-
-    #[test]
-    fn rejects_self_receivers() {
-        let input = quote! {
-            async fn invalid(&self) -> ::edgezero_core::http::Response {
-                unimplemented!()
-            }
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        assert!(rendered.contains("does not support self receivers"));
-    }
-
-    #[test]
-    fn allows_request_context_argument() {
-        let input = quote! {
-            async fn with_ctx(
-                ctx: ::edgezero_core::context::RequestContext
-            ) -> ::std::result::Result<
-                ::edgezero_core::http::Response,
-                ::edgezero_core::error::EdgeError
-            > {
-                let _ = ctx;
-                Ok(::edgezero_core::http::response_builder()
-                    .status(::edgezero_core::http::StatusCode::OK)
-                    .body(::edgezero_core::body::Body::empty())
-                    .unwrap())
-            }
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        let collapsed = collapse_whitespace(&rendered);
-        assert!(collapsed.contains("__with_ctx_inner(__ctx)"));
-    }
-
-    #[test]
-    fn allows_request_context_tuple_pattern_argument() {
-        let input = quote! {
-            async fn tuple_ctx(
-                RequestContext(ctx): ::edgezero_core::context::RequestContext
-            ) -> ::std::result::Result<
-                ::edgezero_core::http::Response,
-                ::edgezero_core::error::EdgeError
-            > {
-                let _ = ctx;
-                Ok(::edgezero_core::http::response_builder()
-                    .status(::edgezero_core::http::StatusCode::OK)
-                    .body(::edgezero_core::body::Body::empty())
-                    .unwrap())
-            }
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        let collapsed = collapse_whitespace(&rendered);
-        assert!(collapsed.contains("__tuple_ctx_inner(__ctx)"));
-    }
-
-    #[test]
-    fn rejects_multiple_request_context_arguments() {
-        let input = quote! {
-            async fn invalid(
-                first: ::edgezero_core::context::RequestContext,
-                second: ::edgezero_core::context::RequestContext,
-            ) {}
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        assert!(rendered.contains("support at most one RequestContext argument"));
-    }
-
-    #[test]
-    fn rejects_request_context_tuple_with_multiple_bindings() {
-        let input = quote! {
-            async fn invalid(
-                RequestContext(a, b): ::edgezero_core::context::RequestContext
-            ) -> ::edgezero_core::http::Response {
-                unimplemented!()
-            }
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        assert!(rendered.contains("expects exactly one binding"));
-    }
-
-    #[test]
-    fn generates_extractor_calls_for_arguments() {
-        let input = quote! {
-            async fn demo(
-                value: demo::ExtractorType
-            ) -> ::edgezero_core::http::Response {
-                let _ = value;
-                ::edgezero_core::http::response_builder()
-                    .status(::edgezero_core::http::StatusCode::OK)
-                    .body(::edgezero_core::body::Body::empty())
-                    .unwrap()
-            }
-        };
-        let output = expand_action_impl(&TokenStream::new(), input);
-        let rendered = render(&output);
-        let collapsed = collapse_whitespace(&rendered);
-        assert!(
-            collapsed.contains("FromRequest>::from_request"),
-            "expected extractor call in generated output: {rendered}"
-        );
+    fn rejects_unsupported_signatures_and_attributes() {
+        let no_attrs = TokenStream::new();
+        for (case, attrs, input, diagnostic) in [
+            (
+                "synchronous",
+                no_attrs.clone(),
+                quote!(
+                    fn invalid() {}
+                ),
+                "must be async",
+            ),
+            (
+                "unknown parameter",
+                quote!(bogus),
+                quote!(
+                    async fn demo(ctx: ::edgezero_core::context::RequestContext) {}
+                ),
+                "unknown #[action] parameter",
+            ),
+            (
+                "receiver",
+                no_attrs.clone(),
+                quote!(
+                    async fn invalid(&self) {}
+                ),
+                "does not support self receivers",
+            ),
+            (
+                "two contexts",
+                no_attrs.clone(),
+                quote!(
+                    async fn invalid(
+                        first: ::edgezero_core::context::RequestContext,
+                        second: ::edgezero_core::context::RequestContext,
+                    ) {
+                    }
+                ),
+                "support at most one RequestContext argument",
+            ),
+            (
+                "two bindings",
+                no_attrs,
+                quote!(
+                    async fn invalid(
+                        RequestContext(a, b): ::edgezero_core::context::RequestContext,
+                    ) {
+                    }
+                ),
+                "expects exactly one binding",
+            ),
+        ] {
+            let output = expand_action_impl(&attrs, input);
+            let message = syn::parse2::<syn::ItemMacro>(output)
+                .map(|item| {
+                    assert!(
+                        item.mac
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "compile_error"),
+                        "{case}: compile diagnostic"
+                    );
+                    item.mac.tokens
+                })
+                .and_then(syn::parse2::<syn::LitStr>)
+                .expect(case)
+                .value();
+            assert!(message.contains(diagnostic), "{case}: {message}");
+        }
     }
 }

@@ -126,7 +126,7 @@ mod tests {
     /// assertions compare: `(dotted_path, kind, optional)`.
     fn reflect<C>() -> Vec<(String, SecretKind, bool)>
     where
-        C: AppConfigMeta,
+        C: AppConfigMeta + AppConfigRoot,
     {
         C::secret_fields()
             .into_iter()
@@ -135,102 +135,65 @@ mod tests {
     }
 
     #[test]
-    fn no_secret_annotation_yields_empty_secret_fields() {
-        assert!(ConfigNoSecrets::secret_fields().is_empty());
-    }
-
-    #[test]
-    fn plain_secret_attribute_yields_key_in_default() {
-        assert_eq!(
-            reflect::<ConfigKeyInDefault>(),
-            vec![("api_token".to_owned(), SecretKind::KeyInDefault, false)]
-        );
-    }
-
-    #[test]
-    fn secret_store_ref_attribute_yields_store_ref() {
-        assert_eq!(
-            reflect::<ConfigStoreRef>(),
-            vec![("vault".to_owned(), SecretKind::StoreRef, false)]
-        );
-    }
-
-    #[test]
-    fn both_secret_kinds_are_collected_in_source_order() {
-        assert_eq!(
-            reflect::<ConfigBothKinds>(),
-            vec![
-                ("api_token".to_owned(), SecretKind::KeyInDefault, false),
-                ("vault".to_owned(), SecretKind::StoreRef, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn key_in_named_store_attribute_yields_correct_secret_fields() {
-        assert_eq!(
-            reflect::<ConfigKeyInNamedStore>(),
-            vec![
-                (
-                    "api_token".to_owned(),
-                    SecretKind::KeyInNamedStore {
-                        store_ref_field: "vault",
-                    },
-                    false,
-                ),
-                ("vault".to_owned(), SecretKind::StoreRef, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn optional_string_secret_sets_optional_flag() {
-        assert_eq!(
-            reflect::<ConfigOptionalSecret>(),
-            vec![("api_token".to_owned(), SecretKind::KeyInDefault, true)]
-        );
-    }
-
-    #[test]
-    fn nested_and_array_paths_are_emitted() {
-        let mut paths = reflect::<Settings>();
-        paths.sort_by(|left, right| left.0.cmp(&right.0));
-        assert_eq!(
-            paths,
-            vec![
-                (
-                    "integrations.datadome.server_side_key".to_owned(),
-                    SecretKind::KeyInDefault,
-                    false,
-                ),
-                (
-                    "partners[*].api_key".to_owned(),
-                    SecretKind::KeyInDefault,
-                    false
-                ),
-                (
-                    "partners[*].maybe".to_owned(),
-                    SecretKind::KeyInDefault,
-                    true
-                ),
-            ],
-        );
-    }
-
-    #[test]
-    fn derive_emits_app_config_root_impl() {
-        // The trait is a marker; we just need it to compile and the
-        // blanket impl to be reachable via the trait object.
-        fn assert_root<T>()
-        where
-            T: AppConfigRoot,
-        {
+    fn derive_reflects_ordered_secret_paths_kinds_and_optionality() {
+        use SecretKind::{KeyInDefault, KeyInNamedStore, StoreRef};
+        let mut nested = reflect::<Settings>();
+        nested.sort_by(|left, right| left.0.cmp(&right.0));
+        for (case, metadata, expected) in [
+            ("no annotation", reflect::<ConfigNoSecrets>(), &[][..]),
+            (
+                "default store",
+                reflect::<ConfigKeyInDefault>(),
+                &[("api_token", KeyInDefault, false)][..],
+            ),
+            (
+                "store reference",
+                reflect::<ConfigStoreRef>(),
+                &[("vault", StoreRef, false)][..],
+            ),
+            (
+                "source order",
+                reflect::<ConfigBothKinds>(),
+                &[
+                    ("api_token", KeyInDefault, false),
+                    ("vault", StoreRef, false),
+                ][..],
+            ),
+            (
+                "named store",
+                reflect::<ConfigKeyInNamedStore>(),
+                &[
+                    (
+                        "api_token",
+                        KeyInNamedStore {
+                            store_ref_field: "vault",
+                        },
+                        false,
+                    ),
+                    ("vault", StoreRef, false),
+                ][..],
+            ),
+            (
+                "optional secret",
+                reflect::<ConfigOptionalSecret>(),
+                &[("api_token", KeyInDefault, true)][..],
+            ),
+            (
+                "nested and array",
+                nested,
+                &[
+                    ("integrations.datadome.server_side_key", KeyInDefault, false),
+                    ("partners[*].api_key", KeyInDefault, false),
+                    ("partners[*].maybe", KeyInDefault, true),
+                ][..],
+            ),
+        ] {
+            let actual: Vec<_> = metadata
+                .iter()
+                .map(|(path, kind, optional)| (path.as_str(), *kind, *optional))
+                .collect();
+            assert_eq!(actual, expected, "{case}: reflected metadata");
         }
-        assert_root::<ConfigNoSecrets>();
-        assert_root::<ConfigKeyInDefault>();
-        assert_root::<ConfigStoreRef>();
-        assert_root::<ConfigBothKinds>();
-        assert_root::<ConfigKeyInNamedStore>();
     }
 
     #[test]
