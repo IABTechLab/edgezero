@@ -260,6 +260,7 @@ pub(crate) fn render_json(
 mod tests {
     use super::*;
     use crate::config::print_unified_diff_to_writer;
+    use std::mem::discriminant;
 
     // ------------------------------------------------------------------
     // walk_leaves + collect_changes unit tests
@@ -316,71 +317,74 @@ mod tests {
     }
 
     #[test]
-    fn collect_changes_detects_added_empty_object() {
-        let remote = serde_json::json!({});
-        let local = serde_json::json!({ "foo": {} });
-        let changes = collect_changes(&remote, &local);
-        assert_eq!(changes.len(), 1_usize, "added empty object: {changes:?}");
-        assert!(matches!(changes[0].kind, DiffKind::Added));
-        assert_eq!(changes[0].path, "foo");
-        assert_eq!(changes[0].to, Some(serde_json::json!({})));
-    }
-
-    #[test]
-    fn collect_changes_detects_removed_empty_object() {
-        let remote = serde_json::json!({ "foo": {} });
-        let local = serde_json::json!({});
-        let changes = collect_changes(&remote, &local);
-        assert_eq!(changes.len(), 1_usize, "removed empty object: {changes:?}");
-        assert!(matches!(changes[0].kind, DiffKind::Removed));
-        assert_eq!(changes[0].path, "foo");
-        assert_eq!(changes[0].from, Some(serde_json::json!({})));
-    }
-
-    #[test]
-    fn collect_changes_empty_when_equal() {
-        let val = serde_json::json!({ "greeting": "hi", "count": 5_i32 });
-        let changes = collect_changes(&val, &val);
-        assert!(
-            changes.is_empty(),
-            "equal data must yield no changes: {changes:?}"
-        );
-    }
-
-    #[test]
-    fn collect_changes_detects_added_leaf() {
-        let remote = serde_json::json!({});
-        let local = serde_json::json!({ "key": "new" });
-        let changes = collect_changes(&remote, &local);
-        assert_eq!(changes.len(), 1_usize);
-        assert!(matches!(changes[0].kind, DiffKind::Added));
-        assert_eq!(changes[0].path, "key");
-        assert!(changes[0].from.is_none());
-        assert_eq!(changes[0].to, Some(serde_json::json!("new")));
-    }
-
-    #[test]
-    fn collect_changes_detects_removed_leaf() {
-        let remote = serde_json::json!({ "gone": true });
-        let local = serde_json::json!({});
-        let changes = collect_changes(&remote, &local);
-        assert_eq!(changes.len(), 1_usize);
-        assert!(matches!(changes[0].kind, DiffKind::Removed));
-        assert_eq!(changes[0].path, "gone");
-        assert_eq!(changes[0].from, Some(serde_json::json!(true)));
-        assert!(changes[0].to.is_none());
-    }
-
-    #[test]
-    fn collect_changes_detects_changed_leaf() {
-        let remote = serde_json::json!({ "timeout": 100_i32 });
-        let local = serde_json::json!({ "timeout": 200_i32 });
-        let changes = collect_changes(&remote, &local);
-        assert_eq!(changes.len(), 1_usize);
-        assert!(matches!(changes[0].kind, DiffKind::Changed));
-        assert_eq!(changes[0].path, "timeout");
-        assert_eq!(changes[0].from, Some(serde_json::json!(100_i32)));
-        assert_eq!(changes[0].to, Some(serde_json::json!(200_i32)));
+    fn collect_changes_zero_or_one_change_cases() {
+        for (label, remote, local, expected) in [
+            (
+                "added empty object",
+                serde_json::json!({}),
+                serde_json::json!({ "foo": {} }),
+                Some((DiffKind::Added, "foo", None, Some(serde_json::json!({})))),
+            ),
+            (
+                "removed empty object",
+                serde_json::json!({ "foo": {} }),
+                serde_json::json!({}),
+                Some((DiffKind::Removed, "foo", Some(serde_json::json!({})), None)),
+            ),
+            (
+                "equal data",
+                serde_json::json!({ "greeting": "hi", "count": 5_i32 }),
+                serde_json::json!({ "greeting": "hi", "count": 5_i32 }),
+                None,
+            ),
+            (
+                "added leaf",
+                serde_json::json!({}),
+                serde_json::json!({ "key": "new" }),
+                Some((DiffKind::Added, "key", None, Some(serde_json::json!("new")))),
+            ),
+            (
+                "removed leaf",
+                serde_json::json!({ "gone": true }),
+                serde_json::json!({}),
+                Some((
+                    DiffKind::Removed,
+                    "gone",
+                    Some(serde_json::json!(true)),
+                    None,
+                )),
+            ),
+            (
+                "changed leaf",
+                serde_json::json!({ "timeout": 100_i32 }),
+                serde_json::json!({ "timeout": 200_i32 }),
+                Some((
+                    DiffKind::Changed,
+                    "timeout",
+                    Some(serde_json::json!(100_i32)),
+                    Some(serde_json::json!(200_i32)),
+                )),
+            ),
+        ] {
+            let changes = collect_changes(&remote, &local);
+            let Some((kind, path, from, to)) = expected else {
+                assert!(
+                    changes.is_empty(),
+                    "{label}: expected no changes, got {changes:?}"
+                );
+                continue;
+            };
+            assert_eq!(changes.len(), 1_usize, "{label}: {changes:?}");
+            let change = &changes[0];
+            assert_eq!(
+                discriminant(&change.kind),
+                discriminant(&kind),
+                "{label}: {change:?}",
+            );
+            assert_eq!(change.path, path, "{label}: path");
+            assert_eq!(change.from, from, "{label}: old value");
+            assert_eq!(change.to, to, "{label}: new value");
+        }
     }
 
     #[test]
