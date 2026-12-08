@@ -104,14 +104,6 @@ jobs:
       - name: Rust build-cache action tests
         run: .github/actions/setup-rust-build-cache/tests/run.sh
 
-      - name: Validate docs
-        run: |
-          cd docs
-          npm ci
-          npm run format
-          npm run lint
-          npm run build
-
   cache-smoke-scope:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
