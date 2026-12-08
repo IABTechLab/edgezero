@@ -155,11 +155,10 @@ differences.
 
 ### Style Rules
 
-- **WASM compatibility first**: avoid Tokio and runtime-specific deps in core
-  and adapter crates. Use `async-trait` without `Send` bounds. Use `web-time`
-  instead of `std::time::Instant`.
+- **WASM compatibility first**: keep production code in core and adapter crates
+  free of runtime-specific dependencies. The native Axum adapter uses Tokio.
+  Use `async-trait` without `Send` bounds and `web-time` instead of `std::time::Instant`.
 - **Colocate tests** with implementation modules (`#[cfg(test)]` in the same file).
-- **Async tests** use `futures::executor::block_on` (not Tokio) for WASM compat.
 - **Minimal changes**: every change should impact as little code as possible.
   Avoid unnecessary refactoring, docstrings on untouched code, or premature abstractions.
 - **JSON construction**: use `serde_json::json!` for ordinary JSON values and fixtures;
@@ -339,7 +338,7 @@ Custom commands live in `.claude/commands/`:
 
 - Don't use legacy `:id` route syntax — always use `{id}`.
 - Don't import from `http` crate directly — use `edgezero_core` re-exports.
-- Don't add Tokio dependencies to core or adapter crates.
+- Don't add Tokio as a production dependency to core or adapter crates other than Axum.
 - Don't write tests that require a network connection or platform credentials.
 - Don't make large, sweeping refactors — keep changes minimal and focused.
 - Don't commit without running `cargo test` first.
