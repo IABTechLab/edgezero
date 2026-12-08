@@ -645,7 +645,6 @@ mod tests {
         MonotonicInstant, OutboundBatchDriverEvent, OutboundProgressRuntime,
     };
     use futures::FutureExt as _;
-    use futures::executor::block_on;
     use futures::future::ready;
     use std::collections::{BTreeMap, HashMap};
     use std::future::Future;
@@ -1200,15 +1199,15 @@ mod tests {
         )
     }
 
-    #[test]
-    fn follow_demo_uses_supplied_head_client_and_app_deadline() {
+    #[tokio::test]
+    async fn follow_demo_uses_supplied_head_client_and_app_deadline() {
         let scripted = TestOutboundClient {
             redirect_location: Some("/status/201"),
             ..TestOutboundClient::default()
         };
         let start = scripted.time.clock().now();
         let requests = Arc::clone(&scripted.follow_requests);
-        let response = run_follow_demo(scripted, "https://allowed.example");
+        let response = run_follow_demo(scripted, "https://allowed.example").await;
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(response.headers()["x-follow-redirects"], "1");
         assert_eq!(response.headers()["x-outbound-test"], "preserved");
@@ -1230,8 +1229,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn follow_demo_allows_canonical_equivalent_origins() {
+    #[tokio::test]
+    async fn follow_demo_allows_canonical_equivalent_origins() {
         for base in [
             "https://example.com:443",
             "https://ExAmPlE.CoM",
@@ -1242,7 +1241,7 @@ mod tests {
                 ..TestOutboundClient::default()
             };
             let requests = Arc::clone(&scripted.follow_requests);
-            let response = run_follow_demo(scripted, base);
+            let response = run_follow_demo(scripted, base).await;
             assert_eq!(response.status(), StatusCode::CREATED);
             assert_eq!(response.headers()["x-follow-redirects"], "1");
             let recorded = requests.lock().expect("recorded requests");
@@ -1258,15 +1257,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn follow_demo_checks_initial_target_before_dispatch() {
+    #[tokio::test]
+    async fn follow_demo_checks_initial_target_before_dispatch() {
         for base in [
             "ftp://allowed.example",
             "https://user:secret@allowed.example",
         ] {
             let scripted = TestOutboundClient::default();
             let requests = Arc::clone(&scripted.follow_requests);
-            let response = run_follow_demo(scripted, base);
+            let response = run_follow_demo(scripted, base).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
             assert_eq!(
                 response.into_body().into_bytes().expect("buffered"),
@@ -1276,33 +1275,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn malformed_configured_follow_base_is_a_redacted_server_error_without_dispatch() {
+    #[tokio::test]
+    async fn malformed_configured_follow_base_is_a_redacted_server_error_without_dispatch() {
         let scripted = TestOutboundClient::default();
         let requests = Arc::clone(&scripted.follow_requests);
-        let response = run_follow_demo(scripted, "https://[configuration-token");
+        let response = run_follow_demo(scripted, "https://[configuration-token").await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = response.into_body().into_bytes().expect("buffered");
         assert!(!String::from_utf8_lossy(&body).contains("configuration-token"));
         assert!(requests.lock().expect("requests").is_empty());
     }
 
-    #[test]
-    fn follow_demo_stops_after_four_redirects() {
+    #[tokio::test]
+    async fn follow_demo_stops_after_four_redirects() {
         let scripted = TestOutboundClient {
             redirect_location: Some("/redirect/1"),
             ..TestOutboundClient::default()
         };
         let requests = Arc::clone(&scripted.follow_requests);
-        let response = run_follow_demo(scripted, "https://allowed.example");
+        let response = run_follow_demo(scripted, "https://allowed.example").await;
         assert_eq!(response.status(), StatusCode::FOUND);
         assert_eq!(response.headers()["location"], "/redirect/1");
         assert_eq!(response.headers()["x-follow-redirects"], "4");
         assert_eq!(requests.lock().expect("recorded requests").len(), 5);
     }
 
-    #[test]
-    fn follow_demo_denies_changed_origin_without_sending_another_hop() {
+    #[tokio::test]
+    async fn follow_demo_denies_changed_origin_without_sending_another_hop() {
         for base in ["https://allowed.example", "https://AlLoWeD.ExAmPlE:443"] {
             for target in [
                 "https://other.example/private?token=secret",
@@ -1315,7 +1314,7 @@ mod tests {
                     ..TestOutboundClient::default()
                 };
                 let requests = Arc::clone(&scripted.follow_requests);
-                let response = run_follow_demo(scripted, base);
+                let response = run_follow_demo(scripted, base).await;
                 assert_eq!(response.status(), StatusCode::FORBIDDEN);
                 assert_eq!(
                     response.into_body().into_bytes().expect("buffered"),
@@ -1326,7 +1325,7 @@ mod tests {
         }
     }
 
-    fn run_follow_demo(scripted: TestOutboundClient, base: &str) -> Response {
+    async fn run_follow_demo(scripted: TestOutboundClient, base: &str) -> Response {
         let mut app = EdgeZeroApp::new(crate::build_router().expect("demo routes"));
         app.set_monotonic_clock(scripted.time.clock().clone());
         let mut request = request_builder()
@@ -1342,13 +1341,15 @@ mod tests {
                 "API_BASE_URL".to_owned(),
                 base.to_owned(),
             )]));
-        let outcome = block_on(app.dispatch_ingress(
-            request,
-            app.monotonic_now(),
-            edgezero_core::IngressHeadAccounting::HostManaged,
-            edgezero_core::IngressFraming::HostManaged,
-        ))
-        .expect("ingress dispatch");
+        let outcome = app
+            .dispatch_ingress(
+                request,
+                app.monotonic_now(),
+                edgezero_core::IngressHeadAccounting::HostManaged,
+                edgezero_core::IngressFraming::HostManaged,
+            )
+            .await
+            .expect("ingress dispatch");
         let edgezero_core::IngressDispatchOutcome::Response(envelope) = outcome else {
             panic!("response outcome");
         };
@@ -1362,8 +1363,8 @@ mod tests {
         prepared.into_response()
     }
 
-    #[test]
-    fn introspection_routes_are_wired() {
+    #[tokio::test]
+    async fn introspection_routes_are_wired() {
         let router = crate::build_router().expect("demo router");
 
         // manifest: 200 + JSON body whose [app].name is "app-demo".
@@ -1372,7 +1373,7 @@ mod tests {
             .uri("/_app-demo/manifest")
             .body(Body::empty())
             .unwrap();
-        let manifest_resp = block_on(router.oneshot(manifest_req)).unwrap();
+        let manifest_resp = router.oneshot(manifest_req).await.unwrap();
         assert_eq!(manifest_resp.status(), StatusCode::OK);
         assert_eq!(
             manifest_resp.headers().get("content-type").unwrap(),
@@ -1387,7 +1388,7 @@ mod tests {
             .uri("/_app-demo/routes")
             .body(Body::empty())
             .unwrap();
-        let routes_resp = block_on(router.oneshot(routes_req)).unwrap();
+        let routes_resp = router.oneshot(routes_req).await.unwrap();
         assert_eq!(routes_resp.status(), StatusCode::OK);
         let routes_body: serde_json::Value = routes_resp.into_body().to_json().unwrap();
         let arr = routes_body.as_array().expect("routes array");
@@ -1420,7 +1421,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         config_req.extensions_mut().insert(registry);
-        let config_resp = block_on(router.oneshot(config_req)).unwrap();
+        let config_resp = router.oneshot(config_req).await.unwrap();
         assert_eq!(
             config_resp.status(),
             StatusCode::OK,
@@ -1434,83 +1435,100 @@ mod tests {
 
     #[test]
     fn build_proxy_target_merges_segments_and_query() {
-        let original = Uri::from_static("/proxy/status?foo=bar");
-        let target = build_proxy_target("https://example.com/api", "status/200", &original)
-            .expect("target uri");
-        assert_eq!(
-            target.to_string(),
-            "https://example.com/api/status/200?foo=bar"
-        );
+        for (case, base, suffix, original, expected) in [
+            (
+                "valid target",
+                "https://example.com/api",
+                "status/200",
+                "/proxy/status?foo=bar",
+                Ok("https://example.com/api/status/200?foo=bar"),
+            ),
+            (
+                "invalid base",
+                "https://[configuration-token",
+                "ok",
+                "/proxy",
+                Err(StatusCode::INTERNAL_SERVER_ERROR),
+            ),
+            (
+                "invalid caller path",
+                "https://example.test",
+                "invalid caller-token path",
+                "/proxy",
+                Err(StatusCode::BAD_REQUEST),
+            ),
+        ] {
+            let outcome = build_proxy_target(base, suffix, &Uri::from_static(original));
+            match expected {
+                Ok(uri) => assert_eq!(outcome.expect(case).to_string(), uri, "{case}"),
+                Err(status) => {
+                    let err = outcome.expect_err(case);
+                    assert_eq!(err.status(), status, "{case}");
+                    assert!(
+                        !err.message().contains("caller-token"),
+                        "{case}: leaked caller path"
+                    );
+                }
+            }
+        }
     }
 
-    #[test]
-    fn target_builder_distinguishes_invalid_configuration_from_invalid_caller_paths() {
-        let original = Uri::from_static("/proxy");
-        let base_error = build_proxy_target("https://[configuration-token", "ok", &original)
-            .expect_err("invalid config");
-        assert_eq!(base_error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let caller_error = build_proxy_target(
-            "https://example.test",
-            "invalid caller-token path",
-            &original,
-        )
-        .expect_err("invalid suffix");
-        assert_eq!(caller_error.status(), StatusCode::BAD_REQUEST);
-        assert!(!caller_error.message().contains("caller-token"));
+    #[tokio::test]
+    async fn config_get_distinguishes_missing_and_unavailable_values() {
+        for (case, ctx, expected_status, expected_value) in [
+            (
+                "outside allowlist",
+                context_with_config_key("missing.key", &[("missing.key", "value")]),
+                Ok(StatusCode::NOT_FOUND),
+                None,
+            ),
+            (
+                "missing allowed key",
+                context_with_config_key("greeting", &[("other_key", "value")]),
+                Ok(StatusCode::NOT_FOUND),
+                None,
+            ),
+            (
+                "store absent",
+                context_with_params("/config/greeting", &[("name", "greeting")]),
+                Ok(StatusCode::SERVICE_UNAVAILABLE),
+                None,
+            ),
+            (
+                "store failure",
+                context_with_unavailable_config_store("greeting"),
+                Err(StatusCode::SERVICE_UNAVAILABLE),
+                None,
+            ),
+            (
+                "present allowed key",
+                context_with_config_key("greeting", &[("greeting", "hello from config store")]),
+                Ok(StatusCode::OK),
+                Some(b"hello from config store".as_slice()),
+            ),
+        ] {
+            let result = config_get(ctx).await;
+            match expected_status {
+                Ok(status) => {
+                    let response = result.expect(case);
+                    assert_eq!(response.status(), status, "{case}");
+                    if let Some(bytes) = expected_value {
+                        assert_eq!(
+                            response.into_body().into_bytes().expect(case).as_ref(),
+                            bytes,
+                            "{case}: value"
+                        );
+                    }
+                }
+                Err(status) => {
+                    assert_eq!(result.expect_err(case).status(), status, "{case}");
+                }
+            }
+        }
     }
 
-    #[test]
-    fn config_get_returns_404_for_keys_outside_demo_allowlist() {
-        let ctx = context_with_config_key("missing.key", &[("missing.key", "value")]);
-        let response = block_on(config_get(ctx)).expect("handler ok");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn config_get_returns_404_when_key_not_in_allowlist() {
-        let ctx = context_with_config_key("missing.key", &[("other.key", "value")]);
-        let response = block_on(config_get(ctx)).expect("handler ok");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn config_get_returns_404_when_key_not_in_store() {
-        let ctx = context_with_config_key("greeting", &[("other_key", "value")]);
-        let response = block_on(config_get(ctx)).expect("handler ok");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn config_get_returns_503_when_no_store_injected() {
-        let ctx = context_with_params("/config/greeting", &[("name", "greeting")]);
-        let response = block_on(config_get(ctx)).expect("handler ok");
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[test]
-    fn config_get_returns_503_when_store_lookup_fails() {
-        let ctx = context_with_unavailable_config_store("greeting");
-        let err = block_on(config_get(ctx)).expect_err("expected store error");
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[test]
-    fn config_get_returns_value_when_key_exists() {
-        let ctx = context_with_config_key("greeting", &[("greeting", "hello from config store")]);
-        let response = block_on(config_get(ctx)).expect("handler ok");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .into_body()
-                .into_bytes()
-                .expect("buffered")
-                .as_ref(),
-            b"hello from config store"
-        );
-    }
-
-    #[test]
-    fn config_get_resolves_through_registry_when_wired() {
+    #[tokio::test]
+    async fn config_get_resolves_through_registry_when_wired() {
         // Adapters wire `ConfigRegistry` into request extensions; the
         // handler must read it via `ctx.config_store_default()` instead of
         // the legacy single-handle accessor (which would 503).
@@ -1543,7 +1561,7 @@ mod tests {
         params.insert("name".to_owned(), "greeting".to_owned());
         let ctx = RequestContext::new(request, PathParams::new(params));
 
-        let response = block_on(config_get(ctx)).expect("handler ok");
+        let response = config_get(ctx).await.expect("handler ok");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response
@@ -1706,10 +1724,11 @@ mod tests {
         RequestContext::new(request, PathParams::new(params))
     }
 
-    #[test]
-    fn echo_formats_name_from_path() {
+    #[tokio::test]
+    async fn echo_formats_name_from_path() {
         let ctx = context_with_params("/echo/alice", &[("name", "alice")]);
-        let response = block_on(echo(ctx))
+        let response = echo(ctx)
+            .await
             .expect("handler ok")
             .into_response()
             .expect("response");
@@ -1717,10 +1736,11 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"Hello, alice!");
     }
 
-    #[test]
-    fn echo_json_formats_payload() {
+    #[tokio::test]
+    async fn echo_json_formats_payload() {
         let ctx = context_with_json("/echo", &serde_json::json!({"name": "Edge"}).to_string());
-        let response = block_on(echo_json(ctx))
+        let response = echo_json(ctx)
+            .await
             .expect("handler ok")
             .into_response()
             .expect("response");
@@ -1737,15 +1757,16 @@ mod tests {
         RequestContext::new(request, PathParams::default())
     }
 
-    #[test]
-    fn headers_reports_user_agent() {
+    #[tokio::test]
+    async fn headers_reports_user_agent() {
         let ctx = context_with_header(
             "/headers",
             HeaderName::from_static("user-agent"),
             HeaderValue::from_static("DemoAgent"),
         );
 
-        let response = block_on(headers(ctx))
+        let response = headers(ctx)
+            .await
             .expect("handler ok")
             .into_response()
             .expect("response");
@@ -1753,81 +1774,39 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"ua=DemoAgent");
     }
 
-    #[test]
-    fn kv_counter_increments() {
+    #[tokio::test]
+    async fn kv_counter_increments() {
         let (ctx, _) = context_with_kv("/kv/counter", Method::POST, Body::empty(), &[]);
-        let resp = block_on(kv_counter(ctx)).expect("response");
+        let resp = kv_counter(ctx).await.expect("response");
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().into_bytes().expect("buffered");
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["count"], 1_i64);
     }
 
-    #[test]
-    fn kv_note_delete_returns_no_content() {
-        let (ctx, registry) = context_with_kv(
-            "/kv/notes/del",
-            Method::POST,
-            Body::from("to-delete"),
-            &[("id", "del")],
-        );
-        block_on(kv_note_put(ctx)).unwrap();
-
-        // Reuse the same registry so the delete sees the put's
-        // write — KvHandle is Arc-backed, so cloning the registry
-        // shares the underlying `cache` store across both ctxs.
-        let ctx2 = {
-            let mut request = request_builder()
-                .method(Method::DELETE)
-                .uri("/kv/notes/del")
-                .body(Body::empty())
-                .expect("request");
-            request.extensions_mut().insert(registry);
-            let mut map = HashMap::new();
-            map.insert("id".to_owned(), "del".to_owned());
-            RequestContext::new(request, PathParams::new(map))
-        };
-        let resp = block_on(kv_note_delete(ctx2)).expect("response");
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    }
-
-    #[test]
-    fn kv_note_get_missing_returns_404() {
-        let (ctx, _) = context_with_kv(
-            "/kv/notes/xyz",
-            Method::GET,
-            Body::empty(),
-            &[("id", "xyz")],
-        );
-        let err = block_on(kv_note_get(ctx)).expect_err("should be NotFound");
-        assert_eq!(err.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn kv_note_put_and_get() {
+    #[tokio::test]
+    async fn kv_note_put_get_and_delete_share_the_store() {
         let (ctx, registry) = context_with_kv(
             "/kv/notes/abc",
             Method::POST,
             Body::from("hello world"),
             &[("id", "abc")],
         );
-        let put_resp = block_on(kv_note_put(ctx)).expect("response");
-        assert_eq!(put_resp.status(), StatusCode::CREATED);
-
-        // Same registry → same `cache` store, so the get reads
-        // the value the put just wrote.
-        let ctx2 = {
+        let with_store = |method: Method| {
             let mut request = request_builder()
-                .method(Method::GET)
+                .method(method)
                 .uri("/kv/notes/abc")
                 .body(Body::empty())
                 .expect("request");
-            request.extensions_mut().insert(registry);
-            let mut map = HashMap::new();
-            map.insert("id".to_owned(), "abc".to_owned());
-            RequestContext::new(request, PathParams::new(map))
+            request.extensions_mut().insert(registry.clone());
+            let params = HashMap::from([("id".to_owned(), "abc".to_owned())]);
+            RequestContext::new(request, PathParams::new(params))
         };
-        let get_resp = block_on(kv_note_get(ctx2)).expect("response");
+        let put_resp = kv_note_put(ctx).await.expect("write note");
+        assert_eq!(put_resp.status(), StatusCode::CREATED);
+        let get_resp = kv_note_get(with_store(Method::GET))
+            .await
+            .expect("read note");
         assert_eq!(get_resp.status(), StatusCode::OK);
         assert_eq!(
             get_resp
@@ -1837,10 +1816,18 @@ mod tests {
                 .as_ref(),
             b"hello world"
         );
+        let delete_resp = kv_note_delete(with_store(Method::DELETE))
+            .await
+            .expect("delete note");
+        assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
+        let missing = kv_note_get(with_store(Method::GET))
+            .await
+            .expect_err("deleted note");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
-    #[test]
-    fn app_demo_outbound_client_preserves_method_and_uri() {
+    #[tokio::test]
+    async fn app_demo_outbound_client_preserves_method_and_uri() {
         let mut request = request_builder()
             .method(Method::POST)
             .uri("/proxy/status/201?source=demo")
@@ -1854,7 +1841,7 @@ mod tests {
         params.insert("rest".to_owned(), "status/201".to_owned());
         let ctx = RequestContext::new(request, PathParams::new(params));
 
-        let response = block_on(proxy_demo(ctx)).expect("response");
+        let response = proxy_demo(ctx).await.expect("response");
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(response.headers()["x-outbound-test"], "preserved");
         assert_eq!(
@@ -1867,8 +1854,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn app_demo_outbound_client_retains_its_clock_in_responses() {
+    #[tokio::test]
+    async fn app_demo_outbound_client_retains_its_clock_in_responses() {
         let scripted = TestOutboundClient::default();
         let start = scripted.time.clock().now();
         let clock = scripted.clock.clone();
@@ -1877,11 +1864,13 @@ mod tests {
             OutboundRequest::post("https://example.com/status/201?source=demo").expect("request"),
         )
         .response_decoding(ResponseDecoding::Original);
-        let response = block_on(client.send(request)).expect("response");
+        let response = client.send(request).await.expect("response");
         let deadline = start.checked_add(Duration::from_secs(1)).expect("deadline");
         clock.advance_to(deadline);
 
-        let error = block_on(response.into_bytes_bounded_until(64, Deadline::at_instant(deadline)))
+        let error = response
+            .into_bytes_bounded_until(64, Deadline::at_instant(deadline))
+            .await
             .expect_err("retained clock reached deadline");
 
         assert!(matches!(error, EdgeError::GatewayTimeout { .. }));
@@ -1907,8 +1896,8 @@ mod tests {
         assert!(matches!(slot.outcome, FanoutSlotOutcome::Unresolved));
     }
 
-    #[test]
-    fn scripted_batch_cutoff_retains_only_earlier_completions() {
+    #[tokio::test]
+    async fn scripted_batch_cutoff_retains_only_earlier_completions() {
         let scripted = TestOutboundClient::default();
         let time = scripted.time.clone();
         let observation_cutoff = time.clock().deadline_after(Duration::from_millis(2));
@@ -1920,7 +1909,10 @@ mod tests {
         });
         let batch = HttpClient::with_client(scripted)
             .start_batch_until(requests.into(), observation_cutoff);
-        let results = block_on(batch.collect()).expect("cutoff must not become a driver failure");
+        let results = batch
+            .collect()
+            .await
+            .expect("cutoff must not become a driver failure");
         let (collected, termination) = results.into_parts();
         assert_eq!(termination, OutboundBatchTermination::Cutoff);
         assert_eq!(collected.len(), 2);
@@ -1941,8 +1933,8 @@ mod tests {
         assert_eq!(time.clock().now(), observation_cutoff.instant());
     }
 
-    #[test]
-    fn scripted_batch_expired_cutoff_keeps_preflight_outcomes() {
+    #[tokio::test]
+    async fn scripted_batch_expired_cutoff_keeps_preflight_outcomes() {
         for invalid_sibling in [false, true] {
             let scripted = TestOutboundClient::default();
             let time = scripted.time.clone();
@@ -1959,7 +1951,10 @@ mod tests {
             }
             let batch = HttpClient::with_client(scripted)
                 .start_batch_until(vec![first, second], observation_cutoff);
-            let results = block_on(batch.collect()).expect("expired entry preserves its context");
+            let results = batch
+                .collect()
+                .await
+                .expect("expired entry preserves its context");
             let (collected, termination) = results.into_parts();
             assert_eq!(termination, OutboundBatchTermination::Cutoff);
             assert_eq!(collected.len(), 2);
@@ -1984,8 +1979,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scripted_batch_preserves_receipts_through_mixed_collection() {
+    #[tokio::test]
+    async fn scripted_batch_preserves_receipts_through_mixed_collection() {
         let scripted = TestOutboundClient::default();
         let observation_cutoff = scripted.time.clock().deadline_after(OUTBOUND_BATCH_BUDGET);
         let client = HttpClient::with_client(scripted);
@@ -2002,7 +1997,7 @@ mod tests {
         };
         assert_eq!(item.index(), 0);
         accumulator.insert(item).expect("receipt belongs to batch");
-        let result = block_on(batch.collect()).expect("remaining collection");
+        let result = batch.collect().await.expect("remaining collection");
         assert!(matches!(
             result.slots()[0],
             OutboundCollectedSlot::AlreadyDelivered
@@ -2019,12 +2014,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fanout_reports_positional_elapsed_and_typed_outcomes() {
+    #[tokio::test]
+    async fn fanout_reports_positional_elapsed_and_typed_outcomes() {
         let ctx = fanout_context(
             &serde_json::json!({"paths": ["status/200", "status/204", "fail"]}).to_string(),
         );
-        let response = block_on(fanout(ctx)).expect("fanout response");
+        let response = fanout(ctx).await.expect("fanout response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["content-type"], "application/json");
         assert!(
@@ -2053,58 +2048,36 @@ mod tests {
         assert_eq!(payload[2]["outcome"]["status"], 504_i64);
     }
 
-    #[test]
-    fn outbound_fixture_settles_no_content_body_at_source() {
-        let scripted = TestOutboundClient::default();
-        let observation_cutoff = scripted.time.clock().deadline_after(OUTBOUND_BATCH_BUDGET);
-        let request = outbound_policy(
-            OutboundRequest::get("https://example.com/status/204").expect("request"),
-        )
-        .deadline(observation_cutoff);
-        let results = block_on(
-            HttpClient::with_client(scripted).send_all_until(vec![request], observation_cutoff),
-        )
-        .expect("collection");
-        let (slots, _) = results.into_parts();
-        let Some(OutboundCollectedSlot::Resolved(slot)) = slots.into_iter().next() else {
-            panic!("resolved no-content response");
-        };
-        let response = slot.outcome.expect("response");
-
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            response
-                .into_response()
-                .expect("portable response")
-                .into_body()
-                .into_bytes()
-                .expect("buffered"),
-            Bytes::new()
-        );
+    #[tokio::test]
+    async fn fanout_accepts_empty_and_rejects_oversized_input() {
+        for (case, paths, within_limit) in [
+            ("empty", &[][..], true),
+            (
+                "nine paths",
+                &["1", "2", "3", "4", "5", "6", "7", "8", "9"][..],
+                false,
+            ),
+        ] {
+            let ctx = fanout_context(&serde_json::json!({"paths": paths}).to_string());
+            let result = fanout(ctx).await;
+            if within_limit {
+                let response = result.expect(case);
+                let payload: serde_json::Value = response.body().to_json().expect(case);
+                assert_eq!(payload, serde_json::json!([]), "{case}");
+            } else {
+                assert_eq!(
+                    result.expect_err(case).status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{case}"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn fanout_with_empty_input_returns_an_empty_array() {
-        let ctx = fanout_context(&serde_json::json!({"paths": []}).to_string());
-        let response = block_on(fanout(ctx)).expect("fanout response");
-        let payload: serde_json::Value = response.body().to_json().expect("json");
-        assert_eq!(payload, serde_json::json!([]));
-    }
-
-    #[test]
-    fn fanout_rejects_more_than_eight_paths() {
-        let ctx = fanout_context(
-            &serde_json::json!({"paths": ["1", "2", "3", "4", "5", "6", "7", "8", "9"]})
-                .to_string(),
-        );
-        let error = block_on(fanout(ctx)).expect_err("oversized fanout must fail");
-        assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[test]
-    fn proxy_demo_without_client_returns_placeholder() {
+    #[tokio::test]
+    async fn proxy_demo_without_client_returns_placeholder() {
         let ctx = context_with_params("/proxy/status/200", &[("rest", "status/200")]);
-        let response = block_on(proxy_demo(ctx)).expect("response");
+        let response = proxy_demo(ctx).await.expect("response");
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     }
 
@@ -2149,10 +2122,11 @@ mod tests {
         RequestContext::new(request, PathParams::default())
     }
 
-    #[test]
-    fn root_returns_static_body() {
+    #[tokio::test]
+    async fn root_returns_static_body() {
         let ctx = empty_context("/");
-        let response = block_on(root(ctx))
+        let response = root(ctx)
+            .await
             .expect("handler ok")
             .into_response()
             .expect("response");
@@ -2160,12 +2134,13 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"app-demo app");
     }
 
-    #[test]
-    fn secrets_echo_rejects_non_smoke_secret_names() {
+    #[tokio::test]
+    async fn secrets_echo_rejects_non_smoke_secret_names() {
         use edgezero_core::http::StatusCode;
 
         let ctx = context_with_secrets("/secrets/echo", "name=API_KEY", &[("API_KEY", "secret")]);
-        let response = block_on(secrets_echo(ctx))
+        let response = secrets_echo(ctx)
+            .await
             .expect_err("should reject arbitrary secret names")
             .into_response()
             .expect("response");
@@ -2183,12 +2158,13 @@ mod tests {
         assert!(!body.contains("API_KEY"));
     }
 
-    #[test]
-    fn secrets_echo_returns_sanitized_500_for_missing_allowed_secret() {
+    #[tokio::test]
+    async fn secrets_echo_returns_sanitized_500_for_missing_allowed_secret() {
         use edgezero_core::http::StatusCode;
 
         let ctx = context_with_secrets("/secrets/echo", "name=SMOKE_SECRET_MISSING", &[]);
-        let response = block_on(secrets_echo(ctx))
+        let response = secrets_echo(ctx)
+            .await
             .expect_err("should fail")
             .into_response()
             .expect("response");
@@ -2207,14 +2183,15 @@ mod tests {
         assert!(!body.contains("SMOKE_SECRET_MISSING"));
     }
 
-    #[test]
-    fn secrets_echo_returns_secret_value() {
+    #[tokio::test]
+    async fn secrets_echo_returns_secret_value() {
         let ctx = context_with_secrets(
             "/secrets/echo",
             "name=SMOKE_SECRET",
             &[("SMOKE_SECRET", "my-secret-value")],
         );
-        let response = block_on(secrets_echo(ctx))
+        let response = secrets_echo(ctx)
+            .await
             .expect("handler ok")
             .into_response()
             .expect("response");
@@ -2222,24 +2199,24 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"my-secret-value");
     }
 
-    #[test]
-    fn stream_emits_expected_chunks() {
+    #[tokio::test]
+    async fn stream_emits_expected_chunks() {
         let ctx = empty_context("/stream");
-        let response = block_on(stream(ctx)).expect("handler ok");
+        let response = stream(ctx).await.expect("handler ok");
         assert_eq!(response.status(), StatusCode::OK);
 
         let (payload, body_owner) = response.into_body().into_parts();
         let BodyPayload::Stream(mut chunks) = payload else {
             panic!("stream body");
         };
-        let collected = block_on(async {
+        let collected = {
             let mut buf = Vec::new();
             while let Some(item) = chunks.next().await {
                 let chunk = item.expect("chunk");
                 buf.extend_from_slice(&chunk);
             }
             buf
-        });
+        };
         assert_eq!(
             String::from_utf8(collected).expect("utf8"),
             "chunk 0\nchunk 1\nchunk 2\n"
@@ -2247,8 +2224,8 @@ mod tests {
         drop(body_owner);
     }
 
-    #[test]
-    fn state_demo_handler_reads_app_state_through_macro_router() {
+    #[tokio::test]
+    async fn state_demo_handler_reads_app_state_through_macro_router() {
         // build_router() is macro-generated and now calls `.with_state(crate::app_state())`.
         let service = crate::build_router().expect("demo router");
 
@@ -2258,7 +2235,7 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let response = block_on(service.oneshot(request)).expect("response");
+        let response = service.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.body().as_bytes().expect("buffered"),

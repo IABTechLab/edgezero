@@ -331,7 +331,6 @@ mod lifecycle_tests {
     use edgezero_core::response_egress::ResponseEgressEnvelope;
     use edgezero_core::router::RouteResolution;
     use edgezero_core::time::MonotonicInstant;
-    use futures::executor::block_on;
     use futures::stream::iter;
 
     #[test]
@@ -581,8 +580,8 @@ mod lifecycle_tests {
         );
     }
 
-    #[test]
-    fn admission_handler_consumes_the_typed_grant_once() {
+    #[tokio::test]
+    async fn admission_handler_consumes_the_typed_grant_once() {
         let app = EdgeZeroApp::build::<super::App>(edgezero_core::PlatformMetadata::default())
             .expect("configured app");
         let start = MonotonicInstant::now();
@@ -593,14 +592,14 @@ mod lifecycle_tests {
             .body(Body::empty())
             .expect("request");
 
-        let response = complete_envelope(block_on(app.dispatch_admitted(prepared, request)));
+        let response = complete_envelope(app.dispatch_admitted(prepared, request).await);
         let payload: serde_json::Value = response.body().to_json().expect("json");
         assert_eq!(payload["route_class"], "diagnostic");
         assert_eq!(payload["grant_consumed_once"], true);
     }
 
-    #[test]
-    fn late_bound_permit_lives_until_terminal_egress() {
+    #[tokio::test]
+    async fn late_bound_permit_lives_until_terminal_egress() {
         let releases = Arc::new(AtomicUsize::new(0));
         let policy_releases = Arc::clone(&releases);
         let mut app = EdgeZeroApp::build::<super::App>(edgezero_core::PlatformMetadata::default())
@@ -626,7 +625,7 @@ mod lifecycle_tests {
             .uri("/admission")
             .body(Body::empty())
             .expect("request");
-        let envelope = block_on(app.dispatch_admitted(prepared, request));
+        let envelope = app.dispatch_admitted(prepared, request).await;
 
         assert_eq!(releases.load(Ordering::SeqCst), 0);
         let response = complete_envelope(envelope);
@@ -634,8 +633,8 @@ mod lifecycle_tests {
         assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn composed_response_completion() {
+    #[tokio::test]
+    async fn composed_response_completion() {
         let static_effects = Arc::new(AtomicUsize::new(0));
         let late_bound_effects = Arc::new(AtomicUsize::new(0));
         let static_effects_for_policy = Arc::clone(&static_effects);
@@ -665,7 +664,7 @@ mod lifecycle_tests {
             .uri("/")
             .body(Body::empty())
             .expect("request");
-        let envelope = block_on(app.dispatch_admitted(prepared_ingress, request));
+        let envelope = app.dispatch_admitted(prepared_ingress, request).await;
 
         assert_eq!(static_effects.load(Ordering::SeqCst), 0);
         assert_eq!(late_bound_effects.load(Ordering::SeqCst), 0);
@@ -696,8 +695,8 @@ mod lifecycle_tests {
         assert_eq!(prepared_response.into_response().status(), StatusCode::OK);
     }
 
-    #[test]
-    fn configured_admission_preserves_fallback_status_at_exact_cap() {
+    #[tokio::test]
+    async fn configured_admission_preserves_fallback_status_at_exact_cap() {
         let app = EdgeZeroApp::build::<super::App>(edgezero_core::PlatformMetadata::default())
             .expect("configured app");
         for (method, path, expected) in [
@@ -710,20 +709,21 @@ mod lifecycle_tests {
                 .body(Body::stream(iter([Bytes::from(vec![b'a'; 4_096])])))
                 .expect("request");
             let response = complete_dispatch(
-                block_on(app.dispatch_ingress(
+                app.dispatch_ingress(
                     request,
                     MonotonicInstant::now(),
                     edgezero_core::IngressHeadAccounting::HostManaged,
                     edgezero_core::IngressFraming::HostManaged,
-                ))
+                )
+                .await
                 .expect("dispatch"),
             );
             assert_eq!(response.status(), expected);
         }
     }
 
-    #[test]
-    fn configured_admission_returns_exact_overflow_response_for_both_fallbacks() {
+    #[tokio::test]
+    async fn configured_admission_returns_exact_overflow_response_for_both_fallbacks() {
         let app = EdgeZeroApp::build::<super::App>(edgezero_core::PlatformMetadata::default())
             .expect("configured app");
         for (method, path) in [(Method::POST, "/missing"), (Method::POST, "/")] {
@@ -736,12 +736,13 @@ mod lifecycle_tests {
                 ])))
                 .expect("request");
             let response = complete_dispatch(
-                block_on(app.dispatch_ingress(
+                app.dispatch_ingress(
                     request,
                     MonotonicInstant::now(),
                     edgezero_core::IngressHeadAccounting::HostManaged,
                     edgezero_core::IngressFraming::HostManaged,
-                ))
+                )
+                .await
                 .expect("dispatch"),
             );
 
@@ -753,8 +754,8 @@ mod lifecycle_tests {
         }
     }
 
-    #[test]
-    fn configured_admission_returns_exact_timeout_response() {
+    #[tokio::test]
+    async fn configured_admission_returns_exact_timeout_response() {
         let app = EdgeZeroApp::build::<super::App>(edgezero_core::PlatformMetadata::default())
             .expect("configured app");
         let request = request_builder()
@@ -765,12 +766,13 @@ mod lifecycle_tests {
             )])))
             .expect("request");
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 MonotonicInstant::now(),
                 edgezero_core::IngressHeadAccounting::HostManaged,
                 edgezero_core::IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("dispatch"),
         );
 
