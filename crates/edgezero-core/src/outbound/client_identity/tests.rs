@@ -599,45 +599,60 @@ fn errors_choose_status_and_kind_and_never_show_paths() {
 
 // --- dispatch through HttpClient ----------------------------------------------------
 
-#[test]
-fn undeclared_and_non_https_requests_never_reach_the_adapter() {
+#[tokio::test]
+async fn undeclared_and_non_https_requests_never_reach_the_adapter() {
     let (client, sent) = identity_client(HOSTS);
     let undeclared = ClientIdentityName::new("other").expect("valid name");
-    let error = block_on(
-        client.send(
+    let error = client
+        .send(
             OutboundRequest::get("https://a.example/")
                 .expect("request")
                 .client_identity(undeclared),
-        ),
-    )
-    .expect_err("undeclared");
+        )
+        .await
+        .expect_err("undeclared");
     assert_eq!(identity_reason(&error), &ClientIdentityError::Undeclared);
 
-    let error = block_on(client.send(get("http://a.example/"))).expect_err("http");
+    let error = client
+        .send(get("http://a.example/"))
+        .await
+        .expect_err("http");
     assert_eq!(identity_reason(&error), &ClientIdentityError::RequiresHttps);
 
     let without_policy = HttpClient::with_client(IdentityClient {
         hosts: HOSTS,
         sent: Arc::clone(&sent),
     });
-    let error = block_on(without_policy.send(get("https://a.example/"))).expect_err("no policy");
+    let error = without_policy
+        .send(get("https://a.example/"))
+        .await
+        .expect_err("no policy");
     assert_eq!(identity_reason(&error), &ClientIdentityError::Undeclared);
 
     assert!(sent.lock().expect("sent").is_empty());
 }
 
-#[test]
-fn listed_origins_are_sent_with_the_identity_and_others_are_refused() {
+#[tokio::test]
+async fn listed_origins_are_sent_with_the_identity_and_others_are_refused() {
     let (client, sent) = identity_client(HOSTS);
-    let response = block_on(client.send(get("https://a.example/ok"))).expect("listed");
+    let response = client
+        .send(get("https://a.example/ok"))
+        .await
+        .expect("listed");
     assert_eq!(response.status(), StatusCode::OK);
 
     let overridden = get("https://a.example/ok")
         .host_authority_override("pbs.internal")
         .expect("override");
-    block_on(client.send(overridden)).expect("override keeps the connection origin");
+    client
+        .send(overridden)
+        .await
+        .expect("override keeps the connection origin");
 
-    let error = block_on(client.send(get("https://evil.example/"))).expect_err("unlisted");
+    let error = client
+        .send(get("https://evil.example/"))
+        .await
+        .expect_err("unlisted");
     assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         identity_reason(&error),
@@ -647,9 +662,10 @@ fn listed_origins_are_sent_with_the_identity_and_others_are_refused() {
         }
     );
 
-    let _plain =
-        block_on(client.send(OutboundRequest::get("https://evil.example/").expect("plain")))
-            .expect("requests without an identity are unaffected");
+    let _plain = client
+        .send(OutboundRequest::get("https://evil.example/").expect("plain"))
+        .await
+        .expect("requests without an identity are unaffected");
 
     let recorded = sent.lock().expect("sent");
     assert_eq!(recorded.len(), 3);
@@ -665,12 +681,14 @@ fn follow_all(_context: &mut OutboundRedirectContext<'_>) -> Result<OutboundRedi
     Ok(OutboundRedirectAction::FollowPrepared)
 }
 
-#[test]
-fn redirects_keep_the_identity_and_recheck_every_hop() {
+#[tokio::test]
+async fn redirects_keep_the_identity_and_recheck_every_hop() {
     let limit = OutboundRedirectLimit::new(5).expect("limit");
 
     let (client, sent) = identity_client(HOSTS);
-    let followed = block_on(client.follow(get("https://a.example/to-listed"), limit, follow_all))
+    let followed = client
+        .follow(get("https://a.example/to-listed"), limit, follow_all)
+        .await
         .expect("followed");
     assert_eq!(followed.redirects_followed(), 1);
     let recorded = sent.lock().expect("sent").clone();
@@ -682,69 +700,62 @@ fn redirects_keep_the_identity_and_recheck_every_hop() {
     );
     assert_eq!(recorded[1].0, "https://b.example:8443/end");
 
-    let (client, sent) = identity_client(HOSTS);
-    let failure = block_on(client.follow(get("https://a.example/to-unlisted"), limit, follow_all))
-        .expect_err("unlisted redirect");
-    let OutboundFollowFailure::Hop { index, error } = failure else {
-        panic!("expected a hop failure");
-    };
-    assert_eq!(index, 1);
-    assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(
-        identity_reason(&error),
-        &ClientIdentityError::HostNotAllowed {
-            origin: "https://evil.example:443".to_owned(),
-            redirect: true
-        }
-    );
-    assert_eq!(
-        sent.lock().expect("sent").len(),
-        1,
-        "the unlisted hop is never sent"
-    );
+    for (case, target, origin) in [
+        (
+            "unlisted HTTPS",
+            "https://a.example/to-unlisted",
+            "https://evil.example:443",
+        ),
+        (
+            "HTTP downgrade",
+            "https://a.example/to-http",
+            "http://a.example:80",
+        ),
+    ] {
+        let (client, sent) = identity_client(HOSTS);
+        let failure = client
+            .follow(get(target), limit, follow_all)
+            .await
+            .expect_err(case);
+        let OutboundFollowFailure::Hop { index, error } = failure else {
+            panic!("{case}: expected a hop failure");
+        };
+        assert_eq!(index, 1, "{case}: hop");
+        assert_eq!(error.status(), StatusCode::BAD_GATEWAY, "{case}: status");
+        assert_eq!(
+            identity_reason(&error),
+            &ClientIdentityError::HostNotAllowed {
+                origin: origin.to_owned(),
+                redirect: true
+            },
+            "{case}: origin",
+        );
+        assert_eq!(
+            sent.lock().expect(case).len(),
+            1,
+            "{case}: denied hop is never sent"
+        );
+    }
 }
 
-#[test]
-fn a_redirect_to_http_fails_as_a_redirect_failure() {
-    let limit = OutboundRedirectLimit::new(5).expect("limit");
-    let (client, sent) = identity_client(HOSTS);
-    let failure = block_on(client.follow(get("https://a.example/to-http"), limit, follow_all))
-        .expect_err("http redirect");
-    let OutboundFollowFailure::Hop { index, error } = failure else {
-        panic!("expected a hop failure");
-    };
-    assert_eq!(index, 1);
-    assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(
-        identity_reason(&error),
-        &ClientIdentityError::HostNotAllowed {
-            origin: "http://a.example:80".to_owned(),
-            redirect: true
-        }
-    );
-    assert_eq!(
-        sent.lock().expect("sent").len(),
-        1,
-        "the http hop is never sent"
-    );
-}
-
-#[test]
-fn batch_slots_fail_alone() {
+#[tokio::test]
+async fn batch_slots_fail_alone() {
     let (client, sent) = identity_client(HOSTS);
     let cutoff = Deadline::after(Duration::from_secs(60));
-    let results = block_on(client.send_all_until(
-        vec![
-            get("https://a.example/one"),
-            get("https://evil.example/two"),
-            OutboundRequest::get("https://a.example/three")
-                .expect("request")
-                .client_identity(ClientIdentityName::new("other").expect("name")),
-            get("https://b.example:8443/four"),
-        ],
-        cutoff,
-    ))
-    .expect("batch");
+    let results = client
+        .send_all_until(
+            vec![
+                get("https://a.example/one"),
+                get("https://evil.example/two"),
+                OutboundRequest::get("https://a.example/three")
+                    .expect("request")
+                    .client_identity(ClientIdentityName::new("other").expect("name")),
+                get("https://b.example:8443/four"),
+            ],
+            cutoff,
+        )
+        .await
+        .expect("batch");
     let (slots, _termination) = results.into_parts();
     let outcomes: Vec<_> = slots
         .into_iter()
@@ -770,7 +781,7 @@ fn batch_slots_fail_alone() {
 
 // --- dispatch attaches the app policy --------------------------------------------
 
-fn dispatch_probe(app: &App, client: Option<HttpClient>) -> Option<Observed> {
+async fn dispatch_probe(app: &App, client: Option<HttpClient>) -> Option<Observed> {
     OBSERVED_POLICY.with(|slot| *slot.borrow_mut() = None);
     let mut request = request_builder()
         .method(Method::GET)
@@ -780,85 +791,85 @@ fn dispatch_probe(app: &App, client: Option<HttpClient>) -> Option<Observed> {
     if let Some(supplied) = client {
         request.extensions_mut().insert(supplied);
     }
-    let _outcome = block_on(app.dispatch_ingress(
-        request,
-        app.monotonic_now(),
-        IngressHeadAccounting::HostManaged,
-        IngressFraming::HostManaged,
-    ))
-    .expect("dispatch");
+    let _outcome = app
+        .dispatch_ingress(
+            request,
+            app.monotonic_now(),
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        )
+        .await
+        .expect("dispatch");
     OBSERVED_POLICY.with(|slot| slot.borrow_mut().take())
 }
 
-#[test]
-fn dispatch_attaches_the_app_policy_to_the_request_client() {
+#[tokio::test]
+async fn dispatch_attaches_app_policy_to_request_and_router_state_clients() {
     let app = App::build::<IdentityHooks>(PlatformMetadata::default()).expect("app");
     assert!(!app.client_identity_policy().is_empty());
+    assert_eq!(
+        app.client_identity_policy().as_ref(),
+        &ClientIdentityPolicy::from_manifest(MANIFEST.manifest())
+    );
 
     let bare = HttpClient::with_client(IdentityClient {
         hosts: HOSTS,
         sent: Arc::new(Mutex::new(Vec::new())),
     });
     assert!(bare.client_identity_policy().is_none());
-    assert_eq!(
-        dispatch_probe(&app, Some(bare)),
-        Some(Observed::Policy {
-            declares_identities: true
-        })
-    );
-
-    let explicit = HttpClient::with_client(IdentityClient {
-        hosts: HOSTS,
-        sent: Arc::new(Mutex::new(Vec::new())),
-    })
-    .with_client_identity_policy(Arc::new(ClientIdentityPolicy::default()));
-    assert_eq!(
-        dispatch_probe(&app, Some(explicit)),
-        Some(Observed::Policy {
-            declares_identities: false
-        }),
-        "an explicit policy is kept"
-    );
-
-    assert_eq!(
-        dispatch_probe(&app, None),
-        Some(Observed::NoClient),
-        "no client is created"
-    );
-
-    assert_eq!(
-        app.client_identity_policy().as_ref(),
-        &ClientIdentityPolicy::from_manifest(MANIFEST.manifest())
-    );
-}
-
-#[test]
-fn router_state_clients_receive_the_app_policy() {
-    let app = App::build::<StateClientHooks<false>>(PlatformMetadata::default()).expect("app");
-    assert_eq!(
-        dispatch_probe(&app, None),
-        Some(Observed::Policy {
-            declares_identities: true
-        })
-    );
-    let bare = HttpClient::with_client(IdentityClient {
-        hosts: HOSTS,
-        sent: Arc::new(Mutex::new(Vec::new())),
-    });
-    assert_eq!(
-        dispatch_probe(&app, Some(bare)),
-        Some(Observed::Policy {
-            declares_identities: true
-        }),
-        "router state replaces the request client"
-    );
-
-    let app = App::build::<StateClientHooks<true>>(PlatformMetadata::default()).expect("app");
-    assert_eq!(
-        dispatch_probe(&app, None),
-        Some(Observed::Policy {
-            declares_identities: false
-        }),
-        "an explicit policy is kept"
-    );
+    let explicit = bare
+        .clone()
+        .with_client_identity_policy(Arc::new(ClientIdentityPolicy::default()));
+    let state = App::build::<StateClientHooks<false>>(PlatformMetadata::default()).expect("state");
+    let explicit_state =
+        App::build::<StateClientHooks<true>>(PlatformMetadata::default()).expect("explicit state");
+    for (case, app, supplied, expected) in [
+        (
+            "bare request client",
+            &app,
+            Some(bare.clone()),
+            Observed::Policy {
+                declares_identities: true,
+            },
+        ),
+        (
+            "explicit request policy",
+            &app,
+            Some(explicit),
+            Observed::Policy {
+                declares_identities: false,
+            },
+        ),
+        ("no request client", &app, None, Observed::NoClient),
+        (
+            "bare state client",
+            &state,
+            None,
+            Observed::Policy {
+                declares_identities: true,
+            },
+        ),
+        (
+            "state replaces request client",
+            &state,
+            Some(bare),
+            Observed::Policy {
+                declares_identities: true,
+            },
+        ),
+        (
+            "explicit state policy",
+            &explicit_state,
+            None,
+            Observed::Policy {
+                declares_identities: false,
+            },
+        ),
+    ] {
+        assert_eq!(
+            dispatch_probe(app, supplied).await,
+            Some(expected),
+            "{case}"
+        );
+    }
 }

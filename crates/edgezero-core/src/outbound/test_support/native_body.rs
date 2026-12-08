@@ -806,11 +806,11 @@ mod tests {
         assert_eq!(witness.snapshot().ready_reads, 1);
     }
 
-    #[test]
-    fn a_ready_first_read_is_not_pending_evidence() {
+    #[tokio::test]
+    async fn a_ready_first_read_is_not_pending_evidence() {
         let (witness, recorder, _now) = prepared();
         recorder.head_received();
-        block_on(observe_sdk_read(async {}, Some(&recorder)));
+        observe_sdk_read(async {}, Some(&recorder)).await;
         assert!(!witness.snapshot().first_read.expect("ready result").pending);
     }
 
@@ -826,15 +826,15 @@ mod tests {
         assert!(replacement.snapshot().invalid);
     }
 
-    #[test]
-    fn backwards_clock_invalidates_evidence_permanently() {
+    #[tokio::test]
+    async fn backwards_clock_invalidates_evidence_permanently() {
         let (witness, recorder, now) = prepared();
         recorder.head_received();
         let start = *now.lock().expect("clock");
         *now.lock().expect("clock") = start
             .checked_sub(Duration::from_micros(1))
             .expect("backwards");
-        block_on(observe_sdk_read(async {}, Some(&recorder)));
+        observe_sdk_read(async {}, Some(&recorder)).await;
         *now.lock().expect("clock") = start
             .checked_add(Duration::from_millis(1))
             .expect("forward");
@@ -872,18 +872,15 @@ mod tests {
         assert_eq!(witness.snapshot().source_releases, 1);
     }
 
-    #[test]
-    fn absent_observers_preserve_native_results_and_poll_counts() {
+    #[tokio::test]
+    async fn absent_observers_preserve_native_results_and_poll_counts() {
         let polls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&polls);
         let read = poll_fn(move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
             Poll::Ready(Err::<(), _>("native failure"))
         });
-        assert_eq!(
-            block_on(observe_sdk_read(read, None)),
-            Err("native failure")
-        );
+        assert_eq!(observe_sdk_read(read, None).await, Err("native failure"));
         assert_eq!(polls.load(Ordering::SeqCst), 1);
         let stream_polls = Arc::clone(&polls);
         let mut items = [
@@ -898,14 +895,14 @@ mod tests {
         .boxed_local();
         let mut source = own_sdk_source(observe_sdk_stream(native, None), None);
         assert_eq!(
-            block_on(source.next()).expect("item").expect("bytes"),
+            source.next().await.expect("item").expect("bytes"),
             b"body"[..]
         );
         assert!(matches!(
-            block_on(source.next()),
+            source.next().await,
             Some(Err(EdgeError::BadRequest { .. }))
         ));
-        assert!(block_on(source.next()).is_none());
+        assert!(source.next().await.is_none());
         assert_eq!(polls.load(Ordering::SeqCst), 4);
     }
 
@@ -988,8 +985,8 @@ mod tests {
         assert_eq!(polls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn sdk_operation_ready_and_absent_observers_preserve_results_and_polls() {
+    #[tokio::test]
+    async fn sdk_operation_ready_and_absent_observers_preserve_results_and_polls() {
         for observed in [false, true] {
             let (witness, recorder, _now) = prepared();
             let polls = AtomicUsize::new(0);
@@ -998,10 +995,7 @@ mod tests {
                 Poll::Ready(Err::<(), _>("native failure"))
             });
             assert_eq!(
-                block_on(own_sdk_operation(
-                    Box::pin(native),
-                    observed.then_some(recorder)
-                )),
+                own_sdk_operation(Box::pin(native), observed.then_some(recorder)).await,
                 Err("native failure")
             );
             let snapshot = witness.snapshot();
@@ -1019,13 +1013,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sdk_operation_and_body_ownership_share_a_witness_without_sharing_counts() {
+    #[tokio::test]
+    async fn sdk_operation_and_body_ownership_share_a_witness_without_sharing_counts() {
         let (witness, recorder, _now) = prepared();
-        block_on(own_sdk_operation(
-            Box::pin(async {}),
-            Some(recorder.clone()),
-        ));
+        own_sdk_operation(Box::pin(async {}), Some(recorder.clone())).await;
         recorder.head_received();
         let source = own_sdk_source(Source(witness.clone()).boxed_local(), Some(recorder));
         assert_eq!(witness.snapshot().operation_releases, 1);
@@ -1096,8 +1087,8 @@ mod tests {
         assert!(reused.snapshot().invalid);
     }
 
-    #[test]
-    fn sdk_operation_evidence_rejects_backwards_time() {
+    #[tokio::test]
+    async fn sdk_operation_evidence_rejects_backwards_time() {
         let (backwards, recorder, now) = prepared();
         let start = *now.lock().expect("clock");
         let native = poll_fn(|_| {
@@ -1106,7 +1097,7 @@ mod tests {
                 .expect("earlier");
             Poll::Ready(())
         });
-        block_on(own_sdk_operation(Box::pin(native), Some(recorder)));
+        own_sdk_operation(Box::pin(native), Some(recorder)).await;
         assert!(backwards.snapshot().invalid);
     }
 

@@ -580,54 +580,77 @@ mod tests {
 
     #[test]
     fn pending_cancellation_precedes_receiver_and_cached_body_release() {
-        for checked in [false, true] {
-            for cancel in [false, true] {
-                let events = Rc::new(RefCell::new(Vec::new()));
-                let body_drop = OrderedDrop {
-                    events: Rc::clone(&events),
-                    name: "body",
-                };
-                let body = Body::from_stream(stream::poll_fn(move |_| {
-                    let _retain = &body_drop;
-                    panic!("cancelled response must not be polled");
-                }));
-                let receiver_drop = OrderedDrop {
-                    events: Rc::clone(&events),
-                    name: "receiver",
-                };
-                let cancel_events = Rc::clone(&events);
-                let mut pending = OutboundPending::new(
-                    Box::pin(async move {
-                        drop(receiver_drop);
-                        Ok(response(body))
-                    }),
-                    OutboundExchangeOwner::new(move || cancel_events.borrow_mut().push("cancel")),
+        for (case, checked, cancel) in [
+            ("unpolled drop", false, false),
+            ("unpolled cancel", false, true),
+            ("cached drop", true, false),
+            ("cached cancel", true, true),
+        ] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let body_drop = OrderedDrop {
+                events: Rc::clone(&events),
+                name: "body",
+            };
+            let body = Body::from_stream(stream::poll_fn(move |_| {
+                let _retain = &body_drop;
+                panic!("cancelled response must not be polled");
+            }));
+            let receiver_drop = OrderedDrop {
+                events: Rc::clone(&events),
+                name: "receiver",
+            };
+            let cancel_events = Rc::clone(&events);
+            let counts = Rc::new(Cell::new(0_usize));
+            let polls = Rc::clone(&counts);
+            let mut pending = OutboundPending::new(
+                Box::pin(async move {
+                    polls.set(polls.get() + 1);
+                    drop(receiver_drop);
+                    Ok(response(body))
+                }),
+                OutboundExchangeOwner::new(move || cancel_events.borrow_mut().push("cancel")),
+            );
+            if checked {
+                assert!(pending.is_ready(), "{case}: ready");
+                assert_eq!(
+                    *events.borrow(),
+                    ["receiver"],
+                    "{case}: only receiver released"
                 );
-                if checked {
-                    assert!(pending.is_ready());
-                    assert_eq!(*events.borrow(), ["receiver"]);
-                }
-                if cancel {
-                    pending.cancel();
-                } else {
-                    drop(pending);
-                }
-                let observed = events.borrow();
-                assert_eq!(observed.len(), 3);
-                if checked {
-                    assert_eq!(*observed, ["receiver", "cancel", "body"]);
-                } else {
-                    assert_eq!(observed.first(), Some(&"cancel"));
-                    for name in ["receiver", "body"] {
-                        assert_eq!(observed.iter().filter(|event| **event == name).count(), 1);
-                    }
+            }
+            if cancel {
+                pending.cancel();
+            } else {
+                drop(pending);
+            }
+            let observed = events.borrow();
+            assert_eq!(
+                counts.get(),
+                usize::from(checked),
+                "{case}: receiver poll count"
+            );
+            assert_eq!(observed.len(), 3, "{case}: exactly three releases");
+            if checked {
+                assert_eq!(
+                    *observed,
+                    ["receiver", "cancel", "body"],
+                    "{case}: release order"
+                );
+            } else {
+                assert_eq!(observed.first(), Some(&"cancel"), "{case}: cancel first");
+                for name in ["receiver", "body"] {
+                    assert_eq!(
+                        observed.iter().filter(|event| **event == name).count(),
+                        1,
+                        "{case}: {name} released once"
+                    );
                 }
             }
         }
     }
 
-    #[test]
-    fn collected_stream_stays_live_after_pending_handoff() {
+    #[tokio::test]
+    async fn collected_stream_stays_live_after_pending_handoff() {
         for checked in [false, true] {
             let aborted = Rc::new(Cell::new(false));
             let body_drops = Rc::new(Cell::new(0));
@@ -652,47 +675,15 @@ mod tests {
                 assert!(pending.is_ready());
             }
             assert_eq!(body_polls.get(), 0);
-            let collected = block_on(pending.collect()).expect("collected stream");
+            let collected = pending.collect().await.expect("collected stream");
             assert_eq!(body_polls.get(), 0, "collection never drains a stream");
             assert_eq!(body_drops.get(), 0);
             assert!(!aborted.get());
-            let bytes = block_on(collected.into_bytes_bounded(4)).expect("live body");
+            let bytes = collected.into_bytes_bounded(4).await.expect("live body");
             assert_eq!(bytes, Bytes::from_static(b"live"));
             assert_eq!(body_polls.get(), 2);
             assert_eq!(body_drops.get(), 1);
             assert!(!aborted.get());
-        }
-    }
-
-    #[test]
-    fn pending_drop_or_cancel_releases_cached_response_body_once() {
-        for checked in [false, true] {
-            for cancel in [false, true] {
-                let calls = Rc::new(Cell::new(0));
-                let body_drops = Rc::new(Cell::new(0));
-                let release_body = owner(&body_drops);
-                let body = Body::from_stream(stream::poll_fn(move |_| {
-                    let _retain_owner = &release_body;
-                    panic!("dropped response body must never be polled");
-                }));
-                let counts = CompletionCounts::default();
-                let mut pending = OutboundPending::new(
-                    completion(Ok(response(body)), &counts, false),
-                    owner(&calls),
-                );
-                if checked {
-                    assert!(pending.is_ready());
-                }
-                if cancel {
-                    pending.cancel();
-                } else {
-                    drop(pending);
-                }
-                assert_eq!(counts.polls.get(), usize::from(checked));
-                assert_eq!(counts.drops.get(), 1);
-                assert_eq!(body_drops.get(), 1);
-                assert_eq!(calls.get(), 1);
-            }
         }
     }
 
@@ -769,8 +760,8 @@ mod tests {
         assert_eq!(calls.get(), 0);
     }
 
-    #[test]
-    fn scoped_ready_pending_releases_cached_body_and_sdk_owner_at_scope_exit() {
+    #[tokio::test]
+    async fn scoped_ready_pending_releases_cached_body_and_sdk_owner_at_scope_exit() {
         use crate::{IndependentOutboundProgress, OutboundScope, OutboundScopeOwner, OutboundTime};
 
         let callback = OutboundScopeOwner::callback();
@@ -807,14 +798,17 @@ mod tests {
                 .poll_ready(&mut Context::from_waker(Waker::noop()))
                 .is_ready()
         );
-        let error = block_on(retained.collect()).expect_err("closed scope is not success");
+        let error = retained
+            .collect()
+            .await
+            .expect_err("closed scope is not success");
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(body_drops.get(), 1);
         assert_eq!(cancelled.get(), 1);
     }
 
-    #[test]
-    fn scoped_pending_successful_stream_handoff_has_no_late_callback_abort() {
+    #[tokio::test]
+    async fn scoped_pending_successful_stream_handoff_has_no_late_callback_abort() {
         use crate::{IndependentOutboundProgress, OutboundScope, OutboundScopeOwner, OutboundTime};
 
         let callback = OutboundScopeOwner::callback();
@@ -846,12 +840,12 @@ mod tests {
                 .is_ready()
         );
         assert!(pending.is_ready());
-        let collected = block_on(pending.collect()).expect("stream handoff");
+        let collected = pending.collect().await.expect("stream handoff");
         callback.close();
         assert!(!aborted.get());
         assert_eq!(body_drops.get(), 0);
         assert_eq!(
-            block_on(collected.into_bytes_bounded(4)).expect("live body"),
+            collected.into_bytes_bounded(4).await.expect("live body"),
             Bytes::from_static(b"live")
         );
         assert_eq!(body_drops.get(), 1);
