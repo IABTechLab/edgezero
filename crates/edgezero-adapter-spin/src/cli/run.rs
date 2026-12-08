@@ -270,6 +270,22 @@ fn refresh_conventional_source(
 /// Returns an error if the Spin CLI deploy command fails.
 #[inline]
 pub fn deploy(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(), String> {
+    if extra_args.iter().any(|arg| {
+        ["--from", "--from-file", "--file", "--from-registry"]
+            .iter()
+            .any(|selector| {
+                arg == selector
+                    || arg
+                        .strip_prefix(selector)
+                        .is_some_and(|suffix| suffix.starts_with('='))
+            })
+            || arg == "-f"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2)
+    }) {
+        return Err(
+            "pinned Spin execution forbids source overrides and combined short options".to_owned(),
+        );
+    }
     let manifest = cli_support::declared_or_discovered_manifest(ctx, || {
         find_spin_manifest(cli_support::discovery_base(ctx)?.as_path())
     })?;
@@ -428,6 +444,22 @@ fn guest_env_forwards(overlay: &[(String, String)], parent: &[(String, String)])
 /// Returns an error if the Spin CLI up command fails.
 #[inline]
 pub fn serve(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(), String> {
+    if extra_args.iter().any(|arg| {
+        ["--from", "--from-file", "--file", "--from-registry"]
+            .iter()
+            .any(|selector| {
+                arg == selector
+                    || arg
+                        .strip_prefix(selector)
+                        .is_some_and(|suffix| suffix.starts_with('='))
+            })
+            || arg == "-f"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2)
+    }) {
+        return Err(
+            "pinned Spin execution forbids source overrides and combined short options".to_owned(),
+        );
+    }
     let manifest = cli_support::declared_or_discovered_manifest(ctx, || {
         find_spin_manifest(cli_support::discovery_base(ctx)?.as_path())
     })?;

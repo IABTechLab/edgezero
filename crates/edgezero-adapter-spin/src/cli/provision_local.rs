@@ -135,7 +135,8 @@ pub(super) fn provision(
     // but we treat a would-write as changed so the preview lists the file.
     // Existing records are operator-owned; preserve their bytes and report
     // active names that disagree with the newly resolved bindings.
-    let name_conflicts = preserved_name_conflicts(&env_path, &name_lines)?;
+    let name_conflicts = preserved_name_conflicts(&env_path, &name_lines)
+        .map_err(|error| format!("read {}: {error}", env_path.display()))?;
     let name_written = append_lines_dedup_with_header(
         &env_path,
         Some(EDGEZERO_PROVISION_HEADER),
@@ -768,6 +769,30 @@ mod tests {
     // not arbitrary strings.
     const TEST_KV_ID: &str = "sessions";
     const TEST_KV_ID_ALT: &str = "cache";
+
+    #[test]
+    fn malformed_env_error_names_file_without_disclosing_value() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("spin.toml"),
+            "spin_manifest_version=2\n[component.app]\nsource='app.wasm'\nkey_value_stores=[]\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("runtime-config.toml"), "").unwrap();
+        let env_path = dir.path().join(".env");
+        let original = "UNTERM='PRIVATE_ENV_SENTINEL\n";
+        fs::write(&env_path, original).unwrap();
+        let stores = ProvisionStores {
+            config: &[],
+            kv: &[],
+            secrets: &[],
+        };
+        let error = super::provision(dir.path(), Some("spin.toml"), Some("app"), &stores, false)
+            .unwrap_err();
+        assert!(error.contains(&env_path.display().to_string()), "{error}");
+        assert!(!error.contains("PRIVATE_ENV_SENTINEL"), "{error}");
+        assert_eq!(fs::read_to_string(env_path).unwrap(), original);
+    }
 
     #[test]
     fn local_provision_parse_errors_redact_values() {

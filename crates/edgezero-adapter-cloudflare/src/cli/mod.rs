@@ -7,6 +7,7 @@
     reason = "group adapter CLI lifecycle methods and their helpers by responsibility"
 )]
 
+use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 use std::path::{Path, PathBuf};
 
 use ctor::ctor;
@@ -16,8 +17,8 @@ use edgezero_adapter::env_file::{EDGEZERO_PROVISION_HEADER, append_lines_dedup_w
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
     Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome, ProvisionStores,
-    ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
+    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -160,7 +161,77 @@ pub(super) const WRANGLER_INSTALL_HINT: &str =
 
 struct CloudflareCliAdapter;
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "inherit the pinned deployment default and unsupported client-identity validation default"
+)]
 impl Adapter for CloudflareCliAdapter {
+    fn capability(&self, capability: Capability) -> CapabilitySupport {
+        match capability {
+            Capability::BufferedResponseContentLength
+            | Capability::ConfigReadDeadlines
+            | Capability::InboundReadDeadlines
+            | Capability::IngressAdmissionAbort
+            | Capability::OutboundAuthorityOverride
+            | Capability::OutboundBatchCancellation
+            | Capability::OutboundConnectTimeout
+            | Capability::OutboundHeaderFidelity
+            | Capability::OutboundDeadlines
+            | Capability::OutboundFailureDiagnostics
+            | Capability::ResponseEgressAbort
+            | Capability::ResponseEgressBackpressure
+            | Capability::ResponseEgressCompletion
+            | Capability::ResponseWriteDeadlines
+            | Capability::StreamedUploadDeadlines => CapabilitySupport::BestEffort,
+            Capability::IngressAdmission
+            | Capability::LazyStreamedResponsePassthrough
+            | Capability::OutboundBatchCompletionOrder
+            | Capability::OutboundBatchSlotIsolation
+            | Capability::OutboundCacheBypass
+            | Capability::OutboundFlexiblePhaseBudget
+            | Capability::OutboundHttp
+            | Capability::OutboundRedirectFollowing => CapabilitySupport::Native,
+            Capability::AfterResponseTasks => CapabilitySupport::BoundedCooperative,
+            Capability::ConfigReadAllocationBounds
+            | Capability::OutboundCompleteResourceAccounting
+            | Capability::RawIngressFramingValidation
+            | Capability::RawIngressHeadLimits
+            | _ => CapabilitySupport::Unsupported,
+        }
+    }
+
+    fn platform_metadata(&self) -> PlatformMetadata {
+        crate::CLOUDFLARE_PLATFORM
+    }
+
+    fn execute_target(
+        &self,
+        action: AdapterAction,
+        target: &AdapterExecutionTarget,
+        args: &[String],
+    ) -> Result<(), String> {
+        if !matches!(
+            action,
+            AdapterAction::Build | AdapterAction::Serve | AdapterAction::Deploy
+        ) {
+            return Err(format!(
+                "cloudflare adapter does not support pinned target action {action:?}"
+            ));
+        }
+        let manifest = target.platform_manifest().map_or_else(
+            || target.app_root().join("wrangler.toml"),
+            Path::to_path_buf,
+        );
+        if !manifest.is_file() {
+            return Err(format!(
+                "pinned cloudflare manifest {} is not a regular file",
+                manifest.display()
+            ));
+        }
+        let exec = AdapterExecContext::from_target(target).with_adapter_manifest(&manifest);
+        self.execute(action, args, &exec)
+    }
+
     fn manifest_option_fields(&self) -> &'static [&'static str] {
         &[]
     }
@@ -172,19 +243,6 @@ impl Adapter for CloudflareCliAdapter {
         _exec: &AdapterExecContext<'_>,
     ) -> Result<DeployOwnership, String> {
         Ok(DeployOwnership::ManifestCommand)
-    }
-    fn deploy(
-        &self,
-        context: &AdapterDeployContext,
-        args: &[String],
-        exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        let action = if context.staging {
-            AdapterAction::DeployStaging
-        } else {
-            AdapterAction::Deploy
-        };
-        self.execute(action, args, exec)
     }
     fn finalize_deploy(
         &self,
@@ -928,6 +986,167 @@ mod tests {
         assert_eq!(
             key_lines, 1,
             "exactly one SECRET_KEY line remains after dedup: {after}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod integrated_contract_tests {
+    use super::*;
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the complete capability data table together"
+    )]
+    fn adapter_capability_matrix_matches_contracts() {
+        for (capability, support) in [
+            (
+                Capability::AfterResponseTasks,
+                CapabilitySupport::BoundedCooperative,
+            ),
+            (
+                Capability::ConfigReadAllocationBounds,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ConfigReadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::InboundReadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::IngressAdmission, CapabilitySupport::Native),
+            (
+                Capability::IngressAdmissionAbort,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::RawIngressFramingValidation,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::RawIngressHeadLimits,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ResponseEgressAbort,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressBackpressure,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressCompletion,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseWriteDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::BufferedResponseContentLength,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::OutboundHttp, CapabilitySupport::Native),
+            (
+                Capability::OutboundRedirectFollowing,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundCompleteResourceAccounting,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundHeaderFidelity,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::OutboundDeadlines, CapabilitySupport::BestEffort),
+            (
+                Capability::OutboundConnectTimeout,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundFailureDiagnostics,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundFlexiblePhaseBudget,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundAuthorityOverride,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundBatchCancellation,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundBatchCompletionOrder,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundBatchSlotIsolation,
+                CapabilitySupport::Native,
+            ),
+            (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundClientIdentity,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundImageOptimizer,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::StreamedUploadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::LazyStreamedResponsePassthrough,
+                CapabilitySupport::Native,
+            ),
+        ] {
+            assert_eq!(
+                CLOUDFLARE_ADAPTER.capability(capability),
+                support,
+                "{capability:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_platform_metadata_matches_runtime_metadata() {
+        let metadata = CLOUDFLARE_ADAPTER.platform_metadata();
+        let source = edgezero_core::PlatformResourceSource::PlatformLimit {
+            provider: "Cloudflare Workers",
+        };
+
+        assert_eq!(metadata, crate::CLOUDFLARE_PLATFORM);
+        assert_eq!(
+            metadata.memory_ceiling(),
+            edgezero_core::PlatformFact::known(
+                edgezero_core::MemoryCeiling::new(
+                    128_000_000,
+                    edgezero_core::MemoryCeilingScope::PerInstance,
+                    None,
+                ),
+                source,
+            )
+        );
+        assert_eq!(
+            metadata.inbound_request_population_bound(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::ProviderUnpublished
+            )
+        );
+        assert_eq!(
+            metadata.host_ingress_memory_accounting(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::ProviderUnpublished
+            )
         );
     }
 }

@@ -8,6 +8,7 @@
 )]
 
 use crate::secret_env::secret_env_var;
+use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -22,8 +23,8 @@ use edgezero_adapter::env_file::{
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
     Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome, ProvisionStores,
-    ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
+    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -134,7 +135,76 @@ static AXUM_ADAPTER: AxumCliAdapter = AxumCliAdapter;
 
 struct AxumCliAdapter;
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "inherit the pinned deployment default and unsupported client-identity validation default"
+)]
 impl Adapter for AxumCliAdapter {
+    fn capability(&self, capability: Capability) -> CapabilitySupport {
+        match capability {
+            Capability::AfterResponseTasks => CapabilitySupport::BoundedCooperative,
+            Capability::ConfigReadDeadlines
+            | Capability::OutboundConnectTimeout
+            | Capability::OutboundFailureDiagnostics
+            | Capability::ResponseEgressAbort
+            | Capability::ResponseEgressBackpressure
+            | Capability::ResponseEgressCompletion
+            | Capability::ResponseWriteDeadlines => CapabilitySupport::BestEffort,
+            Capability::BufferedResponseContentLength
+            | Capability::InboundReadDeadlines
+            | Capability::IngressAdmission
+            | Capability::IngressAdmissionAbort
+            | Capability::OutboundAuthorityOverride
+            | Capability::OutboundBatchCancellation
+            | Capability::OutboundBatchCompletionOrder
+            | Capability::OutboundBatchSlotIsolation
+            | Capability::OutboundCacheBypass
+            | Capability::OutboundDeadlines
+            | Capability::OutboundFlexiblePhaseBudget
+            | Capability::OutboundHeaderFidelity
+            | Capability::OutboundHttp
+            | Capability::OutboundRedirectFollowing
+            | Capability::LazyStreamedResponsePassthrough
+            | Capability::StreamedUploadDeadlines => CapabilitySupport::Native,
+            Capability::ConfigReadAllocationBounds
+            | Capability::OutboundCompleteResourceAccounting
+            | Capability::RawIngressFramingValidation
+            | Capability::RawIngressHeadLimits
+            | _ => CapabilitySupport::Unsupported,
+        }
+    }
+
+    fn platform_metadata(&self) -> PlatformMetadata {
+        crate::AXUM_PLATFORM
+    }
+
+    fn execute_target(
+        &self,
+        action: AdapterAction,
+        target: &AdapterExecutionTarget,
+        args: &[String],
+    ) -> Result<(), String> {
+        if !matches!(
+            action,
+            AdapterAction::Build | AdapterAction::Serve | AdapterAction::Deploy
+        ) {
+            return Err(format!(
+                "axum adapter does not support pinned target action {action:?}"
+            ));
+        }
+        let manifest = target
+            .platform_manifest()
+            .map_or_else(|| target.app_root().join("axum.toml"), Path::to_path_buf);
+        if !manifest.is_file() {
+            return Err(format!(
+                "pinned axum manifest {} is not a regular file",
+                manifest.display()
+            ));
+        }
+        let exec = AdapterExecContext::from_target(target).with_adapter_manifest(&manifest);
+        self.execute(action, args, &exec)
+    }
+
     fn manifest_option_fields(&self) -> &'static [&'static str] {
         &[]
     }
@@ -146,19 +216,6 @@ impl Adapter for AxumCliAdapter {
         _exec: &AdapterExecContext<'_>,
     ) -> Result<DeployOwnership, String> {
         Ok(DeployOwnership::ManifestCommand)
-    }
-    fn deploy(
-        &self,
-        context: &AdapterDeployContext,
-        args: &[String],
-        exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        let action = if context.staging {
-            AdapterAction::DeployStaging
-        } else {
-            AdapterAction::Deploy
-        };
-        self.execute(action, args, exec)
     }
     fn finalize_deploy(
         &self,
@@ -346,7 +403,7 @@ impl Adapter for AxumCliAdapter {
         for store in stores.kv {
             let logical = store.logical.as_str();
             out.push(format!(
-                "axum KV store `{logical}` is in-memory; nothing to provision"
+                "axum KV store `{logical}` persists in `.edgezero/kv-<slug>-<hash>.redb`; nothing to provision"
             ));
         }
         for store in stores.config {
@@ -612,9 +669,9 @@ impl Adapter for AxumCliAdapter {
     }
 
     fn single_store_kinds(&self) -> &'static [&'static str] {
-        //: axum is Multi for KV (local file dirs) and Config
-        // (local JSON files), Single for Secrets (env vars).
-        &["secrets"]
+        // Every kind supports multiple logical IDs. Local secret bindings may
+        // share the environment backend; that does not restrict their ID count.
+        &[]
     }
 
     fn synthesise_baseline_manifest(
@@ -1654,5 +1711,146 @@ mod tests {
                 "expected exactly one line `{expected}` in .env: {env}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod integrated_contract_tests {
+    use super::*;
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the complete capability data table together"
+    )]
+    fn adapter_capability_matrix_matches_contracts() {
+        let connect = AXUM_ADAPTER.capability(Capability::OutboundConnectTimeout);
+        assert_eq!(connect, CapabilitySupport::BestEffort);
+        for (capability, support) in [
+            (
+                Capability::AfterResponseTasks,
+                CapabilitySupport::BoundedCooperative,
+            ),
+            (
+                Capability::ConfigReadAllocationBounds,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ConfigReadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::InboundReadDeadlines, CapabilitySupport::Native),
+            (Capability::IngressAdmission, CapabilitySupport::Native),
+            (Capability::IngressAdmissionAbort, CapabilitySupport::Native),
+            (
+                Capability::RawIngressFramingValidation,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::RawIngressHeadLimits,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ResponseEgressAbort,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressBackpressure,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressCompletion,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseWriteDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::BufferedResponseContentLength,
+                CapabilitySupport::Native,
+            ),
+            (Capability::OutboundHttp, CapabilitySupport::Native),
+            (
+                Capability::OutboundRedirectFollowing,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundCompleteResourceAccounting,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundHeaderFidelity,
+                CapabilitySupport::Native,
+            ),
+            (Capability::OutboundDeadlines, CapabilitySupport::Native),
+            (
+                Capability::OutboundFailureDiagnostics,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundFlexiblePhaseBudget,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundAuthorityOverride,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundBatchCancellation,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundBatchCompletionOrder,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundBatchSlotIsolation,
+                CapabilitySupport::Native,
+            ),
+            (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundImageOptimizer,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::StreamedUploadDeadlines,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::LazyStreamedResponsePassthrough,
+                CapabilitySupport::Native,
+            ),
+        ] {
+            assert_eq!(
+                AXUM_ADAPTER.capability(capability),
+                support,
+                "{capability:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_platform_metadata_matches_runtime_metadata() {
+        let metadata = AXUM_ADAPTER.platform_metadata();
+
+        assert_eq!(metadata, crate::AXUM_PLATFORM);
+        assert_eq!(
+            metadata.memory_ceiling(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::OperatorConfigured
+            )
+        );
+        assert_eq!(
+            metadata.inbound_request_population_bound(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::OperatorConfigured
+            )
+        );
+        assert_eq!(
+            metadata.host_ingress_memory_accounting(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::OperatorConfigured
+            )
+        );
     }
 }

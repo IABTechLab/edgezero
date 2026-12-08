@@ -7,6 +7,9 @@
     reason = "group adapter CLI lifecycle methods and their helpers by responsibility"
 )]
 
+#[cfg(test)]
+use edgezero_core::test_env::env_lock;
+use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -18,8 +21,8 @@ use edgezero_adapter::cli_support::run_native_cli;
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
     Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome, ProvisionStores,
-    ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
+    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -36,11 +39,11 @@ static SPIN_ADAPTER: SpinCliAdapter = SpinCliAdapter;
 
 static SPIN_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
     local_ignore_patterns: &["spin.toml", "runtime-config.toml", ".spin/"],
-    tool_pins: &[],
+    tool_pins: &["spin 4.1.0"],
     install_notes: &[
         "Spin is not asdf-managed in this scaffold; install via",
         "https://spinframework.dev/install",
-        "Requires Spin 4.1 or newer: spin-sdk 7 imports",
+        "Requires Spin 4.1 or newer: spin-sdk 8 imports",
         "wasi:http/types@0.3.0, which Spin 4.0.x does not provide.",
         "On an older runtime the component builds and its tests",
         "pass, then the wasm linker rejects it at startup.",
@@ -150,7 +153,76 @@ const SPIN_INSTALL_HINT: &str = "install the Spin CLI (https://spinframework.dev
 
 struct SpinCliAdapter;
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "inherit the pinned deployment default and unsupported client-identity validation default"
+)]
 impl Adapter for SpinCliAdapter {
+    fn capability(&self, capability: Capability) -> CapabilitySupport {
+        match capability {
+            Capability::IngressAdmission
+            | Capability::OutboundBatchCompletionOrder
+            | Capability::OutboundBatchSlotIsolation
+            | Capability::OutboundCacheBypass
+            | Capability::OutboundFailureDiagnostics
+            | Capability::OutboundHttp
+            | Capability::OutboundRedirectFollowing => CapabilitySupport::Native,
+            Capability::BufferedResponseContentLength
+            | Capability::ConfigReadDeadlines
+            | Capability::InboundReadDeadlines
+            | Capability::IngressAdmissionAbort
+            | Capability::LazyStreamedResponsePassthrough
+            | Capability::OutboundBatchCancellation
+            | Capability::OutboundConnectTimeout
+            | Capability::OutboundDeadlines
+            | Capability::OutboundFlexiblePhaseBudget
+            | Capability::OutboundHeaderFidelity
+            | Capability::ResponseEgressAbort
+            | Capability::ResponseEgressBackpressure
+            | Capability::ResponseEgressCompletion
+            | Capability::ResponseWriteDeadlines
+            | Capability::StreamedUploadDeadlines => CapabilitySupport::BestEffort,
+            Capability::AfterResponseTasks
+            | Capability::ConfigReadAllocationBounds
+            | Capability::OutboundAuthorityOverride
+            | Capability::OutboundCompleteResourceAccounting
+            | Capability::RawIngressFramingValidation
+            | Capability::RawIngressHeadLimits
+            | _ => CapabilitySupport::Unsupported,
+        }
+    }
+
+    fn platform_metadata(&self) -> PlatformMetadata {
+        crate::SPIN_PLATFORM
+    }
+
+    fn execute_target(
+        &self,
+        action: AdapterAction,
+        target: &AdapterExecutionTarget,
+        args: &[String],
+    ) -> Result<(), String> {
+        if !matches!(
+            action,
+            AdapterAction::Build | AdapterAction::Serve | AdapterAction::Deploy
+        ) {
+            return Err(format!(
+                "spin adapter does not support pinned target action {action:?}"
+            ));
+        }
+        let manifest = target
+            .platform_manifest()
+            .map_or_else(|| target.app_root().join("spin.toml"), Path::to_path_buf);
+        if !manifest.is_file() {
+            return Err(format!(
+                "pinned spin manifest {} is not a regular file",
+                manifest.display()
+            ));
+        }
+        let exec = AdapterExecContext::from_target(target).with_adapter_manifest(&manifest);
+        self.execute(action, args, &exec)
+    }
+
     fn manifest_option_fields(&self) -> &'static [&'static str] {
         &["allowed_outbound_hosts", "cloud"]
     }
@@ -162,19 +234,6 @@ impl Adapter for SpinCliAdapter {
         _exec: &AdapterExecContext<'_>,
     ) -> Result<DeployOwnership, String> {
         Ok(DeployOwnership::ManifestCommand)
-    }
-    fn deploy(
-        &self,
-        context: &AdapterDeployContext,
-        args: &[String],
-        exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        let action = if context.staging {
-            AdapterAction::DeployStaging
-        } else {
-            AdapterAction::Deploy
-        };
-        self.execute(action, args, exec)
     }
     fn finalize_deploy(
         &self,
@@ -1067,9 +1126,7 @@ fn register_ctor() {
 /// prevents PATH races between those suites.
 #[cfg(test)]
 pub(super) fn env_mutation_guard() -> &'static Mutex<()> {
-    use std::sync::OnceLock;
-    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-    GUARD.get_or_init(|| Mutex::new(()))
+    env_lock()
 }
 #[cfg(test)]
 mod tests {
@@ -1737,6 +1794,197 @@ mod tests {
         assert!(
             after.contains("allowed_outbound_hosts = []"),
             "preserved sibling field: {after}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod integrated_contract_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the complete capability data table together"
+    )]
+    fn adapter_capability_matrix_matches_contracts() {
+        for (capability, support) in [
+            (
+                Capability::AfterResponseTasks,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ConfigReadAllocationBounds,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ConfigReadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::InboundReadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::IngressAdmission, CapabilitySupport::Native),
+            (
+                Capability::IngressAdmissionAbort,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::RawIngressFramingValidation,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::RawIngressHeadLimits,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ResponseEgressAbort,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressBackpressure,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressCompletion,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseWriteDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::BufferedResponseContentLength,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::OutboundHttp, CapabilitySupport::Native),
+            (
+                Capability::OutboundRedirectFollowing,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundCompleteResourceAccounting,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundHeaderFidelity,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::OutboundDeadlines, CapabilitySupport::BestEffort),
+            (
+                Capability::OutboundConnectTimeout,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundFailureDiagnostics,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundFlexiblePhaseBudget,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundAuthorityOverride,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundBatchCancellation,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundBatchCompletionOrder,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundBatchSlotIsolation,
+                CapabilitySupport::Native,
+            ),
+            (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundClientIdentity,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundImageOptimizer,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::StreamedUploadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::LazyStreamedResponsePassthrough,
+                CapabilitySupport::BestEffort,
+            ),
+        ] {
+            assert_eq!(
+                SPIN_ADAPTER.capability(capability),
+                support,
+                "{capability:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_platform_metadata_distinguishes_generic_and_hosted_profiles() {
+        let generic = SPIN_ADAPTER.platform_metadata();
+
+        assert_eq!(generic, crate::SPIN_PLATFORM);
+        assert_eq!(
+            generic.memory_ceiling(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::RuntimeConfigured
+            )
+        );
+        assert_eq!(
+            generic.inbound_request_population_bound(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::RuntimeConfigured
+            )
+        );
+        assert_eq!(
+            generic.host_ingress_memory_accounting(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::RuntimeConfigured
+            )
+        );
+
+        let hosted = crate::AKAMAI_FUNCTIONS_PLATFORM;
+        let source = edgezero_core::PlatformResourceSource::HostedDefault {
+            provider: "Akamai Functions",
+        };
+        assert_eq!(
+            hosted.memory_ceiling(),
+            edgezero_core::PlatformFact::known(
+                edgezero_core::MemoryCeiling::new(
+                    128 * 1024 * 1024,
+                    edgezero_core::MemoryCeilingScope::PerExecution,
+                    None,
+                ),
+                source,
+            )
+        );
+        assert_eq!(
+            hosted.inbound_request_population_bound(),
+            edgezero_core::PlatformFact::known(
+                edgezero_core::InboundRequestPopulationBound::new(NonZeroU32::MIN),
+                source,
+            )
+        );
+        assert_eq!(
+            hosted
+                .inbound_request_population_bound()
+                .value()
+                .expect("the hosted profile publishes the per-execution population")
+                .max_live_requests(),
+            NonZeroU32::MIN
+        );
+        assert_eq!(
+            hosted.host_ingress_memory_accounting(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::ProviderUnpublished
+            )
         );
     }
 }

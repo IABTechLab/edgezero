@@ -7,6 +7,8 @@
     reason = "group adapter CLI lifecycle methods and their helpers by responsibility"
 )]
 
+use edgezero_core::manifest::Manifest;
+use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -19,8 +21,8 @@ use edgezero_adapter::cli_support::run_native_cli;
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
     Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome, ProvisionStores,
-    ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
+    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -58,7 +60,7 @@ static FASTLY_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
         ".*.edgezero-lock",
         ".*.edgezero-*.tmp",
     ],
-    tool_pins: &["fastly 16.0.0", "viceroy 0.21.0"],
+    tool_pins: &["fastly 17.2.0", "viceroy 0.22.0"],
     install_notes: &[],
     id: "fastly",
     display_name: "Fastly Compute@Edge",
@@ -83,7 +85,7 @@ static FASTLY_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
         emit_commands: true,
     },
     logging: LoggingDefaults {
-        endpoint: Some("{project_mod}_log"),
+        endpoint: None,
         level: "info",
         echo_stdout: Some(true),
     },
@@ -202,6 +204,74 @@ pub(super) enum ConfigStoreLookup {
 //   secret's Viceroy env var as `key.to_ascii_uppercase()`, which
 //   is lossy — see the impl for the collision this rejects.
 impl Adapter for FastlyCliAdapter {
+    fn capability(&self, capability: Capability) -> CapabilitySupport {
+        match capability {
+            Capability::AfterResponseTasks => CapabilitySupport::BoundedCooperative,
+            Capability::IngressAdmission
+            | Capability::OutboundAuthorityOverride
+            | Capability::OutboundCacheBypass
+            | Capability::OutboundClientIdentity
+            | Capability::OutboundConnectTimeout
+            | Capability::OutboundFailureDiagnostics
+            | Capability::OutboundFlexiblePhaseBudget
+            | Capability::OutboundHeaderFidelity
+            | Capability::OutboundRedirectFollowing => CapabilitySupport::Native,
+            Capability::BufferedResponseContentLength
+            | Capability::ConfigReadDeadlines
+            | Capability::InboundReadDeadlines
+            | Capability::IngressAdmissionAbort
+            | Capability::LazyStreamedResponsePassthrough
+            | Capability::OutboundBatchCancellation
+            | Capability::OutboundBatchCompletionOrder
+            | Capability::OutboundBatchSlotIsolation
+            | Capability::OutboundDeadlines
+            | Capability::OutboundHttp
+            | Capability::OutboundImageOptimizer
+            | Capability::ResponseEgressAbort
+            | Capability::ResponseEgressBackpressure
+            | Capability::ResponseEgressCompletion
+            | Capability::ResponseWriteDeadlines
+            | Capability::StreamedUploadDeadlines => CapabilitySupport::BestEffort,
+            Capability::ConfigReadAllocationBounds
+            | Capability::OutboundCompleteResourceAccounting
+            | Capability::RawIngressFramingValidation
+            | Capability::RawIngressHeadLimits
+            | _ => CapabilitySupport::Unsupported,
+        }
+    }
+
+    fn platform_metadata(&self) -> PlatformMetadata {
+        crate::FASTLY_PLATFORM
+    }
+
+    fn validate_client_identities(&self, manifest: &Manifest) -> Result<(), String> {
+        validate_fastly_client_identities(manifest)
+    }
+
+    fn execute_target(
+        &self,
+        action: AdapterAction,
+        target: &AdapterExecutionTarget,
+        args: &[String],
+    ) -> Result<(), String> {
+        if !matches!(action, AdapterAction::Build | AdapterAction::Serve) {
+            return Err(format!(
+                "fastly adapter does not support pinned target action {action:?}"
+            ));
+        }
+        let manifest = target
+            .platform_manifest()
+            .map_or_else(|| target.app_root().join("fastly.toml"), Path::to_path_buf);
+        if !manifest.is_file() {
+            return Err(format!(
+                "pinned fastly manifest {} is not a regular file",
+                manifest.display()
+            ));
+        }
+        let exec = AdapterExecContext::from_target(target).with_adapter_manifest(&manifest);
+        self.execute(action, args, &exec)
+    }
+
     fn manifest_option_fields(&self) -> &'static [&'static str] {
         &[]
     }
@@ -1438,6 +1508,260 @@ mod tests {
             fs::read_to_string(&fastly_toml).expect("read"),
             "name = \"demo\"\nother = \"sibling edit\"\n",
             "the other writer's file must survive untouched"
+        );
+    }
+}
+
+fn validate_fastly_client_identities(manifest: &Manifest) -> Result<(), String> {
+    let unresolved: Vec<String> = manifest
+        .capabilities
+        .outbound
+        .client_identities
+        .iter()
+        .filter_map(|(name, identity)| {
+            let mut missing = Vec::new();
+            if identity.resolved_config_store(&manifest.stores).is_none() {
+                missing.push("config store");
+            }
+            if identity.resolved_secret_store(&manifest.stores).is_none() {
+                missing.push("secret store");
+            }
+            (!missing.is_empty()).then(|| format!("`{name}` (no {})", missing.join(" or ")))
+        })
+        .collect();
+    if unresolved.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "adapter 'fastly' reads client identity bindings from a config store and a secret store, \
+         and these identities cannot resolve one: {}. Declare [stores.config] and [stores.secrets], \
+         or name the stores with `config-store` and `secret-store`.",
+        unresolved.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod integrated_contract_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+    #[test]
+    fn logging_blueprint_leaves_named_endpoint_to_generator() {
+        assert!(FASTLY_BLUEPRINT.logging.endpoint.is_none());
+    }
+
+    #[test]
+    fn adapter_capability_matrix_matches_contracts() {
+        adapter_capability_matrix_matches_outbound_spec();
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the complete capability data table together"
+    )]
+    fn adapter_capability_matrix_matches_outbound_spec() {
+        for (capability, support) in [
+            (
+                Capability::AfterResponseTasks,
+                CapabilitySupport::BoundedCooperative,
+            ),
+            (
+                Capability::ConfigReadAllocationBounds,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ConfigReadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::InboundReadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::IngressAdmission, CapabilitySupport::Native),
+            (
+                Capability::IngressAdmissionAbort,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::RawIngressFramingValidation,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::RawIngressHeadLimits,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::ResponseEgressAbort,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressBackpressure,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseEgressCompletion,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::ResponseWriteDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::BufferedResponseContentLength,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::OutboundHttp, CapabilitySupport::BestEffort),
+            (
+                Capability::OutboundRedirectFollowing,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundCompleteResourceAccounting,
+                CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundHeaderFidelity,
+                CapabilitySupport::Native,
+            ),
+            (Capability::OutboundDeadlines, CapabilitySupport::BestEffort),
+            (
+                Capability::OutboundConnectTimeout,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundFailureDiagnostics,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundFlexiblePhaseBudget,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundAuthorityOverride,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundBatchCancellation,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundBatchCompletionOrder,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::OutboundBatchSlotIsolation,
+                CapabilitySupport::BestEffort,
+            ),
+            (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundClientIdentity,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundImageOptimizer,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::StreamedUploadDeadlines,
+                CapabilitySupport::BestEffort,
+            ),
+            (
+                Capability::LazyStreamedResponsePassthrough,
+                CapabilitySupport::BestEffort,
+            ),
+        ] {
+            assert_eq!(
+                FASTLY_ADAPTER.capability(capability),
+                support,
+                "{capability:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_platform_metadata_matches_runtime_metadata() {
+        let metadata = FASTLY_ADAPTER.platform_metadata();
+        let source = edgezero_core::PlatformResourceSource::PlatformLimit {
+            provider: "Fastly Compute",
+        };
+
+        assert_eq!(metadata, crate::FASTLY_PLATFORM);
+        assert_eq!(
+            metadata.memory_ceiling(),
+            edgezero_core::PlatformFact::known(
+                edgezero_core::MemoryCeiling::new(
+                    128_000_000,
+                    edgezero_core::MemoryCeilingScope::PerExecution,
+                    Some(1_000_000),
+                ),
+                source,
+            )
+        );
+        assert_eq!(
+            metadata.inbound_request_population_bound(),
+            edgezero_core::PlatformFact::known(
+                edgezero_core::InboundRequestPopulationBound::new(NonZeroU32::MIN),
+                source,
+            )
+        );
+        assert_eq!(
+            metadata
+                .inbound_request_population_bound()
+                .value()
+                .expect("Fastly publishes the per-execution population")
+                .max_live_requests(),
+            NonZeroU32::MIN
+        );
+        assert_eq!(
+            metadata.host_ingress_memory_accounting(),
+            edgezero_core::PlatformFact::unknown(
+                edgezero_core::PlatformUnknownReason::ProviderUnpublished
+            )
+        );
+    }
+
+    #[test]
+    fn client_identities_need_resolvable_config_and_secret_stores() {
+        use edgezero_core::manifest::ManifestLoader;
+
+        let resolvable = ManifestLoader::load_from_str(
+            "[capabilities.outbound.client-identities.defaulted]\n\
+             [capabilities.outbound.client-identities.explicit]\n\
+             config-store = \"app_config\"\nsecret-store = \"keys\"\n\
+             [stores.config]\nids = [\"app_config\"]\n\
+             [stores.secrets]\nids = [\"keys\"]\n",
+        );
+        assert_eq!(
+            FastlyCliAdapter.validate_client_identities(resolvable.manifest()),
+            Ok(())
+        );
+
+        let no_secrets = ManifestLoader::load_from_str(
+            "[capabilities.outbound.client-identities.mtls]\n\
+             [stores.config]\nids = [\"app_config\"]\n",
+        );
+        let no_secret_error = FastlyCliAdapter
+            .validate_client_identities(no_secrets.manifest())
+            .expect_err("missing secret store");
+        assert!(
+            no_secret_error.contains("`mtls` (no secret store)"),
+            "{no_secret_error}"
+        );
+
+        let no_stores =
+            ManifestLoader::load_from_str("[capabilities.outbound.client-identities.mtls]\n");
+        let no_store_error = FastlyCliAdapter
+            .validate_client_identities(no_stores.manifest())
+            .expect_err("missing both stores");
+        assert!(
+            no_store_error.contains("`mtls` (no config store or secret store)"),
+            "{no_store_error}"
+        );
+
+        let none = ManifestLoader::load_from_str("[app]\nname = \"plain\"\n");
+        assert_eq!(
+            FastlyCliAdapter.validate_client_identities(none.manifest()),
+            Ok(())
         );
     }
 }

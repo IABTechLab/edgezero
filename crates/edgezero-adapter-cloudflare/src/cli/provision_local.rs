@@ -353,7 +353,10 @@ pub(super) fn provision(
     };
     // Keep operator records insert-only and report active name mismatches;
     // changing the resolved binding must not silently rewrite their values.
-    status_lines.extend(preserved_name_conflicts(&dev_vars_path, &name_lines)?);
+    status_lines.extend(
+        preserved_name_conflicts(&dev_vars_path, &name_lines)
+            .map_err(|error| format!("read {}: {error}", dev_vars_path.display()))?,
+    );
     append_lines_dedup_with_header(
         &dev_vars_path,
         Some(EDGEZERO_PROVISION_HEADER),
@@ -516,6 +519,24 @@ mod tests {
     const TEST_KV_ID: &str = "sessions";
     const TEST_CONFIG_ID: &str = "app_config";
     const TEST_SECRET_ID: &str = "default";
+
+    #[test]
+    fn malformed_env_error_names_file_without_disclosing_value() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("wrangler.toml"), "name = 'test'\n").unwrap();
+        let env_path = dir.path().join(".dev.vars");
+        let original = "UNTERM='PRIVATE_ENV_SENTINEL\n";
+        fs::write(&env_path, original).unwrap();
+        let stores = ProvisionStores {
+            config: &[],
+            kv: &[],
+            secrets: &[],
+        };
+        let error = provision(dir.path(), Some("wrangler.toml"), &stores, None, false).unwrap_err();
+        assert!(error.contains(&env_path.display().to_string()), "{error}");
+        assert!(!error.contains("PRIVATE_ENV_SENTINEL"), "{error}");
+        assert_eq!(fs::read_to_string(env_path).unwrap(), original);
+    }
 
     #[test]
     fn local_provision_parse_errors_redact_values() {

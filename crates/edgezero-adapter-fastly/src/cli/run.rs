@@ -2,6 +2,7 @@ use super::staging::{
     args_without_flag_value, resolve_deploy_manifest_path, scan_reserved_deploy_args,
     validate_deploy_service_id_for_manifest,
 };
+use edgezero_adapter::registry::AdapterAction;
 use edgezero_adapter::registry::AdapterDeployContext;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,7 @@ pub fn build(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<Path
 }
 
 pub(super) fn deploy(extra_args: &[String], exec: &AdapterExecContext<'_>) -> Result<(), String> {
+    validate_pinned_fastly_args(AdapterAction::Deploy, extra_args)?;
     let mut context = super::staging::legacy_deploy_context(extra_args, false);
     if context.adapter_manifest_path.is_none() {
         context.adapter_manifest_path = exec.adapter_manifest().map(Path::to_path_buf);
@@ -81,19 +83,22 @@ pub(super) fn deploy(extra_args: &[String], exec: &AdapterExecContext<'_>) -> Re
 /// Returns an error if the Fastly CLI serve command (Viceroy) fails.
 #[inline]
 pub fn serve(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(), String> {
+    validate_pinned_fastly_args(AdapterAction::Serve, extra_args)?;
     let manifest = cli_support::declared_or_discovered_manifest(ctx, || {
         find_fastly_manifest(cli_support::discovery_base(ctx)?.as_path())
     })?;
-    if manifest.file_name().and_then(|name| name.to_str()) != Some("fastly.toml") {
-        return Err("Fastly compute serve builds from fastly.toml; select a manifest named fastly.toml in edgezero.toml for serving".to_owned());
-    }
+    let (manifest_dir, environment) = native_manifest_selection(&manifest)?;
     super::local_vendor::validate_native_layout_args(extra_args)?;
-    let manifest_dir = manifest.parent().ok_or("Fastly manifest has no parent")?;
     let mut command = Command::new("fastly");
     command
         .args(["compute", "serve"])
+        .arg("--dir")
+        .arg(manifest_dir)
         .args(extra_args)
         .current_dir(manifest_dir);
+    if let Some(env_name) = environment {
+        command.arg("--env").arg(env_name);
+    }
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
@@ -256,6 +261,7 @@ pub(super) fn deploy_with_context(
     extra_args: &[String],
     exec: &AdapterExecContext<'_>,
 ) -> Result<(), String> {
+    validate_pinned_fastly_args(AdapterAction::Deploy, extra_args)?;
     let manifest_path = resolve_deploy_manifest_path(context)?;
     validate_deploy_service_id_for_manifest(context, &manifest_path, exec)?;
     let without_manifest = args_without_flag_value(extra_args, "--manifest-path");
@@ -309,7 +315,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn deploy_honours_threaded_manifest_path_and_strips_it_from_the_fastly_argv() {
+    fn deploy_honours_threaded_manifest_and_rejects_raw_selectors() {
         use edgezero_core::test_env::{EnvOverride, PathPrepend};
         use std::os::unix::fs::PermissionsExt as _;
         let _guard = super::super::path_mutation_guard().lock().unwrap();
@@ -346,13 +352,18 @@ cp "$dir/fastly.$environment.toml" "$EDGEZERO_DEPLOY_RECORD/selected"
             "EDGEZERO_DEPLOY_RECORD".to_owned(),
             record.path().to_str().unwrap().to_owned(),
         )];
-        let args = [
-            "--manifest-path".to_owned(),
-            manifest.display().to_string(),
-            "--service-id".to_owned(),
-            "SVC1".to_owned(),
-        ];
-        deploy(&args, &AdapterExecContext::new().with_env(&environment)).unwrap();
+        let exec = AdapterExecContext::new()
+            .with_env(&environment)
+            .with_adapter_manifest(&manifest);
+        let raw_selector = ["--manifest-path".to_owned(), manifest.display().to_string()];
+        assert!(deploy(&raw_selector, &exec).is_err());
+        assert!(!record.path().join("invocation").exists());
+        let context = AdapterDeployContext {
+            adapter_manifest_path: Some(manifest.clone()),
+            service_id: Some("SVC1".to_owned()),
+            ..AdapterDeployContext::default()
+        };
+        deploy_with_context(&context, &[], &exec).unwrap();
         let raw = fs::read_to_string(record.path().join("invocation")).unwrap();
         let invocation: Vec<_> = raw.lines().collect();
         assert_eq!(invocation.len(), 9, "one complete deploy invocation: {raw}");
@@ -669,6 +680,169 @@ cp "$dir/fastly.$environment.toml" "$EDGEZERO_DEPLOY_RECORD/selected"
             let out = synthesise_fastly_toml("demo", Some(sid));
             let doc: toml_edit::DocumentMut = out.parse().unwrap();
             assert_eq!(doc["service_id"].as_str(), Some(sid), "input: {sid:?}");
+        }
+    }
+}
+
+fn native_manifest_selection(manifest: &Path) -> Result<(&Path, Option<&str>), String> {
+    if !manifest.is_file() {
+        return Err("pinned Fastly manifest is not a regular file".to_owned());
+    }
+    let directory = manifest
+        .parent()
+        .ok_or("Fastly manifest has no parent directory")?;
+    let filename = manifest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid Fastly manifest filename")?;
+    let environment =
+        if filename == "fastly.toml" {
+            None
+        } else {
+            Some(filename
+            .strip_prefix("fastly.")
+            .and_then(|name| name.strip_suffix(".toml"))
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+            .ok_or("Fastly native commands support only fastly.toml or fastly.<environment>.toml")?)
+        };
+    Ok((directory, environment))
+}
+
+fn validate_pinned_fastly_args(action: AdapterAction, args: &[String]) -> Result<(), String> {
+    let invalid = || {
+        "pinned Fastly native arguments must retain the selected source, manifest and service"
+            .to_owned()
+    };
+    let mut remaining = args.iter();
+    while let Some(argument) = remaining.next() {
+        let Some(long) = argument.strip_prefix("--") else {
+            let short = argument.strip_prefix('-').ok_or_else(invalid)?;
+            if action == AdapterAction::Serve
+                && let Some((prefix, token)) = short.split_once('t')
+            {
+                if !prefix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'd' | b'y' | b'i' | b'q' | b'v'))
+                {
+                    return Err(invalid());
+                }
+                if token.is_empty() {
+                    let value = remaining.next().ok_or_else(invalid)?;
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(invalid());
+                    }
+                }
+                continue;
+            }
+            if short.is_empty()
+                || !short
+                    .bytes()
+                    .all(|byte| matches!(byte, b'd' | b'y' | b'i' | b'q' | b'v'))
+            {
+                return Err(invalid());
+            }
+            continue;
+        };
+        let (name, inline) = long
+            .split_once('=')
+            .map_or((long, None), |(name, value)| (name, Some(value)));
+        if pinned_fastly_boolean(action, name) {
+            if inline.is_some_and(|value| !matches!(value, "true" | "false")) {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let scalar = (action == AdapterAction::Deploy
+            && matches!(
+                name,
+                "comment"
+                    | "domain"
+                    | "status-check-code"
+                    | "status-check-path"
+                    | "status-check-timeout"
+            ))
+            || (action == AdapterAction::Serve
+                && matches!(
+                    name,
+                    "token"
+                        | "addr"
+                        | "language"
+                        | "metadata-filter-envvars"
+                        | "package-name"
+                        | "pushpin-path"
+                        | "pushpin-proxy-port"
+                        | "pushpin-publish-port"
+                        | "profile-guest-dir"
+                        | "timeout"
+                        | "viceroy-args"
+                        | "viceroy-path"
+                        | "watch-dir"
+                ));
+        if !scalar {
+            return Err(invalid());
+        }
+        if inline.is_none() {
+            let value = remaining.next().ok_or_else(invalid)?;
+            if value.is_empty() || value.starts_with('-') {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pinned_fastly_boolean(action: AdapterAction, name: &str) -> bool {
+    matches!(
+        name,
+        "help"
+            | "accept-defaults"
+            | "auto-yes"
+            | "debug-mode"
+            | "non-interactive"
+            | "quiet"
+            | "verbose"
+    ) || (action == AdapterAction::Deploy
+        && matches!(name, "no-default-domain" | "status-check-off"))
+        || (action == AdapterAction::Serve
+            && matches!(
+                name,
+                "include-source"
+                    | "metadata-disable"
+                    | "metadata-show"
+                    | "experimental-enable-pushpin"
+                    | "profile-guest"
+                    | "skip-build"
+                    | "viceroy-check"
+                    | "watch"
+            ))
+}
+
+#[cfg(test)]
+mod integrated_guard_tests {
+    use super::*;
+    #[test]
+    fn pinned_fastly_guard_preserves_ordinary_groups_and_serve_token_values() {
+        for raw_args in [
+            vec!["-vqi", "--addr", "127.0.0.1:8000"],
+            vec!["-vtcredential"],
+            vec!["-t", "credential"],
+            vec!["--token=credential", "--watch"],
+        ] {
+            let args = raw_args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            validate_pinned_fastly_args(AdapterAction::Serve, &args).unwrap();
+        }
+        for raw_args in [
+            vec!["-vtcredential"],
+            vec!["--token=credential"],
+            vec!["--comment", "--env=other"],
+        ] {
+            let args = raw_args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(validate_pinned_fastly_args(AdapterAction::Deploy, &args).is_err());
         }
     }
 }

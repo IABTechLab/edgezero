@@ -1,3 +1,4 @@
+use edgezero_adapter::registry::AdapterAction;
 use std::fs;
 use std::path::{Path, PathBuf, absolute};
 use std::process::Command;
@@ -73,6 +74,7 @@ pub(super) fn build(
 /// # Errors
 /// Returns an error if the Cloudflare wrangler deploy command fails.
 pub(super) fn deploy(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(), String> {
+    validate_pinned_wrangler_args(AdapterAction::Deploy, extra_args)?;
     let manifest = cli_support::declared_or_discovered_manifest(ctx, || {
         find_wrangler_manifest(cli_support::discovery_base(ctx)?.as_path())
     })?;
@@ -113,6 +115,7 @@ pub(super) fn deploy(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Res
 /// # Errors
 /// Returns an error if the Cloudflare wrangler dev command fails.
 pub(super) fn serve(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(), String> {
+    validate_pinned_wrangler_args(AdapterAction::Serve, extra_args)?;
     let manifest = cli_support::declared_or_discovered_manifest(ctx, || {
         find_wrangler_manifest(cli_support::discovery_base(ctx)?.as_path())
     })?;
@@ -272,7 +275,7 @@ pub(super) fn wrangler_main_relpath(manifest_rel: &Path, crate_rel: Option<&str>
 /// legal name — including values with TOML-significant characters
 /// like `"`, `\`, or newlines — is escaped correctly.
 pub(super) fn synthesise_wrangler_toml(crate_name: &str, main_rel: &str) -> String {
-    use toml_edit::{DocumentMut, value};
+    use toml_edit::{Array, DocumentMut, value};
 
     let mut doc = DocumentMut::new();
     doc.decor_mut().set_prefix("# edgezero-provision: v1\n");
@@ -289,6 +292,15 @@ pub(super) fn synthesise_wrangler_toml(crate_name: &str, main_rel: &str) -> Stri
     // it prefixes enough `../` to climb back to the crate root.
     doc.insert("main", value(main_rel));
     doc.insert("compatibility_date", value("2024-01-01"));
+    let mut flags = Array::new();
+    for flag in [
+        "enable_request_signal",
+        "enable_weak_ref",
+        "cache_option_enabled",
+    ] {
+        flags.push(flag);
+    }
+    doc.insert("compatibility_flags", value(flags));
 
     // `[build] command = "worker-build --release"`: `main` points at
     // `build/worker/shim.mjs`, the wasm-bindgen glue that ONLY `worker-build`
@@ -541,6 +553,7 @@ mod tests {
              name = \"demo-adapter-cloudflare\"\n\
              main = \"build/worker/shim.mjs\"\n\
              compatibility_date = \"2024-01-01\"\n\
+             compatibility_flags = [\"enable_request_signal\", \"enable_weak_ref\", \"cache_option_enabled\"]\n\
              \n\
              [build]\n\
              command = \"worker-build --release\"\n";
@@ -564,6 +577,183 @@ mod tests {
             let out = synthesise_wrangler_toml(name, "build/worker/shim.mjs");
             let doc: toml_edit::DocumentMut = out.parse().unwrap();
             assert_eq!(doc["name"].as_str(), Some(name), "input: {name:?}");
+        }
+    }
+}
+
+fn validate_pinned_wrangler_args(action: AdapterAction, args: &[String]) -> Result<(), String> {
+    let invalid = || {
+        "pinned Cloudflare native arguments must retain the selected source, config and destination"
+            .to_owned()
+    };
+    let mut remaining = args.iter().peekable();
+    while let Some(argument) = remaining.next() {
+        let Some(long) = argument.strip_prefix("--") else {
+            let short = argument.strip_prefix('-').ok_or_else(invalid)?;
+            if short.is_empty()
+                || !short.bytes().all(|byte| {
+                    matches!(byte, b'h' | b'v')
+                        || (action == AdapterAction::Serve && matches!(byte, b'r' | b'l'))
+                })
+            {
+                return Err(invalid());
+            }
+            continue;
+        };
+        let (name, inline) = long
+            .split_once('=')
+            .map_or((long, None), |(name, value)| (name, Some(value)));
+        let boolean = name.strip_prefix("no-").unwrap_or(name);
+        if pinned_wrangler_boolean(action, boolean) {
+            if inline.is_some_and(|value| !matches!(value, "true" | "false")) {
+                return Err(invalid());
+            }
+            if !name.starts_with("no-")
+                && inline.is_none()
+                && remaining
+                    .peek()
+                    .is_some_and(|value| matches!(value.as_str(), "true" | "false"))
+            {
+                remaining.next();
+            }
+            continue;
+        }
+        if name == "metafile" && action == AdapterAction::Deploy {
+            if inline.is_none()
+                && remaining
+                    .peek()
+                    .is_some_and(|value| !value.starts_with('-'))
+            {
+                remaining.next();
+            }
+            continue;
+        }
+        let array = matches!(
+            name,
+            "define" | "alias" | "var" | "compatibility-flags" | "compatibility-flag"
+        );
+        let scalar = matches!(
+            name,
+            "outdir"
+                | "outfile"
+                | "compatibility-date"
+                | "jsx-factory"
+                | "jsx-fragment"
+                | "tsconfig"
+                | "log-level"
+        ) || (action == AdapterAction::Deploy
+            && matches!(
+                name,
+                "message" | "tag" | "containers-rollout" | "old-asset-ttl" | "secrets-file"
+            ))
+            || (action == AdapterAction::Serve
+                && matches!(
+                    name,
+                    "ip" | "port"
+                        | "inspector-port"
+                        | "inspector-ip"
+                        | "tunnel-name"
+                        | "local-protocol"
+                        | "https-key-path"
+                        | "https-cert-path"
+                        | "upstream-protocol"
+                        | "host"
+                        | "local-upstream"
+                        | "persist-to"
+                        | "log-file"
+                ));
+        if !scalar && !array {
+            return Err(invalid());
+        }
+        if inline.is_none() {
+            let value = remaining.next().ok_or_else(invalid)?;
+            if value.is_empty() || value.starts_with('-') {
+                return Err(invalid());
+            }
+        }
+        if array {
+            while remaining
+                .peek()
+                .is_some_and(|value| !value.starts_with('-'))
+            {
+                remaining.next();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pinned_wrangler_boolean(action: AdapterAction, name: &str) -> bool {
+    matches!(
+        name,
+        "help" | "version" | "bundle" | "minify" | "latest" | "legacy-env"
+    ) || (action == AdapterAction::Serve
+        && matches!(
+            name,
+            "remote"
+                | "local"
+                | "test-scheduled"
+                | "live-reload"
+                | "show-interactive-dev-session"
+                | "types"
+                | "tunnel"
+        ))
+        || (action == AdapterAction::Deploy
+            && matches!(
+                name,
+                "dry-run"
+                    | "keep-vars"
+                    | "upload-source-maps"
+                    | "strict"
+                    | "experimental-public-invocation"
+                    | "logpush"
+                    | "autoconfig"
+            ))
+}
+
+#[cfg(test)]
+mod integrated_guard_tests {
+    use super::*;
+    #[test]
+    fn pinned_wrangler_guard_preserves_value_arities_and_ordinary_aliases() {
+        for (action, raw_args) in [
+            (
+                AdapterAction::Deploy,
+                vec![
+                    "--var",
+                    "A:1",
+                    "B:2",
+                    "--metafile",
+                    "--dry-run",
+                    "--outfile",
+                    "output.js",
+                    "--logpush=false",
+                ],
+            ),
+            (
+                AdapterAction::Deploy,
+                vec![
+                    "--metafile=output.json",
+                    "--compatibility-flag",
+                    "flag-one",
+                    "flag-two",
+                ],
+            ),
+            (
+                AdapterAction::Serve,
+                vec![
+                    "-lh",
+                    "--inspector-ip",
+                    "127.0.0.1",
+                    "--minify",
+                    "false",
+                    "--alias",
+                    "original:substitute",
+                ],
+            ),
+        ] {
+            let args = raw_args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            validate_pinned_wrangler_args(action, &args).unwrap();
         }
     }
 }

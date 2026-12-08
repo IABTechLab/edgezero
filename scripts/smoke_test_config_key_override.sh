@@ -322,10 +322,10 @@ boot_runtime() {
         wrangler dev --local --port "$PORT" 2>&1) &
       ;;
     fastly)
-      # DEMO_API_TOKEN is the env var viceroy reads to populate the
-      # `demo_api_token` secret-store entry that the warm-up's
-      # `provision_typed` wrote (env = uppercased key). viceroy 0.17+
-      # uses `serve` for the long-running HTTP path (`run` was renamed).
+      # DEMO_API_TOKEN_SECRET is the env var viceroy reads to
+      # populate the `demo_api_token` secret-store entry seeded
+      # by seed_secret_for_adapter. Current Viceroy uses `serve`
+      # for the long-running HTTP path (`run` was renamed).
       #
       # The wasm artifact lives in the app-demo workspace's
       # shared target dir (not the adapter crate's local

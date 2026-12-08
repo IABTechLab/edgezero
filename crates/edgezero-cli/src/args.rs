@@ -609,6 +609,9 @@ pub struct ConfigPushArgs {
     /// and the push see the same resolved values.
     #[arg(long)]
     pub no_env: bool,
+    /// Explicit native bindings file. Used only to reject unsupported AWS-bound publication.
+    #[arg(long)]
+    pub store_bindings: Option<PathBuf>,
     /// Skip the inline diff prompt and write unconditionally.
     #[arg(long, short)]
     pub yes: bool,
@@ -630,6 +633,7 @@ impl Default for ConfigPushArgs {
             runtime_config: None,
             staging: false,
             store: None,
+            store_bindings: None,
             yes: false,
         }
     }
@@ -639,6 +643,9 @@ impl Default for ConfigPushArgs {
 #[derive(clap::Args, Debug)]
 #[non_exhaustive]
 pub struct ConfigValidateArgs {
+    /// Select bindings-only native validation; must be `axum`.
+    #[arg(long)]
+    pub adapter: Option<String>,
     /// Path to the typed app-config file (default: `<app_name>.toml`
     /// resolved from the manifest's `[app].name`, next to the manifest).
     #[arg(long)]
@@ -648,9 +655,12 @@ pub struct ConfigValidateArgs {
     pub manifest: PathBuf,
     /// Skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the
     /// typed app-config. The default loads the overlay so validation
-    /// sees the same values the runtime would.
+    /// sees the values the runtime would.
     #[arg(long)]
     pub no_env: bool,
+    /// Explicit absolute native bindings file for bindings-only validation.
+    #[arg(long)]
+    pub store_bindings: Option<PathBuf>,
     /// Strict mode: additionally check capability-aware completeness
     /// for the declared adapter set and well-formed handler paths.
     #[arg(long)]
@@ -662,9 +672,11 @@ impl Default for ConfigValidateArgs {
     #[inline]
     fn default() -> Self {
         Self {
+            adapter: None,
             app_config: None,
             manifest: default_manifest_path(),
             no_env: false,
+            store_bindings: None,
             strict: false,
         }
     }
@@ -779,6 +791,7 @@ mod tests {
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
         assert!(args.adapter.is_empty());
         assert!(args.app_config.is_none());
+        assert!(args.store_bindings.is_none());
         assert!(!args.dry_run);
         assert!(args.key.is_none());
         assert!(!args.local);
@@ -794,6 +807,8 @@ mod tests {
         let args = ConfigValidateArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
         assert!(args.app_config.is_none());
+        assert!(args.adapter.is_none());
+        assert!(args.store_bindings.is_none());
         assert!(!args.no_env);
         assert!(!args.strict);
     }
@@ -904,6 +919,53 @@ mod tests {
         );
         assert!(validate.no_env);
         assert!(!validate.strict);
+    }
+
+    #[test]
+    fn config_validate_parses_native_bindings_selection() {
+        let args = Args::try_parse_from([
+            "edgezero",
+            "config",
+            "validate",
+            "--adapter",
+            "axum",
+            "--store-bindings",
+            "/tmp/native.toml",
+        ])
+        .expect("parse native bindings validation");
+        let Command::Config(ConfigCmd::Validate(validate)) = args.cmd else {
+            panic!("expected config validate");
+        };
+        assert_eq!(validate.adapter.as_deref(), Some("axum"));
+        assert_eq!(
+            validate.store_bindings,
+            Some(PathBuf::from("/tmp/native.toml"))
+        );
+    }
+
+    #[test]
+    fn config_validate_rejects_unsupported_native_target_controls() {
+        use clap::error::ErrorKind;
+
+        for flag in [
+            "--target",
+            "--target-all-features",
+            "--target-features",
+            "--target-no-default-features",
+        ] {
+            let error = Args::try_parse_from([
+                "edgezero",
+                "config",
+                "validate",
+                "--adapter",
+                "axum",
+                "--store-bindings",
+                "/tmp/native.toml",
+                flag,
+            ])
+            .expect_err("bindings-only mode cannot check the target");
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
     }
 
     #[test]

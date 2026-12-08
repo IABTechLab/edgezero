@@ -45,7 +45,8 @@ pub(super) fn provision(
     };
     // Existing records are operator-owned. Keep their bytes and report active
     // names that disagree with the newly resolved bindings before deduping.
-    let mut status_lines = preserved_name_conflicts(&env_path, &name_lines)?;
+    let mut status_lines = preserved_name_conflicts(&env_path, &name_lines)
+        .map_err(|error| format!("read {}: {error}", env_path.display()))?;
     append_lines_dedup_with_header(
         &env_path,
         Some(EDGEZERO_PROVISION_HEADER),
@@ -129,6 +130,24 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn malformed_env_error_names_file_without_disclosing_value() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".edgezero")).unwrap();
+        let env_path = dir.path().join(".edgezero/.env");
+        let original = "UNTERM='PRIVATE_ENV_SENTINEL\n";
+        fs::write(&env_path, original).unwrap();
+        let stores = ProvisionStores {
+            config: &[],
+            kv: &[],
+            secrets: &[],
+        };
+        let error = super::provision(dir.path(), &stores, false).unwrap_err();
+        assert!(error.contains(&env_path.display().to_string()), "{error}");
+        assert!(!error.contains("PRIVATE_ENV_SENTINEL"), "{error}");
+        assert_eq!(fs::read_to_string(env_path).unwrap(), original);
+    }
 
     #[test]
     fn axum_local_provision_creates_dot_edgezero_dir() {

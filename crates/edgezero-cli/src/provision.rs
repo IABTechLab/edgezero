@@ -31,6 +31,7 @@ use crate::path_safety::{
 };
 use crate::provision_lock::ProvisionLock;
 use crate::stream;
+use edgezero_adapter::cli_support::canonicalize_spin_http_hosts;
 use edgezero_adapter::env_file::EDGEZERO_PROVISION_HEADER;
 use edgezero_adapter::env_records::redaction_records;
 use edgezero_adapter::local::{AdapterLocalContext, LocalArtifactKind};
@@ -40,7 +41,9 @@ use edgezero_adapter::registry::{
 use edgezero_adapter::{AdapterDeployedState, atomic_file};
 use edgezero_core::app_config::{self, AppConfigLoadOptions, AppConfigMeta};
 use edgezero_core::env_config::EnvConfig;
-use edgezero_core::manifest::{Manifest, ManifestAdapter, ManifestLoader, StoreDeclaration};
+use edgezero_core::manifest::{
+    Manifest, ManifestAdapter, ManifestLoader, StoreDeclaration, canonicalize_outbound_hosts,
+};
 use serde::de::DeserializeOwned;
 use validator::Validate;
 
@@ -297,10 +300,7 @@ fn run_provision_inner(
                 definition.component.as_deref(),
                 &app_name,
                 deployed.as_ref(),
-                definition
-                    .allowed_outbound_hosts
-                    .as_deref()
-                    .unwrap_or_default(),
+                &outbound_hosts_for(manifest, adapter.name())?,
             )?;
             let (synthesised, merged) = run_local_transaction(
                 &dispatch,
@@ -561,7 +561,7 @@ fn run_local_dry_run_typed(
         adapter_component,
         &app_name,
         deployed_state.as_ref(),
-        outbound_hosts_for(ctx.manifest(), canonical_adapter_name),
+        &outbound_hosts_for(ctx.manifest(), canonical_adapter_name)?,
     )?;
 
     let (report, _tempdir) = run_with_staging(
@@ -775,22 +775,24 @@ fn write_baseline_to_disk(
     Ok(written)
 }
 
-/// `[adapters.<name>.adapter].allowed_outbound_hosts` for the adapter,
-/// or an empty slice when the adapter (or the key) is absent. Threaded
-/// into `synthesise_baseline_manifest` so the Spin synthesiser can emit
-/// the opt-in outbound allow-list.
-fn outbound_hosts_for<'manifest>(
-    manifest: &'manifest Manifest,
-    adapter_name: &str,
-) -> &'manifest [String] {
-    manifest
+/// Resolve Spin's generated HTTP policy from the application contract.
+fn outbound_hosts_for(manifest: &Manifest, adapter_name: &str) -> Result<Vec<String>, String> {
+    let explicit = manifest
         .adapter_entry(adapter_name)
-        .map_or(&[], |(_, cfg)| {
-            cfg.adapter
-                .allowed_outbound_hosts
-                .as_deref()
-                .unwrap_or_default()
-        })
+        .and_then(|(_, cfg)| cfg.adapter.allowed_outbound_hosts.as_deref());
+    if !adapter_name.eq_ignore_ascii_case("spin") {
+        return Ok(explicit.unwrap_or_default().to_vec());
+    }
+    let expected = canonicalize_outbound_hosts(manifest.capabilities.outbound.hosts.as_deref())
+        .map_err(|error| format!("invalid application outbound hosts: {error}"))?;
+    if let Some(hosts) = explicit {
+        let actual = canonicalize_spin_http_hosts(hosts)?;
+        if actual != expected {
+            return Err("Spin adapter allowed_outbound_hosts differs from capabilities.outbound.hosts; align the declarations before provisioning".to_owned());
+        }
+        return Ok(hosts.to_vec());
+    }
+    Ok(expected)
 }
 
 /// Translate the parent manifest's `[adapters.<name>.deployed]` block
@@ -1449,10 +1451,7 @@ fn run_local_dry_run(
         definition.component.as_deref(),
         app_name,
         deployed,
-        definition
-            .allowed_outbound_hosts
-            .as_deref()
-            .unwrap_or_default(),
+        &outbound_hosts_for(manifest, adapter.name())?,
     )?;
     let adapter_crate_rel = adapter_cfg
         .adapter
@@ -2077,6 +2076,15 @@ ids = ["app_config"]
     }
 
     #[test]
+    fn spin_provision_baseline_inherits_canonical_http_hosts() {
+        let manifest = ManifestLoader::load_from_str("[app]\nname='test'\n[adapters.spin]\n");
+        assert_eq!(
+            outbound_hosts_for(manifest.manifest(), "spin").unwrap(),
+            ["https://*:*".to_owned()]
+        );
+    }
+
+    #[test]
     fn run_provision_cloud_non_dry_run_succeeds_when_adapter_is_side_effect_free() {
         // Cloud non-dry-run smoke: the CLI dispatch matrix reaches
         // the adapter and exits 0 when the adapter's Cloud arm has no
@@ -2103,6 +2111,28 @@ ids = ["app_config"]
             manifest: manifest_path.clone(),
         })
         .expect("side-effect-free adapter cloud provision exits 0");
+    }
+
+    #[cfg(feature = "edgezero-adapter-axum")]
+    #[test]
+    fn axum_multi_secret_ids_pass_provision() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().expect("temp dir");
+        let manifest_path = temp.path().join("edgezero.toml");
+        let manifest = PROVISION_MANIFEST.replace(
+            "ids = [\"default\"]",
+            "ids = [\"default\", \"extra\"]\ndefault = \"default\"",
+        );
+        fs::write(&manifest_path, manifest).expect("write manifest");
+        for dry_run in [true, false] {
+            run_provision(&ProvisionArgs {
+                adapter: "axum".to_owned(),
+                dry_run,
+                manifest: manifest_path.clone(),
+                local: false,
+            })
+            .expect("Axum provision accepts multiple secret IDs");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::native_build::NativeCargoSelection;
 use std::env;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -19,6 +20,7 @@ struct AxumProject {
     axum_host: Option<String>,
     axum_manifest: PathBuf,
     axum_port: Option<u16>,
+    build_features: Vec<String>,
     cargo_manifest: PathBuf,
     crate_dir: PathBuf,
     crate_name: String,
@@ -86,7 +88,23 @@ fn locate_project(ctx: &AdapterExecContext<'_>) -> Result<AxumProject, String> {
     let manifest = cli_support::declared_or_discovered_manifest(ctx, || {
         find_axum_manifest(&cli_support::discovery_base(ctx)?)
     })?;
-    let project = read_axum_project(&manifest)?;
+    let mut project = read_axum_project(&manifest)?;
+    // Runtime dispatch already normalized the selected contract. Legacy direct
+    // calls still need the application's native build features.
+    if ctx.adapter_manifest().is_none() {
+        let selected = env::var_os("EDGEZERO_MANIFEST")
+            .map(PathBuf::from)
+            .or_else(|| {
+                find_manifest_upwards(&cli_support::discovery_base(ctx).ok()?, "edgezero.toml")
+            });
+        if let Some(path) = selected {
+            let loader = ManifestLoader::from_path(&path)
+                .map_err(|error| format!("failed to load {}: {error}", path.display()))?;
+            if let Some((_, adapter)) = loader.manifest().adapter_entry("axum") {
+                project.build_features.clone_from(&adapter.build.features);
+            }
+        }
+    }
     // `axum.toml`'s `crate_dir` is operator-editable. Refuse to spawn
     // cargo against it until we've confirmed it neither escapes the
     // project nor contradicts the authoritative declared `.crate`.
@@ -152,12 +170,12 @@ fn validate_axum_crate_dir(
     Ok(())
 }
 
-fn run_cargo(
+fn cargo_command(
     project: &AxumProject,
     subcommand: &str,
     extra_args: &[String],
     ctx: &AdapterExecContext<'_>,
-) -> Result<(), String> {
+) -> Result<Command, String> {
     let resolution = resolve_subprocess_addr(project)?;
     for warning in &resolution.warnings {
         log::warn!("[edgezero] {warning}");
@@ -178,7 +196,17 @@ fn run_cargo(
             .to_str()
             .ok_or_else(|| format!("invalid manifest path {}", project.cargo_manifest.display()))?,
     );
-    command.args(extra_args);
+    let selection = NativeCargoSelection::normalize_args(&project.build_features, extra_args)?;
+    command.args(selection.cargo_args());
+    match subcommand {
+        "run" if !selection.run_args.is_empty() => {
+            command.arg("--").args(&selection.run_args);
+        }
+        "build" if !selection.run_args.is_empty() => {
+            return Err("`cargo build` does not accept runtime arguments after `--`".to_owned());
+        }
+        _ => {}
+    }
     command.current_dir(&project.crate_dir);
     // Child env from the registry-fallback context (the provision-
     // written `.env` overlay + manifest `[environment.variables]`).
@@ -205,6 +233,16 @@ fn run_cargo(
     if !ctx_sets("EDGEZERO__ADAPTER__PORT") {
         command.env("EDGEZERO__ADAPTER__PORT", bind_addr.port().to_string());
     }
+    Ok(command)
+}
+
+fn run_cargo(
+    project: &AxumProject,
+    subcommand: &str,
+    extra_args: &[String],
+    ctx: &AdapterExecContext<'_>,
+) -> Result<(), String> {
+    let mut command = cargo_command(project, subcommand, extra_args, ctx)?;
     let status = command
         .status()
         .map_err(|err| format!("failed to run cargo {subcommand}: {err}"))?;
@@ -463,6 +501,7 @@ fn read_axum_project_with_env(
     }
 
     Ok(AxumProject {
+        build_features: Vec::new(),
         addr: resolution.addr,
         axum_host: config_host,
         axum_manifest: manifest.to_path_buf(),
@@ -514,6 +553,7 @@ mod tests {
 
     fn project_with_crate_dir(crate_dir: PathBuf) -> AxumProject {
         AxumProject {
+            build_features: Vec::new(),
             addr: SocketAddr::new(addr::DEFAULT_HOST, addr::DEFAULT_PORT),
             axum_host: None,
             axum_manifest: PathBuf::new(),
@@ -1132,5 +1172,91 @@ mod tests {
 
         assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 3000)));
         assert_eq!(resolution.warnings.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod integrated_native_tests {
+    use super::*;
+    use tempfile::tempdir;
+    #[test]
+    fn cargo_commands_preserve_ingress_defaults_and_bind_precedence() {
+        let dir = tempdir().unwrap();
+        let project = AxumProject {
+            addr: SocketAddr::from(([127, 0, 0, 1], 8787)),
+            axum_host: None,
+            axum_manifest: dir.path().join("axum.toml"),
+            axum_port: None,
+            build_features: Vec::new(),
+            cargo_manifest: dir.path().join("Cargo.toml"),
+            crate_dir: dir.path().to_path_buf(),
+            crate_name: "fixture".to_owned(),
+            env_host: None,
+            env_port: None,
+        };
+        let defaults = vec![
+            (
+                "EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS".to_owned(),
+                "3".to_owned(),
+            ),
+            ("EDGEZERO__ADAPTER__PORT".to_owned(), "9090".to_owned()),
+        ];
+        for subcommand in ["build", "run"] {
+            let command = cargo_command(
+                &project,
+                subcommand,
+                &[],
+                &AdapterExecContext::new().with_env(&defaults),
+            )
+            .unwrap();
+            assert!(command.get_envs().any(|(key, value)| key
+                == "EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS"
+                && value.is_some_and(|configured| configured == "3")));
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == "EDGEZERO__ADAPTER__PORT"
+                        && value.is_some_and(|configured| configured == "9090"))
+            );
+        }
+    }
+
+    #[test]
+    fn native_selection_preserves_features_and_runtime_argument_boundary() {
+        let dir = tempdir().unwrap();
+        let project = AxumProject {
+            addr: SocketAddr::from(([127, 0, 0, 1], 8787)),
+            axum_host: None,
+            axum_manifest: dir.path().join("axum.toml"),
+            axum_port: None,
+            build_features: vec!["geo-cloudfront".to_owned()],
+            cargo_manifest: dir.path().join("Cargo.toml"),
+            crate_dir: dir.path().to_path_buf(),
+            crate_name: "fixture".to_owned(),
+            env_host: None,
+            env_port: None,
+        };
+        let args = vec![
+            "--features".to_owned(),
+            "native-aws".to_owned(),
+            "--".to_owned(),
+            "--help".to_owned(),
+        ];
+        let exec = AdapterExecContext::new();
+        let build_error = cargo_command(&project, "build", &args, &exec)
+            .expect_err("build rejects runtime arguments");
+        assert!(build_error.contains("runtime arguments"));
+        let command = cargo_command(&project, "run", &args, &exec).unwrap();
+        let invocation = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(invocation.iter().filter(|arg| *arg == "--").count(), 1);
+        assert_eq!(invocation.last().map(String::as_str), Some("--help"));
+        let features = invocation
+            .windows(2)
+            .find(|pair| pair[0] == "--features")
+            .unwrap();
+        assert!(features[1].contains("geo-cloudfront") && features[1].contains("native-aws"));
     }
 }

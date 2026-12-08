@@ -16,6 +16,7 @@ cli = ["dep:base16ct", "dep:regex", "dep:serde", "dep:serde_json", "dep:sha2", "
 
 [dependencies]
 regex = { workspace = true, optional = true }
+edgezero-core = { workspace = true }
 toml = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

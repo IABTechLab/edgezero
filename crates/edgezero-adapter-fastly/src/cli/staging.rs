@@ -20,7 +20,7 @@ const CURL_EXIT_TIMEOUT: i32 = 28;
 use super::FASTLY_INSTALL_HINT;
 use super::provision_cloud::SelectedFastlyService;
 use super::push_cloud::{redact_stderr, strict_stdout};
-use super::run::{find_fastly_manifest, has_non_interactive};
+use super::run::has_non_interactive;
 use edgezero_adapter::registry::{AdapterDeployContext, AdapterExecContext, DeployStoreIds};
 use edgezero_adapter::release::{VerifiedApplicationRelease, verify_application_release};
 use edgezero_core::env_config::{EnvConfig, merge_env_defaults};
@@ -2781,6 +2781,7 @@ pub(super) fn legacy_deploy_context(args: &[String], staging: bool) -> AdapterDe
         adapter_manifest_path: arg_value(args, "--manifest-path").map(PathBuf::from),
         application_manifest_path: None,
         application_release_root: None,
+        execution_target: None,
         service_id: arg_value(args, "--service-id").map(str::to_owned),
         stores: DeployStoreIds::default(),
         staging,
@@ -2794,9 +2795,32 @@ pub(super) fn resolve_deploy_manifest_path(
     context: &AdapterDeployContext,
 ) -> Result<PathBuf, String> {
     if let Some(path) = context.adapter_manifest_path.as_deref() {
+        if let Some(target) = context.execution_target.as_ref() {
+            let selected = target
+                .platform_manifest()
+                .map_or_else(|| target.app_root().join("fastly.toml"), Path::to_path_buf);
+            if path != selected {
+                return Err(
+                    "Fastly deploy manifest conflicts with the pinned execution target".to_owned(),
+                );
+            }
+        }
         return Ok(path.to_path_buf());
     }
-    find_fastly_manifest(env::current_dir().map_err(|err| err.to_string())?.as_path())
+    let target = context
+        .execution_target
+        .as_ref()
+        .ok_or_else(|| "Fastly deployment requires a pinned execution target".to_owned())?;
+    let selected = target
+        .platform_manifest()
+        .map_or_else(|| target.app_root().join("fastly.toml"), Path::to_path_buf);
+    if !selected.is_file() {
+        return Err(format!(
+            "pinned Fastly manifest {} is not a regular file",
+            selected.display()
+        ));
+    }
+    Ok(selected)
 }
 
 /// Production companion to `deploy`: resolve the active service version via the
@@ -3117,7 +3141,6 @@ mod tests {
     use super::super::path_mutation_guard;
     use super::super::run::build_compute_deploy_args;
     #[cfg(unix)]
-    use super::super::run::deploy;
     use super::*;
     use edgezero_adapter::registry::{Adapter as _, DeployOwnership};
     #[cfg(unix)]
@@ -3996,6 +4019,7 @@ printf '[]\n200'
         let selector = "EDGEZERO__STORES__CONFIG__APP_CONFIG__NAME";
         let _no_parent_selector = EnvOverride::remove(selector);
         let context = AdapterDeployContext {
+            execution_target: None,
             adapter_manifest_path: Some(manifest),
             application_manifest_path: None,
             application_release_root: None,
@@ -4208,18 +4232,14 @@ printf '[]\n200'
         let marker = app.path().join("provider.log");
         let fake = fake_provider_invocation_marker(&marker);
         let _path = PathPrepend::new(fake.path());
-        let args = owned(&[
-            "--manifest-path",
-            manifest.to_str().expect("utf8 manifest"),
-            "--service-id",
-            "SVC-1",
-        ]);
-
-        let error = deploy(
-            &args,
-            &edgezero_adapter::registry::AdapterExecContext::new(),
-        )
-        .expect_err("invalid service id must fail deploy");
+        let context = AdapterDeployContext {
+            adapter_manifest_path: Some(manifest),
+            service_id: Some("SVC-1".to_owned()),
+            ..AdapterDeployContext::default()
+        };
+        let error =
+            super::super::run::deploy_with_context(&context, &[], &AdapterExecContext::new())
+                .expect_err("invalid service id must fail deploy");
         assert_service_id_error(&error);
         assert_provider_not_invoked(&marker);
     }
@@ -4351,7 +4371,7 @@ printf '[]\n200'
 
     #[cfg(unix)]
     #[test]
-    fn adapter_deploy_discovers_and_rejects_invalid_service_id_before_provider_cli() {
+    fn adapter_deploy_requires_pinned_manifest_without_cwd_discovery() {
         const CHILD_ENV: &str = "EDGEZERO_FASTLY_DISCOVERY_TEST_CHILD";
         const MARKER_ENV: &str = "EDGEZERO_FASTLY_DISCOVERY_TEST_MARKER";
 
@@ -4363,8 +4383,8 @@ printf '[]\n200'
                     &[],
                     &edgezero_adapter::registry::AdapterExecContext::new(),
                 )
-                .expect_err("discovered invalid service id must fail direct adapter deploy");
-            assert_service_id_error(&error);
+                .expect_err("direct adapter deploy must not discover a manifest from cwd");
+            assert!(error.contains("pinned execution target"), "{error}");
             assert_provider_not_invoked(&marker);
             return;
         }
@@ -4385,7 +4405,7 @@ printf '[]\n200'
         )
         .expect("test PATH");
         let test_name = format!(
-            "{}::adapter_deploy_discovers_and_rejects_invalid_service_id_before_provider_cli",
+            "{}::adapter_deploy_requires_pinned_manifest_without_cwd_discovery",
             module_path!().split_once("::").expect("test module path").1
         );
         let output = Command::new(env::current_exe().expect("current test binary"))

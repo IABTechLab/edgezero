@@ -7,8 +7,14 @@ fn main() {
     use edgezero_cli::stream::info_line;
     use std::process;
 
+    let cmd = Args::parse().cmd;
+    #[cfg(feature = "demo-example")]
+    if !matches!(&cmd, Command::Demo) {
+        edgezero_cli::init_cli_logger();
+    }
+    #[cfg(not(feature = "demo-example"))]
     edgezero_cli::init_cli_logger();
-    let result = match Args::parse().cmd {
+    let result = match cmd {
         Command::Auth(cmd_args) => edgezero_cli::run_auth(&cmd_args),
         Command::Build(cmd_args) => edgezero_cli::run_build(&cmd_args),
         // `config push` and `config diff` require a typed app-config struct
@@ -16,7 +22,14 @@ fn main() {
         // invocation, prints the pointer text, and exits 2 so callers can
         // distinguish "wrong binary" from a runtime error (exit 1).
         Command::Config(ConfigCmd::Push(_) | ConfigCmd::Diff(_)) => {
-            info_line(args::STUB_POINTER_AFTER_HELP);
+            #[expect(
+                clippy::print_stderr,
+                reason = "intentional: pointer text must reach the user even when \
+                          stdout is piped"
+            )]
+            {
+                eprintln!("{}", args::STUB_POINTER_AFTER_HELP);
+            };
             process::exit(2);
         }
         // `config gc` needs no typed app-config -- it reclaims unreferenced
@@ -46,7 +59,13 @@ fn main() {
         Command::Serve(cmd_args) => edgezero_cli::run_serve(&cmd_args),
     };
     if let Err(err) = result {
-        log::error!("[edgezero] {err}");
+        #[expect(
+            clippy::print_stderr,
+            reason = "terminal command errors must remain visible when runtime logging is Off"
+        )]
+        {
+            eprintln!("[edgezero] {err}");
+        };
         process::exit(1);
     }
 }

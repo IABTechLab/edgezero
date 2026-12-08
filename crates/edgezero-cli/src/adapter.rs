@@ -1,8 +1,14 @@
+use crate::manifest_source::{ResolvedAdapterTarget, ResolvedRuntime};
+use edgezero_adapter::cli_support::validate_spin_outbound_host_contract;
 use edgezero_adapter::registry::{
     self as adapter_registry, AdapterAction, AdapterDeployContext, AdapterExecContext,
-    DeployOwnership,
+    AdapterExecutionTarget, DeployOwnership,
 };
-use edgezero_core::manifest::{Manifest, ManifestLoader, ResolvedEnvironment};
+#[cfg(feature = "edgezero-adapter-axum")]
+use edgezero_adapter_axum::native_build::{NativeCargoSelection, generated_axum_cargo_action};
+use edgezero_core::manifest::{
+    CapabilitySupport, Manifest, ManifestContract, ManifestLoader, ResolvedEnvironment,
+};
 
 use std::env;
 use std::fmt;
@@ -78,10 +84,10 @@ impl From<Action> for AdapterAction {
 /// `(key, value)` list, then assert the adapter's required secrets
 /// are actually reachable.
 ///
-/// Single source of truth for BOTH dispatch paths -- `run_shell`
+/// Single source of truth for BOTH dispatch paths -- `run_legacy_shell`
 /// (manifest `[adapters.<name>.commands].<action>`) and the registry
 /// fallback that hands the result to `Adapter::execute` via
-/// `AdapterExecContext`. Before this was extracted, only `run_shell`
+/// `AdapterExecContext`. Before this was extracted, only `run_legacy_shell`
 /// applied any of it and the fallback silently ran with none of it.
 ///
 /// Precedence, high to low:
@@ -237,7 +243,7 @@ pub(crate) fn execute_with_env_overlay(
         let root = loader.manifest().root().unwrap_or_else(|| Path::new("."));
         let env = loader.manifest().environment_for(adapter_name);
         let adapter_bind = adapter_bind_from_manifest(loader.manifest(), adapter_name);
-        return run_shell(
+        return run_legacy_shell(
             command,
             root,
             adapter_name,
@@ -476,23 +482,51 @@ pub fn deploy(
     adapter_args: &[String],
     env_overlay: &[(String, String)],
 ) -> Result<(), String> {
-    assert_adapter_declaration_consistent(manifest_loader, adapter_name)?;
-    let environment = manifest_loader.map(|loader| loader.manifest().environment_for(adapter_name));
-    let lifecycle_bind = manifest_loader.map_or((None, None), |loader| {
-        adapter_bind_from_manifest(loader.manifest(), adapter_name)
-    });
-    let child_env = build_child_env(
+    if let Some(target) = context.execution_target.as_ref() {
+        let exec = AdapterExecContext::from_target(target);
+        return deploy_with_exec(
+            adapter_name,
+            context,
+            adapter_manifest_path_error,
+            manifest_loader,
+            adapter_args,
+            env_overlay,
+            &exec,
+        );
+    }
+    with_exec_context(
         Action::Deploy,
         adapter_name,
-        environment.as_ref(),
-        lifecycle_bind,
+        manifest_loader,
         env_overlay,
-    )?;
-    let lifecycle_exec = AdapterExecContext::new().with_env(&child_env);
+        |exec| {
+            deploy_with_exec(
+                adapter_name,
+                context,
+                adapter_manifest_path_error,
+                manifest_loader,
+                adapter_args,
+                env_overlay,
+                exec,
+            )
+        },
+    )
+}
+
+fn deploy_with_exec(
+    adapter_name: &str,
+    context: &AdapterDeployContext,
+    adapter_manifest_path_error: Option<&str>,
+    manifest_loader: Option<&ManifestLoader>,
+    adapter_args: &[String],
+    env_overlay: &[(String, String)],
+    lifecycle_exec: &AdapterExecContext<'_>,
+) -> Result<(), String> {
+    assert_adapter_declaration_consistent(manifest_loader, adapter_name)?;
     let registered_adapter = adapter_registry::get_adapter(adapter_name);
     let ownership = registered_adapter
         .map_or(Ok(DeployOwnership::ManifestCommand), |registered| {
-            registered.preflight_deploy(context, adapter_args, &lifecycle_exec)
+            registered.preflight_deploy(context, adapter_args, lifecycle_exec)
         })?;
 
     if ownership != DeployOwnership::AdapterManaged && context.application_release_root.is_some() {
@@ -510,13 +544,7 @@ pub fn deploy(
                 "adapter `{adapter_name}` selected managed deployment without being registered"
             ));
         };
-        return with_exec_context(
-            Action::Deploy,
-            adapter_name,
-            manifest_loader,
-            env_overlay,
-            |exec| managed_adapter.deploy(context, adapter_args, exec),
-        );
+        return managed_adapter.deploy(context, adapter_args, lifecycle_exec);
     }
 
     if !context.staging
@@ -537,7 +565,7 @@ pub fn deploy(
             command_args.extend(["--service-id".to_owned(), service_id.to_owned()]);
         }
         command_args.extend_from_slice(adapter_args);
-        let output = run_shell_tee(
+        let output = run_legacy_shell_tee(
             command,
             root,
             adapter_name,
@@ -548,7 +576,7 @@ pub fn deploy(
             env_overlay,
         )?;
         if let Some(finalizer) = registered_adapter {
-            finalizer.finalize_deploy(context, Some(&output), &lifecycle_exec)?;
+            finalizer.finalize_deploy(context, Some(&output), lifecycle_exec)?;
         }
         return Ok(());
     }
@@ -557,14 +585,8 @@ pub fn deploy(
         return Err(err.to_owned());
     }
     let fallback_adapter = require_adapter(adapter_name, manifest_loader.is_some())?;
-    with_exec_context(
-        Action::Deploy,
-        adapter_name,
-        manifest_loader,
-        env_overlay,
-        |exec| fallback_adapter.deploy(context, adapter_args, exec),
-    )?;
-    fallback_adapter.finalize_deploy(context, None, &lifecycle_exec)
+    fallback_adapter.deploy(context, adapter_args, lifecycle_exec)?;
+    fallback_adapter.finalize_deploy(context, None, lifecycle_exec)
 }
 
 fn manifest_command<'manifest>(
@@ -607,10 +629,10 @@ fn adapter_bind_from_manifest(
 
 /// Build the `sh -c <command>` child for a manifest-declared adapter
 /// command, with the manifest environment / bind hints applied. Shared
-/// by [`run_shell`] (inherited stdio) and [`run_shell_tee`] (piped +
+/// by [`run_legacy_shell`] (inherited stdio) and [`run_legacy_shell_tee`] (piped +
 /// echoed stdio). Callers resolve the action-aware environment through
 /// [`build_child_env`] before constructing the command.
-fn build_shell_command(
+fn build_legacy_shell_command(
     command: &str,
     cwd: &Path,
     adapter_name: &str,
@@ -649,7 +671,7 @@ fn build_shell_command(
               and bundling them for the lint's sake would add ceremony \
               without clarity"
 )]
-fn run_shell(
+fn run_legacy_shell(
     command: &str,
     cwd: &Path,
     adapter_name: &str,
@@ -660,7 +682,7 @@ fn run_shell(
     env_overlay: &[(String, String)],
 ) -> Result<(), String> {
     let child_env = build_child_env(action, adapter_name, environment, adapter_bind, env_overlay)?;
-    let mut cmd = build_shell_command(command, cwd, adapter_name, adapter_args, &child_env);
+    let mut cmd = build_legacy_shell_command(command, cwd, adapter_name, adapter_args, &child_env);
 
     let status = cmd
         .status()
@@ -676,7 +698,7 @@ fn run_shell(
 }
 
 /// Stream `reader` to `writer` line-by-line while accumulating a copy.
-/// This is the "tee" half of [`run_shell_tee`]: the operator still sees
+/// This is the "tee" half of [`run_legacy_shell_tee`]: the operator still sees
 /// the child's output as it happens, and the caller still gets the text
 /// to parse.
 fn tee_stream<R, W>(reader: R, mut writer: W) -> String
@@ -708,7 +730,7 @@ where
     captured
 }
 
-/// Same dispatch as [`run_shell`], but the child's stdout/stderr are
+/// Same dispatch as [`run_legacy_shell`], but the child's stdout/stderr are
 /// piped, echoed through to our own stdout/stderr as they arrive, AND
 /// captured. Returns the captured `stdout + stderr` text so the caller
 /// can parse machine-readable lines (e.g. Fastly's activated
@@ -721,7 +743,7 @@ where
               and bundling them for the lint's sake would add ceremony \
               without clarity"
 )]
-fn run_shell_tee(
+fn run_legacy_shell_tee(
     command: &str,
     cwd: &Path,
     adapter_name: &str,
@@ -732,7 +754,7 @@ fn run_shell_tee(
     env_overlay: &[(String, String)],
 ) -> Result<String, String> {
     let child_env = build_child_env(action, adapter_name, environment, adapter_bind, env_overlay)?;
-    let mut cmd = build_shell_command(command, cwd, adapter_name, adapter_args, &child_env);
+    let mut cmd = build_legacy_shell_command(command, cwd, adapter_name, adapter_args, &child_env);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
@@ -784,6 +806,568 @@ fn shell_join(args: &[String]) -> String {
         .map(|arg| shell_escape(arg.as_str()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn apply_environment(
+    adapter_name: &str,
+    environment: &ResolvedEnvironment,
+    command: &mut Command,
+) -> Result<(), String> {
+    // Precedence: a `[environment.variables].value` in the manifest
+    // is a DEFAULT, not an override. If the parent process already
+    // exported the same env var (e.g. an operator ran
+    // `EDGEZERO__ADAPTER__HOST=parent-env edgezero build`), the
+    // parent value must reach the child command unchanged. Calling
+    // `cmd.env(...)` unconditionally would shadow the parent value;
+    // `Command` doesn't inherit-then-override per key, so we check
+    // `env::var_os` first and skip the explicit set when the parent
+    // already has one. This mirrors the precedence the plan + the
+    // typed-config env-overlay docs both promise.
+    command.envs(resolve_environment_defaults(environment));
+
+    let mut missing = Vec::new();
+    for binding in &environment.secrets {
+        if env::var_os(&binding.env).is_none() {
+            missing.push(format!("{} (env `{}`)", binding.name, binding.env));
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(format!(
+            "adapter `{}` requires the following secrets to be set: {}",
+            adapter_name,
+            missing.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+fn ensure_action_capabilities(runtime: &ResolvedRuntime) -> Result<(), String> {
+    crate::ensure_adapter_defined(runtime.adapter_name(), runtime.manifest_loader())?;
+    if !produces_current_runtime(runtime.action()) {
+        return Err("operational action entered outbound runtime dispatcher".to_owned());
+    }
+    ensure_spin_outbound_hosts(runtime)?;
+    ensure_capabilities(
+        runtime.adapter_name(),
+        ManifestContract::from_opt(runtime.manifest()),
+    )
+}
+
+fn ensure_spin_outbound_hosts(runtime: &ResolvedRuntime) -> Result<(), String> {
+    if !runtime.adapter_name().eq_ignore_ascii_case("spin") {
+        return Ok(());
+    }
+    let Some(manifest) = runtime.manifest() else {
+        return Ok(());
+    };
+    let manifest_path = runtime
+        .manifest_path()
+        .ok_or_else(|| "resolved Spin runtime lost its application manifest path".to_owned())?;
+    let (platform_manifest, component, root) = match runtime.target() {
+        ResolvedAdapterTarget::Registered(target) => (
+            target.platform_manifest(),
+            target.component(),
+            target.app_root(),
+        ),
+        ResolvedAdapterTarget::Shell(shell) => {
+            (shell.platform_manifest(), shell.component(), shell.root())
+        }
+    };
+    // Without `[adapters.spin.adapter].manifest`, the Spin adapter and the Spin CLI both use
+    // `spin.toml` in the application root.
+    let default_platform_manifest = root.join("spin.toml");
+    let platform_manifest_path = match platform_manifest {
+        Some(path) => path,
+        None if default_platform_manifest.is_file() => default_platform_manifest.as_path(),
+        None => {
+            return Err(format!(
+                "Spin runtime in {} has no selected spin.toml and none at {}; set [adapters.spin.adapter].manifest",
+                manifest_path.display(),
+                default_platform_manifest.display()
+            ));
+        }
+    };
+    validate_spin_outbound_host_contract(manifest, manifest_path, platform_manifest_path, component)
+}
+
+fn execute_after_gate(
+    runtime: &ResolvedRuntime,
+    adapter_args: &[String],
+    env_overlay: &[(String, String)],
+) -> Result<(), String> {
+    match runtime.target() {
+        ResolvedAdapterTarget::Registered(_target) => {
+            execute_registered_after_gate(runtime, adapter_args, env_overlay)
+        }
+        ResolvedAdapterTarget::Shell(shell) => {
+            let build_features = adapter_build_features(
+                runtime.manifest(),
+                runtime.adapter_name(),
+                runtime.action(),
+            );
+            run_shell(
+                shell.command(),
+                shell.root(),
+                runtime.adapter_name(),
+                runtime.action(),
+                Some(shell.environment()),
+                (shell.bind_host().map(str::to_owned), shell.bind_port()),
+                adapter_args,
+                build_features,
+                env_overlay,
+            )
+        }
+    }
+}
+
+fn execute_registered_after_gate(
+    runtime: &ResolvedRuntime,
+    adapter_args: &[String],
+    env_overlay: &[(String, String)],
+) -> Result<(), String> {
+    let ResolvedAdapterTarget::Registered(target) = runtime.target() else {
+        return Err("registered runtime dispatcher received a shell target".to_owned());
+    };
+    let adapter = adapter_registry::get_adapter(runtime.adapter_name()).ok_or_else(|| {
+        let available = adapter_registry::registered_adapters();
+        if available.is_empty() {
+            format!(
+                "adapter `{}` is not registered (no adapters available)",
+                runtime.adapter_name()
+            )
+        } else {
+            format!(
+                "adapter `{}` is not registered (available: {})",
+                runtime.adapter_name(),
+                available.join(", ")
+            )
+        }
+    })?;
+    let selected = prepare_execution_target(runtime, target, env_overlay)?;
+    let normalized_args = normalize_registered_axum_args(runtime, adapter_args)?;
+    adapter.execute_target(
+        AdapterAction::from(runtime.action()),
+        &selected,
+        &normalized_args,
+    )
+}
+
+#[cfg(feature = "edgezero-adapter-axum")]
+fn normalize_registered_axum_args(
+    runtime: &ResolvedRuntime,
+    adapter_args: &[String],
+) -> Result<Vec<String>, String> {
+    if !is_axum_build_or_serve(runtime.adapter_name(), runtime.action()) {
+        return Ok(adapter_args.to_vec());
+    }
+    let features =
+        adapter_build_features(runtime.manifest(), runtime.adapter_name(), runtime.action());
+    let selection = NativeCargoSelection::normalize_args(features, adapter_args)?;
+    if matches!(runtime.action(), Action::Build) && !selection.run_args.is_empty() {
+        return Err("Axum build does not accept runtime arguments after `--`".to_owned());
+    }
+    let mut normalized = selection.cargo_args();
+    if matches!(runtime.action(), Action::Serve) && !selection.run_args.is_empty() {
+        normalized.push("--".to_owned());
+        normalized.extend(selection.run_args);
+    }
+    Ok(normalized)
+}
+
+#[cfg(not(feature = "edgezero-adapter-axum"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "retain the common fallible dispatch boundary without the optional native adapter"
+)]
+fn normalize_registered_axum_args(
+    _runtime: &ResolvedRuntime,
+    adapter_args: &[String],
+) -> Result<Vec<String>, String> {
+    Ok(adapter_args.to_vec())
+}
+
+pub(crate) fn resolve_environment_defaults(
+    environment: &ResolvedEnvironment,
+) -> Vec<(String, String)> {
+    let mut defaults = Vec::new();
+    for binding in &environment.variables {
+        if let Some(value) = &binding.value
+            && env::var_os(&binding.env).is_none()
+        {
+            // Keep declaration order; Command owns platform-specific key identity.
+            defaults.push((binding.env.clone(), value.clone()));
+        }
+    }
+    defaults
+}
+
+pub(crate) fn ensure_capabilities(
+    adapter_name: &str,
+    contract: ManifestContract<'_>,
+) -> Result<(), String> {
+    let verified_manifest = match contract {
+        ManifestContract::Malformed(reason) => {
+            return Err(format!(
+                "capability check aborted: {reason}. This is an EdgeZero/app! contract bug; the baked manifest is unreadable, so required capabilities cannot be verified. Refusing to proceed rather than silently skipping enforcement."
+            ));
+        }
+        ManifestContract::None => return Ok(()),
+        ManifestContract::Present(present_manifest) => present_manifest,
+        _ => {
+            return Err(
+                "capability check aborted: unrecognized manifest-contract state. Refusing to proceed rather than skipping enforcement."
+                    .to_owned(),
+            );
+        }
+    };
+    let capabilities = &verified_manifest.capabilities;
+    let Some(adapter) = adapter_registry::get_adapter(adapter_name) else {
+        if capabilities.required.is_empty() {
+            if capabilities.optional.is_empty() {
+                log::warn!(
+                    target: edgezero_core::BOOT_LOG_TARGET,
+                    "adapter '{adapter_name}' not in registry; capability check skipped (no capabilities declared)"
+                );
+            } else {
+                log::warn!(
+                    target: edgezero_core::BOOT_LOG_TARGET,
+                    "adapter '{adapter_name}' not in registry; cannot verify its OPTIONAL capabilities; proceeding, since optional capabilities never hard-fail"
+                );
+            }
+            return Ok(());
+        }
+        return Err(format!(
+            "adapter '{adapter_name}' is not in the registry; cannot verify REQUIRED capabilities. Register an adapter stub that returns capability metadata, or move those entries to `optional`."
+        ));
+    };
+
+    let mut best_effort = Vec::new();
+    let mut unsupported = Vec::new();
+    for capability in capabilities.required.iter().copied() {
+        match adapter.capability(capability) {
+            CapabilitySupport::BestEffort => best_effort.push(capability.as_str()),
+            CapabilitySupport::BoundedCooperative => log::info!(
+                "adapter '{adapter_name}': required capability '{}' is bounded-cooperative; see capability docs for the bound",
+                capability.as_str()
+            ),
+            CapabilitySupport::Native => {}
+            CapabilitySupport::Unsupported | _ => unsupported.push(capability.as_str()),
+        }
+    }
+    if !unsupported.is_empty() {
+        return Err(format!(
+            "adapter '{adapter_name}' does not support required capabilities: {}",
+            unsupported.join(", ")
+        ));
+    }
+    if !best_effort.is_empty() {
+        return Err(format!(
+            "adapter '{adapter_name}': required capabilities are only best-effort: {}. See https://iabtechlab.github.io/edgezero/guide/capabilities and declare them `optional` only when the documented limitation is acceptable.",
+            best_effort.join(", ")
+        ));
+    }
+
+    for capability in capabilities.optional.iter().copied() {
+        match adapter.capability(capability) {
+            CapabilitySupport::BestEffort => log::warn!(
+                target: edgezero_core::BOOT_LOG_TARGET,
+                "adapter '{adapter_name}': optional capability '{}' is best-effort; see https://iabtechlab.github.io/edgezero/guide/capabilities",
+                capability.as_str()
+            ),
+            CapabilitySupport::BoundedCooperative | CapabilitySupport::Native => {}
+            CapabilitySupport::Unsupported => log::warn!(
+                target: edgezero_core::BOOT_LOG_TARGET,
+                "adapter '{adapter_name}': optional capability '{}' unavailable",
+                capability.as_str()
+            ),
+            _ => log::warn!(
+                target: edgezero_core::BOOT_LOG_TARGET,
+                "adapter '{adapter_name}': optional capability '{}' reports an unrecognized support level; treating as degraded",
+                capability.as_str()
+            ),
+        }
+    }
+    adapter.validate_client_identities(verified_manifest)
+}
+
+fn produces_current_runtime(action: Action) -> bool {
+    match action {
+        Action::Build | Action::Deploy | Action::DeployStaging | Action::Serve => true,
+        Action::AuthLogin
+        | Action::AuthLogout
+        | Action::AuthStatus
+        | Action::EmitVersion
+        | Action::Healthcheck
+        | Action::Rollback => false,
+    }
+}
+
+fn is_axum_build_or_serve(adapter_name: &str, action: Action) -> bool {
+    adapter_name.eq_ignore_ascii_case("axum") && matches!(action, Action::Build | Action::Serve)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps command, action, environment, bind, passthrough, and selected features explicit at the shared shell boundary"
+)]
+fn build_shell_command(
+    command: &str,
+    cwd: &Path,
+    adapter_name: &str,
+    action: Action,
+    environment: Option<ResolvedEnvironment>,
+    adapter_bind: (Option<String>, Option<u16>),
+    adapter_args: &[String],
+    manifest_features: &[String],
+) -> Result<Command, String> {
+    // Log only the manifest-defined `command`, never the trailing
+    // `adapter_args` — passthrough args from `edgezero build/deploy <adapter>
+    // -- --token …` can carry deploy tokens, API keys, or other secrets that
+    // must not land in logs or in the `Err` strings below.
+    log::info!(
+        "[edgezero] executing `{}` for adapter `{}` in {}",
+        command,
+        adapter_name,
+        cwd.display()
+    );
+
+    let mut cmd = if let Some(native_command) = native_axum_cargo_command(
+        adapter_name,
+        action,
+        command,
+        cwd,
+        adapter_args,
+        manifest_features,
+    )? {
+        native_command
+    } else {
+        if !manifest_features.is_empty() && is_axum_build_or_serve(adapter_name, action) {
+            log::warn!(
+                "[edgezero] Axum shell `{action}` command ignores `[adapters.axum.build].features`; pass the features in the command itself"
+            );
+        }
+        shell_command(command, adapter_args, cwd)
+    };
+
+    // Precedence (high to low) for `EDGEZERO__ADAPTER__HOST/PORT` on the
+    // subprocess:
+    //   1. Parent env — propagated through std::process::Command's default
+    //      inheritance unless we explicitly `cmd.env()` over it.
+    //   2. Manifest `[environment.variables].<EDGEZERO__ADAPTER__...>` —
+    //      `apply_environment` writes the explicit per-adapter value.
+    //   3. Manifest `[adapters.<name>.adapter] host`/`port` — adapter-
+    //      specific bind hint.
+    // We inject the bind hint FIRST so `apply_environment` (manifest
+    // variable) can overwrite it, then skip the bind injection entirely
+    // when the parent env already has the canonical variable so the
+    // user's CLI-invocation override wins over everything.
+    let (manifest_host, manifest_port) = adapter_bind;
+    if let Some(host) = manifest_host
+        && env::var_os("EDGEZERO__ADAPTER__HOST").is_none()
+    {
+        cmd.env("EDGEZERO__ADAPTER__HOST", host);
+    }
+    if let Some(port) = manifest_port
+        && env::var_os("EDGEZERO__ADAPTER__PORT").is_none()
+    {
+        cmd.env("EDGEZERO__ADAPTER__PORT", port.to_string());
+    }
+
+    if let Some(env) = environment {
+        apply_environment(adapter_name, &env, &mut cmd)?;
+    }
+
+    Ok(cmd)
+}
+
+#[cfg(feature = "edgezero-adapter-axum")]
+fn native_axum_cargo_command(
+    adapter_name: &str,
+    action: Action,
+    command: &str,
+    cwd: &Path,
+    adapter_args: &[String],
+    manifest_features: &[String],
+) -> Result<Option<Command>, String> {
+    if !is_axum_build_or_serve(adapter_name, action) {
+        return Ok(None);
+    }
+    let Some((subcommand, package)) = generated_axum_cargo_action(command) else {
+        return Ok(None);
+    };
+    let selection = NativeCargoSelection::normalize_args(manifest_features, adapter_args)?;
+    if subcommand == "build" && !selection.run_args.is_empty() {
+        return Err(
+            "generated `cargo build` does not accept runtime arguments after `--`".to_owned(),
+        );
+    }
+    let mut cargo = Command::new("cargo");
+    cargo
+        .arg(subcommand)
+        .arg("-p")
+        .arg(package)
+        .args(selection.cargo_args())
+        .current_dir(cwd);
+    if subcommand == "run" && !selection.run_args.is_empty() {
+        cargo.arg("--").args(&selection.run_args);
+    }
+    Ok(Some(cargo))
+}
+
+#[cfg(not(feature = "edgezero-adapter-axum"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "retain the common fallible command boundary without the optional native adapter"
+)]
+fn native_axum_cargo_command(
+    _adapter_name: &str,
+    _action: Action,
+    _command: &str,
+    _cwd: &Path,
+    _adapter_args: &[String],
+    _manifest_features: &[String],
+) -> Result<Option<Command>, String> {
+    Ok(None)
+}
+
+fn shell_command(command: &str, adapter_args: &[String], cwd: &Path) -> Command {
+    let full_command = if adapter_args.is_empty() {
+        command.to_owned()
+    } else {
+        format!("{} {}", command, shell_join(adapter_args))
+    };
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(full_command).current_dir(cwd);
+    cmd
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps command, action, environment, bind, passthrough, and selected features explicit for inherited stdio"
+)]
+fn run_shell(
+    command: &str,
+    cwd: &Path,
+    adapter_name: &str,
+    action: Action,
+    environment: Option<&ResolvedEnvironment>,
+    adapter_bind: (Option<String>, Option<u16>),
+    adapter_args: &[String],
+    manifest_features: &[String],
+    env_overlay: &[(String, String)],
+) -> Result<(), String> {
+    let child_env = build_child_env(action, adapter_name, environment, adapter_bind, env_overlay)?;
+    let mut cmd = build_shell_command(
+        command,
+        cwd,
+        adapter_name,
+        action,
+        None,
+        (None, None),
+        adapter_args,
+        manifest_features,
+    )?;
+
+    cmd.envs(child_env);
+    let status = cmd
+        .status()
+        .map_err(|err| format!("failed to run {action} command `{command}`: {err}"))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{action} command `{command}` exited with status {status}"
+        ))
+    }
+}
+
+pub(crate) fn execute_runtime(runtime: &ResolvedRuntime, args: &[String]) -> Result<(), String> {
+    execute_runtime_with_env_overlay(runtime, args, &[])
+}
+
+pub(crate) fn execute_runtime_with_env_overlay(
+    runtime: &ResolvedRuntime,
+    args: &[String],
+    overlay: &[(String, String)],
+) -> Result<(), String> {
+    ensure_action_capabilities(runtime)?;
+    assert_adapter_declaration_consistent(runtime.manifest_loader(), runtime.adapter_name())?;
+    execute_after_gate(runtime, args, overlay)
+}
+
+fn prepare_execution_target(
+    runtime: &ResolvedRuntime,
+    target: &AdapterExecutionTarget,
+    overlay: &[(String, String)],
+) -> Result<AdapterExecutionTarget, String> {
+    let environment = runtime
+        .manifest()
+        .map(|manifest| manifest.environment_for(runtime.adapter_name()));
+    let bind = runtime.manifest().map_or((None, None), |manifest| {
+        adapter_bind_from_manifest(manifest, runtime.adapter_name())
+    });
+    let mut child_env = build_child_env(
+        runtime.action(),
+        runtime.adapter_name(),
+        environment.as_ref(),
+        bind,
+        overlay,
+    )?;
+    if let Some(path) = runtime.manifest_path() {
+        let value = path
+            .to_str()
+            .ok_or("application manifest path is not UTF-8")?;
+        child_env.retain(|(key, _)| key != "EDGEZERO_MANIFEST");
+        child_env.push(("EDGEZERO_MANIFEST".to_owned(), value.to_owned()));
+    }
+    let mut selected = target.clone().with_environment_defaults(child_env);
+    if runtime.manifest().is_some() {
+        let (_, crate_path) =
+            resolve_declared_adapter_paths(runtime.manifest_loader(), runtime.adapter_name())?;
+        if let Some(path) = crate_path {
+            selected = selected.with_adapter_crate(path);
+        }
+    }
+    Ok(selected)
+}
+
+pub(crate) fn deploy_runtime(
+    runtime: &ResolvedRuntime,
+    context: &AdapterDeployContext,
+    manifest_path_error: Option<&str>,
+    args: &[String],
+) -> Result<(), String> {
+    ensure_action_capabilities(runtime)?;
+    let target = context
+        .execution_target
+        .as_ref()
+        .ok_or("adapter deployment requires a pinned execution target")?;
+    let mut selected = context.clone();
+    selected.execution_target = Some(prepare_execution_target(runtime, target, &[])?);
+    deploy(
+        runtime.adapter_name(),
+        &selected,
+        manifest_path_error,
+        runtime.manifest_loader(),
+        args,
+        &[],
+    )
+}
+
+fn adapter_build_features<'manifest>(
+    manifest: Option<&'manifest Manifest>,
+    adapter_name: &str,
+    action: Action,
+) -> &'manifest [String] {
+    if !is_axum_build_or_serve(adapter_name, action) {
+        return &[];
+    }
+    manifest
+        .and_then(|selected| selected.adapter_entry(adapter_name))
+        .map_or(&[], |(_name, config)| config.build.features.as_slice())
 }
 
 #[cfg(test)]
@@ -1043,7 +1627,7 @@ mod tests {
         let child_env =
             build_child_env(Action::Serve, "test-adapter", None, (None, None), &[]).unwrap();
         let shell_output =
-            super::build_shell_command(command, &root, "test-adapter", &[], &child_env)
+            super::build_legacy_shell_command(command, &root, "test-adapter", &[], &child_env)
                 .output()
                 .unwrap();
         assert!(shell_output.status.success());
@@ -1189,6 +1773,741 @@ mod tests {
             value_for(&resolved, KEY),
             Some("from_manifest_default"),
             "manifest default must fill the slot when parent env is unset"
+        );
+    }
+
+    #[test]
+    fn shell_escape_quotes_and_spaces() {
+        assert_eq!(super::shell_escape("plain"), "plain");
+        assert_eq!(super::shell_escape("with space"), "'with space'");
+        assert_eq!(super::shell_escape("needs'quote"), "'needs'\"'\"'quote'");
+        assert_eq!(super::shell_escape(""), "''");
+    }
+
+    #[test]
+    fn shell_join_combines_arguments_with_escaping() {
+        let args = vec![
+            "plain".to_owned(),
+            "with space".to_owned(),
+            "needs'quote".to_owned(),
+        ];
+        let joined = super::shell_join(&args);
+        assert_eq!(joined, "plain 'with space' 'needs'\"'\"'quote'");
+    }
+}
+
+#[cfg(test)]
+mod integrated_runtime_tests {
+    #[cfg(feature = "edgezero-adapter-axum")]
+    use super::native_axum_cargo_command;
+    use super::{
+        AdapterDeployContext, ResolvedEnvironment, apply_environment, build_shell_command, deploy,
+        deploy_runtime, ensure_capabilities, execute_runtime,
+    };
+    use crate::adapter::Action;
+    use crate::manifest_source::resolve_runtime_from;
+    use crate::test_support::manifest_guard;
+    use edgezero_adapter::registry::{
+        Adapter, AdapterAction, AdapterDeployedState, AdapterExecContext, AdapterExecutionTarget,
+        ProvisionMode, ProvisionOutcome, ProvisionStores, register_adapter,
+    };
+    use edgezero_core::manifest::{
+        Capability, CapabilitySupport, Manifest, ManifestContract, ManifestLoader,
+        ResolvedEnvironmentBinding,
+    };
+    use edgezero_core::test_env::EnvOverride;
+    use std::env;
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    static BEST_EFFORT_ADAPTER: GateAdapter = GateAdapter {
+        name: "gate-best-effort",
+        support: CapabilitySupport::BestEffort,
+    };
+    static ENVIRONMENT_ADAPTER: EnvironmentAdapter = EnvironmentAdapter;
+    static ENVIRONMENT_TARGETS: Mutex<Vec<AdapterExecutionTarget>> = Mutex::new(Vec::new());
+    static BOUNDED_ADAPTER: GateAdapter = GateAdapter {
+        name: "gate-bounded",
+        support: CapabilitySupport::BoundedCooperative,
+    };
+    static NATIVE_ADAPTER: GateAdapter = GateAdapter {
+        name: "gate-native",
+        support: CapabilitySupport::Native,
+    };
+    static IDENTITY_GATE_ADAPTER: IdentityGateAdapter = IdentityGateAdapter;
+    static UNSUPPORTED_ADAPTER: GateAdapter = GateAdapter {
+        name: "gate-unsupported",
+        support: CapabilitySupport::Unsupported,
+    };
+
+    struct GateAdapter {
+        name: &'static str,
+        support: CapabilitySupport,
+    }
+
+    /// Rejects any manifest that declares a client identity.
+    struct IdentityGateAdapter;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "identity-gate fixture overrides only the relevant trait methods"
+    )]
+    impl Adapter for IdentityGateAdapter {
+        fn capability(&self, _capability: Capability) -> CapabilitySupport {
+            CapabilitySupport::Native
+        }
+
+        fn execute(
+            &self,
+            _action: AdapterAction,
+            _args: &[String],
+            _ctx: &AdapterExecContext<'_>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "gate-identity"
+        }
+        fn provision(
+            &self,
+            _root: &Path,
+            _manifest: Option<&str>,
+            _component: Option<&str>,
+            _stores: &ProvisionStores<'_>,
+            _deployed: Option<&AdapterDeployedState>,
+            _mode: ProvisionMode,
+            _dry_run: bool,
+        ) -> Result<ProvisionOutcome, String> {
+            Ok(ProvisionOutcome::default())
+        }
+
+        fn validate_client_identities(&self, manifest: &Manifest) -> Result<(), String> {
+            if manifest.capabilities.outbound.client_identities.is_empty() {
+                Ok(())
+            } else {
+                Err("fixture rejects client identities".to_owned())
+            }
+        }
+    }
+
+    struct EnvironmentAdapter;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "records pinned target dispatch without launching a child"
+    )]
+    impl Adapter for EnvironmentAdapter {
+        fn execute(
+            &self,
+            _action: AdapterAction,
+            _args: &[String],
+            _ctx: &AdapterExecContext<'_>,
+        ) -> Result<(), String> {
+            Err("pinned dispatch must not rediscover the invocation project".to_owned())
+        }
+
+        fn execute_target(
+            &self,
+            _action: AdapterAction,
+            target: &AdapterExecutionTarget,
+            _args: &[String],
+        ) -> Result<(), String> {
+            ENVIRONMENT_TARGETS
+                .lock()
+                .map_err(|_poison| "fixture target lock poisoned")?
+                .push(target.clone());
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "gate-environment"
+        }
+        fn provision(
+            &self,
+            _root: &Path,
+            _manifest: Option<&str>,
+            _component: Option<&str>,
+            _stores: &ProvisionStores<'_>,
+            _deployed: Option<&AdapterDeployedState>,
+            _mode: ProvisionMode,
+            _dry_run: bool,
+        ) -> Result<ProvisionOutcome, String> {
+            Ok(ProvisionOutcome::default())
+        }
+    }
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "capability-gate fixture overrides only the relevant trait methods"
+    )]
+    impl Adapter for GateAdapter {
+        fn capability(&self, _capability: Capability) -> CapabilitySupport {
+            self.support
+        }
+
+        fn execute(
+            &self,
+            _action: AdapterAction,
+            _args: &[String],
+            _ctx: &AdapterExecContext<'_>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn provision(
+            &self,
+            _root: &Path,
+            _manifest: Option<&str>,
+            _component: Option<&str>,
+            _stores: &ProvisionStores<'_>,
+            _deployed: Option<&AdapterDeployedState>,
+            _mode: ProvisionMode,
+            _dry_run: bool,
+        ) -> Result<ProvisionOutcome, String> {
+            Ok(ProvisionOutcome::default())
+        }
+    }
+
+    fn capability_manifest(section: &str) -> ManifestLoader {
+        ManifestLoader::load_from_str(&format!("[capabilities]\n{section}\n[adapters.gate]\n"))
+    }
+
+    #[cfg(feature = "edgezero-adapter-axum")]
+    #[test]
+    fn generated_axum_cargo_intercept_is_build_and_serve_only() {
+        use Path;
+
+        for action in [Action::Deploy, Action::AuthLogin] {
+            assert!(
+                native_axum_cargo_command(
+                    "axum",
+                    action,
+                    "cargo build -p app",
+                    Path::new("."),
+                    &[],
+                    &[],
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        assert!(
+            native_axum_cargo_command(
+                "axum",
+                Action::Build,
+                "cargo build -p app",
+                Path::new("."),
+                &[],
+                &[],
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn custom_axum_build_and_serve_keep_the_shell_command_and_passthrough() {
+        use Path;
+
+        let features = ["aws-dynamodb".to_owned()];
+        let extra = ["--test-mode".to_owned()];
+        for action in [Action::Build, Action::Serve] {
+            let command = build_shell_command(
+                "./custom-axum",
+                Path::new("."),
+                "axum",
+                action,
+                None,
+                (None, None),
+                &extra,
+                &features,
+            )
+            .expect("custom shell command");
+            assert_eq!(command.get_program(), "sh");
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                ["-c", "./custom-axum --test-mode"],
+            );
+        }
+    }
+
+    #[test]
+    fn registered_dispatch_carries_selected_defaults_with_last_value_and_manifest() {
+        const KEY: &str = "EDGEZERO_TEST_REGISTERED_INGRESS";
+        let _lock = manifest_guard().lock().unwrap();
+        let _unset = EnvOverride::remove(KEY);
+        register_adapter(&ENVIRONMENT_ADAPTER);
+        let invocation = tempdir().unwrap();
+        let selected = tempdir().unwrap();
+        fs::write(invocation.path().join("edgezero.toml"),
+            format!("[adapters.gate-environment]\n[[environment.variables]]\nname = '{KEY}'\nvalue = 'wrong-project'\n")).unwrap();
+        let manifest_path = selected.path().join("edgezero.toml");
+        fs::write(&manifest_path, format!(
+            "[adapters.gate-environment]\n\
+             [[environment.variables]]\nname = 'first'\nenv = '{KEY}'\nvalue = 'global'\n\
+             [[environment.variables]]\nname = 'second'\nenv = '{KEY}'\nvalue = 'selected'\nadapters = ['gate-environment']\n\
+             [[environment.variables]]\nname = 'excluded'\nenv = '{KEY}'\nvalue = 'wrong-adapter'\nadapters = ['spin']\n\
+             [[environment.variables]]\nname = 'last'\nenv = '{KEY}'\nvalue = ''\n"
+        )).unwrap();
+        for action in [Action::Build, Action::Serve] {
+            let runtime = resolve_runtime_from(
+                "gate-environment",
+                action,
+                invocation.path(),
+                Some(OsString::from(&manifest_path)),
+            )
+            .unwrap();
+            execute_runtime(&runtime, &[]).unwrap();
+        }
+        let mut targets = ENVIRONMENT_TARGETS.lock().unwrap();
+        assert_eq!(targets.len(), 2);
+        for target in targets.drain(..) {
+            assert_eq!(target.app_root(), selected.path().canonicalize().unwrap());
+            assert_eq!(
+                target.environment_defaults(),
+                &[
+                    (KEY.to_owned(), String::new()),
+                    (
+                        "EDGEZERO_MANIFEST".to_owned(),
+                        manifest_path
+                            .canonicalize()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned()
+                    ),
+                ]
+            );
+            let mut child = Command::new("echo");
+            child.envs(target.environment_defaults().iter().cloned());
+            assert!(
+                child
+                    .get_envs()
+                    .any(|(key, value)| key == KEY && value.is_some_and(OsStr::is_empty))
+            );
+        }
+        assert!(env::var_os(KEY).is_none());
+    }
+
+    #[test]
+    fn environment_defaults_filter_before_collapsing_and_preserve_parent_values() {
+        const KEY: &str = "EDGEZERO_TEST_INGRESS_PROPAGATION";
+        let _lock = manifest_guard().lock().unwrap();
+        let _unset = EnvOverride::remove(KEY);
+        let loader = ManifestLoader::load_from_str(&format!(
+            "[[environment.variables]]\nname = 'first'\nenv = '{KEY}'\nvalue = 'global'\n\
+             [[environment.variables]]\nname = 'selected'\nenv = '{KEY}'\nvalue = 'selected'\nadapters = ['AxUm']\n\
+             [[environment.variables]]\nname = 'excluded'\nenv = '{KEY}'\nvalue = 'wrong'\nadapters = ['spin']\n\
+             [[environment.variables]]\nname = 'valueless'\nenv = '{KEY}'\n"
+        ));
+        let resolved = loader.manifest().environment_for("axum");
+        let defaults = super::resolve_environment_defaults(&resolved);
+        let mut child = Command::new("echo");
+        child.envs(defaults);
+        assert!(
+            child.get_envs().any(|(key, value)| key == KEY
+                && value.is_some_and(|configured| configured == "selected"))
+        );
+        for value in ["operator", ""] {
+            let _parent = EnvOverride::set(KEY, value);
+            assert!(super::resolve_environment_defaults(&resolved).is_empty());
+        }
+    }
+
+    #[test]
+    fn deploy_rejects_application_release_for_non_managed_adapter() {
+        let context = AdapterDeployContext {
+            application_release_root: Some(PathBuf::from("/verified/release")),
+            ..AdapterDeployContext::default()
+        };
+
+        let error = deploy("unregistered", &context, None, None, &[], &[])
+            .expect_err("a manifest-owned adapter must not ignore the release contract");
+        assert_eq!(
+            error,
+            "adapter `unregistered` does not support immutable application releases; omit --application-release"
+        );
+    }
+
+    #[test]
+    fn apply_environment_sets_defaults_and_checks_secrets() {
+        let _lock = manifest_guard().lock().expect("env lock");
+        // Unset for the missing-secret path; restores the parent value on drop.
+        let _unset = EnvOverride::remove("EDGEZERO_TEST_SECRET");
+
+        let env = ResolvedEnvironment {
+            secrets: vec![ResolvedEnvironmentBinding {
+                description: None,
+                env: "EDGEZERO_TEST_SECRET".into(),
+                name: "Secret".into(),
+                value: None,
+            }],
+            variables: vec![ResolvedEnvironmentBinding {
+                description: None,
+                env: "EDGEZERO_TEST_BASE".into(),
+                name: "Base".into(),
+                value: Some("https://demo".into()),
+            }],
+        };
+
+        let adapter_name = "test-adapter";
+
+        let result = apply_environment(adapter_name, &env, &mut Command::new("echo"));
+        assert!(result.is_err());
+
+        let _secret = EnvOverride::set("EDGEZERO_TEST_SECRET", "set");
+        let mut cmd = Command::new("echo");
+        apply_environment(adapter_name, &env, &mut cmd).expect("environment applied");
+        let has_var = cmd.get_envs().any(|(key, value)| {
+            key.to_str() == Some("EDGEZERO_TEST_BASE")
+                && value.and_then(|val| val.to_str()) == Some("https://demo")
+        });
+        assert!(has_var);
+    }
+
+    #[test]
+    fn apply_environment_defers_to_parent_env_when_already_set() {
+        // Manifest `[environment.variables].value` is a DEFAULT.
+        // When the operator exports the same env var in the parent
+        // shell (e.g. `EDGEZERO__ADAPTER__HOST=parent edgezero build`),
+        // the parent value must win -- the manifest default must
+        // not stomp it. Without the precedence guard, `cmd.env(...)`
+        // would inject the manifest value and the parent override
+        // would be lost.
+        const KEY: &str = "EDGEZERO_TEST_PARENT_WINS";
+        let _lock = manifest_guard().lock().expect("env lock");
+        let _parent = EnvOverride::set(KEY, "from_parent_shell");
+
+        let env = ResolvedEnvironment {
+            secrets: vec![],
+            variables: vec![ResolvedEnvironmentBinding {
+                description: None,
+                env: KEY.into(),
+                name: "Parent-Wins".into(),
+                value: Some("from_manifest_default".into()),
+            }],
+        };
+
+        let mut cmd = Command::new("echo");
+        apply_environment("test-adapter", &env, &mut cmd).expect("apply env");
+
+        // The child's explicitly-set envs are what `Command::env`
+        // recorded. We DID NOT call it for this key, so it should
+        // not appear in `get_envs`. Instead the child inherits the
+        // parent's value via the OS env (verified separately by
+        // env::var_os in the production path).
+        let injected = cmd.get_envs().any(|(key, _)| key.to_str() == Some(KEY));
+        assert!(
+            !injected,
+            "manifest default must NOT be injected when parent env is already set; \
+             parent value would otherwise be shadowed"
+        );
+    }
+
+    #[test]
+    fn apply_environment_uses_manifest_default_when_parent_env_unset() {
+        // Mirror of the above: when the parent shell has NOT set the
+        // env var, the manifest default fills it in.
+        const KEY: &str = "EDGEZERO_TEST_MANIFEST_FILLS";
+        let _lock = manifest_guard().lock().expect("env lock");
+        let _unset = EnvOverride::remove(KEY);
+
+        let env = ResolvedEnvironment {
+            secrets: vec![],
+            variables: vec![ResolvedEnvironmentBinding {
+                description: None,
+                env: KEY.into(),
+                name: "Manifest-Fills".into(),
+                value: Some("from_manifest_default".into()),
+            }],
+        };
+
+        let mut cmd = Command::new("echo");
+        apply_environment("test-adapter", &env, &mut cmd).expect("apply env");
+
+        let injected = cmd.get_envs().any(|(key, value)| {
+            key.to_str() == Some(KEY)
+                && value.and_then(|val| val.to_str()) == Some("from_manifest_default")
+        });
+        assert!(
+            injected,
+            "manifest default must fill the slot when parent env is unset"
+        );
+    }
+
+    #[test]
+    fn provider_failure_diagnostics_capability_gate() {
+        for adapter in [
+            &NATIVE_ADAPTER,
+            &BOUNDED_ADAPTER,
+            &BEST_EFFORT_ADAPTER,
+            &UNSUPPORTED_ADAPTER,
+        ] {
+            register_adapter(adapter);
+            for disposition in ["required", "optional"] {
+                let loader = capability_manifest(&format!(
+                    "{disposition} = [\"outbound-failure-diagnostics\"]"
+                ));
+                let result = ensure_capabilities(
+                    adapter.name,
+                    ManifestContract::from_opt(Some(loader.manifest())),
+                );
+                let accepted = disposition == "optional"
+                    || matches!(
+                        adapter.support,
+                        CapabilitySupport::Native | CapabilitySupport::BoundedCooperative
+                    );
+                assert_eq!(result.is_ok(), accepted, "{}: {result:?}", adapter.name);
+                if let Err(error) = result {
+                    assert!(error.contains("outbound-failure-diagnostics"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capability_gate_accepts_native_and_bounded_required_support() {
+        register_adapter(&NATIVE_ADAPTER);
+        register_adapter(&BOUNDED_ADAPTER);
+        let loader = capability_manifest("required = [\"outbound-http\"]");
+        for name in [NATIVE_ADAPTER.name, BOUNDED_ADAPTER.name] {
+            assert_eq!(
+                ensure_capabilities(name, ManifestContract::from_opt(Some(loader.manifest()))),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn capability_gate_runs_adapter_client_identity_validation() {
+        register_adapter(&IDENTITY_GATE_ADAPTER);
+        let without = capability_manifest("required = [\"outbound-http\"]");
+        assert_eq!(
+            ensure_capabilities(
+                "gate-identity",
+                ManifestContract::from_opt(Some(without.manifest()))
+            ),
+            Ok(())
+        );
+
+        let with = ManifestLoader::load_from_str(
+            "[capabilities]\noptional = [\"outbound-client-identity\"]\n\
+             [capabilities.outbound.client-identities.mtls]\n[adapters.gate]\n",
+        );
+        assert_eq!(
+            ensure_capabilities(
+                "gate-identity",
+                ManifestContract::from_opt(Some(with.manifest()))
+            ),
+            Err("fixture rejects client identities".to_owned())
+        );
+    }
+
+    #[test]
+    fn capability_gate_fails_closed_for_malformed_contract() {
+        let result = ensure_capabilities(
+            "gate-missing-malformed",
+            ManifestContract::Malformed("fixture corruption"),
+        );
+        assert!(result.is_err_and(|error| error.contains("fixture corruption")));
+    }
+
+    #[test]
+    fn capability_gate_rejects_best_effort_and_unsupported_required_support() {
+        register_adapter(&BEST_EFFORT_ADAPTER);
+        register_adapter(&UNSUPPORTED_ADAPTER);
+        let loader = capability_manifest("required = [\"outbound-http\"]");
+        for name in [BEST_EFFORT_ADAPTER.name, UNSUPPORTED_ADAPTER.name] {
+            assert!(
+                ensure_capabilities(name, ManifestContract::from_opt(Some(loader.manifest())))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn capability_gate_links_canonical_documentation() {
+        register_adapter(&BEST_EFFORT_ADAPTER);
+        let loader = capability_manifest("required = [\"outbound-http\"]");
+        let error = ensure_capabilities(
+            BEST_EFFORT_ADAPTER.name,
+            ManifestContract::from_opt(Some(loader.manifest())),
+        )
+        .expect_err("required best-effort capability must fail");
+        assert!(
+            error.contains("https://iabtechlab.github.io/edgezero/guide/capabilities"),
+            "capability diagnostics must link to the canonical guide"
+        );
+    }
+
+    #[test]
+    fn capability_gate_treats_missing_registry_by_requirement_level() {
+        let required = capability_manifest("required = [\"outbound-http\"]");
+        let optional = capability_manifest("optional = [\"outbound-http\"]");
+        assert!(
+            ensure_capabilities(
+                "gate-missing-required",
+                ManifestContract::from_opt(Some(required.manifest()))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            ensure_capabilities(
+                "gate-missing-optional",
+                ManifestContract::from_opt(Some(optional.manifest()))
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            ensure_capabilities("gate-missing-none", ManifestContract::None),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn optional_capability_degradation_never_hard_fails() {
+        register_adapter(&BEST_EFFORT_ADAPTER);
+        register_adapter(&UNSUPPORTED_ADAPTER);
+        let loader = capability_manifest("optional = [\"outbound-http\"]");
+        for name in [BEST_EFFORT_ADAPTER.name, UNSUPPORTED_ADAPTER.name] {
+            assert_eq!(
+                ensure_capabilities(name, ManifestContract::from_opt(Some(loader.manifest()))),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn spin_host_drift_blocks_runtime_actions_before_dispatch() {
+        let dir = tempdir().expect("temp dir");
+        let marker = dir.path().join("runtime-started");
+        let manifest_path = dir.path().join("edgezero.toml");
+        fs::write(
+            dir.path().join("spin.toml"),
+            "[component.app]\nallowed_outbound_hosts = [\"https://actual.example\"]\n",
+        )
+        .expect("write Spin manifest");
+        fs::write(
+            &manifest_path,
+            format!(
+                "[capabilities.outbound]\nhosts = [\"https://expected.example\"]\n\
+                 [adapters.spin.adapter]\nmanifest = \"spin.toml\"\ncomponent = \"app\"\n\
+                 [adapters.spin.commands]\nbuild = \"touch {}\"\nserve = \"touch {}\"\ndeploy = \"touch {}\"\n",
+                marker.display(),
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .expect("write application manifest");
+
+        for action in [Action::Build, Action::Serve, Action::Deploy] {
+            let runtime = resolve_runtime_from(
+                "spin",
+                action,
+                dir.path(),
+                Some(OsString::from(&manifest_path)),
+            )
+            .expect("resolve runtime");
+            // Production sends deploy through `deploy_runtime`, never `execute_runtime`.
+            let result = if matches!(action, Action::Deploy) {
+                deploy_runtime(&runtime, &AdapterDeployContext::default(), None, &[])
+            } else {
+                execute_runtime(&runtime, &[])
+            };
+            let error = result.expect_err("host drift must fail closed");
+            assert!(error.contains("Spin outbound host drift"), "{error}");
+            assert!(!marker.exists(), "runtime side effect for {action}");
+        }
+
+        fs::write(
+            &manifest_path,
+            "[capabilities.outbound]\nhosts = [\"https://expected.example\"]\n\
+             [adapters.spin.adapter]\nmanifest = \"spin.toml\"\ncomponent = \"app\"\n",
+        )
+        .expect("replace application manifest with registered target");
+        let registered = resolve_runtime_from(
+            "spin",
+            Action::Build,
+            dir.path(),
+            Some(OsString::from(&manifest_path)),
+        )
+        .expect("resolve registered runtime");
+        let error = execute_runtime(&registered, &[])
+            .expect_err("registered target host drift must fail before adapter dispatch");
+        assert!(error.contains("Spin outbound host drift"), "{error}");
+        assert!(!marker.exists(), "registered adapter must not run on drift");
+    }
+
+    #[test]
+    fn spin_host_check_defaults_to_the_app_root_spin_toml() {
+        let dir = tempdir().expect("temp dir");
+        let marker = dir.path().join("runtime-started");
+        let manifest_path = dir.path().join("edgezero.toml");
+        let spin_path = dir.path().join("spin.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "[adapters.spin.commands]\nbuild = \"touch {}\"\n",
+                marker.display()
+            ),
+        )
+        .expect("write application manifest");
+        let resolve = || {
+            resolve_runtime_from(
+                "spin",
+                Action::Build,
+                dir.path(),
+                Some(OsString::from(&manifest_path)),
+            )
+            .expect("resolve runtime")
+        };
+
+        let missing = execute_runtime(&resolve(), &[]).expect_err("no spin.toml to check");
+        assert!(
+            missing.contains("[adapters.spin.adapter].manifest"),
+            "{missing}"
+        );
+        assert!(!marker.exists(), "runtime ran without a checked spin.toml");
+
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"https://actual.example\"]\n",
+        )
+        .expect("write drifted Spin manifest");
+        let drift = execute_runtime(&resolve(), &[]).expect_err("default spin.toml is checked");
+        assert!(drift.contains("Spin outbound host drift"), "{drift}");
+        assert!(!marker.exists(), "runtime ran on drift");
+
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"https://*:*\"]\n",
+        )
+        .expect("write matching Spin manifest");
+        execute_runtime(&resolve(), &[]).expect("matching default spin.toml");
+        assert!(marker.exists(), "runtime must run once the check passes");
+
+        fs::write(
+            &manifest_path,
+            "[adapters.spin.adapter]\ncomponent = \"app\"\n",
+        )
+        .expect("replace application manifest with registered target");
+        fs::write(
+            &spin_path,
+            "[component.app]\nallowed_outbound_hosts = [\"https://actual.example\"]\n",
+        )
+        .expect("write drifted Spin manifest");
+        let registered_drift = execute_runtime(&resolve(), &[])
+            .expect_err("registered target checks the default spin.toml");
+        assert!(
+            registered_drift.contains("Spin outbound host drift"),
+            "{registered_drift}"
         );
     }
 

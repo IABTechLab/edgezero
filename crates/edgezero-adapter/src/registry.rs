@@ -5,6 +5,8 @@ use std::sync::{LazyLock, PoisonError, RwLock};
 
 #[cfg(feature = "cli")]
 use crate::local::{AdapterLocalContext, AdapterLocalLayout};
+use edgezero_core::manifest::Manifest;
+use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 
 static REGISTRY: LazyLock<RwLock<HashMap<String, &'static dyn Adapter>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -125,6 +127,88 @@ impl ProvisionOutcome {
     }
 }
 
+/// Canonical application target selected by the CLI before adapter dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct AdapterExecutionTarget {
+    adapter_crate: Option<PathBuf>,
+    app_root: PathBuf,
+    component: Option<String>,
+    environment_defaults: Vec<(String, String)>,
+    platform_manifest: Option<PathBuf>,
+}
+
+impl AdapterExecutionTarget {
+    /// Validated Cargo crate directory for the selected adapter.
+    #[must_use]
+    #[inline]
+    pub fn adapter_crate(&self) -> Option<&Path> {
+        self.adapter_crate.as_deref()
+    }
+
+    /// Canonical application root used for this action.
+    #[must_use]
+    #[inline]
+    pub fn app_root(&self) -> &Path {
+        &self.app_root
+    }
+
+    /// Optional platform component selected by the manifest.
+    #[must_use]
+    #[inline]
+    pub fn component(&self) -> Option<&str> {
+        self.component.as_deref()
+    }
+
+    /// Selected-manifest defaults not already supplied by the parent environment.
+    /// Declaration order is retained; child commands apply the last applicable value.
+    #[must_use]
+    #[inline]
+    pub fn environment_defaults(&self) -> &[(String, String)] {
+        &self.environment_defaults
+    }
+
+    /// Construct a target after the caller has canonicalized and validated it.
+    #[must_use]
+    #[inline]
+    pub fn new(
+        app_root: PathBuf,
+        component: Option<String>,
+        platform_manifest: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            app_root,
+            component,
+            adapter_crate: None,
+            environment_defaults: Vec::new(),
+            platform_manifest,
+        }
+    }
+
+    /// Canonical platform manifest selected for this action, when applicable.
+    #[must_use]
+    #[inline]
+    pub fn platform_manifest(&self) -> Option<&Path> {
+        self.platform_manifest.as_deref()
+    }
+
+    /// Carry the selected crate without rediscovering it from the working directory.
+    #[must_use]
+    #[inline]
+    pub fn with_adapter_crate(mut self, path: PathBuf) -> Self {
+        self.adapter_crate = Some(path);
+        self
+    }
+
+    /// Carry filtered runtime defaults to the adapter without mutating process state.
+    #[must_use]
+    #[inline]
+    pub fn with_environment_defaults(mut self, defaults: Vec<(String, String)>) -> Self {
+        self.environment_defaults = defaults;
+        self
+    }
+}
+
 /// Logical store ids declared by the application manifest for a deploy.
 ///
 /// This stays platform-neutral: each adapter decides whether and how its
@@ -163,6 +247,8 @@ pub struct AdapterDeployContext {
     pub application_manifest_path: Option<PathBuf>,
     /// Canonical root of an extracted immutable application release.
     pub application_release_root: Option<PathBuf>,
+    /// Pinned runtime target; deployment must not rediscover source from cwd.
+    pub execution_target: Option<AdapterExecutionTarget>,
     pub service_id: Option<String>,
     pub staging: bool,
     pub stores: DeployStoreIds,
@@ -340,6 +426,25 @@ pub struct AdapterExecContext<'ctx> {
     reason = "group context construction and fluent setters before the matching accessors"
 )]
 impl<'ctx> AdapterExecContext<'ctx> {
+    /// Borrow a target already selected and validated by the shared CLI.
+    #[must_use]
+    #[inline]
+    pub fn from_target(target: &'ctx AdapterExecutionTarget) -> Self {
+        let mut context = Self::new()
+            .with_cwd(target.app_root())
+            .with_env(target.environment_defaults());
+        if let Some(path) = target.platform_manifest() {
+            context = context.with_adapter_manifest(path);
+        }
+        if let Some(path) = target.adapter_crate() {
+            context = context.with_adapter_crate(path);
+        }
+        if let Some(component) = target.component() {
+            context = context.with_adapter_component(component);
+        }
+        context
+    }
+
     /// Empty context: no cwd override, no env overrides. Adapters
     /// behave exactly as they did before the context existed.
     #[must_use]
@@ -630,7 +735,7 @@ pub enum ReadConfigEntry {
     /// or pushed under a different key).
     MissingKey,
     /// The store itself is absent — wrangler.toml has no matching binding,
-    /// fastly.toml has no setup table, axum's local-config-<id>.json file
+    /// fastly.toml has no setup table, axum's `local-config-<id>.json` file
     /// doesn't exist yet.
     MissingStore,
     /// The remote held the key; the body is the serialised envelope JSON.
@@ -644,48 +749,23 @@ pub enum ReadConfigEntry {
 /// Interface implemented by adapter crates to integrate with the `EdgeZero` CLI.
 ///
 /// The non-`execute` methods carry the adapter's `config validate`
-/// rules. They take primitive parameters (no `Manifest` /
-/// `SecretField` from `edgezero-core`) so this crate stays dep-free
-/// of `edgezero-core`. Defaults are no-ops; adapters override what
-/// they actually need.
-#[expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "deploy lifecycle hooks read in invocation order: preflight before deploy"
-)]
+/// rules. Defaults are no-ops; adapters override what they actually need.
 pub trait Adapter: Sync + Send {
-    /// Names of the `ManifestAdapterDeployed` fields this adapter
-    /// reads at provision time. Manifest-level cross-check
-    /// (`validate_deployed_field_ownership` in the CLI) rejects
-    /// `[adapters.<name>.deployed]` blocks whose populated fields
-    /// aren't in this list — catching operator typos and writeback
-    /// bugs before they corrupt the deployed state at next provision.
+    /// Report this adapter's support for an application capability.
     ///
-    /// Default is `&[]` — adapters that don't persist deployed state
-    /// (spin, axum today) inherit it.
+    /// The fail-closed default prevents an adapter from accidentally claiming
+    /// support merely because a new capability was added to core.
+    #[must_use]
     #[inline]
-    fn deployed_fields(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    /// Decide whether the manifest command or adapter owns this deployment.
-    ///
-    /// # Errors
-    /// Returns an error string when the adapter cannot safely select a deploy path.
-    #[inline]
-    fn preflight_deploy(
-        &self,
-        _context: &AdapterDeployContext,
-        _args: &[String],
-        _exec: &AdapterExecContext<'_>,
-    ) -> Result<DeployOwnership, String> {
-        Ok(DeployOwnership::ManifestCommand)
+    fn capability(&self, _capability: Capability) -> CapabilitySupport {
+        CapabilitySupport::Unsupported
     }
 
     /// Deploy with EdgeZero-owned inputs carried as typed context and only
     /// provider-native passthrough in `args`.
     ///
     /// Adapters that do not need structured deploy data can use the default
-    /// dispatch to their existing `execute` implementation.
+    /// dispatch to their pinned `execute_target` implementation.
     ///
     /// # Errors
     /// Returns an error string when the adapter deploy fails.
@@ -701,7 +781,27 @@ pub trait Adapter: Sync + Send {
         } else {
             AdapterAction::Deploy
         };
-        self.execute(action, args, exec)
+        let target = context
+            .execution_target
+            .as_ref()
+            .ok_or_else(|| "adapter deployment requires a pinned execution target".to_owned())?;
+        let selected = target
+            .clone()
+            .with_environment_defaults(exec.env().to_vec());
+        self.execute_target(action, &selected, args)
+    }
+    /// Names of the `ManifestAdapterDeployed` fields this adapter
+    /// reads at provision time. Manifest-level cross-check
+    /// (`validate_deployed_field_ownership` in the CLI) rejects
+    /// `[adapters.<name>.deployed]` blocks whose populated fields
+    /// aren't in this list — catching operator typos and writeback
+    /// bugs before they corrupt the deployed state at next provision.
+    ///
+    /// Default is `&[]` — adapters that don't persist deployed state
+    /// (spin, axum today) inherit it.
+    #[inline]
+    fn deployed_fields(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// Execute the requested action with optional adapter-specific args.
@@ -732,6 +832,27 @@ pub trait Adapter: Sync + Send {
         args: &[String],
         ctx: &AdapterExecContext<'_>,
     ) -> Result<(), String>;
+
+    /// Execute against a target already selected and validated by the CLI.
+    ///
+    /// The default refuses rather than falling back to [`Self::execute`], which
+    /// could rediscover a different project from the process working directory.
+    ///
+    /// # Errors
+    /// Returns an explicit unsupported error unless the adapter implements
+    /// pinned-target dispatch.
+    #[inline]
+    fn execute_target(
+        &self,
+        _action: AdapterAction,
+        _target: &AdapterExecutionTarget,
+        _args: &[String],
+    ) -> Result<(), String> {
+        Err(format!(
+            "adapter `{}` does not support pinned execution targets",
+            self.name()
+        ))
+    }
 
     /// Finish a successful deploy.
     ///
@@ -796,6 +917,32 @@ pub trait Adapter: Sync + Send {
         ))
     }
 
+    /// Describe local CLI files without filesystem I/O or provider-name
+    /// dispatch in the caller. The default describes the declared manifest;
+    /// adapters supply their own sidecars, defaults, and serve env inputs.
+    ///
+    /// # Errors
+    /// Returns an error when the declared layout cannot be supported.
+    #[cfg(feature = "cli")]
+    #[inline]
+    fn local_layout(
+        &self,
+        context: &AdapterLocalContext<'_>,
+    ) -> Result<AdapterLocalLayout, String> {
+        Ok(context
+            .manifest()
+            .map_or_else(AdapterLocalLayout::default, AdapterLocalLayout::new))
+    }
+
+    /// Optional application-manifest fields implemented by this adapter's CLI.
+    /// Generic orchestration rejects explicitly configured fields not listed
+    /// here, without choosing policy from the adapter's identity.
+    #[cfg(feature = "cli")]
+    #[inline]
+    fn manifest_option_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Store kinds whose logical-id namespaces the adapter merges into
     /// a single backend at runtime — declaring the SAME logical id
     /// under two merged kinds causes silent write collisions because
@@ -813,33 +960,16 @@ pub trait Adapter: Sync + Send {
         &[]
     }
 
-    /// Optional application-manifest fields implemented by this adapter's CLI.
-    /// Generic orchestration rejects explicitly configured fields not listed
-    /// here, without choosing policy from the adapter's identity.
-    #[cfg(feature = "cli")]
-    #[inline]
-    fn manifest_option_fields(&self) -> &'static [&'static str] {
-        &[]
-    }
-
     /// Name used to reference the adapter (case-insensitive).
     fn name(&self) -> &'static str;
 
-    /// Describe local CLI files without filesystem I/O or provider-name
-    /// dispatch in the caller. The default describes the declared manifest;
-    /// adapters supply their own sidecars, defaults, and serve env inputs.
+    /// Report the target's resource metadata.
     ///
-    /// # Errors
-    /// Returns an error when the declared layout cannot be supported.
-    #[cfg(feature = "cli")]
+    /// The default leaves every fact unknown.
+    #[must_use]
     #[inline]
-    fn local_layout(
-        &self,
-        context: &AdapterLocalContext<'_>,
-    ) -> Result<AdapterLocalLayout, String> {
-        Ok(context
-            .manifest()
-            .map_or_else(AdapterLocalLayout::default, AdapterLocalLayout::new))
+    fn platform_metadata(&self) -> PlatformMetadata {
+        PlatformMetadata::default()
     }
 
     /// Reject a config `(key, body)` that this adapter cannot store, BEFORE any
@@ -862,27 +992,19 @@ pub trait Adapter: Sync + Send {
         Ok(())
     }
 
-    /// Validate the final config key selected by CLI and environment precedence
-    /// before config push or diff performs provider I/O.
-    ///
-    /// `logical_store_id` is the portable manifest ID. `key` is the final key
-    /// the operation would read or write. `staging` identifies the requested
-    /// deployment target, and `local` identifies an emulator operation.
-    /// Adapters whose runtimes use fixed keys can reject a divergent selection;
-    /// the default preserves configurable keys.
+    /// Select the owner of this deployment before dispatch.
+    /// Select whether the manifest command or adapter owns deployment.
     ///
     /// # Errors
-    /// Returns a human-readable error when the selected key cannot be read by
-    /// this adapter's runtime for the requested target.
+    /// Returns an error when a safe deployment path cannot be selected.
     #[inline]
-    fn validate_config_key_for_target(
+    fn preflight_deploy(
         &self,
-        _logical_store_id: &str,
-        _key: &str,
-        _staging: bool,
-        _local: bool,
-    ) -> Result<(), String> {
-        Ok(())
+        _context: &AdapterDeployContext,
+        _args: &[String],
+        _exec: &AdapterExecContext<'_>,
+    ) -> Result<DeployOwnership, String> {
+        Ok(DeployOwnership::ManifestCommand)
     }
 
     /// Provision the platform resources backing each store id the
@@ -1199,6 +1321,42 @@ pub trait Adapter: Sync + Send {
         Ok(())
     }
 
+    /// Reject manifest client identities this adapter cannot bind.
+    ///
+    /// Runs in the same CLI step that enforces required capabilities, with the
+    /// verified manifest. Adapters that read an identity's binding from stores
+    /// check here that those stores resolve. Default: no checks.
+    ///
+    /// # Errors
+    /// Returns a human-readable error naming each identity the adapter cannot bind.
+    #[inline]
+    fn validate_client_identities(&self, _manifest: &Manifest) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Validate the final config key selected by CLI and environment precedence
+    /// before config push or diff performs provider I/O.
+    ///
+    /// `logical_store_id` is the portable manifest ID. `key` is the final key
+    /// the operation would read or write. `staging` identifies the requested
+    /// deployment target, and `local` identifies an emulator operation.
+    /// Adapters whose runtimes use fixed keys can reject a divergent selection;
+    /// the default preserves configurable keys.
+    ///
+    /// # Errors
+    /// Returns a human-readable error when the selected key cannot be read by
+    /// this adapter's runtime for the requested target.
+    #[inline]
+    fn validate_config_key_for_target(
+        &self,
+        _logical_store_id: &str,
+        _key: &str,
+        _staging: bool,
+        _local: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Typed-only check that needs `#[secret]` field values — the
     /// CLI calls this only from the typed validation flow.
     /// `entries` carries both `KeyInDefault` and `KeyInNamedStore`
@@ -1384,6 +1542,53 @@ mod tests {
         name: &'static str,
     }
 
+    struct CapabilityAdapter;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "fixture overrides only the behavior under test"
+    )]
+    impl Adapter for CapabilityAdapter {
+        fn provision(
+            &self,
+            _root: &Path,
+            _manifest: Option<&str>,
+            _component: Option<&str>,
+            _stores: &ProvisionStores<'_>,
+            _deployed: Option<&AdapterDeployedState>,
+            _mode: ProvisionMode,
+            _dry_run: bool,
+        ) -> Result<ProvisionOutcome, String> {
+            Ok(ProvisionOutcome::default())
+        }
+
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "Capability is non-exhaustive and this fixture defaults all untested capabilities to unsupported"
+        )]
+        fn capability(&self, capability: Capability) -> CapabilitySupport {
+            match capability {
+                Capability::LazyStreamedResponsePassthrough => CapabilitySupport::BestEffort,
+                Capability::OutboundDeadlines => CapabilitySupport::BoundedCooperative,
+                Capability::OutboundHttp => CapabilitySupport::Native,
+                _ => CapabilitySupport::Unsupported,
+            }
+        }
+
+        fn execute(
+            &self,
+            _action: AdapterAction,
+            _args: &[String],
+            _ctx: &AdapterExecContext<'_>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "capability-fixture"
+        }
+    }
+
     #[expect(
         clippy::missing_trait_methods,
         reason = "TestAdapter only exercises register / get / execute; the validation methods inherit the trait defaults (no-ops)"
@@ -1424,6 +1629,66 @@ mod tests {
     }
 
     #[test]
+    fn adapter_capability_default_is_unsupported() {
+        assert_eq!(
+            FIRST.capability(Capability::OutboundHttp),
+            CapabilitySupport::Unsupported
+        );
+    }
+
+    #[test]
+    fn adapter_platform_metadata_default_is_unknown() {
+        let metadata = FIRST.platform_metadata();
+
+        assert_eq!(metadata, edgezero_core::PlatformMetadata::default());
+        assert_eq!(
+            metadata.memory_ceiling(),
+            edgezero_core::PlatformFact::unknown(edgezero_core::PlatformUnknownReason::Unspecified)
+        );
+        assert_eq!(
+            metadata.inbound_request_population_bound(),
+            edgezero_core::PlatformFact::unknown(edgezero_core::PlatformUnknownReason::Unspecified)
+        );
+        assert_eq!(
+            metadata.host_ingress_memory_accounting(),
+            edgezero_core::PlatformFact::unknown(edgezero_core::PlatformUnknownReason::Unspecified)
+        );
+    }
+
+    #[test]
+    fn adapter_capability_reports_each_support_level() {
+        let adapter = CapabilityAdapter;
+        assert_eq!(
+            adapter.capability(Capability::OutboundHttp),
+            CapabilitySupport::Native
+        );
+        assert_eq!(
+            adapter.capability(Capability::OutboundDeadlines),
+            CapabilitySupport::BoundedCooperative
+        );
+        assert_eq!(
+            adapter.capability(Capability::LazyStreamedResponsePassthrough),
+            CapabilitySupport::BestEffort
+        );
+        assert_eq!(
+            adapter.capability(Capability::OutboundCompleteResourceAccounting),
+            CapabilitySupport::Unsupported
+        );
+    }
+
+    #[test]
+    fn adapter_execute_target_default_refuses_rediscovery() {
+        let _guard = TEST_LOCK.lock().expect("lock");
+        reset();
+        let target = AdapterExecutionTarget::new(PathBuf::from("/tmp"), None, None);
+        let error = FIRST
+            .execute_target(AdapterAction::Build, &target, &[])
+            .expect_err("default target execution must fail closed");
+        assert!(error.contains("pinned execution targets"));
+        assert_eq!(HIT.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn default_deploy_preflight_keeps_manifest_command() {
         let context = AdapterDeployContext::default();
         assert_eq!(
@@ -1435,6 +1700,33 @@ mod tests {
         assert!(context.application_manifest_path.is_none());
         assert!(context.application_release_root.is_none());
         assert!(context.variable_defaults.is_empty());
+    }
+
+    #[test]
+    fn default_deploy_never_rediscovers_an_unpinned_target() {
+        let _guard = TEST_LOCK.lock().expect("lock");
+        reset();
+        let missing = FIRST
+            .deploy(
+                &AdapterDeployContext::default(),
+                &[],
+                &AdapterExecContext::new(),
+            )
+            .expect_err("unpinned deploy must fail before execute");
+        assert!(missing.contains("pinned execution target"));
+        let context = AdapterDeployContext {
+            execution_target: Some(AdapterExecutionTarget::new(
+                PathBuf::from("/selected"),
+                None,
+                None,
+            )),
+            ..AdapterDeployContext::default()
+        };
+        let unsupported = FIRST
+            .deploy(&context, &[], &AdapterExecContext::new())
+            .expect_err("default pinned dispatch must not fall back to execute");
+        assert!(unsupported.contains("pinned execution targets"));
+        assert_eq!(HIT.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1593,5 +1885,20 @@ mod tests {
             "should name the adapter: {local_err}"
         );
         assert!(local_err.contains("--local"), "msg: {local_err}");
+    }
+
+    #[test]
+    fn execution_target_retains_ordered_defaults_without_changing_paths() {
+        let empty = AdapterExecutionTarget::new(PathBuf::from("/tmp"), None, None);
+        assert!(empty.environment_defaults().is_empty());
+        let defaults = vec![
+            ("key".to_owned(), "first".to_owned()),
+            ("KEY".to_owned(), "last".to_owned()),
+        ];
+        let selected = empty.with_environment_defaults(defaults.clone());
+        let cloned = selected.clone();
+        assert_eq!(cloned.environment_defaults(), defaults);
+        assert_eq!(cloned.app_root(), Path::new("/tmp"));
+        assert_eq!(cloned, selected);
     }
 }
