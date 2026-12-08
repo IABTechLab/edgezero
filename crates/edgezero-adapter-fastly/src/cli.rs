@@ -9030,68 +9030,97 @@ mod tests {
     }
 
     #[test]
-    fn build_curl_probe_args_production_has_no_connect_to() {
-        let args = build_curl_probe_args("example.com", "/", None, 10);
-        assert!(!args.iter().any(|arg| arg == "--connect-to"));
-        assert!(args.contains(&"https://example.com/".to_owned()));
-        assert!(args.contains(&"--max-time".to_owned()));
-        assert!(args.contains(&"10".to_owned()));
-        // Globbing must be off so bracket/brace characters in a path are literal.
-        assert!(args.contains(&"--globoff".to_owned()));
-    }
-
-    #[test]
-    fn build_curl_probe_args_path_with_glob_chars_is_literal() {
-        // A path with `[` `]` would be a curl glob without --globoff; here it must
-        // appear verbatim in the single URL argument, with globbing disabled.
-        let args = build_curl_probe_args("example.com", "/health?ids[0]=1", None, 10);
-        assert!(args.contains(&"--globoff".to_owned()));
-        assert!(args.contains(&"https://example.com/health?ids[0]=1".to_owned()));
-    }
-
-    #[test]
-    fn build_curl_probe_args_staging_reroutes_to_ip() {
-        let args = build_curl_probe_args("staging.example.com", "/", Some("151.101.2.10"), 15);
-        let idx = args
-            .iter()
-            .position(|arg| arg == "--connect-to")
-            .expect("--connect-to present for staging");
-        assert_eq!(args[idx + 1], "::151.101.2.10:443");
-        assert!(args.contains(&"https://staging.example.com/".to_owned()));
-    }
-
-    #[test]
-    fn build_curl_probe_args_leads_with_q_to_ignore_curlrc() {
-        // `-q` must be the FIRST argument or curl merges `~/.curlrc` before it.
-        let args = build_curl_probe_args("example.com", "/", None, 10);
-        assert_eq!(args.first().map(String::as_str), Some("-q"));
-    }
-
-    #[test]
-    fn build_curl_probe_args_brackets_ipv6_connect_to() {
-        let args = build_curl_probe_args("staging.example.com", "/", Some("2001:db8::1"), 10);
-        let idx = args
-            .iter()
-            .position(|arg| arg == "--connect-to")
-            .expect("--connect-to present for staging");
-        // An IPv6 literal must be bracketed so curl does not misparse the colons.
-        assert_eq!(args[idx + 1], "::[2001:db8::1]:443");
-    }
-
-    #[test]
-    fn build_curl_probe_args_honors_path_on_production_and_staging() {
-        // Production: the path is appended to the domain URL.
-        let prod = build_curl_probe_args("example.com", "/health", None, 10);
-        assert!(prod.contains(&"https://example.com/health".to_owned()));
-        // Staging: same URL (with the path), rerouted to the staging IP.
-        let staging =
-            build_curl_probe_args("staging.example.com", "/health", Some("151.101.2.10"), 10);
-        assert!(staging.contains(&"https://staging.example.com/health".to_owned()));
-        let idx = staging
-            .iter()
-            .position(|arg| arg == "--connect-to")
-            .expect("--connect-to present for staging");
-        assert_eq!(staging[idx + 1], "::151.101.2.10:443");
+    fn build_curl_probe_args_cases() {
+        for (label, domain, path, staging_ip, timeout, url, target) in [
+            (
+                "production root",
+                "example.com",
+                "/",
+                None,
+                10,
+                "https://example.com/",
+                None,
+            ),
+            (
+                "literal glob characters",
+                "example.com",
+                "/health?ids[0]=1",
+                None,
+                10,
+                "https://example.com/health?ids[0]=1",
+                None,
+            ),
+            (
+                "staging IPv4",
+                "staging.example.com",
+                "/",
+                Some("151.101.2.10"),
+                15,
+                "https://staging.example.com/",
+                Some("::151.101.2.10:443"),
+            ),
+            (
+                "staging IPv6",
+                "staging.example.com",
+                "/",
+                Some("2001:db8::1"),
+                10,
+                "https://staging.example.com/",
+                Some("::[2001:db8::1]:443"),
+            ),
+            (
+                "production path",
+                "example.com",
+                "/health",
+                None,
+                10,
+                "https://example.com/health",
+                None,
+            ),
+            (
+                "staging path",
+                "staging.example.com",
+                "/health",
+                Some("151.101.2.10"),
+                10,
+                "https://staging.example.com/health",
+                Some("::151.101.2.10:443"),
+            ),
+        ] {
+            let args = build_curl_probe_args(domain, path, staging_ip, timeout);
+            // Only the first argument can stop curl loading ~/.curlrc.
+            assert_eq!(
+                args.first().map(String::as_str),
+                Some("-q"),
+                "{label}: ignore curlrc"
+            );
+            assert!(
+                args.iter().any(|arg| arg == "--globoff"),
+                "{label}: disable URL globbing"
+            );
+            assert!(
+                args.iter().any(|arg| arg == url),
+                "{label}: literal URL missing: {args:?}"
+            );
+            let timeout_arg = timeout.to_string();
+            assert!(
+                args.windows(2).any(|pair| {
+                    matches!(pair, [flag, value] if flag == "--max-time" && value == &timeout_arg)
+                }),
+                "{label}: timeout missing: {args:?}"
+            );
+            let connect_to = args.iter().position(|arg| arg == "--connect-to");
+            if let Some(expected_target) = target {
+                let idx = connect_to.unwrap_or_else(|| panic!("{label}: missing --connect-to"));
+                assert_eq!(
+                    args.get(idx + 1).map(String::as_str),
+                    Some(expected_target),
+                    "{label}: staging target"
+                );
+            } else {
+                assert_eq!(connect_to, None, "{label}: production must not reroute");
+            }
+        }
     }
 
     #[test]
@@ -9128,79 +9157,59 @@ mod tests {
     }
 
     #[test]
-    fn probe_with_retries_returns_first_healthy() {
-        let mut calls: i32 = 0;
-        let mut between: i32 = 0;
-        let result = probe_with_retries(
-            5,
-            || {
-                calls += 1_i32;
-                Ok(200)
-            },
-            || between += 1_i32,
-        );
-        assert_eq!(result, Ok(200));
-        assert_eq!(calls, 1_i32, "should stop after first healthy probe");
-        assert_eq!(between, 0_i32, "no delay before the first attempt");
-    }
-
-    #[test]
-    fn probe_with_retries_succeeds_after_unhealthy_attempts() {
-        let mut calls: i32 = 0;
-        let mut between: i32 = 0;
-        let result = probe_with_retries(
-            5,
-            || {
-                calls += 1_i32;
-                if calls < 3_i32 { Ok(503) } else { Ok(200) }
-            },
-            || between += 1_i32,
-        );
-        assert_eq!(result, Ok(200));
-        assert_eq!(calls, 3_i32);
-        assert_eq!(
-            between, 2_i32,
-            "delay runs between each of the first 3 attempts"
-        );
-    }
-
-    #[test]
-    fn probe_with_retries_exhausts_and_reports_last_code() {
-        let mut between: i32 = 0;
-        let result = probe_with_retries(3, || Ok(500), || between += 1_i32);
-        assert_eq!(
-            result,
-            Err((Some(500), "unhealthy HTTP status 500".to_owned()))
-        );
-        assert_eq!(
-            between, 2_i32,
-            "delay runs between attempts, not after the last"
-        );
-    }
-
-    #[test]
-    fn probe_with_retries_reports_transport_error() {
-        let result: Result<u16, (Option<u16>, String)> =
-            probe_with_retries(1, || Err("connection refused".to_owned()), || {});
-        assert_eq!(result, Err((None, "connection refused".to_owned())));
-    }
-
-    #[test]
-    fn probe_with_retries_treats_zero_retry_as_one_attempt() {
-        let mut calls: i32 = 0;
-        let result = probe_with_retries(
-            0,
-            || {
-                calls += 1_i32;
-                Ok(500)
-            },
-            || {},
-        );
-        assert_eq!(
-            result,
-            Err((Some(500), "unhealthy HTTP status 500".to_owned()))
-        );
-        assert_eq!(calls, 1_i32);
+    fn probe_with_retries_cases() {
+        let cases = [
+            ("first probe healthy", 5, &[Ok(200)][..], 0, Ok(200)),
+            (
+                "healthy after two failures",
+                5,
+                &[Ok(503), Ok(503), Ok(200)],
+                2,
+                Ok(200),
+            ),
+            (
+                "exhaustion reports HTTP status",
+                3,
+                &[Ok(500), Ok(500), Ok(500)],
+                2,
+                Err((Some(500), "unhealthy HTTP status 500")),
+            ),
+            (
+                "reports transport error",
+                1,
+                &[Err("connection refused")],
+                0,
+                Err((None, "connection refused")),
+            ),
+            (
+                "zero retries still probes once",
+                0,
+                &[Ok(500)],
+                0,
+                Err((Some(500), "unhealthy HTTP status 500")),
+            ),
+        ];
+        for (label, retry, scripted_probes, expected_delays, expected_result) in cases {
+            let mut probes = scripted_probes.iter().copied();
+            let mut delays: usize = 0;
+            let result = probe_with_retries(
+                retry,
+                || {
+                    probes
+                        .next()
+                        .unwrap_or_else(|| panic!("{label}: unexpected extra probe"))
+                        .map_err(str::to_owned)
+                },
+                || delays += 1,
+            );
+            assert_eq!(
+                result,
+                expected_result.map_err(|(code, message)| (code, message.to_owned())),
+                "{label}: probe result",
+            );
+            assert_eq!(probes.len(), 0, "{label}: not all expected probes ran");
+            assert_eq!(delays, expected_delays, "{label}: between-attempt delays");
+        }
     }
 
     #[test]
@@ -9500,90 +9509,71 @@ mod tests {
     // ---------- append_fastly_setup ----------
 
     #[test]
-    fn append_fastly_setup_creates_setup_table_in_minimal_file() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("fastly.toml");
-        fs::write(&path, "name = \"demo\"\n").expect("write");
-        append_fastly_setup(&path, "kv", TEST_KV_ID).expect("append");
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(
-            after.contains("[setup.kv_stores.sessions]"),
-            "setup table added: {after}"
-        );
-        // No `[local_server.*]` write — that empty stanza
-        // didn't satisfy fastly's local-server schema and made
-        // `fastly compute serve` error or skip the store. Local-
-        // server seeding is now `config push --adapter fastly
-        // --local`'s job.
-        assert!(
-            !after.contains("[local_server.kv_stores.sessions]"),
-            "[local_server.*] empty table no longer written by provision: {after}"
-        );
-        assert!(
-            after.contains("name = \"demo\""),
-            "preserved original keys: {after}"
-        );
-    }
-
-    #[test]
-    fn append_fastly_setup_appends_alongside_existing_kind_tables() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("fastly.toml");
-        fs::write(&path, "[setup.kv_stores.cache]\n").expect("write");
-        append_fastly_setup(&path, "kv", TEST_KV_ID).expect("append");
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(
-            after.contains("[setup.kv_stores.cache]"),
-            "existing entry kept: {after}"
-        );
-        assert!(
-            after.contains("[setup.kv_stores.sessions]"),
-            "new entry added: {after}"
-        );
-    }
-
-    #[test]
-    fn append_fastly_setup_is_idempotent_on_duplicate_id() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("fastly.toml");
-        fs::write(&path, "[setup.kv_stores.sessions]\nfoo = \"keep\"\n").expect("write");
-        append_fastly_setup(&path, "kv", TEST_KV_ID).expect("idempotent append");
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(
-            after.contains("foo = \"keep\""),
-            "did not stomp existing key: {after}"
-        );
-    }
-
-    #[test]
-    fn append_fastly_setup_creates_file_when_missing() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("fastly.toml");
-        // Note: no fs::write — file starts absent.
-        append_fastly_setup(&path, "config", TEST_CONFIG_ID).expect("create");
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(after.contains("[setup.config_stores.app_config]"));
-        assert!(
-            !after.contains("[local_server.config_stores.app_config]"),
-            "[local_server.*] no longer written by provision: {after}"
-        );
-    }
-
-    #[test]
-    fn append_fastly_setup_preserves_top_comments() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("fastly.toml");
-        fs::write(
-            &path,
-            "# managed by hand -- please keep this line\nname = \"demo\"\n",
-        )
-        .expect("write");
-        append_fastly_setup(&path, "secret", TEST_SECRET_ID).expect("append");
-        let after = fs::read_to_string(&path).expect("read back");
-        assert!(
-            after.contains("# managed by hand"),
-            "preserved comment: {after}"
-        );
+    fn append_fastly_setup_cases() {
+        let cases = [
+            (
+                "minimal manifest",
+                Some("name = \"demo\"\n"),
+                "kv",
+                TEST_KV_ID,
+                &["[setup.kv_stores.sessions]", "name = \"demo\""][..],
+                &["[local_server.kv_stores.sessions]"][..],
+            ),
+            (
+                "existing kind table",
+                Some("[setup.kv_stores.cache]\n"),
+                "kv",
+                TEST_KV_ID,
+                &["[setup.kv_stores.cache]", "[setup.kv_stores.sessions]"],
+                &[],
+            ),
+            (
+                "duplicate id is idempotent",
+                Some("[setup.kv_stores.sessions]\nfoo = \"keep\"\n"),
+                "kv",
+                TEST_KV_ID,
+                &["foo = \"keep\""],
+                &[],
+            ),
+            (
+                "missing manifest",
+                None,
+                "config",
+                TEST_CONFIG_ID,
+                &["[setup.config_stores.app_config]"],
+                &["[local_server.config_stores.app_config]"],
+            ),
+            (
+                "hand-written top comment",
+                Some("# managed by hand -- please keep this line\nname = \"demo\"\n"),
+                "secret",
+                TEST_SECRET_ID,
+                &["# managed by hand"],
+                &[],
+            ),
+        ];
+        for (label, initial, kind, id, required, forbidden) in cases {
+            let dir = tempdir().unwrap_or_else(|err| panic!("{label}: tempdir: {err}"));
+            let path = dir.path().join("fastly.toml");
+            if let Some(contents) = initial {
+                fs::write(&path, contents).unwrap_or_else(|err| panic!("{label}: write: {err}"));
+            }
+            append_fastly_setup(&path, kind, id)
+                .unwrap_or_else(|err| panic!("{label}: append: {err}"));
+            let after =
+                fs::read_to_string(&path).unwrap_or_else(|err| panic!("{label}: read back: {err}"));
+            for text in required {
+                assert!(after.contains(text), "{label}: missing {text:?}: {after}");
+            }
+            // Local seeding belongs to config push --local. Empty local-server
+            // tables from provision broke fastly compute serve.
+            for text in forbidden {
+                assert!(
+                    !after.contains(text),
+                    "{label}: unexpected {text:?}: {after}"
+                );
+            }
+        }
     }
 
     // ---------- write_fastly_local_config_store (config push --local) ----------
