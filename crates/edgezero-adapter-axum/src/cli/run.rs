@@ -567,12 +567,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn run_cargo_lets_ctx_env_host_port_win_over_axum_resolution() {
-        use crate::test_utils::env_guard;
-        use edgezero_core::test_env::PathPrepend;
+    #[test]
+    fn run_cargo_lets_ctx_env_host_port_win_over_axum_resolution() {
         use std::os::unix::fs::PermissionsExt as _;
-        let _guard = env_guard().lock().await;
         let dir = tempdir().unwrap();
         let crate_dir = dir.path().join("crate");
         fs::create_dir_all(&crate_dir).unwrap();
@@ -589,7 +586,6 @@ mod tests {
         let cargo = bin.join("cargo");
         fs::write(&cargo, script).unwrap();
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-        let _path = PathPrepend::new(&bin);
 
         // The project's own resolution derives 9.9.9.9:1234 from axum.toml.
         let mut project = project_with_crate_dir(crate_dir.clone());
@@ -600,6 +596,7 @@ mod tests {
         // The resolved context env sets DIFFERENT values -- they must reach
         // the child UNCHANGED (they have higher precedence than axum.toml).
         let env = [
+            ("PATH".to_owned(), bin.to_str().unwrap().to_owned()),
             ("EDGEZERO__ADAPTER__HOST".to_owned(), "1.2.3.4".to_owned()),
             ("EDGEZERO__ADAPTER__PORT".to_owned(), "5678".to_owned()),
         ];
