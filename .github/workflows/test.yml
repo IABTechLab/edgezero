@@ -426,9 +426,41 @@ jobs:
           HOST_TESTS_RESULT: ${{ needs.host-tests.result }}
         run: test "$HOST_TESTS_RESULT" = success
 
+  native-aws-emulator-scope:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.paths.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check emulator-related paths
+        id: paths
+        run: |
+          # Compare the tested PR merge commit to its first parent (the base).
+          # Every root workspace crate feeds the generated app or the AWS store.
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            crates/ ':(exclude)crates/edgezero-test-harness/' \
+            scripts/run_native_aws_integration.mjs \
+            scripts/native_aws_test_admin.mjs \
+            scripts/run_test_nonzero.sh \
+            .github/workflows/test.yml \
+            .tool-versions Cargo.toml Cargo.lock)
+          if [[ -n "$changed" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          fi
+
   native-aws-emulator:
     # Image pulls depend on external registries. Report failures separately from cargo-test.
     name: Native AWS emulator contracts (advisory)
+    needs: native-aws-emulator-scope
+    # Pushes skip the PR-only scope check, not the emulator contracts.
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.native-aws-emulator-scope.outputs.changed == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
