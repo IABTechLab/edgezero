@@ -4,7 +4,9 @@
 //! BSD-3-Clause. JA4+ is a trademark of `FoxIO`. Other JA4+ methods are not
 //! provided. Fingerprints come from trusted runtime APIs and are never
 //! inferred from unchecked client-supplied headers; Axum may capture an
-//! explicitly configured header from a trusted proxy peer.
+//! explicitly configured header from a trusted proxy peer, or the fixed
+//! `CloudFront-Viewer-JA4-Fingerprint` header from a protected `CloudFront` ALB
+//! peer.
 
 use std::fmt;
 
