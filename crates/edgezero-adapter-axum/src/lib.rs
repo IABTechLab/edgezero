@@ -1,6 +1,8 @@
 //! Axum adapter for `EdgeZero` routers and applications.
 
 #[cfg(feature = "axum")]
+mod after_response;
+#[cfg(feature = "axum")]
 mod config_snapshot;
 #[cfg(feature = "axum")]
 pub mod config_store;
@@ -18,6 +20,8 @@ pub mod geo;
 #[cfg(feature = "axum")]
 mod header_deadline;
 pub mod ingress_config;
+#[cfg(feature = "axum")]
+pub mod ja4;
 #[cfg(feature = "axum")]
 pub mod key_value_store;
 #[cfg(all(feature = "native-bindings", not(target_arch = "wasm32")))]

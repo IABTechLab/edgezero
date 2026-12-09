@@ -29,7 +29,9 @@ uses its own target directory, an ephemeral loopback port, bounded readiness
 and an owned process group that is cleaned up on success, failure or interruption.
 No platform credentials or deployment are required.
 
-The runner sends 56 fixed raw HTTP cases across Fastly, Cloudflare and Spin.
+The runner sends 57 fixed raw HTTP cases across Fastly, Cloudflare and Spin.
+The Fastly-only `geo` case sends forged `CloudFront-Viewer-*` headers and expects
+`ctx.geo()` to report Viceroy's loopback geolocation: `fastly`, located, `US`/`CA`.
 The client and process orchestration live in `crates/edgezero-test-harness`,
 alongside the cross-adapter suites. They share one bounded process-group owner,
 without another async runtime or signal executor. Responses contain fixed
@@ -83,6 +85,12 @@ Known gates:
 - Spin 4.1.0 rejects non-UTF-8 header values before component invocation.
   It consumes chunked framing and removes Transfer-Encoding before the hook in
   `chunked` and `te-cl` cases.
+- JA4: the hook reports only a fixed `ja4_state` label, never the value. The
+  local runtimes serve plain HTTP, so Fastly reports `missing`. Spin reports
+  `not_exposed`, and so does Cloudflare, because `CloudflareService` has no
+  `direct_ingress` declaration and never reads `cf`. The `spoof` case's `ja4`
+  and `cloudfront-viewer-ja4-fingerprint` headers must not change this.
+  Captured fingerprints need a live TLS deployment.
 - Global original field order is unavailable on Axum, Cloudflare and Spin.
   Fastly reports Unknown: original-name/count APIs provide partial evidence,
   without associating original fields with converted values. Local evidence

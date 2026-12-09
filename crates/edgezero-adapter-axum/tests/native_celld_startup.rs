@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod tests {
+    use edgezero_core::test_net::accept_blocking;
     use std::fs;
     use std::io::{ErrorKind, Read, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -72,7 +73,7 @@ mod tests {
                 let worker_stop = Arc::clone(&stop);
                 thread::spawn(move || {
                     while !worker_stop.load(Ordering::Relaxed) {
-                        match listener.accept() {
+                        match accept_blocking(&listener) {
                             Ok((mut stream, peer)) => {
                                 assert!(peer.ip().is_loopback());
                                 stream

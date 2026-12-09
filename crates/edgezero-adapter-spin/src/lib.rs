@@ -1,11 +1,15 @@
 //! Adapter helpers for Spin (Fermyon).
 
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+mod after_response;
 #[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
 pub mod cli;
 
 #[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 pub mod config_store;
 pub mod context;
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+mod geo;
 #[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 mod ingress;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
@@ -77,6 +81,11 @@ pub const AKAMAI_FUNCTIONS_PLATFORM: edgezero_core::PlatformMetadata =
             edgezero_core::PlatformUnknownReason::ProviderUnpublished,
         ),
     );
+
+/// Message of Spin's rejecting after-response scheduler's `501 Not Implemented` error.
+/// Core checks the budget and task limit before calling that scheduler.
+pub const AFTER_RESPONSE_UNSUPPORTED: &str =
+    "after-response tasks are not supported by the Spin adapter";
 
 /// Generic Spin resource limits and accounting are runtime-configured.
 pub const SPIN_PLATFORM: edgezero_core::PlatformMetadata = edgezero_core::PlatformMetadata::new(
@@ -264,8 +273,29 @@ where
     A: Hooks,
 {
     let stores = A::stores();
-    request::dispatch_with_registries(app, req, stores.config, stores.kv, stores.secrets, &env)
-        .await
+    let resolved = geo::SpinKvGeo::from_config(A::manifest(), &env, stores.kv)
+        .and_then(|geo| geo::SpinClientSource::resolve(A::manifest(), geo));
+    let client_source = match resolved {
+        Ok(source) => source,
+        Err(error) => {
+            return Ok(request::send_assembly_error(
+                req,
+                error,
+                app.monotonic_now(),
+                app.monotonic_clock(),
+            )?);
+        }
+    };
+    request::dispatch_with_registries(
+        app,
+        req,
+        stores.config,
+        stores.kv,
+        stores.secrets,
+        &env,
+        client_source,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = []
-spin = ["dep:spin-sdk"]
+spin = ["dep:spin-sdk", "edgezero-core/geo-kv"]
 test-utils = ["edgezero-core/test-utils"]
 cli = ["dep:edgezero-adapter", "edgezero-adapter/cli", "dep:ctor", "dep:rusqlite", "dep:toml", "dep:toml_edit", "dep:walkdir"]
 
@@ -45,6 +45,6 @@ walkdir = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
-edgezero-core = { path = "../edgezero-core", features = ["test-utils"] }
+edgezero-core = { path = "../edgezero-core", features = ["test-utils", "geo-kv-build"] }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
