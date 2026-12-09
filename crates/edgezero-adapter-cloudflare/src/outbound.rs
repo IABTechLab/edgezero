@@ -34,6 +34,11 @@ use edgezero_core::error::{BadGatewayReason, BudgetSource};
     all(feature = "cloudflare", target_arch = "wasm32"),
     feature = "test-utils"
 ))]
+use edgezero_core::outbound::ClientIdentityError;
+#[cfg(any(
+    all(feature = "cloudflare", target_arch = "wasm32"),
+    feature = "test-utils"
+))]
 use edgezero_core::outbound::{OutboundCachePolicy, OutboundRequest};
 #[cfg(feature = "test-utils")]
 use edgezero_core::outbound::{OutboundSendMode, validate_for_dispatch};
@@ -1122,6 +1127,10 @@ mod worker_impl {
             }
         }
         .boxed_local()
+    }
+
+    pub(crate) async fn yield_to_host() -> Result<(), EdgeError> {
+        HostEventYield::new().await
     }
 
     pub(crate) fn native_time(clock: MonotonicClock) -> OutboundTime {
@@ -3861,10 +3870,10 @@ mod worker_impl {
 pub use worker_impl::CloudflareOutboundClient;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32", feature = "test-utils"))]
 pub use worker_impl::deferred_clock_paths_hold_for_test;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub(crate) use worker_impl::native_time;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32", feature = "test-utils"))]
 pub use worker_impl::response_abort_lifecycle_holds_for_test;
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+pub(crate) use worker_impl::{native_time, yield_to_host};
 
 #[cfg(any(
     all(feature = "cloudflare", target_arch = "wasm32"),
@@ -3890,6 +3899,14 @@ fn timeout_error(cause: BudgetSource) -> EdgeError {
     feature = "test-utils"
 ))]
 fn validate_supported_options(request: &OutboundRequest) -> Result<(), EdgeError> {
+    if let Some(name) = request.client_identity_name() {
+        return Err(EdgeError::client_identity(
+            name,
+            ClientIdentityError::Unsupported {
+                adapter: "cloudflare",
+            },
+        ));
+    }
     if request.image_optimizer_options().is_some() {
         return Err(EdgeError::internal(anyhow::anyhow!(
             "image_optimizer is not supported by cloudflare",

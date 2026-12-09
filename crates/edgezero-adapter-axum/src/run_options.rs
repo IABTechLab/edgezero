@@ -16,7 +16,9 @@ use edgezero_store_celld::settings::{CelldAccessToken, CelldPreparationLimits};
 use log::LevelFilter;
 
 use crate::diagnostics::NativeDiagnosticsHandle;
-use crate::geo::{self, NativeGeo, NativeGeoCapability, NativeGeoConfigError, NativeGeoSelection};
+use crate::geo::{
+    self, NativeGeoCapability, NativeGeoConfigError, NativeGeoPlan, NativeGeoSelection,
+};
 use crate::native_bindings::{
     NativeBindingsLimits, NativeConfigBinding, NativeKvBinding, NativePreparationPolicySources,
     NativeStoreBindings, NativeStoreBindingsInput,
@@ -208,6 +210,7 @@ impl AxumRunOptions {
         options.capture_selected_tokens(
             cfg!(feature = "aws-appconfig-agent"),
             cfg!(feature = "celld-kv"),
+            cfg!(feature = "celld-records"),
             |name| var_os(name),
         )?;
         Ok(options)
@@ -218,13 +221,14 @@ impl AxumRunOptions {
     where
         Lookup: FnMut(&str) -> Option<OsString>,
     {
-        self.capture_selected_tokens(true, true, lookup)
+        self.capture_selected_tokens(true, true, true, lookup)
     }
 
     fn capture_selected_tokens<Lookup>(
         &mut self,
         agent: bool,
         celld_kv: bool,
+        celld_records: bool,
         mut lookup: Lookup,
     ) -> anyhow::Result<()>
     where
@@ -243,9 +247,14 @@ impl AxumRunOptions {
             }
             if celld_kv {
                 for binding in document.kv().values() {
-                    if let NativeKvBinding::Celld(settings) = binding
-                        && let Some(name) = settings.access.token_env()
-                    {
+                    let selected = match binding {
+                        NativeKvBinding::Celld(settings) => Some(settings),
+                        NativeKvBinding::CelldRecords(settings) => {
+                            celld_records.then_some(settings)
+                        }
+                        NativeKvBinding::DynamoDb(_) | NativeKvBinding::DynamoDbRecords(_) => None,
+                    };
+                    if let Some(name) = selected.and_then(|settings| settings.access.token_env()) {
                         names.entry(name.to_owned()).or_default().1 = true;
                     }
                 }
@@ -412,13 +421,15 @@ impl AxumRunOptions {
     /// runner will actually use.
     ///
     /// # Errors
-    /// Rejects unavailable implementations and invalid protected-source policies.
+    /// Rejects unavailable implementations and invalid protected-source policies,
+    /// including a KV forwarded-reader selection without trusted peers.
     #[inline]
     pub fn geo_capability(&self) -> Result<NativeGeoCapability, NativeGeoConfigError> {
         geo::resolve(
             self.geo.as_ref(),
             &EnvConfig::default(),
             &BakedManifest::Absent,
+            &self.trusted_proxy_policy,
         )
         .map(|geo| geo.capability())
     }
@@ -427,7 +438,8 @@ impl AxumRunOptions {
     /// then `EDGEZERO__ADAPTER__GEO__*` settings, then its baked `[adapters.axum.geo]`.
     ///
     /// # Errors
-    /// Rejects unavailable implementations and invalid protected-source policies.
+    /// Rejects unavailable implementations and invalid protected-source policies,
+    /// including a KV forwarded-reader selection without trusted peers.
     #[inline]
     pub fn geo_capability_for<A>(&self) -> Result<NativeGeoCapability, NativeGeoConfigError>
     where
@@ -439,8 +451,13 @@ impl AxumRunOptions {
     pub(crate) fn native_geo(
         &self,
         manifest: &BakedManifest,
-    ) -> Result<NativeGeo, NativeGeoConfigError> {
-        geo::resolve(self.geo.as_ref(), &self.env, manifest)
+    ) -> Result<NativeGeoPlan, NativeGeoConfigError> {
+        geo::resolve(
+            self.geo.as_ref(),
+            &self.env,
+            manifest,
+            &self.trusted_proxy_policy,
+        )
     }
 
     pub(crate) fn request_records(&self) -> bool {
@@ -814,7 +831,14 @@ pub(crate) fn geo_setting(path: &[String]) -> Option<&'static str> {
         [
             "adapter",
             "geo",
-            "provider" | "alb_peer_cidrs" | "origin_credential_header_name"
+            "provider"
+                | "alb_peer_cidrs"
+                | "origin_credential_header_name"
+                | "store_id"
+                | "pin"
+                | "reader_ip"
+                | "lookup_timeout_ms"
+                | "max_in_flight"
         ]
     )
     .then_some("GEO")
@@ -910,9 +934,17 @@ mod tests {
     }
 
     #[test]
-    fn celld_capture_unions_kv_names_and_validates_shared_aws_use() {
+    fn celld_capture_unions_raw_and_record_names_and_validates_shared_aws_use() {
         for (input, expected) in [
             (CELLD.to_owned(), 1),
+            (
+                CELLD.replace("provider=\'celld-kv\'", "provider=\'celld-records\'"),
+                1,
+            ),
+            (
+                CELLD.replacen("provider=\'celld-kv\'", "provider=\'celld-records\'", 1),
+                1,
+            ),
             (
                 CELLD.replace(
                     "[kv.state.access]\nmode='authenticated'\ntoken_env='CELL_TOKEN'",

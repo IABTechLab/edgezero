@@ -5,16 +5,12 @@
 //! DNS hostname, external socket, image, or real cloud credential is used.
 
 #[cfg(test)]
-#[path = "fixtures/blocking_accept.rs"]
-mod blocking_accept;
-
-#[cfg(test)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "loopback fixture helpers remain grouped before startup scenarios"
 )]
 mod tests {
-    use crate::blocking_accept::accept_blocking;
+    use edgezero_core::test_net::accept_blocking;
     use std::fmt::Write as _;
     use std::fs;
     use std::io::{self, ErrorKind, Read, Write as _};

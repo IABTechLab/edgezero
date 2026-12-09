@@ -67,9 +67,16 @@ case " $* " in
       echo 'injected AWS-only graph failure' >&2
       exit 42
     fi ;;
+  *' --format '*' -p edgezero-store-aws '*) ;;
   *' -p edgezero-store-aws '*' --features dynamodb-kv '*) echo 'aws-sdk-dynamodb v1.0.0' ;;
+  *' -p edgezero-store-aws '*' --features dynamodb-records '*) echo 'aws-sdk-dynamodb v1.0.0' ;;
   *' -p edgezero-store-aws '*' --features secrets-manager '*) echo 'aws-sdk-secretsmanager v1.0.0' ;;
   *' --format '*' -p edgezero-store-celld '*' --features kv '*) echo 'edgezero-store-celld v0.1.0|kv' ;;
+  *' --format '*' -p edgezero-store-celld '*' --features records '*) echo 'edgezero-store-celld v0.1.0|records' ;;
+  *' --format '*' --features aws-dynamodb '*) echo 'edgezero-store-aws v0.1.0|dynamodb-kv' ;;
+  *' --format '*' --features aws-dynamodb-records '*) echo 'edgezero-store-aws v0.1.0|dynamodb-kv,dynamodb-records' ;;
+  *' --format '*' --features celld-kv '*) echo 'edgezero-store-celld v0.1.0|kv' ;;
+  *' --format '*' --features celld-records '*) echo 'edgezero-store-celld v0.1.0|kv,records' ;;
 esac
 `, { mode: 0o755 });
   const args = [join(root, "scripts/check_native_store_dependency_contract.sh")];

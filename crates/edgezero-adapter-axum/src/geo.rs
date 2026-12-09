@@ -70,6 +70,37 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
+//! Selections and startup errors are non-exhaustive: `geo-kv` adds a selection
+//! variant, so a match needs a wildcard arm to compile with any feature set:
+//! ```
+//! #![deny(unreachable_patterns)]
+//! use edgezero_adapter_axum::geo::{NativeGeoConfigError, NativeGeoSelection};
+//! fn describe(selection: &NativeGeoSelection) -> &'static str {
+//!     match selection {
+//!         NativeGeoSelection::Off => "off",
+//!         NativeGeoSelection::CloudFront { .. } => "cloudfront",
+//!         NativeGeoSelection::Supplied { .. } => "supplied",
+//!         _ => "another provider",
+//!     }
+//! }
+//! # fn category(error: NativeGeoConfigError) -> u8 {
+//! #     match error {
+//! #         NativeGeoConfigError::InvalidProtectedPolicy
+//! #         | NativeGeoConfigError::InvalidCredentialHeader
+//! #         | NativeGeoConfigError::UnavailableCloudFront
+//! #         | NativeGeoConfigError::ReservedProviderId
+//! #         | NativeGeoConfigError::InvalidSelection
+//! #         | NativeGeoConfigError::UnavailableKv
+//! #         | NativeGeoConfigError::MissingKvBinding
+//! #         | NativeGeoConfigError::KvPreparationDeadline
+//! #         | NativeGeoConfigError::KvPreparationFailed => 0,
+//! #         _ => 1,
+//! #     }
+//! # }
+//! assert_eq!(describe(&NativeGeoSelection::Off), "off");
+//! # assert_eq!(category(NativeGeoConfigError::InvalidSelection), 0);
+//! ```
+//!
 //! Consumers distinguish every outcome. Even a located country/subdivision pair
 //! is an estimate, and subdivision membership is not verified:
 //! ```
@@ -80,6 +111,10 @@
 //!         GeoOutcome::Selected { status, .. } => match status {
 //!             GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress) => "source not admitted",
 //!             GeoStatus::Unavailable(GeoUnavailableReason::MissingMetadata) => "metadata missing",
+//!             GeoStatus::Unavailable(GeoUnavailableReason::MissingReaderIp) => "no checked reader",
+//!             GeoStatus::Unavailable(GeoUnavailableReason::NoMatch) => "no geographic coverage",
+//!             GeoStatus::Unavailable(GeoUnavailableReason::UnsupportedGeography) => "unknown country code",
+//!             GeoStatus::Unavailable(_) => "geography unavailable",
 //!             GeoStatus::Error(GeoError::InvalidAssertion) => "assertion rejected",
 //!             GeoStatus::Error(GeoError::ProviderFailure) => "provider failed",
 //!             GeoStatus::Located { location, .. } if location.subdivision().is_none() => "country only",
@@ -94,7 +129,7 @@
     reason = "public composition types precede private request-bound resolution and tests"
 )]
 #![cfg_attr(
-    feature = "geo-cloudfront",
+    any(feature = "geo-cloudfront", feature = "geo-kv"),
     expect(
         clippy::self_named_module_files,
         reason = "repo convention uses geo.rs with submodules under geo/, not mod.rs"
@@ -115,11 +150,23 @@ use edgezero_core::geo::{
 };
 use edgezero_core::http::{HeaderMap, HeaderName};
 use edgezero_core::manifest::{BakedManifest, ManifestAdapterGeo, ManifestGeoProvider};
+use edgezero_core::store_registry::KvRegistry;
+
+use crate::diagnostics::NativeIngressMetadata;
+use crate::native_stores::NativeSourcePlan;
 
 use crate::peer_networks::PeerNetworks;
+use crate::trusted_proxy::TrustedProxyPolicy;
+
+/// Native KV Geo selection and checked reader-IP policy.
+#[cfg(feature = "geo-kv")]
+pub mod kv;
+#[cfg(feature = "geo-kv")]
+use kv::{KvGeoReaderIp, KvGeoSelection};
 
 /// Bounded startup configuration categories. No policy inputs are retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum NativeGeoConfigError {
     #[error("native_geo: invalid protected source policy")]
     InvalidProtectedPolicy,
@@ -131,6 +178,14 @@ pub enum NativeGeoConfigError {
     ReservedProviderId,
     #[error("native_geo: invalid provider selection")]
     InvalidSelection,
+    #[error("native_geo: KV implementation unavailable")]
+    UnavailableKv,
+    #[error("native_geo: selected KV binding is undeclared or unavailable")]
+    MissingKvBinding,
+    #[error("native_geo: KV preparation deadline")]
+    KvPreparationDeadline,
+    #[error("native_geo: pinned KV data could not be prepared")]
+    KvPreparationFailed,
 }
 
 /// An operator declaration of a credential-gated, isolated CloudFront/ALB path.
@@ -184,14 +239,18 @@ impl ProtectedCloudFrontAlb {
         })
     }
 
+    /// Whether the owned socket peer is inside the protected ALB networks.
+    pub(crate) fn admits(&self, peer: Option<SocketAddr>) -> bool {
+        peer.is_some_and(|actual_peer| self.networks.trusts(actual_peer.ip()))
+    }
+
     fn admit(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<ProtectedAssertions> {
-        peer.filter(|actual_peer| self.networks.trusts(actual_peer.ip()))
-            .map(|_peer| {
-                ProtectedAssertions(GeoInput {
-                    country: assertion(headers, VIEWER_COUNTRY),
-                    subdivision: assertion(headers, VIEWER_REGION),
-                })
+        self.admits(peer).then(|| {
+            ProtectedAssertions(GeoInput {
+                country: assertion(headers, VIEWER_COUNTRY),
+                subdivision: assertion(headers, VIEWER_REGION),
             })
+        })
     }
 }
 
@@ -206,9 +265,12 @@ impl fmt::Debug for ProtectedCloudFrontAlb {
 
 /// One complete deployment selection. Repeated `with_geo` calls replace it.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub enum NativeGeoSelection {
     #[default]
     Off,
+    #[cfg(feature = "geo-kv")]
+    Kv(KvGeoSelection),
     CloudFront {
         policy: ProtectedCloudFrontAlb,
     },
@@ -226,6 +288,8 @@ impl fmt::Debug for NativeGeoSelection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Off => f.write_str("Off"),
+            #[cfg(feature = "geo-kv")]
+            Self::Kv(selection) => fmt::Debug::fmt(selection, f),
             Self::CloudFront { policy } => f
                 .debug_struct("CloudFront")
                 .field("policy", policy)
@@ -259,11 +323,20 @@ pub(crate) fn resolve(
     explicit: Option<&NativeGeoSelection>,
     env: &EnvConfig,
     manifest: &BakedManifest,
-) -> Result<NativeGeo, NativeGeoConfigError> {
-    match explicit {
-        Some(selection) => NativeGeo::validate(selection),
-        None => NativeGeo::validate(&configured_selection(env, manifest_geo(manifest))?),
+    proxy_policy: &TrustedProxyPolicy,
+) -> Result<NativeGeoPlan, NativeGeoConfigError> {
+    let configured = match explicit {
+        Some(selection) => selection.clone(),
+        None => configured_selection(env, manifest_geo(manifest))?,
+    };
+    #[cfg(feature = "geo-kv")]
+    if let NativeGeoSelection::Kv(selection) = configured {
+        selection.validate_proxy_policy(proxy_policy)?;
+        return Ok(NativeGeoPlan::Kv(selection));
     }
+    #[cfg(not(feature = "geo-kv"))]
+    let _: &TrustedProxyPolicy = proxy_policy;
+    NativeGeo::validate(&configured).map(NativeGeoPlan::Ready)
 }
 
 fn manifest_geo(baked: &BakedManifest) -> Option<&ManifestAdapterGeo> {
@@ -282,19 +355,48 @@ pub(crate) fn has_manifest_geo(manifest: &BakedManifest) -> bool {
 
 fn configured_selection(
     env: &EnvConfig,
-    manifest: Option<&ManifestAdapterGeo>,
+    defaults: Option<&ManifestAdapterGeo>,
 ) -> Result<NativeGeoSelection, NativeGeoConfigError> {
+    if env
+        .get(&["adapter", "geo", "credential_variable"])
+        .is_some()
+    {
+        return Err(NativeGeoConfigError::InvalidSelection);
+    }
     let env_provider = env.get(&["adapter", "geo", "provider"]);
     let env_networks = env.get(&["adapter", "geo", "alb_peer_cidrs"]);
     let env_header = env.get(&["adapter", "geo", "origin_credential_header_name"]);
     let provider = match env_provider {
         Some("cloudfront") => Some(ManifestGeoProvider::CloudFront),
+        Some("kv") => Some(ManifestGeoProvider::Kv),
         Some("off") => Some(ManifestGeoProvider::Off),
         Some(_) => return Err(NativeGeoConfigError::InvalidSelection),
-        None => manifest.and_then(|geo| geo.provider),
+        None => defaults.and_then(|geo| geo.provider),
     };
+    let kv_keys = [
+        "store_id",
+        "pin",
+        "reader_ip",
+        "lookup_timeout_ms",
+        "max_in_flight",
+    ];
+    let has_env_kv = kv_keys
+        .into_iter()
+        .any(|key| env.get(&["adapter", "geo", key]).is_some());
+    if (provider != Some(ManifestGeoProvider::Kv) && has_env_kv)
+        || (provider == Some(ManifestGeoProvider::Kv)
+            && (env_networks.is_some() || env_header.is_some()))
+    {
+        return Err(NativeGeoConfigError::InvalidSelection);
+    }
+    // When settings switch providers, only their own fields may carry over.
+    let manifest = defaults.filter(|geo| geo.provider.is_none() || geo.provider == provider);
     match provider {
+        Some(ManifestGeoProvider::Kv) => configured_kv(env, manifest),
         Some(ManifestGeoProvider::CloudFront) => {
+            if manifest.is_some_and(ManifestAdapterGeo::has_kv_fields) {
+                return Err(NativeGeoConfigError::InvalidSelection);
+            }
             let header = env_header
                 .or_else(|| manifest?.origin_credential_header_name.as_deref())
                 .ok_or(NativeGeoConfigError::InvalidCredentialHeader)?;
@@ -316,7 +418,9 @@ fn configured_selection(
             || env_header.is_some()
             || (provider.is_none()
                 && manifest.is_some_and(|geo| {
-                    geo.alb_peer_cidrs.is_some() || geo.origin_credential_header_name.is_some()
+                    geo.alb_peer_cidrs.is_some()
+                        || geo.origin_credential_header_name.is_some()
+                        || geo.has_kv_fields()
                 })) =>
         {
             Err(NativeGeoConfigError::InvalidSelection)
@@ -325,11 +429,164 @@ fn configured_selection(
     }
 }
 
+fn configured_kv(
+    env: &EnvConfig,
+    manifest: Option<&ManifestAdapterGeo>,
+) -> Result<NativeGeoSelection, NativeGeoConfigError> {
+    #[cfg(not(feature = "geo-kv"))]
+    {
+        let _: (&EnvConfig, Option<&ManifestAdapterGeo>) = (env, manifest);
+        Err(NativeGeoConfigError::UnavailableKv)
+    }
+    #[cfg(feature = "geo-kv")]
+    {
+        use NativeGeoConfigError::InvalidSelection;
+        if manifest.is_some_and(|geo| {
+            geo.alb_peer_cidrs.is_some() || geo.origin_credential_header_name.is_some()
+        }) {
+            return Err(InvalidSelection);
+        }
+        let get = |key| env.get(&["adapter", "geo", key]);
+        let reader_ip = match get("reader_ip").or_else(|| manifest?.reader_ip.as_deref()) {
+            Some("direct-peer") => KvGeoReaderIp::DirectPeer,
+            Some("forwarded-required") => KvGeoReaderIp::ForwardedRequired,
+            _ => return Err(InvalidSelection),
+        };
+        let timeout = match get("lookup_timeout_ms") {
+            Some(raw) => raw.parse().ok(),
+            None => manifest.and_then(|geo| geo.lookup_timeout_ms),
+        }
+        .ok_or(InvalidSelection)?;
+        let max_in_flight = match get("max_in_flight") {
+            Some(raw) => raw.parse().ok(),
+            None => manifest.and_then(|geo| geo.max_in_flight),
+        }
+        .ok_or(InvalidSelection)?;
+        let selection = KvGeoSelection::new(
+            get("store_id")
+                .or_else(|| manifest?.store_id.as_deref())
+                .ok_or(InvalidSelection)?,
+            get("pin")
+                .or_else(|| manifest?.pin.as_deref())
+                .ok_or(InvalidSelection)?,
+            reader_ip,
+            timeout,
+            max_in_flight,
+        )?;
+        Ok(NativeGeoSelection::Kv(selection))
+    }
+}
+
+/// A syntactically valid selection that still needs its serving binding.
+pub(crate) enum NativeGeoPlan {
+    Ready(NativeGeo),
+    #[cfg(feature = "geo-kv")]
+    Kv(KvGeoSelection),
+}
+
+impl NativeGeoPlan {
+    /// The protected `CloudFront` path, when this selection carries one.
+    pub(crate) fn protected_path(&self) -> Option<ProtectedCloudFrontAlb> {
+        match self {
+            Self::Ready(NativeGeo::Selected { policy, .. }) => Some(policy.clone()),
+            Self::Ready(_) => None,
+            #[cfg(feature = "geo-kv")]
+            Self::Kv(_) => None,
+        }
+    }
+
+    pub(crate) fn capability(&self) -> NativeGeoCapability {
+        match self {
+            Self::Ready(geo) => geo.capability(),
+            #[cfg(feature = "geo-kv")]
+            Self::Kv(selection) => NativeGeoCapability::Selected {
+                provider: GeoProviderId::kv(),
+                source: GeoSource::Kv,
+                trust_basis: selection.trust_basis(),
+            },
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "geo-kv"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            reason = "share the runner's preparation path while compiled-out Geo needs no KV limit"
+        )
+    )]
+    pub(crate) fn max_object_bytes(
+        &self,
+        sources: Option<&NativeSourcePlan>,
+    ) -> Result<usize, NativeGeoConfigError> {
+        #[cfg(feature = "geo-kv")]
+        if let Self::Kv(selection) = self {
+            return match sources {
+                Some(plan) => {
+                    use crate::native_stores::{NativeKvSource, NativeStoreSource};
+                    let provider_cap = match plan.kv.get(selection.store_id()) {
+                        Some(NativeStoreSource::BuiltIn(NativeKvSource::DynamoDb(settings))) => {
+                            settings.limits.max_value_bytes
+                        }
+                        Some(NativeStoreSource::BuiltIn(NativeKvSource::Celld { .. })) => {
+                            usize::try_from(plan.policies.celld.max_value_bytes)
+                                .map_err(|_error| NativeGeoConfigError::InvalidSelection)?
+                        }
+                        Some(NativeStoreSource::BuiltIn(
+                            NativeKvSource::DynamoDbRecords(_)
+                            | NativeKvSource::CelldRecords { .. },
+                        )) => return Err(NativeGeoConfigError::InvalidSelection),
+                        Some(
+                            NativeStoreSource::Local
+                            | NativeStoreSource::Ready(_)
+                            | NativeStoreSource::Prepare(_),
+                        ) => kv::MAX_OBJECT_BYTES,
+                        None => return Err(NativeGeoConfigError::MissingKvBinding),
+                    };
+                    Ok(provider_cap.min(kv::MAX_OBJECT_BYTES))
+                }
+                // Dev mode uses the declared local KV. It still validates the selected pin.
+                None => Ok(kv::MAX_OBJECT_BYTES),
+            };
+        }
+        let _: Option<&NativeSourcePlan> = sources;
+        Ok(0)
+    }
+
+    #[cfg_attr(
+        not(feature = "geo-kv"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only the optional KV provider awaits preparation"
+        )
+    )]
+    pub(crate) async fn prepare(
+        self,
+        stores: Option<&KvRegistry>,
+        max_object_bytes: usize,
+    ) -> Result<NativeGeo, NativeGeoConfigError> {
+        match self {
+            Self::Ready(geo) => {
+                let _: (Option<&KvRegistry>, usize) = (stores, max_object_bytes);
+                Ok(geo)
+            }
+            #[cfg(feature = "geo-kv")]
+            Self::Kv(selection) => selection
+                .prepare(stores, max_object_bytes)
+                .await
+                .map(|prepared| NativeGeo::Kv(Arc::new(prepared))),
+        }
+    }
+}
+
 /// Validated runner-owned composition, never installed in public extensions.
 #[derive(Clone, Default)]
 pub(crate) enum NativeGeo {
     #[default]
     Off,
+    #[cfg(feature = "geo-kv")]
+    Kv(Arc<kv::PreparedKvGeo>),
     Selected {
         policy: ProtectedCloudFrontAlb,
         id: GeoProviderId,
@@ -341,6 +598,8 @@ impl NativeGeo {
     pub(crate) fn validate(selection: &NativeGeoSelection) -> Result<Self, NativeGeoConfigError> {
         match selection {
             NativeGeoSelection::Off => Ok(Self::Off),
+            #[cfg(feature = "geo-kv")]
+            NativeGeoSelection::Kv(_) => Err(NativeGeoConfigError::InvalidSelection),
             #[cfg(feature = "geo-cloudfront")]
             NativeGeoSelection::CloudFront { policy } => Ok(Self::Selected {
                 policy: policy.clone(),
@@ -373,6 +632,12 @@ impl NativeGeo {
     pub(crate) fn capability(&self) -> NativeGeoCapability {
         match self {
             Self::Off => NativeGeoCapability::Off,
+            #[cfg(feature = "geo-kv")]
+            Self::Kv(prepared) => NativeGeoCapability::Selected {
+                provider: GeoProviderId::kv(),
+                source: GeoSource::Kv,
+                trust_basis: prepared.trust_basis(),
+            },
             Self::Selected { id, .. } => NativeGeoCapability::Selected {
                 provider: id.clone(),
                 source: GeoSource::CloudFront,
@@ -387,15 +652,43 @@ impl NativeGeo {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "geo-kv"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only the optional KV provider awaits request I/O"
+        )
+    )]
+    pub(crate) async fn resolve_request(
+        &self,
+        peer: Option<SocketAddr>,
+        assertions: Option<ProtectedAssertions>,
+        checked: Option<&NativeIngressMetadata>,
+    ) -> GeoOutcome {
+        #[cfg(feature = "geo-kv")]
+        if let Self::Kv(provider) = self {
+            return GeoOutcome::Selected {
+                provider: GeoProviderId::kv(),
+                status: provider.resolve(peer, checked).await,
+            };
+        }
+        let _: (Option<SocketAddr>, Option<&NativeIngressMetadata>) = (peer, checked);
+        self.resolve(assertions)
+    }
+
     pub(crate) fn take_assertions(
         &self,
         peer: Option<SocketAddr>,
         headers: &mut HeaderMap,
     ) -> Option<ProtectedAssertions> {
-        let Self::Selected { policy, .. } = self else {
-            return None;
+        let admitted = match self {
+            Self::Off => return None,
+            Self::Selected { policy, .. } => policy.admit(peer, headers),
+            // KV Geo reads the checked reader IP, but selected Geo never forwards raw fields.
+            #[cfg(feature = "geo-kv")]
+            Self::Kv(_) => None,
         };
-        let admitted = policy.admit(peer, headers);
         let _country = headers.remove(VIEWER_COUNTRY);
         let _region = headers.remove(VIEWER_REGION);
         admitted
@@ -466,7 +759,8 @@ mod tests {
         manifest: &BakedManifest,
     ) -> Result<NativeGeoCapability, NativeGeoConfigError> {
         let env = EnvConfig::from_vars(vars.iter().copied());
-        resolve(explicit, &env, manifest).map(|geo| geo.capability())
+        resolve(explicit, &env, manifest, &TrustedProxyPolicy::no_trust())
+            .map(|geo| geo.capability())
     }
 
     fn baked(geo: &'static str) -> BakedManifest {
@@ -573,6 +867,29 @@ mod tests {
     }
 
     #[test]
+    fn axum_rejects_spin_credential_override() {
+        struct NoGeo;
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "fixture retains unused Hooks defaults"
+        )]
+        impl Hooks for NoGeo {
+            fn routes() -> Result<RouterService, EdgeError> {
+                Ok(RouterService::builder().build())
+            }
+        }
+        let options = AxumRunOptions::from_vars([(
+            "EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE",
+            "geo_token",
+        )])
+        .unwrap();
+        assert_eq!(
+            options.geo_capability_for::<NoGeo>(),
+            Err(NativeGeoConfigError::InvalidSelection)
+        );
+    }
+
+    #[test]
     fn geo_manifest_table_detection_needs_a_baked_axum_geo_table() {
         assert!(has_manifest_geo(&baked(
             r#"{"provider":"cloudfront","alb_peer_cidrs":["10.0.0.0/24"],"origin_credential_header_name":"x-origin-verify"}"#
@@ -653,6 +970,43 @@ mod tests {
         assert_eq!(
             disabled.geo_capability_for::<GeoApp>(),
             Ok(NativeGeoCapability::Off)
+        );
+    }
+
+    #[cfg(feature = "geo-kv")]
+    #[test]
+    fn geo_kv_manifest_defaults_and_overrides_require_usable_forwarding() {
+        let manifest = baked(concat!(
+            r#"{"provider":"kv","store_id":"geo_index","reader_ip":"direct-peer","pin":"#,
+            "\"0000000000000000000000000000000000000000000000000000000000000000@",
+            "1111111111111111111111111111111111111111111111111111111111111111\"",
+            r#", "lookup_timeout_ms":100,"max_in_flight":32}"#,
+        ));
+        let capability = |trust_basis| {
+            Ok(NativeGeoCapability::Selected {
+                provider: GeoProviderId::kv(),
+                source: GeoSource::Kv,
+                trust_basis,
+            })
+        };
+        assert_eq!(
+            resolved(None, &[], &manifest),
+            capability(GeoTrustBasis::CheckedDirectPeer)
+        );
+        let forwarded = ("EDGEZERO__ADAPTER__GEO__READER_IP", "forwarded-required");
+        let family = ("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", "forwarded");
+        let cidrs = ("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.1/32");
+        let plan =
+            |options: &AxumRunOptions| options.native_geo(&manifest).map(|geo| geo.capability());
+        let no_peers = AxumRunOptions::from_vars([forwarded, family]).unwrap();
+        assert_eq!(plan(&no_peers), Err(NativeGeoConfigError::InvalidSelection));
+        assert_eq!(
+            plan(&no_peers.with_geo(NativeGeoSelection::Off)),
+            Ok(NativeGeoCapability::Off)
+        );
+        assert_eq!(
+            plan(&AxumRunOptions::from_vars([forwarded, family, cidrs]).unwrap()),
+            capability(GeoTrustBasis::CheckedForwardedClient)
         );
     }
 

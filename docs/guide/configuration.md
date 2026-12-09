@@ -85,6 +85,23 @@ Outbound hosts configure adapter plumbing rather than application authorization.
 See [Capabilities](/guide/capabilities) for the exact grammar, support matrix, and platform
 limitations.
 
+### Client identities
+
+`[capabilities.outbound.client-identities.<name>]` declares a TLS client identity that outbound
+requests can select:
+
+```toml
+[capabilities.outbound.client-identities.prebid-server]
+config-store = "app_config"   # optional; defaults to the [stores.config] default
+secret-store = "default"      # optional; defaults to the [stores.secrets] default
+```
+
+Names are 1 to 64 characters of `[a-z0-9-]` and cannot start or end with `-`. A named store must
+be declared in `[stores.config]` or `[stores.secrets]`. The manifest requires neither kind of
+store, but adapters that read the binding from stores, such as Fastly, reject an identity whose
+stores cannot resolve. Hosts, certificates and keys are runtime bindings, not manifest fields.
+See [Client Certificates (mTLS)](/guide/proxying#client-certificates-mtls).
+
 ## HTTP Triggers
 
 The `[[triggers.http]]` array defines routes:
@@ -564,7 +581,8 @@ ordinary runtime logging is `Off`. See [Logging Initialisation](/guide/adapters/
 ### Geo (Axum only)
 
 `[adapters.axum.geo]` selects native geo so `RequestContext::geo()` works without application
-code. Fastly and Cloudflare always report their platform's geo, and other adapters reject the
+code. Fastly always reports its platform's geo, Cloudflare does with
+[direct ingress](#client-info-cloudflare-and-spin) declared, and other adapters reject the
 table.
 
 The development runner (`run_app`, and the scaffold's `run_generated_app` without
@@ -579,14 +597,57 @@ origin_credential_header_name = "x-origin-verify-randomsuffix"
 # alb_peer_cidrs usually comes from EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS at deploy time
 ```
 
-| Field                           | Runtime override                                        | Description                                                                            |
-| ------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `provider`                      | `EDGEZERO__ADAPTER__GEO__PROVIDER`                      | `cloudfront` or `off`                                                                  |
-| `alb_peer_cidrs`                | `EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS` (comma list)   | ALB peer networks admitted as the source                                               |
-| `origin_credential_header_name` | `EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME` | Header the ALB checks; EdgeZero removes it while geo is selected; never the credential |
+| Field                           | Runtime override                                        | Description                                                                                        |
+| ------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `provider`                      | `EDGEZERO__ADAPTER__GEO__PROVIDER`                      | `off`, `cloudfront` with `geo-cloudfront`, or `kv` with `geo-kv`                                   |
+| `alb_peer_cidrs`                | `EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS` (comma list)   | CloudFront: ALB peer networks admitted as the source                                               |
+| `origin_credential_header_name` | `EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME` | CloudFront: header the ALB checks; EdgeZero removes it while geo is selected; never the credential |
+| `store_id`                      | `EDGEZERO__ADAPTER__GEO__STORE_ID`                      | KV: declared logical store ID                                                                      |
+| `pin`                           | `EDGEZERO__ADAPTER__GEO__PIN`                           | KV: `<generation>@<manifest-sha256>`                                                               |
+| `reader_ip`                     | `EDGEZERO__ADAPTER__GEO__READER_IP`                     | KV: `direct-peer` or `forwarded-required`                                                          |
+| `lookup_timeout_ms`             | `EDGEZERO__ADAPTER__GEO__LOOKUP_TIMEOUT_MS`             | KV: positive per-lookup deadline in milliseconds                                                   |
+| `max_in_flight`                 | `EDGEZERO__ADAPTER__GEO__MAX_IN_FLIGHT`                 | KV: positive limit on concurrent lookups per instance                                              |
 
-Each runtime setting overrides its manifest key. See the [native Geo guide](./native-geo.md#select-from-the-manifest-and-settings)
-for precedence and validation.
+Each runtime setting overrides its manifest key. See the native Geo guide for
+[precedence and validation](./native-geo.md#select-from-the-manifest-and-settings) and
+[KV serving requirements](./native-geo.md#serve-a-csv-backed-kv-index).
+
+### Client info (Cloudflare and Spin)
+
+`[adapters.cloudflare.client_info]` and `[adapters.spin.client_info]` declare direct ingress
+for [`ctx.client_info()`](./handlers.md#client-metadata). Other adapters reject the table.
+
+```toml
+[adapters.cloudflare.client_info]
+direct_ingress = true
+```
+
+| Field            | Default | Description                                                                                                      |
+| ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------- |
+| `direct_ingress` | `false` | Visitors reach the entrypoint directly. Cloudflare: client IP, viewer TLS, geo and JA4. Spin: `spin-client-addr` |
+
+The setting is read from the baked manifest and has no runtime override. On Spin it cannot be
+combined with an authenticated-header Geo selection. See the
+[Cloudflare](./adapters/cloudflare.md#client-info) and [Spin](./adapters/spin.md#client-info)
+pages for what each declaration means.
+
+### JA4 (Axum only)
+
+`[adapters.axum.ja4]` selects protected CloudFront JA4. Without it, Axum keeps the
+`EDGEZERO__ADAPTER__JA4_*` trusted proxy settings.
+
+```toml
+[adapters.axum.ja4]
+source = "protected-cloudfront"
+```
+
+| Field    | Values                 | Description                                                                        |
+| -------- | ---------------------- | ---------------------------------------------------------------------------------- |
+| `source` | `protected-cloudfront` | Read `CloudFront-Viewer-JA4-Fingerprint` from peers the CloudFront Geo path admits |
+
+It requires a CloudFront or supplied `[adapters.axum.geo]` selection and cannot be combined
+with `EDGEZERO__ADAPTER__JA4_*`. See
+[JA4 from protected CloudFront](./adapters/axum.md#ja4-from-protected-cloudfront).
 
 ## Full Example
 

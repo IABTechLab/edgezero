@@ -3,6 +3,8 @@
 
 #[path = "../../../edgezero-core/tests/fixtures/production_handlers.rs"]
 mod fixture;
+#[cfg(feature = "geo-kv")]
+mod geo_artifact;
 
 use std::cell::Cell;
 use std::env;
@@ -301,6 +303,9 @@ impl Hooks for FixtureApp {
         log::info!("fixture configured");
         if mode().starts_with("geo-") {
             app.set_ingress_admission_policy(|head| {
+                if head.target().path() == "/geo-abort" {
+                    return AdmissionDecision::Abort;
+                }
                 assert!(
                     !head.headers().contains_key("x-origin-verify-fixture"),
                     "origin credential removed before admission"
@@ -372,6 +377,8 @@ impl Hooks for FixtureApp {
             .get("/stream", endless_stream)
             .get("/flood", flood)
             .get("/after", after)
+            .get("/after-task", after_task)
+            .get("/draining-write", draining_write)
             .get("/write", write)
             .get("/read", read)
             .get("/alias", alias)
@@ -401,6 +408,15 @@ impl Hooks for FixtureApp {
 
     fn stores() -> StoresMetadata {
         let selected = mode();
+        if selected == "geo-kv" {
+            return StoresMetadata {
+                kv: Some(StoreMetadata {
+                    ids: &["fixture_geo"],
+                    default: "fixture_geo",
+                }),
+                ..StoresMetadata::default()
+            };
+        }
         if selected.starts_with("geo-") {
             return StoresMetadata::default();
         }
@@ -890,6 +906,38 @@ async fn after() -> Result<&'static str, EdgeError> {
 }
 
 #[action]
+async fn after_task(ctx: RequestContext) -> Result<&'static str, EdgeError> {
+    let millis = env::var("FIXTURE_TASK_MILLIS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(500);
+    ctx.after_response(Duration::from_secs(30), async move {
+        let _guard = WorkGuard("AFTER_TASK_DROPPED");
+        sleep(Duration::from_millis(millis)).await;
+        println!("AFTER_TASK_DONE");
+    })?;
+    Ok("after-task-queued")
+}
+
+/// Registers a KV write after SIGTERM has started draining, while the request is in flight.
+#[action]
+async fn draining_write(ctx: RequestContext) -> Result<&'static str, EdgeError> {
+    let observed = reader(&ctx)?;
+    println!("DISPATCH");
+    while observed.phase() == Some(LifecyclePhase::Ready) {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let store = kv(&ctx, "first")?;
+    ctx.after_response(Duration::from_secs(30), async move {
+        match store.put("persisted", &"after-response-value").await {
+            Ok(()) => println!("AFTER_WRITE_DONE"),
+            Err(error) => println!("AFTER_WRITE_FAILED {error}"),
+        }
+    })?;
+    Ok("draining-write-queued")
+}
+
+#[action]
 async fn finite(ctx: RequestContext) -> Result<&'static str, EdgeError> {
     let observed = reader(&ctx)?;
     let _guard = WorkGuard("FINITE_DROPPED");
@@ -898,7 +946,11 @@ async fn finite(ctx: RequestContext) -> Result<&'static str, EdgeError> {
         sleep(Duration::from_millis(5)).await;
     }
     println!("DRAINING");
-    sleep(Duration::from_millis(80)).await;
+    let millis = env::var("FIXTURE_FINITE_MILLIS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(80);
+    sleep(Duration::from_millis(millis)).await;
     Ok("finite-complete")
 }
 
@@ -1023,6 +1075,10 @@ fn geo_json(outcome: &GeoOutcome) -> Value {
                 json!({"provider": provider.as_str(), "status": match reason {
                     GeoUnavailableReason::MissingMetadata => "missing_metadata",
                     GeoUnavailableReason::UntrustedIngress => "untrusted_ingress",
+                    GeoUnavailableReason::MissingReaderIp => "missing_reader_ip",
+                    GeoUnavailableReason::NoMatch => "no_match",
+                    GeoUnavailableReason::UnsupportedGeography => "unsupported_geography",
+                    _ => "unavailable",
                 }})
             }
             GeoStatus::Error(error) => {
@@ -1074,8 +1130,13 @@ async fn geo_observation(mut ctx: RequestContext) -> Result<Response, EdgeError>
         .headers()
         .get("cloudfront-viewer-country")
         .and_then(|value| value.to_str().ok());
+    #[cfg(feature = "geo-kv")]
+    let kv_reads = geo_artifact::READS.load(Ordering::Relaxed);
+    #[cfg(not(feature = "geo-kv"))]
+    let kv_reads = 0_usize;
     json_response(&json!({
         "geo": geo_json(ctx.geo()),
+        "kv_reads": kv_reads,
         "credential_absent": credential_absent,
         "effective_client": original.effective_client,
         "immutable": ctx.geo() == &original.outcome,
@@ -1163,6 +1224,37 @@ fn run_geo_fixture(selected: &str) -> anyhow::Result<()> {
                     provider: GeoProviderId::new("forged-app-state").expect("fixture provider ID"),
                     status: GeoStatus::Error(GeoError::ProviderFailure),
                 });
+                app.insert_state(Arc::new(StopState(Mutex::new(Some(sender)))));
+                println!("INITIALIZED");
+                Ok(())
+            })
+        },
+    )
+}
+
+#[cfg(feature = "geo-kv")]
+fn run_kv_geo_fixture() -> anyhow::Result<()> {
+    use edgezero_adapter_axum::dev_server::run_app_with_native_stores;
+    use edgezero_adapter_axum::native_stores::NativeStoreOverrides;
+    // The app owns logging in this mode; install one so operator events reach the output.
+    SimpleLogger::new().with_level(LevelFilter::Info).init()?;
+    let options = AxumRunOptions::from_env()?;
+    let mut overrides = NativeStoreOverrides::default();
+    if let Some(root) = env::var_os("FIXTURE_GEO_ARTIFACT") {
+        overrides.insert_kv(
+            "fixture_geo",
+            KvHandle::new(Arc::new(geo_artifact::Artifact(root.into()))),
+        )?;
+    }
+    let (sender, receiver) = oneshot::channel();
+    run_app_with_native_stores::<FixtureApp, _, _>(
+        options,
+        overrides,
+        async move {
+            let _closed = receiver.await;
+        },
+        move |app, _stores| {
+            Box::pin(async move {
                 app.insert_state(Arc::new(StopState(Mutex::new(Some(sender)))));
                 println!("INITIALIZED");
                 Ok(())
@@ -1320,6 +1412,10 @@ fn main() -> anyhow::Result<()> {
     let selected = mode();
     if selected.starts_with("diagnostics") {
         return run_native_fixture(&selected);
+    }
+    #[cfg(feature = "geo-kv")]
+    if selected == "geo-kv" {
+        return run_kv_geo_fixture();
     }
     if selected.starts_with("geo-") {
         return run_geo_fixture(&selected);
