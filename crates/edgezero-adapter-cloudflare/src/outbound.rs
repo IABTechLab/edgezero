@@ -372,6 +372,9 @@ mod worker_impl {
         }
 
         /// Supplies the Worker bindings associated with the inbound request.
+        ///
+        /// Only a client with bindings can present client identities. Without
+        /// them, identity requests fail as `Unsupported` before fetch.
         #[must_use]
         #[inline]
         pub fn with_env(mut self, env: worker::Env) -> Self {

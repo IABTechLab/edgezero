@@ -74,9 +74,12 @@ pub(super) fn resolve(
     let policy = request
         .client_identity_policy()
         .ok_or_else(|| error(ClientIdentityError::Undeclared))?;
+    // Only a client built with `with_env` holds the Worker bindings, for
+    // example one constructed in `configure`. That is application wiring, not
+    // missing operator material.
     let configured = bindings.ok_or_else(|| {
-        error(ClientIdentityError::MaterialMissing {
-            which: ClientIdentityMaterial::Store,
+        error(ClientIdentityError::Unsupported {
+            adapter: "cloudflare",
         })
     })?;
     let binding = configured.lookup(name, policy).map_err(error)?;

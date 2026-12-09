@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use edgezero_core::http::StatusCode;
 use edgezero_core::manifest::ManifestLoader;
 use edgezero_core::{
     ClientIdentityError, ClientIdentityMaterial, ClientIdentityName, ClientIdentityPolicy,
@@ -305,4 +306,41 @@ async fn each_inbound_request_resolves_an_identity_once_and_rechecks_its_hosts()
             "billing https://replacement.example/new",
         ]
     );
+}
+
+#[wasm_bindgen_test]
+async fn a_client_without_worker_bindings_rejects_identities_as_unsupported() {
+    let _timers = NumericTimeoutGuard::install();
+    let fixture = Fixture::new();
+    let loader = ManifestLoader::load_from_str(MANIFEST);
+    // A client an application builds in `configure` has no Worker `Env`.
+    let client = HttpClient::with_client(super::CloudflareOutboundClient::new())
+        .with_client_identity_policy(Arc::new(ClientIdentityPolicy::from_manifest(
+            loader.manifest(),
+        )));
+    let error = client
+        .send(request("https://first.example/send", "prebid-server"))
+        .await
+        .expect_err("identity needs Worker bindings");
+    assert_eq!(
+        error.client_identity_error(),
+        Some(&ClientIdentityError::Unsupported {
+            adapter: "cloudflare"
+        }),
+    );
+    assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(fixture.calls().is_empty());
+    let response = client
+        .send(OutboundRequest::get("https://first.example/send").expect("valid request"))
+        .await
+        .expect("ordinary request uses global fetch");
+    assert_eq!(
+        response
+            .into_bytes_bounded(64)
+            .await
+            .expect("body")
+            .as_ref(),
+        b"global",
+    );
+    assert_eq!(fixture.calls(), ["global https://first.example/send"]);
 }

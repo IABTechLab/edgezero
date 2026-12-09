@@ -283,10 +283,18 @@ and on every redirect hop before using the bound fetcher. Identity requests bypa
 response cache. A missing binding or hosts variable fails the request before fetch.
 To rotate certificates, upload the replacement and redeploy with its new certificate ID.
 
+Only the request's `HttpClient`, from `RequestContext::http_client()`, holds the Worker bindings.
+An `HttpClient` registered as router state in `configure` replaces that client for every
+handler, and `configure` has no Worker `Env`, so identity requests through it fail with
+`Unsupported { adapter: "cloudflare" }` (500) before fetch. Requests without an identity are
+unaffected. Do not register an `HttpClient` as router state in an application that presents
+identities on Cloudflare.
+
 Cloudflare reports `BestEffort` for this capability. To verify certificate presentation, use
 a [remote mTLS binding](https://developers.cloudflare.com/workers/local-development/bindings-per-env/)
-or `wrangler dev --remote` and an origin that requires a client certificate. Check which certificate the origin receives for each selected identity and that
-the origin rejects an ordinary request. Local binding tests cannot verify the TLS handshake.
+or `wrangler dev --remote` and an origin that requires a client certificate. Check which
+certificate the origin receives for each selected identity and that the origin rejects an
+ordinary request. Local binding tests cannot verify the TLS handshake.
 Cloudflare returns HTTP 520 when the destination is a Cloudflare-proxied zone. See the
 [Workers mTLS binding documentation](https://developers.cloudflare.com/workers/runtime-apis/bindings/mtls/).
 

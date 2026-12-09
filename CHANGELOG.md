@@ -100,7 +100,8 @@ settings, and request records.
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
 - Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
-  variable before each fetch. See
+  variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
+  registered as router state rejects identities as `Unsupported`. See
   [Cloudflare client certificates](docs/guide/adapters/cloudflare.md#client-certificates).
 - On Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
   `<name>.private-key` in its Secret Store. `edgezero build`, `serve` and `deploy` reject an
