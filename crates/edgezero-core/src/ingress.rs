@@ -20,6 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::body::Body;
+use crate::client_info::ClientInfo;
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::EdgeError;
 use crate::geo::GeoOutcome;
@@ -236,11 +237,16 @@ pub struct AdmittedIngress {
     head_limits: IngressHeadLimits,
     monotonic_clock: MonotonicClock,
     read_deadline: Deadline,
+    request_client_info: Option<Box<ClientInfo>>,
     request_geo: GeoOutcome,
     request_start: MonotonicInstant,
 }
 
 impl AdmittedIngress {
+    pub(crate) fn client_info(&self) -> Option<ClientInfo> {
+        self.request_client_info.as_deref().cloned()
+    }
+
     pub(crate) fn fallback_max_body_bytes(&self) -> Option<usize> {
         match &self.dispatch_disposition {
             IngressDispatchDisposition::Dispatch => None,
@@ -316,6 +322,15 @@ impl AdmittedIngress {
     #[inline]
     pub fn request_start(&self) -> MonotonicInstant {
         self.request_start
+    }
+
+    pub(crate) fn take_client_info(&mut self) -> Option<ClientInfo> {
+        self.request_client_info.take().map(|info| *info)
+    }
+
+    pub(crate) fn with_client_info(mut self, client_info: Option<ClientInfo>) -> Self {
+        self.request_client_info = client_info.map(Box::new);
+        self
     }
 
     pub(crate) fn with_config_extraction_limits(mut self, limits: ConfigExtractionLimits) -> Self {
@@ -881,6 +896,7 @@ pub(crate) fn apply_admission_policy(
     Ok(IngressAdmissionOutcome::Admitted {
         completion,
         ingress: AdmittedIngress {
+            request_client_info: None,
             request_geo: GeoOutcome::NoSelection,
             config_extraction_limits: ConfigExtractionLimits::default(),
             dispatch_disposition,

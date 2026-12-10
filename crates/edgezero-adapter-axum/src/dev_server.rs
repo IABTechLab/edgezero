@@ -20,11 +20,12 @@ use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::after_response::AfterResponseTracker;
 use crate::diagnostics::{NativeDiagnosticsHandle, NativeSession};
 use crate::outbound_executor::{AxumOutboundExecutor, AxumOutboundExecutorHandle};
 pub use crate::run_options::AxumRunOptions;
 use crate::run_options::{
-    JsonBodyLimit, config_path, failure, native_limit_setting, native_request_setting,
+    JsonBodyLimit, config_path, failure, geo_setting, native_limit_setting, native_request_setting,
     native_settings,
 };
 use crate::trusted_proxy::TrustedProxyPolicy;
@@ -48,6 +49,7 @@ use edgezero_core::config_store::{ConfigStoreError, ConfigStoreHandle, ConfigSto
 use edgezero_core::env_config::EnvConfig;
 use edgezero_core::key_value_store::{KvError, KvHandle};
 use edgezero_core::logging::{BOOT_LOG_LEVEL, BOOT_LOG_TARGET, resolve_logging_level};
+use edgezero_core::manifest::BakedManifest;
 #[cfg(test)]
 use edgezero_core::router::RouterService;
 use edgezero_core::secret_store::SecretHandle;
@@ -63,8 +65,9 @@ use tokio::time::{Instant as NativeInstant, sleep_until};
 use crate::config_store::AxumConfigStore;
 use crate::config_store_limits::ConfigStoreLimits;
 use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
-use crate::geo::NativeGeo;
+use crate::geo::{self, NativeGeo};
 use crate::ingress_config::AxumIngressConfig;
+use crate::ja4::{Ja4Selection, TrustedJa4Header};
 use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
 use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeStoreSource};
 use crate::outbound::AxumOutboundClient;
@@ -324,6 +327,17 @@ impl AxumDevServer {
         self
     }
 
+    /// Reads the client's JA4 from a trusted TLS-terminating proxy's header.
+    ///
+    /// [`Self::run`] and [`Self::serve`] fail before listening when the header is `Forwarded`
+    /// or an `X-Forwarded-*` name, because the listener strips those before it reads JA4.
+    #[must_use]
+    #[inline]
+    pub fn with_trusted_ja4_header(mut self, config: TrustedJa4Header) -> Self {
+        self.native.ja4 = Some(Ja4Selection::Generic(config));
+        self
+    }
+
     /// Uses an explicit incoming-proxy policy, ignoring ambient proxy settings.
     #[must_use]
     #[inline]
@@ -369,6 +383,7 @@ impl From<Stores> for PreparedStores {
 struct NativeHosting {
     diagnostics: NativeDiagnosticsHandle,
     geo: NativeGeo,
+    ja4: Option<Ja4Selection>,
     policy: TrustedProxyPolicy,
     request_records: bool,
 }
@@ -378,6 +393,7 @@ impl Default for NativeHosting {
         Self {
             diagnostics: NativeDiagnosticsHandle::new(),
             geo: NativeGeo::default(),
+            ja4: None,
             policy: TrustedProxyPolicy::no_trust(),
             request_records: true,
         }
@@ -787,6 +803,10 @@ where
     clippy::too_many_arguments,
     reason = "one lifecycle owner carries the validated ingress policy and stop sources"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one lifecycle owner keeps startup, admission, bounded accepts and draining in order"
+)]
 async fn run_owned<Prepare, Stop>(
     listener_source: ListenerSource,
     mode: RunMode,
@@ -822,10 +842,12 @@ where
         }
         prepared = &mut prepare => prepared.inspect_err(|_error| log_native_lifecycle(LifecyclePhase::Starting, "startup_failed", grace, true))?,
     };
-    let service =
-        prepare_service(prepared, ingress, reader.clone(), executor).inspect_err(|_error| {
+    let after_response = AfterResponseTracker::default();
+    let service = prepare_service(prepared, ingress, reader.clone(), executor)
+        .inspect_err(|_error| {
             log_native_lifecycle(LifecyclePhase::Starting, "startup_failed", grace, true);
-        })?;
+        })?
+        .with_after_response_tracker(after_response.clone());
     // Give stop observation another poll before bind/adoption and readiness.
     let listener = tokio::select! {
         biased;
@@ -895,9 +917,11 @@ where
             outcome
         }
         RunMode::ProductionEmbedded(_) | RunMode::ProductionStandalone(_) => {
-            drain_tasks(&mut tasks, grace, signals, outcome).await
+            drain_tasks(&mut tasks, &after_response, grace, signals, outcome).await
         }
     };
+    // Pending tasks are cancelled when the executor drops, whichever way shutdown ended.
+    after_response.warn_abandoned();
     // Service/registry clones are dropped only after every owned connection settles.
     drop(service);
     result
@@ -929,6 +953,10 @@ fn prepare_service(
         native.geo,
     )
     .with_phase(reader);
+    if let Some(selection) = native.ja4 {
+        selection.check_managed()?;
+        service = service.with_ja4_selection(selection);
+    }
     if let Some(registry) = stores.config {
         service = service.with_config_registry(registry);
     }
@@ -969,6 +997,7 @@ fn announce_ready(
 )]
 async fn drain_tasks(
     tasks: &mut Connections,
+    after_response: &AfterResponseTracker,
     grace: Duration,
     signals: &mut Option<Signals>,
     mut outcome: anyhow::Result<()>,
@@ -1002,6 +1031,22 @@ async fn drain_tasks(
         }
     }
     tasks.clear();
+    // Every connection has settled, so no handler can register more work. Tasks share the grace.
+    // An idle tracker wins over a deadline that passed while the select was being set up.
+    if outcome.is_ok() {
+        tokio::select! {
+            biased;
+            signal = next_signal(signals) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "forced_stop", grace, true);
+                outcome = Err(signal.err().unwrap_or_else(|| failure("shutdown", "signal", "forced stop")));
+            }
+            () = after_response.wait_idle() => {}
+            () = sleep_until(deadline) => {
+                log_native_lifecycle(LifecyclePhase::Draining, "grace_exhausted", grace, true);
+                outcome = Err(failure("shutdown", "budget", "grace exhausted"));
+            }
+        }
+    }
     outcome
 }
 
@@ -1182,11 +1227,28 @@ where
     A: Hooks,
     F: FnOnce() -> anyhow::Result<()>,
 {
-    let (env, json_body_limit, native) = capture_dev_environment(vars_os())?;
+    /// Startup error context and warning when this runner skips a baked geo table.
+    const IGNORED_MANIFEST_GEO: &str = "the development runner (run_app, and run_generated_app \
+        without EDGEZERO__STORE_BINDINGS_FILE) ignores [adapters.axum.geo]; only \
+        EDGEZERO__ADAPTER__GEO__* settings select geo here, and run_production_app applies \
+        the table";
+    let (env, json_body_limit, mut native) = capture_dev_environment(vars_os())?;
+    // The dev server ignores the manifest table: its deployment-only values are
+    // usually absent locally. Settings alone opt a dev run into geo.
+    let ignores_manifest_geo = geo::has_manifest_geo(&A::manifest());
+    let resolved = geo::resolve(None, &env, &BakedManifest::Absent, &native.policy);
+    let geo = if ignores_manifest_geo {
+        resolved.context(IGNORED_MANIFEST_GEO)?
+    } else {
+        resolved?
+    };
     if !A::owns_logging() {
         app_logger(&env)
             .init()
             .context("failed to initialize application logger")?;
+    }
+    if ignores_manifest_geo {
+        log::warn!(target: BOOT_LOG_TARGET, "{IGNORED_MANIFEST_GEO}");
     }
     let ingress = AxumIngressConfig::from_env(&env)?;
     let config_limits = ConfigStoreLimits::from_env(&env)?;
@@ -1215,6 +1277,8 @@ where
                 config: build_config_registry(metadata.config, &env, config_limits)?,
                 secrets: build_secret_registry(metadata.secrets, &env),
             };
+            let max_object_bytes = geo.max_object_bytes(None)?;
+            native.geo = geo.prepare(stores.kv(), max_object_bytes).await?;
             prepare_transport(app, stores, json_body_limit, native)
         },
     )
@@ -1236,8 +1300,11 @@ where
                 "not supported by the development runner; use run_generated_app or run_production_app",
             ));
         }
-        let setting = config_path(key, cfg!(windows))
-            .and_then(|path| native_limit_setting(&path).or_else(|| native_request_setting(&path)));
+        let setting = config_path(key, cfg!(windows)).and_then(|path| {
+            native_limit_setting(&path)
+                .or_else(|| native_request_setting(&path))
+                .or_else(|| geo_setting(&path))
+        });
         match (os_value.to_str(), setting) {
             (Some(value), _) => pairs.push((key.to_owned(), value.to_owned())),
             (None, Some(category)) => {
@@ -1249,6 +1316,10 @@ where
     let env = EnvConfig::from_vars(pairs);
     let limit = JsonBodyLimit::from_config(&env)?;
     let (policy, request_records) = native_settings(&env)?;
+    let ja4 = TrustedJa4Header::from_env(&env)?.map(Ja4Selection::Generic);
+    if let Some(selection) = &ja4 {
+        selection.check_managed()?;
+    }
     Ok((
         env,
         limit,
@@ -1257,6 +1328,7 @@ where
             request_records,
             diagnostics: NativeDiagnosticsHandle::new(),
             geo: NativeGeo::default(),
+            ja4,
         },
     ))
 }
@@ -1432,12 +1504,17 @@ where
         &'startup PreparedStores,
     ) -> LocalStartupFuture<'startup>,
 {
-    let geo = options.native_geo()?;
-    let native = NativeHosting {
+    let geo = options.native_geo(&A::manifest())?;
+    let mut native = NativeHosting {
         diagnostics: options.diagnostics(),
         policy: options.trusted_proxy_policy(),
         request_records: options.request_records(),
-        geo,
+        geo: NativeGeo::default(),
+        ja4: Ja4Selection::resolve(
+            &A::manifest(),
+            geo.protected_path(),
+            TrustedJa4Header::from_env(options.env_config())?,
+        )?,
     };
     let ingress = AxumIngressConfig::from_env(options.env_config())?;
     run_local(
@@ -1448,6 +1525,7 @@ where
         async move {
             let metadata = A::stores();
             let sources = NativeSourcePlan::validate(metadata, &options, overrides)?;
+            let max_object_bytes = geo.max_object_bytes(Some(&sources))?;
             if let RunMode::ProductionStandalone(grace) = mode {
                 init_logging::<A>(options.logging_level(), grace)?;
             }
@@ -1460,6 +1538,7 @@ where
                 app.record_store_requirements(),
             )
             .await?;
+            native.geo = geo.prepare(stores.kv(), max_object_bytes).await?;
             let transport = AxumOutboundClient::try_transport()
                 .map_err(|_error| failure("transport", "HTTP client", "initialization failed"))?;
             initialize(&mut app, &stores).await.map_err(|error| {
@@ -2699,6 +2778,40 @@ mod tests {
                 .with_json_body_limit_bytes(0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn development_capture_reads_ja4_trusted_proxy_env() {
+        let header = (
+            OsString::from("EDGEZERO__ADAPTER__JA4_HEADER"),
+            OsString::from("x-ja4"),
+        );
+        let proxies = (
+            OsString::from("EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS"),
+            OsString::from("127.0.0.0/8"),
+        );
+        let (_env, _limit, native) =
+            capture_dev_environment([header.clone(), proxies.clone()]).expect("both JA4 variables");
+        assert!(native.ja4.is_some(), "run_app must pick up the JA4 config");
+        let (_, _, unconfigured) =
+            capture_dev_environment(Vec::<(OsString, OsString)>::new()).expect("no JA4 config");
+        assert!(unconfigured.ja4.is_none());
+        for partial in [header, proxies.clone()] {
+            assert!(
+                capture_dev_environment([partial]).is_err(),
+                "a partial JA4 config must fail startup"
+            );
+        }
+        for name in ["x-forwarded-ja4", "Forwarded"] {
+            let forwarding = (
+                OsString::from("EDGEZERO__ADAPTER__JA4_HEADER"),
+                OsString::from(name),
+            );
+            assert!(
+                capture_dev_environment([forwarding, proxies.clone()]).is_err(),
+                "{name} is stripped before JA4 is read, so startup must fail"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4132,6 +4245,221 @@ mod integration_tests {
         assert_eq!(response.text().await.unwrap(), "hello from dev server");
 
         server.handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_reads_ja4_only_from_trusted_proxy_peers() {
+        use edgezero_core::ja4::{CapturedJa4, Ja4Source, Ja4Unavailable};
+
+        async fn ja4_state(ctx: RequestContext) -> Result<&'static str, EdgeError> {
+            Ok(match ctx.ja4() {
+                Some(CapturedJa4::Captured {
+                    fingerprint,
+                    source: Ja4Source::TrustedProxyHeader,
+                }) if fingerprint.as_str() == "t13d1516h2_8daaf6152771_e5627efa2ab1" => "captured",
+                Some(CapturedJa4::Unavailable(Ja4Unavailable::NotExposed)) => "not_exposed",
+                _ => "unexpected",
+            })
+        }
+
+        // The test client connects from loopback, so only the first policy trusts it.
+        for (trusted_proxies, expected) in
+            [("127.0.0.0/8", "captured"), ("192.0.2.0/24", "not_exposed")]
+        {
+            let listener = TokioTcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let config = AxumDevServerConfig {
+                addr,
+                enable_ctrl_c: false,
+                ingress: AxumIngressConfig::default(),
+            };
+            let trusted = TrustedJa4Header::parse("x-ja4", trusted_proxies)
+                .expect("should parse trusted proxy config");
+            let server = AxumDevServer::with_config(
+                App::new(RouterService::builder().get("/ja4", ja4_state).build()),
+                config,
+            )
+            .with_trusted_ja4_header(trusted);
+            let handle = tokio::spawn(async move {
+                let _result = server.serve(listener, future::pending()).await;
+            });
+
+            let client = reqwest::Client::new();
+            let url = format!("http://{addr}/ja4");
+            let response = send_with_retry(&client, |http_client| {
+                http_client
+                    .get(url.as_str())
+                    .header("x-ja4", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+            })
+            .await;
+            assert_eq!(response.text().await.expect("body"), expected);
+            handle.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_rejects_a_forwarding_ja4_header_before_serving() {
+        use tokio::time::timeout;
+        let listener = TokioTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let config = AxumDevServerConfig {
+            addr: listener.local_addr().expect("local addr"),
+            enable_ctrl_c: false,
+            ingress: AxumIngressConfig::default(),
+        };
+        let trusted = TrustedJa4Header::parse("x-forwarded-ja4", "127.0.0.0/8")
+            .expect("should parse trusted proxy config");
+        let server = AxumDevServer::with_config(App::new(RouterService::builder().build()), config)
+            .with_trusted_ja4_header(trusted);
+        let result = timeout(
+            Duration::from_secs(10),
+            server.serve(listener, future::pending()),
+        )
+        .await
+        .expect("startup must fail instead of serving");
+        let _error = result.expect_err("forwarding headers are stripped before JA4 is read");
+    }
+
+    // Test-only label: the snapshot's `Debug` deliberately hides addresses.
+    async fn client_info_state(ctx: RequestContext) -> Result<String, EdgeError> {
+        use edgezero_core::client_info::{Capture, PeerAddress, UnavailableReason};
+        let info = ctx.client_info().expect("managed listener snapshot");
+        let source = match info.effective_client() {
+            Capture::Captured(address) => format!("{:?}", address.source()),
+            Capture::Unavailable(reason) => format!("{reason:?}"),
+            _ => "unexpected".to_owned(),
+        };
+        let ip = info
+            .effective_client_ip()
+            .map_or_else(|| "none".to_owned(), |ip| ip.to_string());
+        let peer = info.direct_peer().captured().map_or_else(
+            || "none".to_owned(),
+            |peer| PeerAddress::ip(peer).to_string(),
+        );
+        assert_eq!(
+            info.tls_version().unavailable_reason(),
+            Some(UnavailableReason::NotExposed)
+        );
+        Ok(format!("{source}|{ip}|{peer}"))
+    }
+
+    async fn client_info_over_tcp(
+        bind: &str,
+        policy: TrustedProxyPolicy,
+        headers: &[(&str, &str)],
+    ) -> String {
+        let listener = TokioTcpListener::bind(bind)
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let config = AxumDevServerConfig {
+            addr,
+            enable_ctrl_c: false,
+            ingress: AxumIngressConfig::default(),
+        };
+        let server = AxumDevServer::with_config(
+            App::new(
+                RouterService::builder()
+                    .get("/client", client_info_state)
+                    .build(),
+            ),
+            config,
+        )
+        .with_trusted_proxy_policy(policy);
+        let handle = tokio::spawn(async move {
+            let _result = server.serve(listener, future::pending()).await;
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/client");
+        let response = send_with_retry(&client, |http_client| {
+            let mut request = http_client.get(url.as_str());
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            request
+        })
+        .await;
+        let body = response.text().await.expect("body");
+        handle.abort();
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_projects_checked_ingress_into_client_info() {
+        use crate::trusted_proxy::ForwardingHeaderFamily;
+        use edgezero_core::client_info::{ClientIpSource, UnavailableReason};
+        type Case<'case> = (
+            &'case str,
+            TrustedProxyPolicy,
+            &'case [(&'case str, &'case str)],
+            String,
+        );
+
+        let xff = |cidr: &str| {
+            TrustedProxyPolicy::new(ForwardingHeaderFamily::XForwarded, [cidr]).expect("policy")
+        };
+        let direct = format!("{:?}|127.0.0.1|127.0.0.1", ClientIpSource::DirectPeer);
+        let missing = format!(
+            "{:?}|none|127.0.0.1",
+            ClientIpSource::PeerFallback(UnavailableReason::Missing)
+        );
+        let spoofed = [
+            ("x-forwarded-for", "198.51.100.7"),
+            ("forwarded", "for=198.51.100.8"),
+        ];
+        let cases: [Case<'_>; 7] = [
+            (
+                "127.0.0.1:0",
+                TrustedProxyPolicy::no_trust(),
+                &spoofed,
+                direct.clone(),
+            ),
+            ("127.0.0.1:0", xff("192.0.2.0/24"), &spoofed[..1], direct),
+            (
+                "127.0.0.1:0",
+                xff("127.0.0.0/8"),
+                &spoofed[..1],
+                format!(
+                    "{:?}|198.51.100.7|127.0.0.1",
+                    ClientIpSource::TrustedXForwardedFor
+                ),
+            ),
+            ("127.0.0.1:0", xff("127.0.0.0/8"), &[], missing.clone()),
+            (
+                "127.0.0.1:0",
+                xff("127.0.0.0/8"),
+                &[
+                    ("x-forwarded-host", "public.example"),
+                    ("x-forwarded-proto", "https"),
+                ],
+                missing,
+            ),
+            (
+                "127.0.0.1:0",
+                xff("127.0.0.0/8"),
+                &[("x-forwarded-for", "not-an-ip")],
+                format!(
+                    "{:?}|none|127.0.0.1",
+                    ClientIpSource::PeerFallback(UnavailableReason::Rejected)
+                ),
+            ),
+            (
+                "[::1]:0",
+                xff("::1/128"),
+                &[("x-forwarded-for", "2001:db8::7")],
+                format!("{:?}|2001:db8::7|::1", ClientIpSource::TrustedXForwardedFor),
+            ),
+        ];
+        for (bind, policy, headers, expected) in cases {
+            assert_eq!(
+                client_info_over_tcp(bind, policy, headers).await,
+                expected,
+                "{headers:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -3,6 +3,9 @@
 #[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
 pub mod cli;
 
+#[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
+mod after_response;
+
 // `config_store` compiles on host for its `InMemory` test backend; the
 // production `Kv` backend is feature-gated internally.
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
@@ -234,9 +237,11 @@ where
     A: Hooks,
 {
     let stores = A::stores();
+    let mut direct_ingress = false;
     let runtime_variables = match A::manifest() {
         BakedManifest::Absent => RuntimeVariables::default(),
         BakedManifest::Present(manifest) => {
+            direct_ingress = manifest.client_info_direct_ingress("cloudflare");
             let resolved = manifest.environment_for("cloudflare");
             collect_worker_variables(&resolved.variables, |key| {
                 env.var(key).ok().map(|value| value.to_string())
@@ -255,6 +260,7 @@ where
         ctx,
         request::RegistryInputs {
             config_meta: stores.config,
+            direct_ingress,
             kv_meta: stores.kv,
             secret_meta: stores.secrets,
             env_config: &env_config,

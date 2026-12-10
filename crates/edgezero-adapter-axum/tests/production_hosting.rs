@@ -1,6 +1,10 @@
 //! Real local processes, public entrypoints and ordinary main termination output.
 #![cfg(all(feature = "axum", feature = "test-utils", unix))]
 
+#[cfg(all(test, feature = "geo-kv"))]
+#[path = "fixtures/geo_artifact.rs"]
+mod geo_artifact;
+
 #[cfg(test)]
 #[path = "fixtures/native_proxy.rs"]
 mod native_proxy;
@@ -2210,6 +2214,159 @@ mod tests {
     }
 
     #[test]
+    fn sigterm_waits_for_after_response_task_within_the_grace() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut cmd = command("bare", &roots, addr);
+        cmd.env("EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS", "3")
+            .env("FIXTURE_TASK_MILLIS", "1500");
+        let mut server = Server::spawn(cmd, addr);
+        server.ready();
+        let response = server.request("/after-task").expect("after-task response");
+        assert!(response.contains("after-task-queued"), "{response}");
+        assert!(
+            !server.log().contains("AFTER_TASK_DONE"),
+            "the task must still be running when SIGTERM arrives"
+        );
+        let signalled = Instant::now();
+        server.signal("TERM");
+        server.wait_line("AFTER_TASK_DONE");
+        assert!(server.wait().success(), "{}", server.log());
+        assert!(signalled.elapsed() >= Duration::from_millis(1000));
+        assert!(
+            !server.log().contains("grace exhausted"),
+            "{}",
+            server.log()
+        );
+    }
+
+    #[test]
+    fn sigterm_during_a_request_completes_its_after_response_kv_write() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut server = Server::spawn(command("initialized", &roots, addr), addr);
+        server.ready();
+        let mut client = server.socket().expect("draining-write socket");
+        client
+            .write_all(
+                b"GET /draining-write HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n",
+            )
+            .expect("draining-write request");
+        server.wait_line("DISPATCH");
+        server.signal("TERM");
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .expect("draining-write response");
+        assert!(response.contains("draining-write-queued"), "{response}");
+        server.wait_line("AFTER_WRITE_DONE");
+        assert!(server.wait().success(), "{}", server.log());
+        assert!(
+            !server.log().contains("grace exhausted"),
+            "{}",
+            server.log()
+        );
+        let mut restarted = Server::spawn(command("initialized", &roots, addr), addr);
+        restarted.ready();
+        assert!(
+            restarted
+                .request("/read")
+                .expect("persisted")
+                .ends_with("after-response-value"),
+            "{}",
+            restarted.log()
+        );
+        restarted.signal("TERM");
+        assert!(restarted.wait().success());
+    }
+
+    #[test]
+    fn grace_exhaustion_cancels_after_response_task() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut cmd = command("bare", &roots, addr);
+        cmd.env("FIXTURE_TASK_MILLIS", "10000");
+        let mut server = Server::spawn(cmd, addr);
+        server.ready();
+        let response = server.request("/after-task").expect("after-task response");
+        assert!(response.contains("after-task-queued"), "{response}");
+        let signalled = Instant::now();
+        server.signal("TERM");
+        assert!(!server.wait().success(), "{}", server.log());
+        assert!(signalled.elapsed() >= Duration::from_millis(900));
+        assert!(signalled.elapsed() < Duration::from_secs(4));
+        let log = server.log();
+        assert!(log.contains("grace exhausted"), "{log}");
+        assert!(!log.contains("AFTER_TASK_DONE"), "{log}");
+        assert_eq!(log.matches("AFTER_TASK_DROPPED").count(), 1, "{log}");
+    }
+
+    #[test]
+    fn connections_and_after_response_tasks_share_one_grace() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut cmd = command("bare", &roots, addr);
+        // Draining the connection uses most of the 1 s grace; a restarted deadline would not.
+        cmd.env("FIXTURE_TASK_MILLIS", "10000")
+            .env("FIXTURE_FINITE_MILLIS", "800");
+        let mut server = Server::spawn(cmd, addr);
+        server.ready();
+        let queued = server.request("/after-task").expect("after-task response");
+        assert!(queued.contains("after-task-queued"), "{queued}");
+        let mut client = server.socket().expect("finite socket");
+        client
+            .write_all(b"GET /finite HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n")
+            .expect("finite request");
+        server.wait_line("DISPATCH");
+        let signalled = Instant::now();
+        server.signal("TERM");
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .expect("finite response");
+        assert!(response.contains("finite-complete"), "{response}");
+        assert!(!server.wait().success(), "{}", server.log());
+        let elapsed = signalled.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "tasks must not get a fresh grace after connections drain: {elapsed:?}"
+        );
+        let log = server.log();
+        assert!(log.contains("grace exhausted"), "{log}");
+        assert!(!log.contains("AFTER_TASK_DONE"), "{log}");
+    }
+
+    #[test]
+    fn second_signal_during_after_response_wait_forces_stop() {
+        let roots = Roots::new();
+        let addr = address();
+        let mut cmd = command("bare", &roots, addr);
+        cmd.env("EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS", "5")
+            .env("FIXTURE_TASK_MILLIS", "10000");
+        let mut server = Server::spawn(cmd, addr);
+        server.ready();
+        let queued = server.request("/after-task").expect("after-task response");
+        assert!(queued.contains("after-task-queued"), "{queued}");
+        server.signal("TERM");
+        // No connections remain, so shutdown is now waiting for the task.
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            server.child.try_wait().expect("process status").is_none(),
+            "{}",
+            server.log()
+        );
+        let forced = Instant::now();
+        server.signal("INT");
+        assert!(!server.wait().success(), "{}", server.log());
+        assert!(forced.elapsed() < Duration::from_millis(700));
+        let log = server.log();
+        assert!(log.contains("forced stop"), "{log}");
+        assert!(!log.contains("AFTER_TASK_DONE"), "{log}");
+        assert_eq!(log.matches("AFTER_TASK_DROPPED").count(), 1, "{log}");
+    }
+
+    #[test]
     fn second_signal_forces_before_budget_exhaustion() {
         let roots = Roots::new();
         let addr = address();
@@ -2622,6 +2779,156 @@ mod tests {
         value
     }
 
+    #[cfg(feature = "geo-kv")]
+    fn kv_geo_command(cwd: &TempDir, addr: SocketAddr, pin: &str, mode: &str) -> Command {
+        let mut command = geo_command("geo-kv", cwd, addr);
+        command
+            .env("EDGEZERO__ADAPTER__HOST", addr.ip().to_string())
+            .env("EDGEZERO__ADAPTER__PORT", addr.port().to_string())
+            .env("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv")
+            .env("EDGEZERO__ADAPTER__GEO__STORE_ID", "fixture_geo")
+            .env("EDGEZERO__ADAPTER__GEO__READER_IP", mode)
+            .env("EDGEZERO__ADAPTER__GEO__PIN", pin)
+            .env("EDGEZERO__ADAPTER__GEO__LOOKUP_TIMEOUT_MS", "200")
+            .env("EDGEZERO__ADAPTER__GEO__MAX_IN_FLIGHT", "4")
+            .env("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS", "127.0.0.1/32")
+            .env("EDGEZERO__ADAPTER__FORWARDING_HEADER_FAMILY", "forwarded");
+        command
+    }
+
+    #[test]
+    #[cfg(feature = "geo-kv")]
+    fn kv_geo_listener_checks_reader_provenance_and_pinned_objects() {
+        use super::geo_artifact::Artifact;
+        use edgezero_core::geo::kv::{Location, Range, Source, build, hex, node_key};
+        use edgezero_core::key_value_store::KvHandle;
+        use futures::executor::block_on;
+        use std::net::Ipv6Addr;
+
+        let artifact_dir = tempfile::tempdir().expect("artifact");
+        let cwd = tempfile::tempdir().expect("unrelated cwd");
+        let artifact = Arc::new(Artifact(artifact_dir.path().to_owned()));
+        let handle = KvHandle::new(Arc::<Artifact>::clone(&artifact));
+        let start = u128::from(u32::from(Ipv4Addr::new(192, 0, 2, 0)));
+        let v4: Vec<_> = (0..120)
+            .map(|i| Range {
+                start: start + i * 2,
+                end: start + i * 2,
+                location: if i == 1 {
+                    Location::new("XK", "").expect("source country")
+                } else {
+                    Location::new("US", "CA").expect("source country and subdivision")
+                },
+            })
+            .collect();
+        let ip6: Ipv6Addr = "2001:db8::".parse().expect("IPv6");
+        let v6 = [Range {
+            start: u128::from(ip6),
+            end: u128::from(ip6) + 1,
+            location: Location::new("GB", "").expect("country only"),
+        }];
+        let (receipt, manifest, inventory) = block_on(build(
+            &handle,
+            Source {
+                edition: "fixture".into(),
+                files: vec![],
+            },
+            &v4,
+            &v6,
+            1024,
+        ))
+        .expect("fixture dataset");
+        let pin = format!("{}@{}", manifest.generation, hex(&receipt.manifest_hash));
+        let addr = address();
+        let mut command = kv_geo_command(&cwd, addr, &pin, "forwarded-required");
+        command.env("FIXTURE_GEO_ARTIFACT", artifact_dir.path());
+        let mut server = Server::spawn(command, addr);
+        server.ready();
+
+        let missing = geo_response(&server, "CloudFront-Viewer-Country: US\r\n");
+        assert_eq!(missing["geo"]["status"], "missing_reader_ip");
+        assert_eq!(missing["kv_reads"], 3_u64);
+        // A trusted forwarded client needs no forwarded host or scheme.
+        let ipv4 = geo_response(&server, "Forwarded: for=192.0.2.0\r\n");
+        assert_eq!(ipv4["geo"]["subdivision"], "CA");
+        assert_eq!(ipv4["geo"]["trust_basis"], "CheckedForwardedClient");
+        let mapped = geo_response(&server, "Forwarded: for=\"[::ffff:192.0.2.2]\"\r\n");
+        assert_eq!(mapped["geo"]["status"], "unsupported_geography");
+        let gap = geo_response(&server, "Forwarded: for=192.0.2.1\r\n");
+        assert_eq!(gap["geo"]["status"], "no_match");
+        let country_only = geo_response(&server, "Forwarded: for=\"[2001:db8::1]\"\r\n");
+        assert_eq!(country_only["geo"]["country"], "GB");
+        assert!(country_only["geo"]["subdivision"].is_null());
+        let rejected = raw_request(
+            server.addr(),
+            "GET /geo-abort HTTP/1.1\r\nHost: fixture\r\nForwarded: for=192.0.2.238\r\nConnection: close\r\n\r\n",
+        );
+        assert!(rejected.is_empty());
+        let untrusted = geo_response(&server, "Forwarded: for=unknown\r\n");
+        assert_eq!(untrusted["geo"]["status"], "missing_reader_ip");
+        assert_eq!(untrusted["kv_reads"], country_only["kv_reads"]);
+
+        let v4_root = node_key(&manifest.generation, 4, &manifest.ipv4.expect("root").hash);
+        // Last IPv4 object before its root is the second leaf, not read by earlier requests.
+        let mut v4_entries = inventory
+            .iter()
+            .filter(|entry| entry.key.contains("/v4/"))
+            .rev();
+        assert_eq!(v4_entries.next().expect("root").key, v4_root);
+        fs::remove_file(artifact.path(&v4_entries.next().expect("second leaf").key))
+            .expect("remove leaf");
+        for _ in 0..2_u8 {
+            let failed = geo_response(&server, "Forwarded: for=192.0.2.238\r\n");
+            assert_eq!(failed["geo"]["status"], "provider_failure");
+        }
+        finish_geo(&mut server, &cwd);
+        assert_single_store_warning(&server.log(), "192.0.2.238");
+
+        let no_proxy_addr = address();
+        let mut no_proxy = kv_geo_command(&cwd, no_proxy_addr, &pin, "forwarded-required");
+        no_proxy
+            .env_remove("EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS")
+            .env("FIXTURE_GEO_ARTIFACT", artifact_dir.path());
+        assert_kv_geo_startup_rejected(
+            no_proxy,
+            no_proxy_addr,
+            "native_geo: invalid provider selection",
+        );
+
+        fs::remove_file(artifact.path(&v4_root)).expect("remove root");
+        let failed_addr = address();
+        let mut failed_command = kv_geo_command(&cwd, failed_addr, &pin, "direct-peer");
+        failed_command.env("FIXTURE_GEO_ARTIFACT", artifact_dir.path());
+        assert_kv_geo_startup_rejected(
+            failed_command,
+            failed_addr,
+            "pinned KV data could not be prepared",
+        );
+    }
+
+    /// Operators see one IP-free warning per failure reason, not one per request.
+    #[cfg(feature = "geo-kv")]
+    fn assert_single_store_warning(log: &str, reader: &str) {
+        assert!(log.contains("event=geo_ready"), "{log}");
+        assert!(!log.contains(reader), "{log}");
+        assert_eq!(
+            log.matches("event=geo_lookup_failed reason=store").count(),
+            1,
+            "{log}"
+        );
+    }
+
+    #[cfg(feature = "geo-kv")]
+    fn assert_kv_geo_startup_rejected(command: Command, addr: SocketAddr, expected: &str) {
+        let mut startup = Server::spawn(command, addr);
+        assert!(!startup.wait().success());
+        let log = startup.log();
+        assert!(log.contains(expected), "{log}");
+        assert!(!log.contains("INITIALIZED"));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(50))
+            .expect_err("invalid KV Geo configuration never binds");
+    }
+
     fn finish_geo(server: &mut Server, cwd: &TempDir) {
         assert!(
             server
@@ -2639,6 +2946,97 @@ mod tests {
             0,
             "Geo-only startup must not create store roots or local databases"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "geo-cloudfront")]
+    fn geo_hosting_binds_cloudfront_from_manifest_and_settings() {
+        let cwd = tempfile::tempdir().expect("unrelated cwd");
+        let addr = address();
+        let mut command = geo_command("geo-manifest", &cwd, addr);
+        command
+            .env("EDGEZERO__ADAPTER__HOST", addr.ip().to_string())
+            .env("EDGEZERO__ADAPTER__PORT", addr.port().to_string())
+            .env("EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS", "127.0.0.1/32");
+        let mut server = Server::spawn(command, addr);
+        server.ready();
+        let value = geo_response(
+            &server,
+            "CloudFront-Viewer-Country: us\r\nCloudFront-Viewer-Country-Region: ca\r\nx-origin-verify-fixture: ORIGIN_CREDENTIAL_SENTINEL\r\n",
+        );
+        assert_eq!(value["geo"]["status"], "located");
+        assert_eq!(value["geo"]["provider"], "cloudfront");
+        assert_eq!(value["geo"]["country"], "US");
+        assert_eq!(value["geo"]["subdivision"], "CA");
+        assert_eq!(value["geo"]["trust_basis"], "DeclaredProtectedAlb");
+        finish_geo(&mut server, &cwd);
+    }
+
+    #[test]
+    fn geo_dev_runner_ignores_manifest_and_reads_settings() {
+        let cwd = tempfile::tempdir().expect("unrelated cwd");
+        let dev = |settings: &[(&str, &str)]| {
+            let addr = address();
+            let mut command = geo_command("geo-manifest-dev", &cwd, addr);
+            command
+                .env("EDGEZERO__ADAPTER__HOST", addr.ip().to_string())
+                .env("EDGEZERO__ADAPTER__PORT", addr.port().to_string());
+            for (key, value) in settings {
+                command.env(key, value);
+            }
+            let mut server = Server::spawn(command, addr);
+            server.ready();
+            server
+        };
+        let request = "CloudFront-Viewer-Country: US\r\nCloudFront-Viewer-Country-Region: CA\r\n";
+
+        // The baked table lacks networks; the dev server still starts, with geo off.
+        let unselected = dev(&[]);
+        let value = geo_response(&unselected, request);
+        assert_eq!(value["geo"]["status"], "no_selection");
+        drop(unselected);
+
+        // Settings alone opt a dev run in. Without the built-in this fails startup instead.
+        #[cfg(feature = "geo-cloudfront")]
+        {
+            let selected = dev(&[
+                ("EDGEZERO__ADAPTER__GEO__PROVIDER", "cloudfront"),
+                ("EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS", "127.0.0.1/32"),
+                (
+                    "EDGEZERO__ADAPTER__GEO__ORIGIN_CREDENTIAL_HEADER_NAME",
+                    "x-origin-verify-fixture",
+                ),
+            ]);
+            let located = geo_response(&selected, request);
+            assert_eq!(located["geo"]["status"], "located");
+            assert_eq!(located["geo"]["provider"], "cloudfront");
+            assert_eq!(located["geo"]["country"], "US");
+            assert_eq!(located["geo"]["subdivision"], "CA");
+        }
+    }
+
+    #[test]
+    fn geo_hosting_dev_runner_names_ignored_manifest_table() {
+        // The documented split bakes the provider and header and supplies only the networks
+        // at deploy time. The dev runner ignores the table, so the error must say so.
+        let cwd = tempfile::tempdir().expect("unrelated cwd");
+        let (addr, _addr_held) = reserved_address();
+        let mut command = geo_command("geo-manifest-dev", &cwd, addr);
+        command
+            .env("EDGEZERO__ADAPTER__HOST", addr.ip().to_string())
+            .env("EDGEZERO__ADAPTER__PORT", addr.port().to_string())
+            .env("EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS", "127.0.0.1/32");
+        let mut server = Server::spawn(command, addr);
+        assert!(!server.wait().success());
+        let log = server.log();
+        assert!(
+            log.contains("native_geo: invalid provider selection"),
+            "{log}"
+        );
+        assert!(log.contains("ignores [adapters.axum.geo]"), "{log}");
+        assert!(!log.contains("127.0.0.1/32"), "{log}");
+        assert!(!log.contains("INITIALIZED"), "{log}");
+        assert_eq!(fs::read_dir(cwd.path()).expect("unrelated cwd").count(), 0);
     }
 
     #[test]
