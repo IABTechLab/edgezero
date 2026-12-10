@@ -8,11 +8,6 @@
 //! `EDGEZERO_GENERATED_TEST_TARGET_DIR`.
 
 #[cfg(test)]
-#[cfg(unix)]
-#[path = "support/blocking_accept.rs"]
-mod blocking_accept;
-
-#[cfg(test)]
 mod tests {
     #[cfg(unix)]
     mod generated_dynamodb_proof {
@@ -21,7 +16,7 @@ mod tests {
             reason = "group test fixture types and their protocol helpers by responsibility"
         )]
 
-        use crate::blocking_accept::accept_blocking;
+        use edgezero_core::test_net::accept_blocking;
         use std::collections::BTreeMap;
         use std::env;
         use std::fs;

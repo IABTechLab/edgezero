@@ -352,6 +352,16 @@ and `InvalidAssertion` on Axum CloudFront assertions. Applications that need a p
 unsupported-region policy must account for these provider-specific outcomes. Returning a context to an
 ordinary request and constructing a new unmanaged context does not preserve its private Geo result.
 
+For application-owned response headers, use middleware on `Ok(Response)` and install
+`App::set_admitted_error_response_finalizer` for admitted dispatch errors. This optional
+synchronous callback receives `&GeoOutcome` and `&mut Response` after the existing error
+renderer, without resolving the provider again. EdgeZero preserves failure classification,
+rendered status, and required protocol headers. The callback runs only for errors from
+routing, extractors, middleware, and handlers. Errors an adapter raises after admission but
+before routing (opening the request body, record-store requirement validation, and Axum
+outbound transport initialization) bypass it even when Geo was already resolved, as do
+detached and pre-admission errors.
+
 ## CloudFront assertion rules
 
 CloudFront must generate both `CloudFront-Viewer-Country` and

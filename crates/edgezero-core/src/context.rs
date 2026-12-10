@@ -27,7 +27,7 @@ use crate::http::{
 };
 use crate::ingress::{AdmittedIngress, IngressGrant, RequestIngress};
 use crate::ja4::CapturedJa4;
-use crate::outbound::{ForwardedReadDeadline, HttpClient};
+use crate::outbound::{ClientIdentityError, ForwardedReadDeadline, HttpClient};
 use crate::params::PathParams;
 use crate::router::RouteMetadata;
 use crate::store_registry::{
@@ -185,6 +185,7 @@ impl InputGuard {
 enum StoredError {
     BadGateway(String, BadGatewayReason, Option<ProviderFailureDetail>),
     BadRequest(String, Option<ProviderFailureDetail>),
+    ClientIdentity(String, ClientIdentityError),
     ConfigOutOfDate(String, String),
     GatewayTimeout(String, BudgetSource, Option<ProviderFailureDetail>),
     Internal(String, Option<ProviderFailureDetail>),
@@ -249,6 +250,9 @@ impl StoredError {
                 message,
                 field_path,
             } => Self::StoreExtraction(*reason, message.clone(), field_path.clone()),
+            EdgeError::ClientIdentity { name, reason } => {
+                Self::ClientIdentity(name.clone(), reason.clone())
+            }
             EdgeError::UriTooLong { message } => Self::UriTooLong(message.clone()),
             EdgeError::Validation { message } => Self::Validation(message.clone()),
         }
@@ -299,6 +303,10 @@ impl StoredError {
             Self::StoreExtraction(reason, message, field_path) => {
                 EdgeError::store_extraction(*reason, message.clone(), field_path.clone())
             }
+            Self::ClientIdentity(name, reason) => EdgeError::ClientIdentity {
+                name: name.clone(),
+                reason: reason.clone(),
+            },
             Self::UriTooLong(message) => EdgeError::uri_too_long(message.clone()),
             Self::Validation(message) => EdgeError::validation(message.clone()),
         }
@@ -358,12 +366,14 @@ impl RequestContext {
     /// request's scope.
     ///
     /// # Errors
-    /// Returns [`EdgeError::NotImplemented`] when the adapter does not support after-response
-    /// tasks. Returns an internal error for a zero `budget`, a `budget` above
-    /// [`MAX_AFTER_RESPONSE_BUDGET`](crate::after_response::MAX_AFTER_RESPONSE_BUDGET), once the
+    /// Without an installed handle, returns [`EdgeError::NotImplemented`] for any budget.
+    /// An installed handle first returns an internal error for a zero `budget`, a `budget` above
+    /// [`MAX_AFTER_RESPONSE_BUDGET`](crate::after_response::MAX_AFTER_RESPONSE_BUDGET), or once the
     /// request registered
-    /// [`MAX_AFTER_RESPONSE_TASKS`](crate::after_response::MAX_AFTER_RESPONSE_TASKS) tasks, or
-    /// for the adapter's scheduling error. The task is dropped unpolled on error.
+    /// [`MAX_AFTER_RESPONSE_TASKS`](crate::after_response::MAX_AFTER_RESPONSE_TASKS) tasks. If those
+    /// checks pass, returns the adapter's scheduling error, including
+    /// [`EdgeError::NotImplemented`] from an unsupported scheduler. The task is dropped unpolled
+    /// on error.
     #[inline]
     pub fn after_response<F>(&self, budget: Duration, task: F) -> Result<(), EdgeError>
     where

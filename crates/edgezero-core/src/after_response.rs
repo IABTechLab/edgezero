@@ -4,7 +4,10 @@
 //! The task becomes eligible once the request's response attempt ends at the adapter's terminal
 //! egress boundary, and its budget starts at that point. Once the budget expires, the adapter
 //! cancels the task before its next poll; it cannot interrupt a running poll. Adapters without
-//! support install no handle, so registration fails with [`EdgeError::NotImplemented`].
+//! support install either no handle or one that rejects every task. Without a handle,
+//! registration returns [`EdgeError::NotImplemented`] for any budget. An installed handle first
+//! checks the budget and task limit, returning an internal error if either is invalid. A
+//! rejecting scheduler returns [`EdgeError::NotImplemented`] after those checks pass.
 
 use std::fmt;
 use std::future::poll_fn;
@@ -18,7 +21,8 @@ use futures_util::future::LocalBoxFuture;
 
 use crate::error::EdgeError;
 
-/// Message returned when the adapter installed no after-response scheduler for the request.
+/// Message returned when no after-response scheduler is installed for the request. Adapters that
+/// install a rejecting scheduler may use their own message.
 pub const AFTER_RESPONSE_UNSUPPORTED: &str =
     "after-response tasks are not supported by this adapter";
 
