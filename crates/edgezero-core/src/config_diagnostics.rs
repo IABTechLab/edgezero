@@ -337,13 +337,17 @@ pub mod contract_fixture {
     use crate::app_config::{AppConfigMeta, SecretField};
     use crate::blob_envelope::BlobEnvelope;
     use crate::body::Body;
-    use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
+    use crate::config_store::{
+        BoundedStoreRead, ConfigStore, ConfigStoreError, ConfigStoreHandle, ConfigValue,
+        finish_bounded_config_read,
+    };
     use crate::context::RequestContext;
     use crate::error::EdgeError;
     use crate::extractor::AppConfig;
     use crate::http::request_builder;
     use crate::params::PathParams;
     use crate::store_registry::{ConfigStoreBinding, StoreRegistry};
+    use crate::time::{Deadline, MonotonicClock};
 
     /// Approved explanation must stay out of public responses.
     pub const EXPLANATION: &str = "Enable feature bidder-x and rebuild CLI and guest.";
@@ -382,11 +386,31 @@ pub mod contract_fixture {
     struct FixtureStore;
     #[async_trait(?Send)]
     impl ConfigStore for FixtureStore {
-        async fn get(&self, _key: &str) -> Result<Option<String>, ConfigStoreError> {
+        async fn get(&self, _key: &str) -> Result<Option<ConfigValue>, ConfigStoreError> {
             let envelope = BlobEnvelope::new(serde_json::json!({}), "2026-11-13T00:00:00Z".into());
             serde_json::to_string(&envelope)
-                .map(Some)
+                .map(|value| Some(value.into()))
                 .map_err(ConfigStoreError::internal)
+        }
+
+        async fn get_bounded(
+            &self,
+            key: &str,
+            clock: &MonotonicClock,
+            deadline: Deadline,
+            max_backend_bytes: u64,
+            max_value_bytes: u64,
+        ) -> Result<BoundedStoreRead<ConfigValue>, ConfigStoreError> {
+            if deadline.is_expired_at(clock.now()) {
+                return Err(ConfigStoreError::DeadlineExceeded);
+            }
+            finish_bounded_config_read(
+                self.get(key).await,
+                clock,
+                deadline,
+                max_backend_bytes,
+                max_value_bytes,
+            )
         }
     }
 
