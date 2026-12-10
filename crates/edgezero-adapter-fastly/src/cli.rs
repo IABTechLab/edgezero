@@ -41,6 +41,8 @@ use edgezero_adapter::scaffold::{
 use edgezero_core::env_config::{EnvConfig, merge_env_defaults};
 use edgezero_core::manifest::Manifest;
 use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use walkdir::WalkDir;
 
 static FASTLY_ADAPTER: FastlyCliAdapter = FastlyCliAdapter;
@@ -4205,15 +4207,15 @@ fn list_config_store_entries(store_id: &str) -> Result<Vec<ConfigStoreItem>, Str
 
 /// RFC 3339 (`2026-07-13T03:27:42Z`) -> unix seconds, rounded UP on any fraction.
 ///
-/// `timestamp()` FLOORS the sub-second part, and the current time the age gate
+/// `unix_timestamp()` FLOORS the sub-second part, and the current time the age gate
 /// compares against is also floored. A creation floored DOWN makes a key look
 /// OLDER: a true age of 59.002s (created `...:42.998Z`) would compute as 60s and
 /// pass a 60s `--older-than` almost a full second early. Rounding creation UP
 /// keeps the computed age conservative -- a key never ages into deletion early.
 fn parse_rfc3339_secs(raw: &str) -> Option<u64> {
-    let stamp = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
-    let secs = stamp.timestamp();
-    let rounded_up = if stamp.timestamp_subsec_nanos() > 0 {
+    let stamp = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
+    let secs = stamp.unix_timestamp();
+    let rounded_up = if stamp.nanosecond() > 0 {
         secs.checked_add(1)?
     } else {
         secs
@@ -11143,11 +11145,14 @@ echo 'unexpected' >&2; exit 1
     /// An RFC-3339 stamp `secs` in the past (the shape Fastly returns).
     #[cfg(unix)]
     fn stamp_secs_ago(secs: u64) -> String {
-        let delta = chrono::Duration::seconds(i64::try_from(secs).unwrap_or(0));
-        let now = chrono::Utc::now();
-        now.checked_sub_signed(delta)
+        let delta = time::Duration::seconds(i64::try_from(secs).unwrap_or(0));
+        let now = OffsetDateTime::now_utc();
+        now.checked_sub(delta)
             .unwrap_or(now)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            .replace_nanosecond(0)
+            .expect("zero is a valid nanosecond")
+            .format(&Rfc3339)
+            .expect("UTC stamps format as RFC 3339")
     }
 
     /// Every chunk of `envelope` as the listing would return it: REAL keys and

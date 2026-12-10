@@ -54,7 +54,6 @@ base64 = "=0.23.1"
 brotli = "=9.1.5"
 brotli-decompressor = "=6.4.2"
 bytes = "=1.12.2"
-chrono = "0.4"
 compression-codecs = { version = "=0.4.49", default-features = false, features = ["brotli", "gzip", "zlib"] }
 compression-core = "=0.4.34"
 crc32fast = "=1.5.6"
@@ -126,6 +125,7 @@ subtle = "2"
 # docs/audits/2026-10-27-spin-sdk-eager-progress.md.
 spin-sdk = { version = "=8.0.0", default-features = false, features = ["http", "key-value", "variables"] }
 tempfile = "3"
+time = "0.3"
 toml_edit = "0.25"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

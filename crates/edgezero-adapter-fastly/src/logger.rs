@@ -9,8 +9,14 @@ use edgezero_core::logging::{
 use log::LevelFilter;
 #[cfg(feature = "fastly")]
 use std::sync::OnceLock;
+use time::OffsetDateTime;
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
 
 static INSTALLATION: ManagedLoggerInstallation<Configuration> = ManagedLoggerInstallation::new();
+/// UTC with millisecond precision and a trailing `Z`, e.g. `2026-06-17T18:42:31.123Z`.
+const LOG_TIMESTAMP: &[BorrowedFormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
 #[cfg(feature = "fastly")]
 static OVERRIDE: OnceLock<Result<Option<LevelFilter>, ManagedLoggerError>> = OnceLock::new();
 
@@ -41,7 +47,9 @@ fn build_dispatch(logger: Box<dyn log::Log>, level: LevelFilter) -> fern::Dispat
         .format(|out, message, record| {
             out.finish(format_args!(
                 "{} {} {} {}",
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                OffsetDateTime::now_utc()
+                    .format(LOG_TIMESTAMP)
+                    .unwrap_or_default(),
                 record.level(),
                 record.target(),
                 message
@@ -129,6 +137,7 @@ mod tests {
     use log::{Level, LevelFilter, Log as _, Metadata, Record};
     use std::env;
     use std::process::{Command, Stdio};
+    use time::macros::datetime;
 
     struct Foreign;
     impl log::Log for Foreign {
@@ -137,6 +146,16 @@ mod tests {
         }
         fn flush(&self) {}
         fn log(&self, _record: &Record<'_>) {}
+    }
+
+    #[test]
+    fn log_timestamp_truncates_to_utc_milliseconds() {
+        assert_eq!(
+            datetime!(2026-06-17 18:42:31.998_999_999 UTC)
+                .format(super::LOG_TIMESTAMP)
+                .unwrap(),
+            "2026-06-17T18:42:31.998Z"
+        );
     }
 
     #[test]
