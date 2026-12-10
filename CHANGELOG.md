@@ -18,6 +18,12 @@
   `tokio-rustls 0.26.6`, `toml 1.2`, `walkdir 3` and `rusqlite 0.43`, whose bundled SQLite moves
   from 3.53.2 to 3.54.1 for the Spin local config writer. The test harness moves to `nix 0.32`,
   `sha2 0.11` and `syn 3`.
+- **Breaking:** the native AWS stores move to `aws-config 1.14.0`, the DynamoDB SDK `1.143.0`, the
+  Secrets Manager SDK `1.132.0`, `aws-smithy-runtime-api 1.22.3` and `aws-types 1.8.0`, and their
+  clients to behavior version `v2026_11_17`. Retries use Retry Behavior 2.1 (50 ms base backoff for
+  non-throttling errors; HTTP 5xx no longer poisons connections), and requests get a default
+  5-minute read timeout until response headers arrive. Applications that name an earlier
+  `BehaviorVersion` under `deny(warnings)` must move to `v2026_11_17` or allow `deprecated`.
 
 ### Axum diagnostics and proxy trust
 

@@ -404,7 +404,7 @@ pub(super) fn loopback_client(
     // the service endpoint is explicit in the DynamoDB config. There is no
     // profile, web-identity, IMDS, environment-credential, or endpoint lookup.
     let shared = runtime.block_on(
-        aws_config::defaults(BehaviorVersion::v2026_01_12())
+        aws_config::defaults(BehaviorVersion::v2026_11_17())
             .region(Region::new(REGION))
             .credentials_provider(Credentials::new(
                 "fixture-access-key",
