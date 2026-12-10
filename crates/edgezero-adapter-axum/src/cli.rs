@@ -1032,6 +1032,14 @@ mod tests {
     }
 
     #[test]
+    fn client_identities_are_unsupported() {
+        assert_eq!(
+            AXUM_ADAPTER.capability(Capability::OutboundClientIdentity),
+            CapabilitySupport::Unsupported
+        );
+    }
+
+    #[test]
     fn adapter_platform_metadata_matches_runtime_metadata() {
         let metadata = AXUM_ADAPTER.platform_metadata();
 
