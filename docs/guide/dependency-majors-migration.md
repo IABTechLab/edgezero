@@ -29,7 +29,7 @@ time as the EdgeZero dependency:
 | `log-fastly` | `0.12` | `=0.13.3`               | Fastly adapter              |
 | `spin-sdk`   | `6`    | `=8.0.0` from crates.io | Spin adapter                |
 | `validator`  | `0.20` | `0.21`                  | Any typed app config        |
-| `rusqlite`   | `0.32` | `0.40`                  | Only if you use it directly |
+| `rusqlite`   | `0.32` | `0.43`                  | Only if you use it directly |
 
 Keep the audited SDK requirements exact, including
 `worker = { version = "=0.9.0", default-features = false, features = ["http"] }`
