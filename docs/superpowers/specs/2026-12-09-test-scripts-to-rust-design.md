@@ -25,7 +25,8 @@ guards open.
 
 ## Goals
 
-- No `.mjs` test, check or runner remains under `scripts/`.
+- No `.mjs` test, check or runner remains under `scripts/`. The hosted egress collector
+  `qualify_response_egress.mjs` stays: it is a tool, not a test (Resolved Question 1).
 - No shell script under `scripts/` contains assertion logic, except `run_test_nonzero.sh`
   (see Decisions).
 - `run_tests.sh` runs every step of the `host-tests` job in `test.yml`, apart from an explicit
@@ -109,10 +110,11 @@ The requester asked to convert as much as reasonable and left this choice to the
 
 ## Disposition Of Every File In `scripts/`
 
-### Stays As Shell
+### Stays As A Script
 
 | File | Why it stays | Change |
 | --- | --- | --- |
+| `qualify_response_egress.mjs` | Hosted evidence collector whose wire behavior comes from Node (Resolved Question 1) | None. Its Node test moves to Rust |
 | `test_integration.sh` | Builds and starts the harness | None |
 | `run_tests.sh` | Local entry point named by CLAUDE.md and docs | Replace `node` lines with harness calls. Run every check through `scripts/test_integration.sh check`. Add the CI checks it skips today |
 | `run_test_nonzero.sh` | Wraps cargo test with a nonzero-count guard. 199 inventory bindings | None. Its Node tests move to Rust |
@@ -144,7 +146,7 @@ The requester asked to convert as much as reasonable and left this choice to the
 | File | Notes |
 | --- | --- |
 | `smoke_test_kv.sh`, `smoke_test_config.sh`, `smoke_test_secrets.sh`, `smoke_test_config_key_override.sh`, `spin_version_guard.sh` | A demo smoke phase against `examples/app-demo` for all four adapters, run in CI. Reuse the harness's existing runtime launchers rather than `fastly compute serve` or a global `wrangler`. Keep `app-demo-cli` (`config push`, `--key`, `--local`, `serve`) as real subprocesses: it is part of what is tested. The Spin version floor joins the harness's existing Spin tool checks. The Spin Cloud section (today gated by `SKIP_SPIN_CLOUD_SMOKE`) needs a Fermyon login, which CLAUDE.md forbids in tests. Port it with a fake `spin` executable on `PATH` that records the `spin cloud key-value set` call, so the Cloud dispatch is still asserted without credentials |
-| `qualify_response_egress.mjs` and `qualify_response_egress.test.mjs` | Pending open question 1. Recommended: keep the collector in Node and move only its test into the harness, driving the collector as a subprocess like the shell scripts that stay |
+| `qualify_response_egress.test.mjs` | Decision 1: the collector `qualify_response_egress.mjs` stays in Node. Its test moves into the harness and drives the collector as a subprocess, like the shell scripts that stay |
 
 ### Moves To The Owning Crate
 
@@ -200,9 +202,11 @@ importer of the `yaml` package.
 - The Spin Cloud smoke runs against a fake `spin` on `PATH`.
 - The five inventory commands keep their current, narrow scope.
 
-## Open Questions
+## Resolved Questions
 
-1. **Hosted egress collector.** `qualify_response_egress.mjs` records how a deployed origin
+Both were settled on 2026-12-09 in favor of the recommended option.
+
+1. **Hosted egress collector (decided: keep in Node, move its test).** `qualify_response_egress.mjs` records how a deployed origin
    behaves when a client stops reading, reads slowly or disconnects. Its wire behavior comes
    from Node internals (`https.request` with `agent: false`, buffering before backpressure,
    chunk boundaries that set the pause count, and how `destroy()` closes the connection).
@@ -213,7 +217,7 @@ importer of the `yaml` package.
    - Port it, after first characterizing the Node client against a local TLS server and
      proving the Rust client matches on the wire. That needs a root-certificate source the
      harness does not have today.
-2. **Smoke scripts have drifted.** A run on e0bf8402 (macOS) passed 3 of 13 script/adapter
+2. **Smoke scripts have drifted (decided: update stale assertions, list each change).** A run on e0bf8402 (macOS) passed 3 of 13 script/adapter
    combinations. The Fastly and Cloudflare failures came from the local tools (Fastly CLI
    16.0.0 instead of 17.2.0, no `wrangler` version set). The rest are stale assertions:
    - The secrets scripts expect the 500 body to contain "required secret is not configured";
