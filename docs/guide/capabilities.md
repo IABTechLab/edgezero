@@ -347,9 +347,9 @@ not included. These limitations block whole-response-lifetime certification.
 
 ## After-Response Task Matrix
 
-| Capability             | Axum               | Cloudflare  | Fastly             | Spin        |
-| ---------------------- | ------------------ | ----------- | ------------------ | ----------- |
-| `after-response-tasks` | BoundedCooperative | Unsupported | BoundedCooperative | Unsupported |
+| Capability             | Axum               | Cloudflare         | Fastly             | Spin        |
+| ---------------------- | ------------------ | ------------------ | ------------------ | ----------- |
+| `after-response-tasks` | BoundedCooperative | BoundedCooperative | BoundedCooperative | Unsupported |
 
 `ctx.after_response(budget, task)` registers a task while a request is handled. The task becomes
 eligible once the response attempt ends at the adapter's terminal egress boundary, whatever the
@@ -361,8 +361,8 @@ request's tasks are released, so a task cannot register more tasks. A request ma
 (`MAX_AFTER_RESPONSE_BUDGET`); registration beyond either limit returns an internal error. Start
 outbound requests inside the task.
 
-Both supporting adapters are `BoundedCooperative`: the budget cannot interrupt a running poll, so
-CPU-bound or blocking work overruns it.
+All three supporting adapters are `BoundedCooperative`: the budget cannot interrupt a running poll,
+so CPU-bound or blocking work overruns it.
 
 - Axum spawns each task on the server's executor and releases it when Hyper drops the response body.
   Production shutdown (`run_production_app*` on SIGINT or Unix SIGTERM, `run_app_with_options*` and
@@ -377,8 +377,18 @@ CPU-bound or blocking work overruns it.
   inside the same outbound scope. The deadline is checked before every poll of a task; a blocked
   hostcall cannot be preempted. The tasks delay the next request on a reused
   `serve_app` instance, and a caller-sent native replacement after an uncommitted delivery.
-- Cloudflare and Spin install no scheduler, so registration returns `501 Not Implemented`. Cloudflare
-  `waitUntil` support is tracked in [#478](https://github.com/IABTechLab/edgezero/issues/478).
+- Cloudflare registers gated tasks with Workers `waitUntil`. Tasks start after the adapter's
+  response writer terminates (or bodyless native handoff), including delivery failure and
+  disconnect. Each task's budget starts at release, and the task runs with a fresh outbound
+  callback scope. Workers independently shares an allowance of up to
+  30 seconds after response completion or disconnect across all `waitUntil` calls; platform
+  CPU/memory limits or earlier termination can shorten execution. Tasks have no persistence or
+  automatic retry. See [Workers context limits](https://developers.cloudflare.com/workers/runtime-apis/context/#waituntil).
+- Spin rejects registrations that pass core's budget and task-limit checks with `501 Not Implemented`
+  and the message `after-response tasks are not supported by the Spin adapter`
+  (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`). The task is dropped without being polled.
+  Core returns `500` for a zero budget or a budget above 30 seconds before calling the scheduler. A
+  refused registration does not use one of the 64 task slots, so Spin never reaches the task limit.
 
 ## Outbound Matrix
 
@@ -394,6 +404,7 @@ CPU-bound or blocking work overruns it.
 | `outbound-batch-completion-order`       | Native                            | Native                            | BestEffort⁴                         | Native                            |
 | `outbound-batch-slot-isolation`         | Native                            | Native                            | BestEffort⁴                         | Native                            |
 | `outbound-cache-bypass`                 | Native                            | Native                            | Native                              | Native                            |
+| `outbound-client-identity`              | Unsupported                       | Unsupported                       | Native                              | Unsupported                       |
 | `outbound-complete-resource-accounting` | Unsupported[^resource-accounting] | Unsupported[^resource-accounting] | Unsupported[^resource-accounting]   | Unsupported[^resource-accounting] |
 | `outbound-connect-timeout`              | BestEffort                        | BestEffort                        | Native[^connect-timeout]            | BestEffort                        |
 | `outbound-header-fidelity`              | Native                            | BestEffort⁸                       | Native                              | BestEffort[^spin-header-fidelity] |
@@ -699,6 +710,14 @@ Spin receives the canonicalized entries through `allowed_outbound_hosts`. Cloudf
 need a build-time destination list. Fastly creates deterministic dynamic backends from the
 canonical target. Axum applies the same manifest validation even though the native client does
 not require provider host registration.
+
+## Client Identities
+
+`outbound-client-identity` covers presenting a declared TLS client certificate on outbound
+requests. Fastly reads the binding from a config store and a secret store and is `Native`.
+Cloudflare, Spin and Axum reject identity requests before I/O until their bindings land. An
+identity's runtime hosts list must stay inside `[capabilities.outbound].hosts`. See
+[Client Certificates (mTLS)](/guide/proxying#client-certificates-mtls).
 
 ## Limits And Accounting
 

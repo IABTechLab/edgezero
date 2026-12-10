@@ -95,6 +95,7 @@ impl Args {
                 "benchmark",
                 "assembly",
                 "record-contract",
+                "client-identity",
                 "outbound-readiness",
                 "outbound-client-progress",
                 "outbound-progress",
@@ -112,6 +113,10 @@ impl Args {
         require(
             a.suite != "record-contract" || a.adapter == "fastly",
             "record contract requires --adapter fastly",
+        )?;
+        require(
+            a.suite != "client-identity" || a.adapter == "fastly",
+            "client identity contract requires --adapter fastly",
         )?;
         require(
             !matches!(
@@ -1065,6 +1070,16 @@ mod argument_tests {
     }
 
     #[test]
+    fn client_identity_suite_selects_only_fastly() {
+        for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
+            let result = Args::parse_from(
+                ["--adapter", adapter, "--suite", "client-identity"].map(str::to_owned),
+            );
+            assert_eq!(result.is_ok(), adapter == "fastly", "{adapter}");
+        }
+    }
+
+    #[test]
     fn record_contract_suite_selects_only_fastly() {
         for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
             let result = Args::parse_from(
@@ -1988,6 +2003,11 @@ esac
     #[test]
     fn record_contract_build_cancellation_reaps_cargo_and_descendants() {
         assert_cargo_cancellation("fastly", "record-contract");
+    }
+
+    #[test]
+    fn client_identity_build_cancellation_reaps_cargo_and_descendants() {
+        assert_cargo_cancellation("fastly", "client-identity");
     }
 
     #[test]

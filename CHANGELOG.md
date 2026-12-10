@@ -68,6 +68,47 @@ settings, and request records.
   Geo headers before the received-head preparer, admission and middleware run. Read
   `ctx.geo()` instead of those headers.
 
+### Admitted error response finalizer
+
+- Add `App::set_admitted_error_response_finalizer`, an optional synchronous callback for
+  rendered admitted dispatch errors. It runs once after the error renderer with the request's
+  existing `GeoOutcome` and `&mut Response`, and never resolves Geo again. EdgeZero then
+  restores the rendered status, required protocol headers and failure classification. Without
+  a finalizer, behavior is unchanged.
+- The callback covers errors from routing, extractors, middleware and handlers. Errors an
+  adapter raises after admission but before routing (opening the request body, record-store
+  requirement validation and Axum outbound transport initialization) bypass it even when Geo
+  was already resolved, as do detached and pre-admission errors. Use middleware for
+  successful responses, including application-returned error statuses. See
+  [Read the immutable request outcome](docs/guide/native-geo.md#read-the-immutable-request-outcome).
+
+### Outbound client identities (mTLS)
+
+- Declare a TLS client identity with `[capabilities.outbound.client-identities.<name>]`. Names are
+  1 to 64 characters of `[a-z0-9-]` and cannot start or end with `-`. The optional `config-store`
+  and `secret-store` fields default to the declared store defaults. The new
+  `outbound-client-identity` capability is `Native` on Fastly and `Unsupported` on Cloudflare,
+  Spin and Axum. Select an identity per request with
+  `OutboundRequest::client_identity(ClientIdentityName)`. Redirect hops keep the identity and are
+  checked again, and identity responses bypass the provider's response cache. See
+  [Client Certificates (mTLS)](docs/guide/proxying.md#client-certificates-mtls).
+- Refusals return `EdgeError::ClientIdentity`, and `EdgeError::client_identity_error()` gives the
+  `ClientIdentityError`. `Undeclared`, `RequiresHttps` and `Unsupported` answer 500.
+  `MaterialMissing`, `MaterialInvalid` and `HostNotAllowed` answer 503, or 502 for a redirect hop,
+  including a redirect to `http`. Response bodies carry only fixed text for the status.
+- `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
+  as router state. Build a client the application keeps elsewhere in `configure` with
+  `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- Only Fastly presents identities; Cloudflare, Spin and Axum reject them as `Unsupported`. On
+  Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
+  `<name>.private-key` in its Secret Store. `edgezero build`, `serve` and `deploy` reject an
+  identity whose stores cannot be resolved, through the new `Adapter::validate_client_identities`
+  hook, which the CLI capability gate calls for the selected adapter. Rotate by writing the key
+  before the certificate. See
+  [Fastly client certificates](docs/guide/adapters/fastly.md#client-certificates).
+- Fastly dynamic backend names now use the `ez_b31v2_` prefix instead of `ez_b31v1_`. Hashes for
+  backends without an identity are otherwise unchanged.
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
@@ -147,16 +188,26 @@ settings, and request records.
   rejects `credential_variable` in `[adapters.axum.geo]` and
   `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.
 
-### After-Response Tasks (#476)
+### After-Response Tasks (#476, #478)
+
+- Cloudflare runs gated `waitUntil` tasks after terminal response egress, with fresh
+  outbound scopes and budgets measured from release. Workers lifetime limits
+  still apply; tasks have no persistence or automatic retries.
 
 - Add `RequestContext::after_response(budget, task)` and the adapter-facing
   `edgezero_core::after_response::{AfterResponseScheduler, AfterResponseHandle}`. A task becomes
   eligible after the response attempt ends; its budget starts then, and the adapter cancels it
   before its next poll once the budget expires. A request may register at most 64 tasks, each with
   a budget of at most 30 s (`MAX_AFTER_RESPONSE_TASKS`, `MAX_AFTER_RESPONSE_BUDGET`). Adapters
-  without support return `501 Not Implemented` at registration.
+  without support return `501 Not Implemented` when no handle is installed or after an installed
+  handle's budget and task-limit checks pass.
 - Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
-  Cloudflare and Spin `Unsupported` (tracked in #478 and #483).
+  Cloudflare `BoundedCooperative` (#478), and Spin `Unsupported`.
+- Spin installs a rejecting after-response scheduler on every converted request. Registrations
+  that pass core's budget and task-limit checks receive a `501` naming the adapter
+  (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`), instead of core's generic message (#483).
+  A zero or over-limit budget on Spin now returns `500` before reaching the scheduler, instead
+  of the generic `501` returned when no handle was installed.
 - Axum production shutdown (`run_production_app*`, `run_app_with_options*`,
   `run_app_with_native_stores`) now waits for registered after-response tasks within the existing
   shutdown grace, after connections drain. Tasks still pending at the grace make shutdown fail with
@@ -295,6 +346,16 @@ settings, and request records.
   structure only:
   `config validate --adapter axum --store-bindings <path>`. See the
   [native celld stores guide](docs/guide/native-celld-stores.md).
+
+### Bounded record update (#535)
+
+`RecordHandle::update` reads a record, asks a caller's planner for its replacement and writes
+it with `IfGenerationMatch`, or `Add` after a miss. After a lost precondition it reads and
+plans again, up to a caller-supplied number of attempts, and reports `Written`, `Skipped`,
+`Conflict` or `StaleRead` with the number of conflicts. A re-read that returns the rejected
+generation or misses ends the update as `StaleRead`. Errors are not retried and
+`MutationUncertain` is never replayed. Providers without record operations report
+`Unsupported`.
 
 ### Portable HTTP And Request Lifecycles (PR #275)
 

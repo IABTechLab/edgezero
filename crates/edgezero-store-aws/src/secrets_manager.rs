@@ -148,10 +148,16 @@ impl AwsPreparation {
                     .operation_timeout(operation_budget)
                     .operation_attempt_timeout(attempt_budget)
                     .build();
+                let customized_request = request.customize();
+                #[cfg(test)]
+                #[expect(
+                    clippy::shadow_reuse,
+                    reason = "test-only instrumentation keeps the production request path included in test builds"
+                )]
+                let customized_request = customized_request.interceptor(tests::SdkExecutionProbe);
                 let result = timeout(
                     operation_budget,
-                    request
-                        .customize()
+                    customized_request
                         .config_override(
                             aws_sdk_secretsmanager::Config::builder().timeout_config(per_operation),
                         )
@@ -197,6 +203,8 @@ impl AwsPreparation {
 }
 
 fn classify_operation_error(error: &SdkError<GetSecretValueError>) -> PreparationError {
+    #[cfg(test)]
+    tests::record_attempt_timeout(error);
     if matches!(error, SdkError::TimeoutError(_))
         || matches!(error, SdkError::DispatchFailure(failure) if failure.is_timeout())
     {
@@ -307,16 +315,53 @@ mod tests {
     use aws_sdk_secretsmanager::operation::get_secret_value::GetSecretValueOutput;
     use aws_sdk_secretsmanager::primitives::Blob;
     use bytes::Bytes;
+    use edgezero_core::test_net::accept_blocking;
     use std::io::{Error as IoError, ErrorKind};
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    /// How long the holding fixture waits for the client to abandon an unanswered attempt.
+    /// This bounds the fixture read after accept; it does not identify the client's timeout
+    /// cause, since an attempt may already have ended before the fixture accepts it.
+    const HOLD_BOUND: Duration = Duration::from_secs(5);
+
     const TEST_ARN: &str = "arn:aws:secretsmanager:us-east-1:111122223333:secret:fixture-AbCdEf";
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+    static SDK_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+    static OBSERVED_ATTEMPT_TIMEOUT: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug)]
+    pub(super) struct SdkExecutionProbe;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the execution observer must retain the SDK defaults for every other pipeline hook"
+    )]
+    impl aws_sdk_secretsmanager::config::Intercept for SdkExecutionProbe {
+        fn name(&self) -> &'static str {
+            "test-sdk-execution-count"
+        }
+
+        fn read_before_execution(
+            &self,
+            _context: &aws_sdk_secretsmanager::config::interceptors::BeforeSerializationInterceptorContextRef<'_>,
+            _config: &mut aws_sdk_secretsmanager::config::ConfigBag,
+        ) -> Result<(), aws_smithy_runtime_api::box_error::BoxError> {
+            SDK_EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// One connection the SDK opened against `holding_fixture`.
+    struct HeldConnection {
+        /// The client closed the connection within `HOLD_BOUND`.
+        closed_by_client: bool,
+    }
 
     struct LoopbackFixture {
         listener: TcpListener,
@@ -338,7 +383,6 @@ mod tests {
     #[derive(Clone)]
     enum FixtureResponse {
         Decryption,
-        Delay(Duration),
         Denied,
         InternalError,
         InvalidRequest,
@@ -346,6 +390,44 @@ mod tests {
         Missing,
         Oversize,
         Success,
+    }
+
+    pub(super) fn record_attempt_timeout(
+        error: &SdkError<aws_sdk_secretsmanager::operation::get_secret_value::GetSecretValueError>,
+    ) {
+        if !matches!(error, SdkError::TimeoutError(_)) {
+            return;
+        }
+        // aws-smithy-runtime 1.16.0 exposes no typed kind/duration accessor for its private
+        // MaybeTimeoutError. Recheck this exact comparison when upgrading the pinned SDK.
+        // Source text is compared locally and never printed or retained.
+        let mut source: Option<&dyn std::error::Error> = Some(error);
+        while let Some(source_error) = source {
+            if source_error.to_string()
+                == "operation attempt timeout (single attempt) occurred after 100ms"
+            {
+                OBSERVED_ATTEMPT_TIMEOUT.store(true, Ordering::Relaxed);
+            }
+            source = source_error.source();
+        }
+    }
+
+    #[expect(
+        clippy::print_stdout,
+        reason = "only fixed verified timeout markers reach the parent fixture"
+    )]
+    fn report_timeout_evidence() {
+        assert_eq!(
+            SDK_EXECUTIONS.load(Ordering::Relaxed),
+            1,
+            "preparation must issue one SDK send; the SDK alone owns retries"
+        );
+        assert!(
+            OBSERVED_ATTEMPT_TIMEOUT.load(Ordering::Relaxed),
+            "the pinned SDK must report the exact 100 ms attempt timeout before sanitization"
+        );
+        println!("sdk-executions: 1");
+        println!("sdk-attempt-timeout: 100ms");
     }
 
     fn assert_sdk_fixture_scope() {
@@ -364,58 +446,84 @@ mod tests {
         );
     }
 
+    /// Decode and validate complete SDK requests; timeout attempts may close before completion.
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "None means incomplete; malformed fixture requests must fail rather than look incomplete"
+    )]
+    fn decode_request(received: &[u8]) -> Option<(String, String)> {
+        let header_end = received
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")?
+            .checked_add(4)
+            .expect("header offset fits request");
+        let headers = String::from_utf8_lossy(&received[..header_end]).to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:").map(str::trim))
+            .and_then(|value| value.parse::<usize>().ok())
+            .expect("SDK content length");
+        let body_end = header_end
+            .checked_add(length)
+            .expect("bounded request body end fits usize");
+        let body = String::from_utf8_lossy(received.get(header_end..body_end)?).into_owned();
+        assert!(headers.contains("x-amz-target: secretsmanager.getsecretvalue"));
+        assert!(
+            body.contains(TEST_ARN),
+            "request must contain the fictional fixture ARN"
+        );
+        Some((headers, body))
+    }
+
+    #[test]
+    fn fixture_decoder_waits_for_complete_headers_and_body() {
+        let body = serde_json::json!({"SecretId": TEST_ARN}).to_string();
+        let head = format!(
+            "POST / HTTP/1.1\r\nX-Amz-Target: secretsmanager.GetSecretValue\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        assert!(decode_request(b"POST / HTTP/1.1\r\n").is_none());
+        assert!(decode_request(head.as_bytes()).is_none());
+        let request = format!("{head}{body}");
+        let (headers, decoded) = decode_request(request.as_bytes()).expect("complete request");
+        assert!(headers.contains("x-amz-target: secretsmanager.getsecretvalue"));
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    #[should_panic(expected = "SDK closed before the complete request")]
+    fn scripted_fixture_rejects_incomplete_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
+        let mut client =
+            TcpStream::connect(listener.local_addr().expect("address")).expect("client");
+        client
+            .write_all(b"POST / HTTP/1.1\r\n")
+            .expect("partial headers");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("close incomplete request");
+        let (stream, _) = accept_blocking(&listener).expect("accept");
+        let _response = respond(stream, FixtureResponse::Success);
+    }
+
     fn respond(mut stream: TcpStream, response: FixtureResponse) -> (String, String) {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("request read timeout");
         let mut request = Vec::new();
         let mut chunk = [0_u8; 4096];
-        let header_end = loop {
-            let read = stream.read(&mut chunk).expect("read request headers");
-            assert_ne!(read, 0, "SDK closed before request headers");
-            request.extend_from_slice(&chunk[..read]);
-            if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                break end
-                    .checked_add(4)
-                    .expect("header terminator offset fits request");
+        let (headers, body) = loop {
+            if let Some(decoded) = decode_request(&request) {
+                break decoded;
             }
-            assert!(request.len() < 64 * 1024, "bounded fixture request headers");
-        };
-        let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
-        let content_length = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:").map(str::trim))
-            .and_then(|value| value.parse::<usize>().ok())
-            .expect("SDK content length");
-        let body_end = header_end
-            .checked_add(content_length)
-            .expect("bounded request body end fits usize");
-        while request.len() < body_end {
-            let read = stream.read(&mut chunk).expect("read request body");
-            assert_ne!(read, 0, "SDK closed before request body");
+            let read = stream.read(&mut chunk).expect("read complete SDK request");
+            assert_ne!(read, 0, "SDK closed before the complete request");
             request.extend_from_slice(&chunk[..read]);
-        }
-        let body = String::from_utf8_lossy(&request[header_end..body_end]).into_owned();
-        assert!(headers.contains("x-amz-target: secretsmanager.getsecretvalue"));
-        assert!(
-            body.contains(TEST_ARN),
-            "request must contain only the fictional fixture ARN"
-        );
-        if let FixtureResponse::Delay(delay) = response {
-            thread::sleep(delay);
-            let payload = b"{\"SecretString\":\"VALUE_SENTINEL\"}";
-            let _header_write = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            );
-            let _body_write = stream.write_all(payload);
-            return (headers, body);
-        }
+            assert!(request.len() < 64 * 1024, "bounded fixture request");
+        };
         let (status, code, payload) = match response {
             FixtureResponse::Decryption => (400_u16, "Bad Request", r#"{"__type":"DecryptionFailure","message":"VALUE_SENTINEL"}"#.to_owned()),
             FixtureResponse::Denied => (400_u16, "Bad Request", r#"{"__type":"AccessDeniedException","message":"ARN_SENTINEL CREDENTIAL_SENTINEL"}"#.to_owned()),
-            FixtureResponse::Delay(_) => return (headers, body),
             FixtureResponse::InternalError => (500_u16, "Internal Server Error", r#"{"__type":"InternalServiceError","message":"SDK_ERROR_SENTINEL"}"#.to_owned()),
             FixtureResponse::InvalidRequest => (400_u16, "Bad Request", r#"{"__type":"InvalidRequestException","message":"ARN_SENTINEL is scheduled for deletion"}"#.to_owned()),
             FixtureResponse::Json(payload) => (200_u16, "OK", payload),
@@ -429,6 +537,82 @@ mod tests {
             .write_all(response_body)
             .expect("write response body");
         (headers, body)
+    }
+
+    /// Accepts every connection the SDK opens and never answers, so the client's attempt
+    /// deadline is the only thing that ends each attempt. The deadline runs from the start of
+    /// the attempt, so a descheduled child can abandon a connection before writing its request;
+    /// that is recorded as a client-side close, not treated as a fixture failure.
+    fn holding_fixture() -> (
+        String,
+        Arc<AtomicBool>,
+        thread::JoinHandle<Vec<HeldConnection>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind literal loopback only");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(30))
+                .expect("fixture deadline fits the monotonic clock");
+            let mut held = Vec::new();
+            loop {
+                // Read the flag before accepting: once the child has exited, every connection it
+                // opened is already queued, so draining until `WouldBlock` counts all of them.
+                let stopping = worker_stop.load(Ordering::Acquire);
+                match accept_blocking(&listener) {
+                    Ok((stream, peer)) => {
+                        assert!(peer.ip().is_loopback(), "fixture peer must be loopback");
+                        held.push(hold(stream));
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if stopping {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "SDK child did not finish");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture accept failed: {error}"),
+                }
+            }
+            held
+        });
+        (endpoint, stop, worker)
+    }
+
+    fn hold(mut stream: TcpStream) -> HeldConnection {
+        stream
+            .set_read_timeout(Some(HOLD_BOUND))
+            .expect("held connection bound");
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let closed_by_client = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break true,
+                Ok(read) => {
+                    received.extend_from_slice(&chunk[..read]);
+                    assert!(received.len() < 64 * 1024, "bounded held request");
+                }
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => break true,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    break false;
+                }
+                Err(error) => panic!("held connection read failed: {error}"),
+            }
+        };
+        // Complete requests are validated identically to scripted responses; an attempt
+        // that times out before writing its full request remains legitimate.
+        let _request = decode_request(&received);
+        HeldConnection { closed_by_client }
     }
 
     fn loopback_fixture(responses: Vec<FixtureResponse>) -> (String, LoopbackFixture) {
@@ -447,7 +631,7 @@ mod tests {
             let mut bodies = Vec::new();
             for response in responses {
                 let stream = loop {
-                    match worker_listener.accept() {
+                    match accept_blocking(&worker_listener) {
                         Ok((stream, peer)) => {
                             assert!(peer.ip().is_loopback(), "fixture peer must be loopback");
                             break stream;
@@ -788,19 +972,32 @@ mod tests {
 
     #[test]
     fn real_sdk_attempt_timeout_is_observed_without_an_outer_retry_loop() {
-        let (endpoint, fixture) =
-            loopback_fixture(vec![FixtureResponse::Delay(Duration::from_millis(350))]);
+        let (endpoint, stop, fixture) = holding_fixture();
         let child = isolated_sdk_child(&endpoint, "timeout");
-        let requests = fixture.join().expect("fixture thread");
+        stop.store(true, Ordering::Release);
+        let held = fixture.join().expect("fixture thread");
         assert!(
             child.status.success(),
             "timeout child failed: {}",
             String::from_utf8_lossy(&child.stderr)
         );
-        assert_eq!(
-            requests.len(),
-            1,
-            "SDK timeout behavior is inside the one provider operation"
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            output.contains("sdk-executions: 1\n"),
+            "exactly one SDK send is required"
+        );
+        assert!(
+            output.contains("sdk-attempt-timeout: 100ms\n"),
+            "the SDK must identify the configured 100 ms attempt timeout"
+        );
+        assert!(
+            (1..=3).contains(&held.len()),
+            "only the SDK's own attempts (at most 3) reach the fixture: {} connections",
+            held.len()
+        );
+        assert!(
+            held.iter().all(|connection| connection.closed_by_client),
+            "the SDK must abandon every unanswered fixture connection"
         );
     }
 
@@ -812,6 +1009,10 @@ mod tests {
     #[expect(
         clippy::print_stdout,
         reason = "the child reports its closed error category to the parent fixture"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one child entry point maps every scripted SDK scenario to its expected outcome"
     )]
     #[tokio::test]
     async fn sdk_child_entry() {
@@ -836,8 +1037,10 @@ mod tests {
             crate::settings::AwsPreparationLimits {
                 connect_timeout_ms: 50,
                 attempt_timeout_ms: 100,
-                operation_timeout_ms: 500,
-                preparation_timeout_ms: 2_000,
+                // Far beyond the attempt deadline, so only the attempt deadline can end an
+                // unanswered attempt.
+                operation_timeout_ms: 10_000,
+                preparation_timeout_ms: 12_000,
                 ..crate::settings::AwsPreparationLimits::default()
             }
         } else {
@@ -849,6 +1052,9 @@ mod tests {
         )
         .expect("valid session");
         let result = session.prepare_secrets(&settings, "runtime").await;
+        if scenario == "timeout" {
+            report_timeout_evidence();
+        }
         match scenario.as_str() {
             "retry" | "current" | "stage" | "version" | "dedup" => {
                 let handle = result.expect("fixture-backed mapped secret prepares");

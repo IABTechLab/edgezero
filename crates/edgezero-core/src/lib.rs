@@ -57,6 +57,9 @@ pub mod store_registry;
 /// module docs. Enable via the `test-utils` feature in `[dev-dependencies]`.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_env;
+/// Native socket helpers for cross-crate test fixtures.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-utils")))]
+pub mod test_net;
 pub mod time;
 
 pub use body::{Body, BodyPayload, BodyStream};
@@ -95,18 +98,19 @@ pub use manifest::{
     canonicalize_outbound_host,
 };
 pub use outbound::{
-    ContentTypeIneligibility, ContentTypeProvenance, DEFAULT_MAX_DECODER_BYTES,
-    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_OUTBOUND_REQUEST_BODY_BYTES, HttpClient,
-    IndependentOutboundProgress, OutboundBatch, OutboundBatchAccumulator, OutboundBatchCheck,
-    OutboundBatchContext, OutboundBatchDriverEvent, OutboundBatchFailure,
-    OutboundBatchInsertFailure, OutboundBatchItem, OutboundBatchMergeFailure, OutboundBatchNext,
-    OutboundBatchResults, OutboundBatchTermination, OutboundCachePolicy, OutboundCollectedSlot,
-    OutboundCropFocus, OutboundDispatchRequest, OutboundExchangeFailure, OutboundExchangeOwner,
-    OutboundFollowFailure, OutboundFollowResult, OutboundFuture, OutboundHead,
-    OutboundHeaderFidelity, OutboundHeaderInput, OutboundHttpClient, OutboundImageFormat,
-    OutboundImageOptimizerOptions, OutboundImageOptimizerRegion, OutboundLocationEvidence,
-    OutboundPending, OutboundPreparedBatch, OutboundProgressRuntime, OutboundProxyMarker,
-    OutboundRedirectAction, OutboundRedirectContext, OutboundRedirectLimit,
+    ClientCertificateChain, ClientIdentityError, ClientIdentityHosts, ClientIdentityMaterial,
+    ClientIdentityMetadata, ClientIdentityName, ClientIdentityPolicy, ContentTypeIneligibility,
+    ContentTypeProvenance, DEFAULT_MAX_DECODER_BYTES, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_OUTBOUND_REQUEST_BODY_BYTES, HttpClient, IndependentOutboundProgress, OutboundBatch,
+    OutboundBatchAccumulator, OutboundBatchCheck, OutboundBatchContext, OutboundBatchDriverEvent,
+    OutboundBatchFailure, OutboundBatchInsertFailure, OutboundBatchItem, OutboundBatchMergeFailure,
+    OutboundBatchNext, OutboundBatchResults, OutboundBatchTermination, OutboundCachePolicy,
+    OutboundCollectedSlot, OutboundCropFocus, OutboundDispatchRequest, OutboundExchangeFailure,
+    OutboundExchangeOwner, OutboundFollowFailure, OutboundFollowResult, OutboundFuture,
+    OutboundHead, OutboundHeaderFidelity, OutboundHeaderInput, OutboundHttpClient,
+    OutboundImageFormat, OutboundImageOptimizerOptions, OutboundImageOptimizerRegion,
+    OutboundLocationEvidence, OutboundPending, OutboundPreparedBatch, OutboundProgressRuntime,
+    OutboundProxyMarker, OutboundRedirectAction, OutboundRedirectContext, OutboundRedirectLimit,
     OutboundRedirectStopReason, OutboundRequest, OutboundRequestParts, OutboundResizeFilter,
     OutboundResponse, OutboundResponseContext, OutboundScope, OutboundScopeKind,
     OutboundScopeOwner, OutboundSendMode, OutboundSlotResult, OutboundTask, OutboundTime,
