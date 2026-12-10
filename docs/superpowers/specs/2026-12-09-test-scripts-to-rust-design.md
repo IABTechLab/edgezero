@@ -86,7 +86,8 @@ The work fails, even if it compiles and CI is green, if:
   Changing `command` does not disturb the reviewed-leg digest, which hashes only leg keys
   (`src/evidence/cutover/catalog.rs`).
 - Required CI job and check names do not change.
-- CI pins (toolchain, Viceroy, Spin, Wrangler, `celld 0.6.3`, Docker image digests) do not change.
+- Existing CI pins (toolchain, Viceroy, Spin, Wrangler, `celld 0.6.3`, Docker image digests) do not change.
+  The demo smoke port adds one new pin, `wasm-bindgen-cli` 0.2.129, which app-demo's lockfile requires.
 - Some proofs only run on Linux (the celld TLS proof) or need Docker (AWS emulators, celld fleet,
   geo KV). On other hosts they must fail or report unverified, never pass.
 - Historical documents under `docs/superpowers/` are not rewritten. Live guides are updated.
@@ -152,7 +153,7 @@ The requester asked to convert as much as reasonable and left this choice to the
 
 | File | New home |
 | --- | --- |
-| `celld_store_tls_terminator.mjs` | A Rust TLS proxy inside `crates/edgezero-cli/tests/celld_generated_proof.rs`, which is its only caller. Removes the Node prerequisite from that proof |
+| `celld_store_tls_terminator.mjs` | A Rust TLS proxy in `crates/edgezero-cli/tests/support/celld_tls_proxy.rs`, shared by the celld generated proof and the geo KV proof. Removes the Node prerequisite from both |
 | `run_native_celld_integration.mjs` and its test | Binary checks (pinned `celld 0.6.3`, not a modified build, executable unchanged during the run) move into the Rust proofs. `stock_records_interop.rs` already checks the version. CI calls the cargo tests through `run_test_nonzero.sh` |
 | `run_celld_store_fleet_proof.mjs` and its test | An ignored test in `crates/edgezero-store-celld/tests/`, beside `stock_records_interop.rs`. It reads `applyWindowMs` from `services/celld-store/src/index.js` rather than copying it. Local-only, as today |
 | `native_aws_test_admin.mjs` and its test | Rust emulator administration used by `crates/edgezero-cli/tests/native_aws_emulator_proof.rs` and by the geo KV proof |
@@ -226,6 +227,27 @@ Both were settled on 2026-12-09 in favor of the recommended option.
 
    Options: update each assertion to today's intended behavior while porting, listing every
    change in the PR (recommended), or treat each mismatch as an app-demo defect and fix the app.
+
+## Refinements From Planning
+
+The implementation plan (`docs/superpowers/plans/2026-12-09-test-scripts-to-rust.md`) settles the
+builder's choices and records every further refinement in its "Appendix: Spec Deltas". The ones
+that change this document's statements:
+
+- `check feature-matrix` stays out of `check` with no selector, because it runs 32 `cargo check`
+  builds. CI and `run_tests.sh` call it explicitly.
+- Changing the five inventory `command` fields also changes the inventory file hash pinned in
+  `H/src/evidence/cutover/reviewed_tests.rs`, and two tasks change functions whose fingerprints are
+  pinned in `reviewed_owners.json`. Both are reviewed updates, flagged in the PR.
+- `host-tests` steps that only check out, cache, install toolchains, read pins or upload artifacts
+  are a closed, named setup list. They run no test or check, so they need no allowlist reason.
+- Demo smoke runs as `--suite demo-smoke`, the last phase of each adapter's `--suite ci`.
+  Cloudflare runs on the pinned request-fidelity `wrangler dev`, because `serve.cjs` needs a
+  Miniflare export that CI's Wrangler lacks.
+- Porting the smoke tests found two product defects: Spin does not read the config that
+  `config push --local` writes when the runtime config label has no `path` (D1), and
+  `config diff` does not detect Spin Cloud (D2). By default the suite works around D1 in its own
+  staged copy and drops the one D2 assertion; fixing either is an opt-in plan task.
 
 ## Left To The Builder
 
