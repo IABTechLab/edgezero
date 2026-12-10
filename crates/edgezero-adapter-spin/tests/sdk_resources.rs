@@ -452,7 +452,11 @@ mod tests {
         assert!(parts.body.is_stream());
         let fields = request_fields(&parts.method, &parts.body, &mut parts.headers).unwrap();
         assert_eq!(fields.get("content-length"), vec![b"4096".to_vec()]);
-        assert!(fields.get("transfer-encoding").is_empty());
+        assert!(
+            fields.get("transfer-encoding").is_empty(),
+            "{:?}",
+            fields.get("transfer-encoding")
+        );
     }
 
     #[test]
@@ -612,7 +616,11 @@ mod tests {
             &mut HeaderMap::new(),
         )
         .unwrap();
-        assert!(fields.get("content-length").is_empty());
+        assert!(
+            fields.get("content-length").is_empty(),
+            "{:?}",
+            fields.get("content-length")
+        );
     }
 
     #[test]
@@ -631,7 +639,11 @@ mod tests {
         assert!(!parts.headers.contains_key("transfer-encoding"));
         let fields = request_fields(&parts.method, &parts.body, &mut parts.headers).unwrap();
         assert_eq!(fields.get("content-length"), vec![b"3".to_vec()]);
-        assert!(fields.get("transfer-encoding").is_empty());
+        assert!(
+            fields.get("transfer-encoding").is_empty(),
+            "{:?}",
+            fields.get("transfer-encoding")
+        );
         for method in [Method::DELETE, Method::OPTIONS] {
             let mut empty_request =
                 OutboundRequest::new(method, "http://example.com/".parse().unwrap())
@@ -648,8 +660,16 @@ mod tests {
                 &mut empty_parts.headers,
             )
             .unwrap();
-            assert!(empty_fields.get("content-length").is_empty());
-            assert!(empty_fields.get("transfer-encoding").is_empty());
+            assert!(
+                empty_fields.get("content-length").is_empty(),
+                "{:?}",
+                empty_fields.get("content-length")
+            );
+            assert!(
+                empty_fields.get("transfer-encoding").is_empty(),
+                "{:?}",
+                empty_fields.get("transfer-encoding")
+            );
         }
     }
 

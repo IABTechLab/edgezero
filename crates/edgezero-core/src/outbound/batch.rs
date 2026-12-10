@@ -189,7 +189,6 @@ impl BatchProducer {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for BatchProducer {
     fn drop(&mut self) {
         drop(self.owner.take());

@@ -418,7 +418,6 @@ mod response_probe {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for ProbeInstallation {
         fn drop(&mut self) {
             INSTALLED.with(|slot| {
@@ -428,7 +427,6 @@ mod response_probe {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for SourceLease {
         fn drop(&mut self) {
             self.0.released.set(true);
@@ -1673,10 +1671,6 @@ mod exchange_tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl<Output> Drop for ScriptedFuture<Output> {
         fn drop(&mut self) {
             self.drops.set(self.drops.get().saturating_add(1));
@@ -1703,7 +1697,6 @@ mod exchange_tests {
 
     struct TimerRegistration(Arc<Mutex<TimerState>>);
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for TimerRegistration {
         fn drop(&mut self) {
             let mut state = self.0.lock().expect("timer registration");
@@ -2107,10 +2100,6 @@ mod exchange_tests {
 
         struct DropSignal(Rc<Cell<u32>>);
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.set(self.0.get().saturating_add(1));

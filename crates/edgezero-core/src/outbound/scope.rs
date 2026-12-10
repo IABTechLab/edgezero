@@ -301,7 +301,6 @@ impl fmt::Debug for OutboundScopeOwner {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for OutboundScopeOwner {
     #[inline]
     fn drop(&mut self) {
@@ -472,7 +471,6 @@ impl OutboundScope {
 
     /// Runs an already-owned provider task with scope/progress activation, without registering
     /// another cancellation root. Pending handles and batch producers own that registration.
-    #[must_use]
     #[inline]
     pub fn run<T>(
         &self,
@@ -703,7 +701,6 @@ impl<T: 'static> fmt::Debug for Revocable<T> {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl<T: 'static> Drop for Revocable<T> {
     fn drop(&mut self) {
         self.revoke();
@@ -717,7 +714,6 @@ impl Cleanup {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for WakeOnDrop {
     fn drop(&mut self) {
         if let Some(waiting) = self.0.take() {
@@ -726,7 +722,6 @@ impl Drop for WakeOnDrop {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for Provisional {
     fn drop(&mut self) {
         if self.armed
@@ -757,14 +752,12 @@ impl<T: 'static> Root for Node<T> {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for RestoreCurrent {
     fn drop(&mut self) {
         CURRENT.with(|current| current.replace(self.0.take()));
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for RestoreActive<'_> {
     fn drop(&mut self) {
         self.0.set(false);
@@ -894,7 +887,6 @@ mod tests {
         static WAKE_ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for DropAction {
         fn drop(&mut self) {
             if let Some(action) = self.0.take() {
@@ -903,7 +895,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for WakeAction {
         fn drop(&mut self) {
             let action = DROP_ACTION.with(|stored| stored.borrow_mut().take());
@@ -973,7 +964,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Release {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));

@@ -686,8 +686,7 @@ fn collect_spin_component_ids(parsed: &toml::Value) -> Vec<String> {
         .as_table()
         .and_then(|root| root.get("component"))
         .and_then(toml::Value::as_table)
-        .map(|components| components.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|components| components.keys().cloned().collect())
 }
 
 /// Read `[application].name` from `spin.toml`. Required by the

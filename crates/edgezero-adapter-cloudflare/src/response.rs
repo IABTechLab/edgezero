@@ -609,10 +609,6 @@ mod platform {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for WorkersEgressIo {
         fn drop(&mut self) {
             self.abort();
@@ -724,10 +720,6 @@ mod platform {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for AbortWait {
         fn drop(&mut self) {
             let waiting = self.waker.borrow_mut().take();
@@ -1251,8 +1243,16 @@ mod platform {
                     assert_eq!(cause, ResponseEgressOutcome::ConversionError);
                     assert_eq!(polls.get(), 0);
                     assert!(retained.upgrade().is_none());
-                    assert!(fixture.completed.reports().is_empty());
-                    assert!(fixture.observed.reports().is_empty());
+                    assert!(
+                        fixture.completed.reports().is_empty(),
+                        "{:?}",
+                        fixture.completed.reports()
+                    );
+                    assert!(
+                        fixture.observed.reports().is_empty(),
+                        "{:?}",
+                        fixture.observed.reports()
+                    );
                     start_fallback(method, cause, *attempt, &fixture.clock, &mut committer)
                         .expect("status conversion fallback")
                 }
@@ -1365,7 +1365,6 @@ mod platform {
 
         struct DropCounter(Rc<Cell<usize>>);
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for DropCounter {
             fn drop(&mut self) {
                 self.0.set(self.0.get().checked_add(1).expect("drop count"));
@@ -1452,7 +1451,11 @@ mod platform {
             entered_pending
                 .await
                 .expect("source actually returned Pending");
-            assert!(fixture.observed.reports().is_empty());
+            assert!(
+                fixture.observed.reports().is_empty(),
+                "{:?}",
+                fixture.observed.reports()
+            );
             assert_eq!(source_drops.get(), 0);
             assert_eq!(owner_drops.get(), 0);
             assert!(!controller.signal().aborted());
@@ -2894,7 +2897,11 @@ mod tests {
         };
         assert!(!response.transmits_body);
         assert!(!polled.get());
-        assert!(state.borrow().writes.is_empty());
+        assert!(
+            state.borrow().writes.is_empty(),
+            "{:?}",
+            state.borrow().writes
+        );
         assert_eq!(observer.reports()[0].bytes_written, 0);
     }
 

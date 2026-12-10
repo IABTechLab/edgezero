@@ -567,7 +567,7 @@ mod tests {
             .list_keys_page("p/", first.cursor.as_deref(), 10)
             .await
             .unwrap();
-        assert!(empty.keys.is_empty());
+        assert!(empty.keys.is_empty(), "{:?}", empty.keys);
         assert!(empty.cursor.is_some());
         assert_eq!(fixture.count().await, 2);
         kv.list_keys_page("p/", empty.cursor.as_deref(), 10)

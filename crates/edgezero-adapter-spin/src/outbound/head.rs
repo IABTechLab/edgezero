@@ -58,7 +58,6 @@ mod tests {
 
     struct SourceLease(Arc<AtomicUsize>);
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for SourceLease {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);

@@ -85,7 +85,6 @@ pub fn request_options(
 
 #[doc(hidden)]
 #[inline]
-#[must_use]
 pub fn deadline_stream(
     source: BodyStream,
     budget: DispatchBudget,

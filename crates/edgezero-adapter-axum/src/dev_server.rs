@@ -473,10 +473,6 @@ impl Signals {
         }
     }
 
-    #[expect(
-        clippy::integer_division_remainder_used,
-        reason = "tokio select branch arithmetic"
-    )]
     async fn next(&mut self) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
@@ -615,10 +611,6 @@ async fn serve_with_stores(
 ) -> anyhow::Result<()> {
     struct ShutdownOnDrop(Option<ShutdownSender<()>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for ShutdownOnDrop {
         fn drop(&mut self) {
             if let Some(sender) = self.0.take() {
@@ -795,10 +787,6 @@ where
     }))
 }
 
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio select branch arithmetic"
-)]
 #[expect(
     clippy::too_many_arguments,
     reason = "one lifecycle owner carries the validated ingress policy and stop sources"
@@ -991,10 +979,6 @@ fn announce_ready(
     Ok(())
 }
 
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio select branch arithmetic"
-)]
 async fn drain_tasks(
     tasks: &mut Connections,
     after_response: &AfterResponseTracker,
@@ -3196,7 +3180,7 @@ mod tests {
         let empty: [(&str, &str); 0] = [];
         let resolution = resolve_addr(&EnvConfig::from_vars(empty));
         assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -3207,7 +3191,7 @@ mod tests {
         ]);
         let resolution = resolve_addr(&env);
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 3000)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -3215,7 +3199,7 @@ mod tests {
         let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__HOST", "0.0.0.0")]);
         let resolution = resolve_addr(&env);
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 8787)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -3431,20 +3415,12 @@ mod bounded_ingress_tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Server {
         fn drop(&mut self) {
             self.task.abort();
@@ -5158,10 +5134,6 @@ mod native_store_tests {
         reads: Arc<AtomicUsize>,
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for ProbeConfig {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);

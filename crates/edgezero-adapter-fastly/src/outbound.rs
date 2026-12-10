@@ -2045,7 +2045,6 @@ mod fastly_impl {
 
         struct NativeEncodedLease;
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for NativeEncodedLease {
             fn drop(&mut self) {
                 NATIVE_ENCODED_OUTSTANDING.set(
@@ -2267,7 +2266,6 @@ mod fastly_impl {
             }
         }
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for NativeSdkTrace {
             fn drop(&mut self) {
                 NATIVE_SDK_OBSERVER.with(|observer| {
@@ -5462,7 +5460,7 @@ mod fastly_impl {
                     ..
                 })
             ));
-            assert!(observed.writes.is_empty());
+            assert!(observed.writes.is_empty(), "{:?}", observed.writes);
             assert_eq!(observed.finishes, 0);
             assert_eq!(observed.waits, 0);
         }
@@ -6176,7 +6174,6 @@ mod fastly_impl {
             use std::task::{Context, Waker};
 
             struct TimerOwner(Arc<AtomicUsize>);
-            #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
             impl Drop for TimerOwner {
                 fn drop(&mut self) {
                     self.0.fetch_add(1, Ordering::SeqCst);
@@ -6396,7 +6393,7 @@ mod fastly_impl {
                 trace.entered + Duration::from_millis(100)
             );
             let (pairs, remainder) = events.as_chunks::<2>();
-            assert!(remainder.is_empty());
+            assert!(remainder.is_empty(), "{remainder:?}");
             for [registration, send] in pairs {
                 assert_eq!(registration.0, "register");
                 assert_eq!(*send, ("send", registration.1.clone()));
@@ -7308,7 +7305,6 @@ mod send_failure_policy_tests {
         use std::sync::{Arc, Mutex};
 
         struct Reply(Arc<AtomicU64>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Reply {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -7474,10 +7470,6 @@ mod send_failure_policy_tests {
         use std::sync::{Arc, Mutex};
 
         struct Release(Arc<AtomicU64>);
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "Drop::pin_drop is unstable and conflicts with drop"
-        )]
         impl Drop for Release {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);

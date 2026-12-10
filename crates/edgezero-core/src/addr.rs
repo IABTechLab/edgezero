@@ -108,7 +108,7 @@ mod tests {
     fn defaults_when_nothing_provided() {
         let resolution = resolve_bind_addr(None, None, None, None);
         assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -116,7 +116,7 @@ mod tests {
         let resolution = resolve_bind_addr(None, None, Some("0.0.0.0"), Some(3000));
         assert_eq!(resolution.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(resolution.addr.port(), 3000);
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -125,7 +125,7 @@ mod tests {
             resolve_bind_addr(Some("0.0.0.0"), Some("4000"), Some("127.0.0.1"), Some(3000));
         assert_eq!(resolution.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(resolution.addr.port(), 4000);
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]

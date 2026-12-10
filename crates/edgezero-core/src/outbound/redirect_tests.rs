@@ -162,14 +162,12 @@ impl ManualTime {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for DropCount {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_add(1));
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for ScopeCloseOnDrop {
     fn drop(&mut self) {
         self.drops.set(self.drops.get().saturating_add(1));

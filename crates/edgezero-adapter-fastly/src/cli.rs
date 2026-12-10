@@ -2857,10 +2857,6 @@ impl TempFileGuard {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
@@ -8723,8 +8719,12 @@ mod tests {
 
         let plan = plan_link_reconciliation(&[], &existing, &deploy_plan_inventories())
             .expect("an undeclared inherited link does not require inventory visibility");
-        assert!(plan.delete_link_ids.is_empty());
-        assert!(plan.create.is_empty());
+        assert!(
+            plan.delete_link_ids.is_empty(),
+            "{:?}",
+            plan.delete_link_ids
+        );
+        assert!(plan.create.is_empty(), "{:?}", plan.create);
     }
 
     #[test]

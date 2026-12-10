@@ -1794,8 +1794,16 @@ mod kv_tests {
         );
         // Visitor input problems are not deployment faults.
         let wrong_token = || inputs(Some("192.0.2.1"), "ffffffffffffffffffffffffffffffff");
-        assert!(boot_lines(&selection, wrong_token, &Secret, empty, budget).is_empty());
+        assert!(
+            boot_lines(&selection, wrong_token, &Secret, empty, budget).is_empty(),
+            "{:?}",
+            boot_lines(&selection, wrong_token, &Secret, empty, budget)
+        );
         let missing_ip = || inputs(None, token);
-        assert!(boot_lines(&selection, missing_ip, &Secret, empty, budget).is_empty());
+        assert!(
+            boot_lines(&selection, missing_ip, &Secret, empty, budget).is_empty(),
+            "{:?}",
+            boot_lines(&selection, missing_ip, &Secret, empty, budget)
+        );
     }
 }

@@ -45,7 +45,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for DropCount {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);

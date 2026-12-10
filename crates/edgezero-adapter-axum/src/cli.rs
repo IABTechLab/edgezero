@@ -880,7 +880,11 @@ mod tests {
 
     #[test]
     fn all_store_kinds_accept_multiple_logical_ids() {
-        assert!(AXUM_ADAPTER.single_store_kinds().is_empty());
+        assert!(
+            AXUM_ADAPTER.single_store_kinds().is_empty(),
+            "{:?}",
+            AXUM_ADAPTER.single_store_kinds()
+        );
     }
 
     #[test]
@@ -1492,7 +1496,7 @@ mod tests {
         );
 
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 4000)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -1501,7 +1505,7 @@ mod tests {
             resolve_subprocess_addr_from_parts(None, None, None, None, Some("0.0.0.0"), Some(3000));
 
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 3000)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -1519,7 +1523,7 @@ mod tests {
             resolution.addr,
             SocketAddr::from((Ipv6Addr::LOCALHOST, 9000))
         );
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]

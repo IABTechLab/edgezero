@@ -32,7 +32,6 @@ struct Boundary<Client> {
 
 struct SourceDrop(Arc<Calls>);
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for SourceDrop {
     fn drop(&mut self) {
         self.0.bodies_dropped.fetch_add(1, Ordering::SeqCst);

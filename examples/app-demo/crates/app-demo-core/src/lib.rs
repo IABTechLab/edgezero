@@ -135,10 +135,6 @@ impl ResponsePermit {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for ResponsePermit {
     fn drop(&mut self) {
         drop(self.route_class.take());

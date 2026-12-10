@@ -193,7 +193,11 @@ mod tests {
     #[test]
     fn record_provider_features_are_explicit_and_preserve_native_cargo_controls() {
         let defaults = NativeCargoSelection::normalize_args(&[], &[]).unwrap();
-        assert!(defaults.requested_features.is_empty());
+        assert!(
+            defaults.requested_features.is_empty(),
+            "{:?}",
+            defaults.requested_features
+        );
         let selected = NativeCargoSelection::normalize_args(
             &strings(&["aws-dynamodb-records"]),
             &strings(&["--no-default-features", "--features", "celld-records"]),

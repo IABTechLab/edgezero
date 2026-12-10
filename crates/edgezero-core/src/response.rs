@@ -151,7 +151,11 @@ mod tests {
     fn unit_type_sets_no_content() {
         let response = ().into_response().expect("response");
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(response.body().as_bytes().expect("buffered").is_empty());
+        assert!(
+            response.body().as_bytes().expect("buffered").is_empty(),
+            "{:?}",
+            response.body().as_bytes().expect("buffered")
+        );
     }
 
     #[test]

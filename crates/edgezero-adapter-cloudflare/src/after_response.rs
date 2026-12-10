@@ -136,10 +136,6 @@ impl ReleaseGuard {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop is unstable and conflicts with drop"
-)]
 impl Drop for ReleaseGuard {
     fn drop(&mut self) {
         self.0.close_and_release();
@@ -168,7 +164,6 @@ impl DispatchIdentity {
 
 struct RestoreDispatchIdentity(Option<Weak<Gate>>);
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for RestoreDispatchIdentity {
     fn drop(&mut self) {
         ACTIVE_DISPATCH.with(|current| current.replace(self.0.take()));
@@ -276,7 +271,6 @@ mod tests {
         async fn failed_host_turn_drops_task_without_user_poll() {
             use worker::js_sys::Function;
             struct DropProbe(Rc<Cell<bool>>);
-            #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
             impl Drop for DropProbe {
                 fn drop(&mut self) {
                     self.0.set(true);
@@ -604,7 +598,6 @@ mod tests {
     #[test]
     fn timer_failure_drops_local_task_unpolled() {
         struct Probe(Rc<Cell<bool>>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Probe {
             fn drop(&mut self) {
                 self.0.set(true);

@@ -88,7 +88,6 @@ impl std::future::Future for TestTimer {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for TestTimer {
     fn drop(&mut self) {
         self.state

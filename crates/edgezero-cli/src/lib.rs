@@ -192,9 +192,7 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
     let runtime = manifest_source::resolve_runtime(&args.adapter, action)?;
     let manifest_stores = runtime.manifest().map(|manifest| &manifest.stores);
     let declared_ids = |declaration: Option<&StoreDeclaration>| {
-        declaration
-            .map(|store| store.ids.clone())
-            .unwrap_or_default()
+        declaration.map_or_default(|store| store.ids.clone())
     };
     let stores = DeployStoreIds {
         config: declared_ids(manifest_stores.and_then(|declared| declared.config.as_ref())),
@@ -203,8 +201,7 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
     };
     let variable_defaults = runtime
         .manifest()
-        .map(|manifest| manifest_variable_defaults(manifest, runtime.adapter_name()))
-        .unwrap_or_default();
+        .map_or_default(|manifest| manifest_variable_defaults(manifest, runtime.adapter_name()));
     let (adapter_manifest_path, adapter_manifest_path_error) = match runtime.target() {
         manifest_source::ResolvedAdapterTarget::Registered(target) => {
             (target.platform_manifest().map(Path::to_path_buf), None)

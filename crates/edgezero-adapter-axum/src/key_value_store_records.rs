@@ -888,7 +888,7 @@ mod tests {
         );
         ordinary_put(&store, "a/zzz", b"live", None).expect("should insert live tail");
         let first = page(&store, "a/", None, 1, "partition").expect("should scan first page");
-        assert!(first.keys.is_empty());
+        assert!(first.keys.is_empty(), "{:?}", first.keys);
         assert!(first.cursor.is_some());
         let second =
             page(&store, "a/", first.cursor.as_deref(), 1, "partition").expect("should continue");

@@ -627,7 +627,7 @@ fn build_tool_versions(adapter_ids: &[String]) -> String {
     if has("spin") {
         lines.push("spin 4.1.0".to_owned());
     }
-    lines.push("rust 1.98.1".to_owned());
+    lines.push("rust 1.100.1".to_owned());
     // Sort + dedup so the file is stable regardless of adapter
     // declaration order (and asdf doesn't care).
     lines.sort();
@@ -1289,7 +1289,7 @@ git = "https://example.invalid/spin-sdk-test"
         // produces a stable file containing exactly the
         // rust-toolchain pin and a trailing newline.
         let out = build_tool_versions(&[]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
@@ -1299,7 +1299,7 @@ git = "https://example.invalid/spin-sdk-test"
         // repo's own `.tool-versions` pins).
         let out = build_tool_versions(&["cloudflare".to_owned()]);
         assert!(out.contains("nodejs 24.20.0"), "must pin nodejs: {out}");
-        assert!(out.contains("rust 1.98.1"), "always pin rust: {out}");
+        assert!(out.contains("rust 1.100.1"), "always pin rust: {out}");
         assert!(
             !out.contains("fastly"),
             "no fastly pin without fastly adapter: {out}"
@@ -1317,7 +1317,7 @@ git = "https://example.invalid/spin-sdk-test"
         let out = build_tool_versions(&["fastly".to_owned()]);
         assert!(out.contains("fastly 17.2.0"), "must pin fastly: {out}");
         assert!(out.contains("viceroy 0.22.0"), "must pin viceroy: {out}");
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("rust 1.100.1"));
         assert!(
             !out.contains("nodejs"),
             "no nodejs pin without cloudflare adapter: {out}"
@@ -1330,13 +1330,13 @@ git = "https://example.invalid/spin-sdk-test"
         // needed — same as the "no adapters" shape but exercised
         // through the realistic axum-only case.
         let out = build_tool_versions(&["axum".to_owned()]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
     fn build_tool_versions_pins_spin_runtime() {
         let out = build_tool_versions(&["spin".to_owned()]);
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("rust 1.100.1"));
         assert!(
             out.contains("spin 4.1.0"),
             "must pin the verified Spin runtime: {out}"
@@ -1363,7 +1363,7 @@ git = "https://example.invalid/spin-sdk-test"
             "fastly 17.2.0",
             "spin 4.1.0",
             "viceroy 0.22.0",
-            "rust 1.98.1",
+            "rust 1.100.1",
         ] {
             assert_eq!(
                 out.matches(pin).count(),

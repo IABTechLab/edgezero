@@ -118,10 +118,6 @@ impl OutboundHttpClient for MarkerClient {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for BodyDropSignal {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_add(1));
@@ -2007,10 +2003,6 @@ fn encoded_limit_stops_before_decoder() {
 fn terminal_stream_error_releases_source_before_yield() {
     struct DropSignal(Rc<Cell<usize>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropSignal {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -2481,16 +2473,12 @@ fn batch_finalization_remains_pending_and_cancellation_safe_until_eof() {
         OutboundBatchNext::Finished(OutboundBatchTermination::Completed)
     ));
     assert_eq!(polls.get(), 4);
-    assert!(batch.cancel().is_empty());
+    assert_eq!(batch.cancel(), Vec::<usize>::new());
 }
 
 #[test]
 fn batch_cancel_releases_pending_finalization_after_every_slot_resolves() {
     struct DropProbe(Rc<Cell<usize>>);
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.set(self.0.get() + 1);
@@ -2516,7 +2504,7 @@ fn batch_cancel_releases_pending_finalization_after_every_slot_resolves() {
     ));
     assert!(batch.next().now_or_never().is_none());
     assert_eq!(drops.get(), 0);
-    assert!(batch.cancel().is_empty());
+    assert_eq!(batch.cancel(), Vec::<usize>::new());
     assert_eq!(drops.get(), 1);
 }
 

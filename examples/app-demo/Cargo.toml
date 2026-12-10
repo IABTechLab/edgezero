@@ -69,6 +69,10 @@ missing_docs_in_private_items = "allow"
 # tests are the mainstream Rust idiom (std, tokio, serde); keep them in place.
 inline_modules = "allow"
 
+# `rest_pattern_accessible_field` would replace every `{ .. }` pattern with one
+# `field: _` per skipped field; same exemption and reason as the main workspace.
+rest_pattern_accessible_field = "allow"
+
 # Style / formatting — match the main workspace's idiomatic-Rust stance.
 implicit_return = "allow"
 question_mark_used = "allow"

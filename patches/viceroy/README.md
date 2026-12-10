@@ -55,7 +55,7 @@ local-runtime evidence only.
 
 ## Apply and Build
 
-Run from the EdgeZero checkout with Rust 1.98.1. Choose a new temporary source directory;
+Run from the EdgeZero checkout with Rust 1.100.1. Choose a new temporary source directory;
 the commands never modify the installed executable or the EdgeZero dependency graph. Fetching
 the official source/dependencies needs network access; builds/tests afterward are offline/locked.
 Viceroy's build script compiles its component adapter for `wasm32-unknown-unknown`, so that
@@ -72,8 +72,8 @@ test "$base" = cbc9c97813769f44a7e12fff7745fbb33287adcf
 patch="$EDGEZERO_ROOT/patches/viceroy/0.22.0-body-readiness.patch"
 git -C "$VICEROY_SOURCE" apply --check "$patch"
 git -C "$VICEROY_SOURCE" apply "$patch"
-export RUSTUP_TOOLCHAIN=1.98.1
-export ASDF_RUST_VERSION=1.98.1
+export RUSTUP_TOOLCHAIN=1.100.1
+export ASDF_RUST_VERSION=1.100.1
 (cd "$VICEROY_SOURCE" && rustup target add wasm32-unknown-unknown)
 export CARGO_TARGET_DIR="$VICEROY_SOURCE/target"
 export CARGO_PROFILE_DEV_DEBUG=0

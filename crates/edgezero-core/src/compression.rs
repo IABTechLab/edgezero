@@ -190,7 +190,6 @@ pub fn brotli_decoder_memory_charge(window_bits: u8) -> Result<u64, EdgeError> {
 }
 
 /// Decode a stream of gzip-compressed chunks into plain bytes.
-#[must_use]
 #[inline]
 pub fn decode_gzip_stream(stream: BodyStream, max_decoder_bytes: u64) -> BodyStream {
     stream! {
@@ -235,7 +234,6 @@ pub fn decode_gzip_stream(stream: BodyStream, max_decoder_bytes: u64) -> BodyStr
 }
 
 /// Decode one RFC 1950 zlib-wrapped DEFLATE stream into plain bytes.
-#[must_use]
 #[inline]
 pub fn decode_deflate_stream(stream: BodyStream, max_decoder_bytes: u64) -> BodyStream {
     stream! {
@@ -312,7 +310,6 @@ fn enforce_flate_decoder_memory(max_decoder_bytes: u64, coding: &str) -> Result<
 }
 
 /// Decode a stream of brotli-compressed chunks into plain bytes.
-#[must_use]
 #[inline]
 pub fn decode_brotli_stream(
     mut source: BodyStream,
@@ -574,10 +571,6 @@ mod tests {
 
     struct DropSignal(Rc<Cell<usize>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropSignal {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));

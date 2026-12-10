@@ -203,6 +203,13 @@ module_name_repetitions = "allow"
 # it covers for no readability gain. Colocation wins.
 inline_modules = "allow"
 
+# `rest_pattern_accessible_field` (new in clippy 1.100) flags every `{ .. }`
+# struct or variant pattern whose skipped fields are visible -- 904 of them
+# workspace-wide on 1.100.1 -- and suggests spelling each skipped field as
+# `field: _`. That makes every match that reads one field break whenever an
+# unrelated field is added, which is the coupling `..` exists to avoid.
+rest_pattern_accessible_field = "allow"
+
 # `pattern_type_mismatch` and `ref_patterns` are mutually exclusive in modern
 # Rust — every `if let Some(x) = &foo` flags the first, every
 # `*foo { Variant(ref x) => ... }` flags the second. We pick match-ergonomics.

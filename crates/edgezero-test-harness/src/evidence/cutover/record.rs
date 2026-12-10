@@ -379,7 +379,7 @@ pub(super) fn inspect_release(
         require(nonempty(&record["runner_image"]), "runner image required"),
     );
     for (tool, version) in [
-        ("rust", "1.98.1"),
+        ("rust", "1.100.1"),
         ("fastly_sdk", "0.13.3"),
         ("viceroy", "0.22.0"),
         ("spin", "4.1.0"),

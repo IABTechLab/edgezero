@@ -30,7 +30,7 @@ scripts/                      # Build/deploy/test helper scripts
 
 ## Toolchain & Versions
 
-- **Rust**: 1.98.1 (from `.tool-versions`)
+- **Rust**: 1.100.1 (from `.tool-versions`)
 - **Node.js**: 24.20.0 (for docs site only)
 - **Fastly CLI**: 17.2.0
 - **Edition**: 2024

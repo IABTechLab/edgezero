@@ -64,7 +64,7 @@ before upgrading the SDK. `cargo check` cannot detect this.
 
 ## Toolchain
 
-The workspace builds on Rust 1.98.1. If your application pins a
+The workspace builds on Rust 1.100.1. If your application pins a
 toolchain in `.tool-versions`, move it up with the dependencies; the
 `edition = "2024"` crates in EdgeZero need 1.85 or newer regardless.
 
@@ -73,7 +73,7 @@ those moved too:
 
 | Tool      | Old         | New         | Applies to                  |
 | --------- | ----------- | ----------- | --------------------------- |
-| `rust`    | 1.95.0      | **1.98.1**  | every app                   |
+| `rust`    | 1.95.0      | **1.100.1** | every app                   |
 | `fastly`  | 15.1.0      | **17.2.0**  | Fastly adapter              |
 | `viceroy` | 0.17.0      | **0.22.0**  | Fastly local testing        |
 | `spin`    | Unspecified | **4.1.0**   | Spin adapter                |

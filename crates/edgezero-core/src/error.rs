@@ -1517,7 +1517,7 @@ mod tests {
         let err = EdgeError::store_deserialization_from_serde(&serde_err);
 
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!err.message().is_empty());
+        assert!(!err.message().is_empty(), "{:?}", err.message());
         let EdgeError::StoreExtraction {
             field_path: Some(field_path),
             reason: StoreExtractionReason::Deserialization,

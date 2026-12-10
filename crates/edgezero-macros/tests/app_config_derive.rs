@@ -136,7 +136,11 @@ mod tests {
 
     #[test]
     fn no_secret_annotation_yields_empty_secret_fields() {
-        assert!(ConfigNoSecrets::secret_fields().is_empty());
+        assert!(
+            ConfigNoSecrets::secret_fields().is_empty(),
+            "{:?}",
+            ConfigNoSecrets::secret_fields()
+        );
     }
 
     #[test]

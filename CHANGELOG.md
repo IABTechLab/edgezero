@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Toolchain and dependency upgrades
+
+- The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
+  `rest_pattern_accessible_field` restriction lint is allowed workspace-wide; generated
+  projects that copy EdgeZero's strict lint table need the same allow.
+
 ### Axum diagnostics and proxy trust
 
 - **Breaking:** Managed Axum hosting now removes raw `Forwarded` and every `X-Forwarded-*`

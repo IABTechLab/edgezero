@@ -23,10 +23,6 @@ struct ResponseClient {
     time: OutboundTime,
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop is unstable and conflicts with drop"
-)]
 impl Drop for ResponseClient {
     fn drop(&mut self) {
         let response = RESPONSES.with(|responses| responses.borrow_mut().remove(&self.id));
