@@ -618,7 +618,7 @@ fn build_tool_versions(adapter_ids: &[String]) -> String {
     let has = |id: &str| adapter_ids.iter().any(|adapter| adapter == id);
     let mut lines: Vec<String> = Vec::new();
     if has("cloudflare") {
-        lines.push("nodejs 24.20.0".to_owned());
+        lines.push("nodejs 26.15.0".to_owned());
     }
     if has("fastly") {
         lines.push("fastly 17.2.0".to_owned());
@@ -1298,7 +1298,7 @@ git = "https://example.invalid/spin-sdk-test"
         // version we tested wrangler against (the same nodejs the
         // repo's own `.tool-versions` pins).
         let out = build_tool_versions(&["cloudflare".to_owned()]);
-        assert!(out.contains("nodejs 24.20.0"), "must pin nodejs: {out}");
+        assert!(out.contains("nodejs 26.15.0"), "must pin nodejs: {out}");
         assert!(out.contains("rust 1.100.1"), "always pin rust: {out}");
         assert!(
             !out.contains("fastly"),
@@ -1359,7 +1359,7 @@ git = "https://example.invalid/spin-sdk-test"
         let out = build_tool_versions(&adapters);
         // Each pin appears exactly once.
         for pin in [
-            "nodejs 24.20.0",
+            "nodejs 26.15.0",
             "fastly 17.2.0",
             "spin 4.1.0",
             "viceroy 0.22.0",

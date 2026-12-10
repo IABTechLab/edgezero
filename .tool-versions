@@ -1,5 +1,5 @@
 fastly 17.2.0
-nodejs 24.20.0
+nodejs 26.15.0
 rust 1.100.1
 spin 4.1.0
 viceroy 0.22.0

@@ -7,6 +7,8 @@
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
   `rest_pattern_accessible_field` restriction lint is allowed workspace-wide; generated
   projects that copy EdgeZero's strict lint table need the same allow.
+- Node.js moves to `26.15.0` (the active LTS line) for docs, wrangler and scaffolded Cloudflare
+  projects; the docs toolchain moves to the newest releases of its dev dependencies.
 
 ### Axum diagnostics and proxy trust
 
