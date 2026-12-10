@@ -11,6 +11,9 @@
   projects; the docs toolchain moves to the newest releases of its dev dependencies.
 - Fastly CLI moves to `17.3.0` in `.tool-versions`, scaffolded Fastly projects and the deploy
   action's verified installer pin.
+- Spin CLI moves to `4.3.1` (verified tarball digest in CI) and Wasmtime, the wasm32-wasip2 test
+  runner, to `51.0.1`. Spin's local KV schema is byte-identical at 4.3.1, so `config push --adapter
+  spin --local` is unchanged.
 
 ### Axum diagnostics and proxy trust
 

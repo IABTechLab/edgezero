@@ -625,7 +625,7 @@ fn build_tool_versions(adapter_ids: &[String]) -> String {
         lines.push("viceroy 0.22.0".to_owned());
     }
     if has("spin") {
-        lines.push("spin 4.1.0".to_owned());
+        lines.push("spin 4.3.1".to_owned());
     }
     lines.push("rust 1.100.1".to_owned());
     // Sort + dedup so the file is stable regardless of adapter
@@ -1338,7 +1338,7 @@ git = "https://example.invalid/spin-sdk-test"
         let out = build_tool_versions(&["spin".to_owned()]);
         assert!(out.contains("rust 1.100.1"));
         assert!(
-            out.contains("spin 4.1.0"),
+            out.contains("spin 4.3.1"),
             "must pin the verified Spin runtime: {out}"
         );
     }
@@ -1361,7 +1361,7 @@ git = "https://example.invalid/spin-sdk-test"
         for pin in [
             "nodejs 26.15.0",
             "fastly 17.3.0",
-            "spin 4.1.0",
+            "spin 4.3.1",
             "viceroy 0.22.0",
             "rust 1.100.1",
         ] {

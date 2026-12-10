@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [package.metadata.request-fidelity]
-spin-cli = "4.1.0"
+spin-cli = "4.3.1"
 worker-build = "0.8.5"
 
 [workspace]

@@ -253,7 +253,7 @@ Schema-coupling note: the SQLite writer uses the exact `spin_key_value`
 schema and `INSERT … ON CONFLICT DO UPDATE` statement vendored from
 spinframework/spin's `crates/key-value-spin/src/store.rs`. A contract
 test in `edgezero-adapter-spin/src/cli/push_sqlite.rs` asserts
-byte-equality against the upstream Spin 4.1.0 strings. The workspace's
+byte-equality against the upstream Spin 4.3.1 strings. The workspace's
 exact registry SDK 8.0.0 pin, shared with the demo, reusable fixture and generator,
 makes every SDK upgrade explicit. The
 [dependency audit](https://github.com/IABTechLab/edgezero/blob/main/docs/audits/2026-10-27-spin-sdk-eager-progress.md) records the executor

@@ -19,11 +19,11 @@
 //!
 //! 1. **Vendored schema constants** — `SPIN_KV_CREATE_TABLE` and
 //!    `SPIN_KV_SET` are copied byte-for-byte from
-//!    [Spin 4.1.0's `crates/key-value-spin/src/store.rs`](https://github.com/spinframework/spin/blob/v4.1.0/crates/key-value-spin/src/store.rs).
+//!    [Spin 4.3.1's `crates/key-value-spin/src/store.rs`](https://github.com/spinframework/spin/blob/v4.3.1/crates/key-value-spin/src/store.rs).
 //!    A unit test (`vendored_schema_matches_upstream_byte_for_byte`)
 //!    pins both strings; a PRAGMA-shape test pins the resulting table
 //!    columns. Drift in OUR copy fails CI.
-//! 2. **Build-time SDK pin** — `Cargo.toml` pins `spin-sdk = "=7.0.0"`,
+//! 2. **Build-time SDK pin** — `Cargo.toml` pins `spin-sdk = "=8.0.0"`,
 //!    so an SDK bump requires an explicit dependency update and
 //!    schema re-verification.
 //! 3. **Run-time CLI check** — [`verify_spin_runtime_compat`] shells
@@ -51,7 +51,8 @@ use rusqlite::{Connection, params};
 /// has used this schema since at least Spin 2.x; we last verified
 /// against Spin 3.x (CLI 3.6.3, factor-key-value 3.x on
 /// spinframework/spin main, 2026-06-04) and re-checked against the
-/// v4.1.0 tag on 2026-09-13, where the statement is byte-identical.
+/// v4.1.0 tag on 2026-09-13 and the v4.3.1 tag on 2026-12-09, where the
+/// statements are byte-identical.
 ///
 /// When a major-version bump touches the schema, expect the
 /// verification to be repeated and this constant updated. Until then,
@@ -60,7 +61,7 @@ use rusqlite::{Connection, params};
 ///
 /// This is deliberately wider than the Spin 4.1 floor that
 /// `.tool-versions`, the adapter guide and `spin_version_guard.sh`
-/// state. Those describe what it takes to *run* a spin-sdk 7
+/// state. Those describe what it takes to *run* a spin-sdk 8
 /// component; this describes which runtimes' on-disk KV schema we
 /// have compared ours against. `config push --adapter spin --local`
 /// only writes that file, so it stays correct on Spin 2.x/3.x even
@@ -71,7 +72,8 @@ const VERIFIED_SPIN_MAJOR_RANGE: &[u32] = &[2, 3, 4];
 /// EXACT `CREATE TABLE IF NOT EXISTS spin_key_value (…)` statement
 /// Spin's `crates/key-value-spin/src/store.rs::KeyValueSqlite::create_connection`
 /// runs. Source-of-truth: pulled from the file linked at the module
-/// header on 2026-09-13 against Spin 4.1.0.
+/// header on 2026-09-13 against Spin 4.1.0, re-checked against Spin 4.3.1
+/// on 2026-12-09.
 /// **Do not reformat:** the contract test below compares this string
 /// byte-for-byte against the upstream statement (whitespace included).
 pub(crate) const SPIN_KV_CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS spin_key_value (
@@ -94,7 +96,7 @@ pub(crate) const SPIN_KV_SET: &str =
 /// hard-codes `.spin/sqlite_key_value.db` for its `type = "spin"`
 /// backend when no `path` is set in `runtime-config.toml`. Vendored
 /// from `crates/factor-key-value/src/runtime_config/spin.rs::path` in
-/// spinframework/spin 4.1.0 (September 2026).
+/// spinframework/spin 4.1.0 (September 2026); unchanged in 4.3.1.
 pub(crate) const DEFAULT_SQLITE_RELATIVE_PATH: &str = ".spin/sqlite_key_value.db";
 
 /// Resolve the `SQLite` path for a `[key_value_store.<label>] type =
@@ -178,7 +180,7 @@ fn verify_spin_runtime_compat() {
     } else {
         log::warn!(
             "Spin CLI major version {major} is outside EdgeZero's verified range {VERIFIED_SPIN_MAJOR_RANGE:?}. \
-             The local SQLite KV writer uses Spin's internal `spin_key_value` schema verified through spinframework/spin 4.1.0; \
+             The local SQLite KV writer uses Spin's internal `spin_key_value` schema verified through spinframework/spin 4.3.1; \
              if Spin {major}.x changed the schema, your push will write a file the runtime can't read. \
              Verify with `spin up` after the push, and consider opening an issue if you see incompatibility."
         );
@@ -440,7 +442,7 @@ mod tests {
     /// **Source of truth**: spinframework/spin, file
     /// `crates/key-value-spin/src/store.rs`, function
     /// `KeyValueSqlite::create_connection` and `SqliteStore::set`.
-    /// Verified against Spin 4.1.0 on 2026-09-13. If this test ever fails, re-pull the
+    /// Verified against Spin 4.1.0 on 2026-09-13 and Spin 4.3.1 on 2026-12-09. If this test ever fails, re-pull the
     /// statements from upstream and update both the constants AND
     /// this test's expected-bytes literal. Do NOT silently fix one
     /// without verifying the other matches upstream — that's the

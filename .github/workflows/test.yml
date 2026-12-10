@@ -643,8 +643,8 @@ jobs:
           echo "$install_dir" >> "$GITHUB_PATH"
           export PATH="$install_dir:$PATH"
           version="$WASMTIME_VERSION"
-          # Compare exact versions so a pin like `48.0.2` does not silently
-          # accept `wasmtime 48.0.20` from a stale cache or runner-provided
+          # Compare exact versions so a pin like `51.0.1` does not silently
+          # accept `wasmtime 51.0.10` from a stale cache or runner-provided
           # binary.
           actual="$(wasmtime --version 2>/dev/null | awk '{print $2}' || true)"
           if [ "$actual" != "$version" ]; then
@@ -671,14 +671,14 @@ jobs:
         shell: bash
         run: |
           version="$(awk '$1 == "spin" {print $2}' .tool-versions)"
-          test "$version" = 4.1.0
+          test "$version" = 4.3.1
           fixture_version="$(awk '{ sub(/[[:space:]]*#.*/, "") } /^\[/ { in_pins=($0 == "[package.metadata.request-fidelity]") } in_pins && $1 == "spin-cli" && $2 == "=" { gsub(/"/, "", $3); count++; found=$3 } END { if (count == 1) print found }' crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml)"
           test "$fixture_version" = "$version"
           install_dir="$RUNNER_TEMP/spin-wire-$version"
           mkdir -p "$install_dir"
           archive="spin-v${version}-linux-amd64.tar.gz"
           curl -fL "https://github.com/spinframework/spin/releases/download/v${version}/${archive}" -o "$install_dir/$archive"
-          printf '%s  %s\n' aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a "$install_dir/$archive" | sha256sum --check --strict
+          printf '%s  %s\n' 85b092600424a874d5ec2e603e56c8264e84ae2f4d8848a350c0dfe7dd0b850b "$install_dir/$archive" | sha256sum --check --strict
           tar -xzf "$install_dir/$archive" -C "$install_dir"
           export PATH="$install_dir:$PATH"
           echo "$install_dir" >> "$GITHUB_PATH"
