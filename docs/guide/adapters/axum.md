@@ -601,6 +601,10 @@ The database file grows over time and does not shrink after deletions. To reclai
 space, delete the file in `.edgezero/`; the data is lost. See [KV Storage](/guide/kv)
 for the portable API.
 
+The store uses redb 5. A file that holds [KV records](/guide/kv-records) written by an
+earlier EdgeZero release (redb 4) fails to open, so startup fails; delete it to start
+empty. Plain KV values in such a file still open.
+
 ## Native store providers
 
 The portable manifest still declares logical IDs and defaults only. Select a provider per

@@ -399,7 +399,7 @@ pub(super) fn page(
         .open_table(ROWS)
         .map_err(|_error| KvError::Unavailable)?;
     let mut range = match after.as_deref() {
-        Some(position) => table.range::<&str>((Bound::Excluded(position), Bound::Unbounded)),
+        Some(position) => table.range((Bound::Excluded(position), Bound::Unbounded)),
         None => table.range(prefix..),
     }
     .map_err(|_error| KvError::Unavailable)?;

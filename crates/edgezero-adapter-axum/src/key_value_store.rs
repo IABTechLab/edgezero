@@ -427,14 +427,14 @@ impl KvStore for PersistentKvStore {
                 let mut iter = if prefix.is_empty() {
                     match scan_cursor.as_deref() {
                         Some(scan_from) => {
-                            table.range::<&str>((Bound::Excluded(scan_from), Bound::Unbounded))
+                            table.range((Bound::Excluded(scan_from), Bound::Unbounded))
                         }
                         None => table.iter(),
                     }
                 } else {
                     match scan_cursor.as_deref() {
                         Some(scan_from) if scan_from >= prefix => {
-                            table.range::<&str>((Bound::Excluded(scan_from), Bound::Unbounded))
+                            table.range((Bound::Excluded(scan_from), Bound::Unbounded))
                         }
                         _ => table.range(prefix..),
                     }
