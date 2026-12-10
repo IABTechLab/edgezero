@@ -344,11 +344,23 @@ application code cannot replace the managed outcome. Response finalization never
 
 The unmanaged request converter, legacy dispatch, and unconfigured Spin applications expose
 `NoSelection`. Fastly and Cloudflare managed dispatch select their own platform geography
-automatically; absent platform geography yields `MissingMetadata`. Unsupported well-formed countries such as `XK` currently yield
+automatically; absent platform geography yields `MissingMetadata`. Cloudflare reads it only with
+[direct ingress](./adapters/cloudflare.md#client-info) declared and otherwise reports
+`UntrustedIngress`. Unsupported well-formed countries such as `XK` currently yield
 `MissingMetadata` on Fastly/Cloudflare platform geo, `UnsupportedGeography` on KV geo,
 and `InvalidAssertion` on Axum CloudFront assertions. Applications that need a portable
 unsupported-region policy must account for these provider-specific outcomes. Returning a context to an
 ordinary request and constructing a new unmanaged context does not preserve its private Geo result.
+
+For application-owned response headers, use middleware on `Ok(Response)` and install
+`App::set_admitted_error_response_finalizer` for admitted dispatch errors. This optional
+synchronous callback receives `&GeoOutcome` and `&mut Response` after the existing error
+renderer, without resolving the provider again. EdgeZero preserves failure classification,
+rendered status, and required protocol headers. The callback runs only for errors from
+routing, extractors, middleware, and handlers. Errors an adapter raises after admission but
+before routing (opening the request body, record-store requirement validation, and Axum
+outbound transport initialization) bypass it even when Geo was already resolved, as do
+detached and pre-admission errors.
 
 ## CloudFront assertion rules
 

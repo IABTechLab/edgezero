@@ -141,6 +141,56 @@ impl SpinKvGeo {
     }
 }
 
+/// Where a Spin deployment takes the client address for `ClientInfo`.
+///
+/// Managed dispatch resolves this per request from the manifest and settings with
+/// [`SpinClientSource::resolve`]; it never reads app state. The `test-utils` dispatch
+/// helper resolves it the same way from its `geo_config`.
+#[cfg_attr(
+    not(all(feature = "spin", target_arch = "wasm32")),
+    expect(
+        dead_code,
+        reason = "only Spin dispatch reads the authenticated selection; portable tests build it"
+    )
+)]
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub(crate) enum SpinClientSource {
+    /// No source: every `ClientInfo` field is `NotExposed`.
+    #[default]
+    Off,
+    /// The last `spin-client-addr`, from `[adapters.spin.client_info] direct_ingress = true`.
+    DirectIngress,
+    /// The authenticated-header admission, shared with the KV Geo lookup.
+    AuthenticatedGeo(SpinKvGeo),
+}
+
+impl SpinClientSource {
+    /// Combine the resolved Geo selection with `[adapters.spin.client_info] direct_ingress`.
+    ///
+    /// # Errors
+    /// Rejects `direct_ingress = true` beside an authenticated-header Geo selection. One
+    /// declares that visitors connect directly, the other that a proxy speaks for them, and
+    /// `ClientInfo` and `ctx.geo()` would then describe different addresses.
+    #[inline]
+    pub(crate) fn resolve(baked: BakedManifest, geo: Option<SpinKvGeo>) -> Result<Self, EdgeError> {
+        let direct_ingress = match baked {
+            BakedManifest::Absent => false,
+            BakedManifest::Present(manifest) => manifest.client_info_direct_ingress("spin"),
+            BakedManifest::Malformed(_) | _ => return Err(invalid_selection()),
+        };
+        match (direct_ingress, geo) {
+            // A deployment conflict, never a client error: assembly renders it as a redacted 500.
+            (true, Some(_)) => Err(EdgeError::internal(anyhow::anyhow!(
+                "Spin client_info direct_ingress cannot be combined with authenticated-header geo"
+            ))),
+            (true, None) => Ok(Self::DirectIngress),
+            (false, Some(selection)) => Ok(Self::AuthenticatedGeo(selection)),
+            (false, None) => Ok(Self::Off),
+        }
+    }
+}
+
 fn valid_variable(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -156,6 +206,7 @@ fn valid_variable(name: &str) -> bool {
 use {
     bytes::Bytes,
     edgezero_core::{
+        client_info::{Capture, ClientAddress, ClientInfo, ClientIpSource, UnavailableReason},
         geo::{GeoOutcome, GeoStatus},
         key_value_store::{KvError, KvHandle, KvPage, KvStore},
         logging::BOOT_LOG_TARGET,
@@ -165,10 +216,56 @@ use {
     std::{cell::Cell, future::Future, net::IpAddr, sync::Arc},
 };
 
+/// The ingress credential as captured, before any secret comparison.
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+pub(crate) enum TokenCapture {
+    /// No credential header.
+    Absent,
+    /// A malformed or repeated credential header.
+    Invalid,
+    /// Exactly one syntactically valid credential.
+    Valid(Bytes),
+}
+
 #[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 pub(crate) struct CapturedGeo {
     ip: Result<Option<IpAddr>, ()>,
-    token: Option<Bytes>,
+    token: TokenCapture,
+}
+
+/// The authenticated-header result shared by Geo lookup and `ClientInfo`.
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpinIpAdmission {
+    Admitted(IpAddr),
+    InvalidIp,
+    InvalidToken,
+    MissingIp,
+    NoToken,
+    SecretFailure,
+    TokenMismatch,
+}
+
+#[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
+impl SpinIpAdmission {
+    /// Project the admission into the portable snapshot. Spin exposes no peer or viewer TLS here.
+    pub(crate) fn client_info(self) -> ClientInfo {
+        let effective_client = match self {
+            Self::Admitted(ip) => {
+                Capture::Captured(ClientAddress::new(ip, ClientIpSource::AuthenticatedHeader))
+            }
+            Self::MissingIp | Self::NoToken => Capture::Unavailable(UnavailableReason::Missing),
+            Self::InvalidIp | Self::InvalidToken | Self::SecretFailure | Self::TokenMismatch => {
+                Capture::Unavailable(UnavailableReason::Rejected)
+            }
+        };
+        ClientInfo::new(
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            effective_client,
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            Capture::Unavailable(UnavailableReason::NotExposed),
+        )
+    }
 }
 
 /// Why a lookup failed for a deployment reason, logged as a fixed `reason=` value.
@@ -211,7 +308,7 @@ impl LookupFailure {
 
 #[cfg(any(test, all(feature = "spin", target_arch = "wasm32")))]
 pub(crate) mod ingress {
-    use super::CapturedGeo;
+    use super::{CapturedGeo, TokenCapture};
     use bytes::Bytes;
     use edgezero_core::http::HeaderMap;
     use std::net::IpAddr;
@@ -225,11 +322,13 @@ pub(crate) mod ingress {
 
     pub(crate) fn capture_inputs(headers: &mut HeaderMap) -> CapturedGeo {
         let mut tokens = headers.get_all(TOKEN_HEADER).iter();
-        let token = tokens
-            .next()
-            .filter(|value| valid_token(value.as_bytes()))
-            .filter(|_| tokens.next().is_none())
-            .map(|value| Bytes::copy_from_slice(value.as_bytes()));
+        let token = match (tokens.next(), tokens.next()) {
+            (None, _) => TokenCapture::Absent,
+            (Some(value), None) if valid_token(value.as_bytes()) => {
+                TokenCapture::Valid(Bytes::copy_from_slice(value.as_bytes()))
+            }
+            (Some(_), _) => TokenCapture::Invalid,
+        };
         let mut ips = headers.get_all(IP_HEADER).iter();
         let ip = match ips.next() {
             None => Ok(None),
@@ -254,45 +353,22 @@ pub(crate) mod ingress {
     reason = "request resolution is gated to Spin and portable tests"
 )]
 impl SpinKvGeo {
-    fn outcome(&self, status: GeoStatus) -> GeoOutcome {
-        GeoOutcome::Selected {
-            provider: self.provider.clone(),
-            status,
-        }
-    }
-
-    pub(crate) async fn resolve<Timer, MakeTimer>(
+    /// Verify the ingress credential and the asserted visitor IP. No KV is read.
+    pub(crate) async fn authenticate(
         &self,
         input: CapturedGeo,
         clock: &MonotonicClock,
         admitted_deadline: Deadline,
         secrets: &dyn SecretStore,
-        handle: Option<KvHandle>,
-        make_timer: MakeTimer,
-    ) -> GeoOutcome
-    where
-        Timer: Future<Output = ()>,
-        MakeTimer: Fn(Duration) -> Timer,
-    {
-        use edgezero_core::geo::kv::{IndexLimits, Resolver};
-        use edgezero_core::geo::{
-            GeoError, GeoSource, GeoStatus, GeoTrustBasis, GeoUnavailableReason,
-        };
-        use edgezero_core::time::Deadline;
-        let failure = |reason: LookupFailure| {
-            reason.report();
-            self.outcome(GeoStatus::Error(GeoError::ProviderFailure))
-        };
-        let untrusted = || {
-            self.outcome(GeoStatus::Unavailable(
-                GeoUnavailableReason::UntrustedIngress,
-            ))
-        };
-        let Some(token) = input.token else {
-            return untrusted();
+    ) -> SpinIpAdmission {
+        let token = match input.token {
+            TokenCapture::Absent => return SpinIpAdmission::NoToken,
+            TokenCapture::Invalid => return SpinIpAdmission::InvalidToken,
+            TokenCapture::Valid(token) => token,
         };
         if admitted_deadline.is_expired_at(clock.now()) {
-            return failure(LookupFailure::Timeout);
+            LookupFailure::Timeout.report();
+            return SpinIpAdmission::SecretFailure;
         }
         let read = match secrets
             .get_bytes_bounded(
@@ -306,23 +382,68 @@ impl SpinKvGeo {
             .await
         {
             Ok(read) => read,
-            Err(SecretError::DeadlineExceeded) => return failure(LookupFailure::Timeout),
-            Err(_) => return failure(LookupFailure::Credential),
+            Err(SecretError::DeadlineExceeded) => {
+                LookupFailure::Timeout.report();
+                return SpinIpAdmission::SecretFailure;
+            }
+            Err(_) => {
+                LookupFailure::Credential.report();
+                return SpinIpAdmission::SecretFailure;
+            }
         };
         let Some(expected) = read.value.filter(|value| ingress::valid_token(value)) else {
-            return failure(LookupFailure::Credential);
+            LookupFailure::Credential.report();
+            return SpinIpAdmission::SecretFailure;
         };
         if !same_credential(&token, &expected) {
-            return untrusted();
+            return SpinIpAdmission::TokenMismatch;
         }
-        let ip = match input.ip {
-            Ok(Some(ip)) => ip,
-            Ok(None) => {
+        match input.ip {
+            Ok(Some(ip)) => SpinIpAdmission::Admitted(ip),
+            Ok(None) => SpinIpAdmission::MissingIp,
+            Err(()) => SpinIpAdmission::InvalidIp,
+        }
+    }
+
+    /// Look up an admitted visitor IP in the pinned dataset. Other admission results map to
+    /// the same Geo outcomes as before the split.
+    pub(crate) async fn lookup<Timer, MakeTimer>(
+        &self,
+        admission: SpinIpAdmission,
+        clock: &MonotonicClock,
+        admitted_deadline: Deadline,
+        handle: Option<KvHandle>,
+        make_timer: MakeTimer,
+    ) -> GeoOutcome
+    where
+        Timer: Future<Output = ()>,
+        MakeTimer: Fn(Duration) -> Timer,
+    {
+        use edgezero_core::geo::kv::{IndexLimits, Resolver};
+        use edgezero_core::geo::{GeoError, GeoSource, GeoTrustBasis, GeoUnavailableReason};
+        let failure = |reason: LookupFailure| {
+            reason.report();
+            self.outcome(GeoStatus::Error(GeoError::ProviderFailure))
+        };
+        let ip = match admission {
+            SpinIpAdmission::Admitted(ip) => ip,
+            // authenticate already reported the credential or timeout reason.
+            SpinIpAdmission::SecretFailure => {
+                return self.outcome(GeoStatus::Error(GeoError::ProviderFailure));
+            }
+            SpinIpAdmission::MissingIp => {
                 return self.outcome(GeoStatus::Unavailable(
                     GeoUnavailableReason::MissingReaderIp,
                 ));
             }
-            Err(()) => return untrusted(),
+            SpinIpAdmission::InvalidIp
+            | SpinIpAdmission::InvalidToken
+            | SpinIpAdmission::NoToken
+            | SpinIpAdmission::TokenMismatch => {
+                return self.outcome(GeoStatus::Unavailable(
+                    GeoUnavailableReason::UntrustedIngress,
+                ));
+            }
         };
         let Some(kv) = handle else {
             return failure(LookupFailure::Binding);
@@ -370,6 +491,35 @@ impl SpinKvGeo {
             Some(Err(_)) => failure(LookupFailure::Store),
             None => failure(LookupFailure::Timeout),
         }
+    }
+
+    fn outcome(&self, status: GeoStatus) -> GeoOutcome {
+        GeoOutcome::Selected {
+            provider: self.provider.clone(),
+            status,
+        }
+    }
+
+    /// Authenticate and look up in one step.
+    #[cfg(test)]
+    pub(crate) async fn resolve<Timer, MakeTimer>(
+        &self,
+        input: CapturedGeo,
+        clock: &MonotonicClock,
+        admitted_deadline: Deadline,
+        secrets: &dyn SecretStore,
+        handle: Option<KvHandle>,
+        make_timer: MakeTimer,
+    ) -> GeoOutcome
+    where
+        Timer: Future<Output = ()>,
+        MakeTimer: Fn(Duration) -> Timer,
+    {
+        let admission = self
+            .authenticate(input, clock, admitted_deadline, secrets)
+            .await;
+        self.lookup(admission, clock, admitted_deadline, handle, make_timer)
+            .await
     }
 
     #[cfg(all(feature = "spin", target_arch = "wasm32"))]
@@ -948,7 +1098,7 @@ mod kv_tests {
             let captured = ingress::capture_inputs(&mut headers);
             assert!(headers.is_empty());
             if header == ingress::TOKEN_HEADER {
-                assert!(captured.token.is_none());
+                assert!(matches!(captured.token, TokenCapture::Invalid));
             } else {
                 assert!(captured.ip.is_err());
             }
@@ -1089,6 +1239,224 @@ mod kv_tests {
         async fn put_bytes_with_ttl(&self, _: &str, _: Bytes, _: Duration) -> Result<(), KvError> {
             panic!("read only")
         }
+    }
+
+    struct UnreadableSecret;
+    #[async_trait::async_trait(?Send)]
+    impl SecretStore for UnreadableSecret {
+        async fn get_bytes(&self, _: &str, _: &str) -> Result<Option<Bytes>, SecretError> {
+            Ok(None)
+        }
+        async fn get_bytes_bounded(
+            &self,
+            store_name: &str,
+            key: &str,
+            clock: &MonotonicClock,
+            deadline: edgezero_core::time::Deadline,
+            max_backend_bytes: u64,
+            max_value_bytes: u64,
+        ) -> Result<edgezero_core::config_store::BoundedStoreRead<Bytes>, SecretError> {
+            edgezero_core::secret_store::finish_bounded_secret_read(
+                self.get_bytes(store_name, key).await,
+                clock,
+                deadline,
+                max_backend_bytes,
+                max_value_bytes,
+            )
+        }
+    }
+
+    fn authenticated_selection() -> SpinKvGeo {
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+            ("EDGEZERO__ADAPTER__GEO__PIN", PIN),
+            ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+            ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+        ]);
+        SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
+            .unwrap()
+            .unwrap()
+    }
+
+    type AdmissionCase<'case> = (
+        &'case [(&'static str, &'static str)],
+        SpinIpAdmission,
+        edgezero_core::client_info::Capture<edgezero_core::client_info::ClientAddress>,
+    );
+
+    fn header_admission(
+        fields: &[(&'static str, &'static str)],
+        secrets: &dyn SecretStore,
+    ) -> SpinIpAdmission {
+        let mut headers = HeaderMap::new();
+        for (name, value) in fields {
+            headers.append(*name, HeaderValue::from_static(value));
+        }
+        let input = ingress::capture_inputs(&mut headers);
+        assert!(headers.is_empty(), "credential headers must be removed");
+        let clock = MonotonicClock::default();
+        block_on(authenticated_selection().authenticate(
+            input,
+            &clock,
+            clock.deadline_after(Duration::from_secs(1)),
+            secrets,
+        ))
+    }
+
+    #[test]
+    fn authenticated_header_client_info_starts_from_request_headers() {
+        use edgezero_core::client_info::{
+            Capture, ClientAddress, ClientIpSource, UnavailableReason,
+        };
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        const WRONG: &str = "ffffffffffffffffffffffffffffffff";
+        let token = ingress::TOKEN_HEADER;
+        let ip = ingress::IP_HEADER;
+        let admitted = |address: &str| {
+            Capture::Captured(ClientAddress::new(
+                address.parse().unwrap(),
+                ClientIpSource::AuthenticatedHeader,
+            ))
+        };
+        let missing = Capture::Unavailable(UnavailableReason::Missing);
+        let rejected = Capture::Unavailable(UnavailableReason::Rejected);
+        let cases: [AdmissionCase<'_>; 10] = [
+            (
+                &[(ip, "192.0.2.1")],
+                SpinIpAdmission::NoToken,
+                missing.clone(),
+            ),
+            (
+                &[(token, "short"), (ip, "192.0.2.1")],
+                SpinIpAdmission::InvalidToken,
+                rejected.clone(),
+            ),
+            (
+                &[(token, TOKEN), (token, TOKEN), (ip, "192.0.2.1")],
+                SpinIpAdmission::InvalidToken,
+                rejected.clone(),
+            ),
+            (
+                &[(token, WRONG), (ip, "192.0.2.1")],
+                SpinIpAdmission::TokenMismatch,
+                rejected.clone(),
+            ),
+            (&[(token, TOKEN)], SpinIpAdmission::MissingIp, missing),
+            (
+                &[(token, TOKEN), (ip, "192.0.2.1"), (ip, "192.0.2.2")],
+                SpinIpAdmission::InvalidIp,
+                rejected.clone(),
+            ),
+            (
+                &[(token, TOKEN), (ip, "192.0.2.1:80")],
+                SpinIpAdmission::InvalidIp,
+                rejected,
+            ),
+            (
+                &[(token, TOKEN), (ip, "192.0.2.1")],
+                SpinIpAdmission::Admitted("192.0.2.1".parse().unwrap()),
+                admitted("192.0.2.1"),
+            ),
+            (
+                &[(token, TOKEN), (ip, "2001:db8::1")],
+                SpinIpAdmission::Admitted("2001:db8::1".parse().unwrap()),
+                admitted("2001:db8::1"),
+            ),
+            (
+                &[(token, TOKEN), (ip, "::ffff:192.0.2.7")],
+                SpinIpAdmission::Admitted("192.0.2.7".parse().unwrap()),
+                admitted("192.0.2.7"),
+            ),
+        ];
+        for (fields, expected_admission, expected_client) in cases {
+            let admission = header_admission(fields, &Secret);
+            assert_eq!(admission, expected_admission, "{fields:?}");
+            let info = admission.client_info();
+            assert_eq!(info.effective_client(), &expected_client, "{fields:?}");
+            assert_eq!(
+                info.direct_peer(),
+                &Capture::Unavailable(UnavailableReason::NotExposed)
+            );
+            assert_eq!(
+                info.tls_cipher(),
+                &Capture::Unavailable(UnavailableReason::NotExposed)
+            );
+        }
+        let unreadable = header_admission(&[(token, TOKEN), (ip, "192.0.2.1")], &UnreadableSecret);
+        assert_eq!(unreadable, SpinIpAdmission::SecretFailure);
+        assert_eq!(
+            unreadable.client_info().effective_client(),
+            &Capture::Unavailable(UnavailableReason::Rejected)
+        );
+    }
+
+    #[test]
+    fn every_admission_keeps_its_previous_geo_outcome_without_reading_kv() {
+        let selection = authenticated_selection();
+        let clock = MonotonicClock::default();
+        let untrusted = GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress);
+        for (admission, expected) in [
+            (SpinIpAdmission::NoToken, untrusted.clone()),
+            (SpinIpAdmission::InvalidToken, untrusted.clone()),
+            (SpinIpAdmission::TokenMismatch, untrusted.clone()),
+            (SpinIpAdmission::InvalidIp, untrusted),
+            (
+                SpinIpAdmission::MissingIp,
+                GeoStatus::Unavailable(GeoUnavailableReason::MissingReaderIp),
+            ),
+            (
+                SpinIpAdmission::SecretFailure,
+                GeoStatus::Error(edgezero_core::geo::GeoError::ProviderFailure),
+            ),
+        ] {
+            let outcome = block_on(selection.lookup(
+                admission,
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                None,
+                |_| pending(),
+            ));
+            assert!(
+                matches!(&outcome, GeoOutcome::Selected { status, .. } if *status == expected),
+                "{admission:?}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_ingress_is_declared_and_conflicts_with_authenticated_geo() {
+        let direct = Manifest::from_baked_json(
+            r#"{"adapters":{"spin":{"client_info":{"direct_ingress":true}}}}"#,
+        );
+        let off = Manifest::from_baked_json(r#"{"adapters":{"spin":{"client_info":{}}}}"#);
+        assert!(matches!(
+            SpinClientSource::resolve(BakedManifest::Absent, None),
+            Ok(SpinClientSource::Off)
+        ));
+        assert!(matches!(
+            SpinClientSource::resolve(off, None),
+            Ok(SpinClientSource::Off)
+        ));
+        assert!(matches!(
+            SpinClientSource::resolve(direct, None),
+            Ok(SpinClientSource::DirectIngress)
+        ));
+        assert!(matches!(
+            SpinClientSource::resolve(off, Some(authenticated_selection())),
+            Ok(SpinClientSource::AuthenticatedGeo(_))
+        ));
+        let error = SpinClientSource::resolve(direct, Some(authenticated_selection())).unwrap_err();
+        assert!(error.to_string().contains("direct_ingress"), "{error}");
+        assert_eq!(
+            error.status(),
+            edgezero_core::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "a deployment conflict must not answer visitors with a 4xx"
+        );
+        assert!(
+            SpinClientSource::resolve(Manifest::from_baked_json("{"), None).is_err(),
+            "a malformed manifest must not silently turn the source off"
+        );
     }
 
     /// Pending on its first poll, so a timer polled after it can complete first.

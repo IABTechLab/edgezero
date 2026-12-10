@@ -359,6 +359,34 @@ and observers remain responsible for their own output. See
 [Axum diagnostics and trusted proxies](../axum-diagnostics.md) for configuration, metadata,
 request identity, counters, and deployment examples.
 
+## Client info
+
+[`ctx.client_info()`](../handlers.md#client-metadata) projects the same checked ingress result.
+`direct_peer()` is the listener's owned socket address. `effective_client()` follows the
+trusted proxy policy and never parses forwarding headers a second time:
+
+| Checked ingress                                                                 | `effective_client()`                         | `effective_client_ip()` |
+| ------------------------------------------------------------------------------- | -------------------------------------------- | ----------------------- |
+| Client accepted from a trusted chain                                            | `TrustedForwarded` or `TrustedXForwardedFor` | The client              |
+| Peer not in the trusted proxy policy, including the default no-trust policy     | `DirectPeer`                                 | The peer                |
+| Trusted peer that sent no client node, or a chain whose every hop is trusted    | `PeerFallback(Missing)`                      | `None`                  |
+| Trusted peer with an obfuscated node such as `for=_hidden`                      | `PeerFallback(Missing)`                      | `None`                  |
+| Trusted peer with a malformed assertion in the part of the chain the walk reads | `PeerFallback(Rejected)`                     | `None`                  |
+
+An untrusted peer that sends `Forwarded` or `X-Forwarded-For` is reported as `DirectPeer`: its
+socket address is the client. Only the [trusted proxy policy](../axum-diagnostics.md) makes a
+peer a proxy here. A peer listed only in the protected CloudFront ALB networks
+(`alb_peer_cidrs`) or in `EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS` is still `DirectPeer`, so
+`effective_client_ip()` returns that proxy's own address. Add those networks to
+`EDGEZERO__ADAPTER__TRUSTED_PROXY_CIDRS`, with a forwarding header family, for
+`effective_client_ip()` to skip them; the client then follows the forwarding headers those
+proxies send, as in the rows above. A host accepted from a trusted proxy does not mean the
+client was: the client can still fall back to the proxy while the host is forwarded. Repeated
+`X-Forwarded-For` fields join into one chain, but a duplicate `X-Forwarded-Host` or
+`X-Forwarded-Proto` rejects the whole assertion, including a valid client. IPv4-mapped IPv6
+addresses are reported as IPv4. Viewer TLS is `NotExposed`: the listener serves plain HTTP, and
+a forwarded `https` scheme or a trusted JA4 does not change that.
+
 ## Native Geo providers
 
 Geo is off by default. Select it with `[adapters.axum.geo]` in `edgezero.toml` and
@@ -791,6 +819,24 @@ extensions, and body. Restarting the server creates a fresh app. Native Axum
 measurements are a useful ownership reference but do not establish WASM runtime
 performance or resource lifetimes.
 
+## After-response tasks
+
+`ctx.after_response(budget, task)` spawns the task on the server's executor. It starts when Hyper
+drops the response body, after the final frame is handed over or when the connection ends early. The
+budget starts at that drop, even when the executor reaches the task later, and the task is cancelled
+before its next poll once the budget expires. A request may register at most 64 tasks, each with a
+budget of at most 30 s. On SIGINT or Unix SIGTERM, the standalone production entrypoints
+(`run_production_app*`) first drain connections, then wait for registered tasks, all within one
+[shutdown grace](#production-shutdown). Tasks still pending at the grace are cancelled and the
+process exits non-zero with `grace exhausted`; a second signal still stops immediately. The
+embedded entrypoints (`run_app_with_options*`, `run_app_with_native_stores`) wait the same way when
+their stop future resolves and return the `grace exhausted` error to the host. The development
+`run_app`, `AxumDevServer::run` and `AxumDevServer::serve` cancel registered tasks at shutdown, like
+their in-flight connections, and log how many were abandoned.
+Tasks share the server's single-threaded executor with every connection. The budget cancels a
+task only at an await point, so a CPU-bound or blocking task overruns its budget and delays all
+request serving.
+
 ## Ingress provenance
 
 Conversion captures runtime URI parts and retains the original HeaderMap and
@@ -813,6 +859,133 @@ See [the capability matrix](./overview#inbound-request-fidelity).
 Origin validation checks HTTP(S) URI authority syntax, including registered
 names and trailing-dot hosts. It does not establish DNS resolution or ownership.
 Consumers that require DNS-label syntax must apply that additional policy.
+
+## JA4 from a trusted proxy
+
+The Axum adapter serves plain HTTP and never sees a TLS handshake, so by
+default `ctx.ja4()` reports `Unavailable(NotExposed)` and JA4 headers such as
+`cloudfront-viewer-ja4-fingerprint` are ignored. See
+[Client TLS fingerprint](./overview#client-tls-fingerprint-ja4).
+
+When a TLS-terminating proxy in front of Axum computes JA4 (FoxIO's
+[ja4-nginx-module](https://github.com/FoxIO-LLC/ja4-nginx-module), HAProxy's
+ja4 module, the Apache Traffic Server JA4 plugin, …), Axum can read it from a
+header, but only when the direct TCP peer is one of the proxies you name:
+
+```sh
+EDGEZERO__ADAPTER__JA4_HEADER=x-ja4
+EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.0.2.7
+```
+
+Both variables must be set together. Entries are CIDRs or bare IPs; startup
+fails on an invalid entry, an empty list or a `/0` network. IPv4-mapped IPv6
+peers and entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as
+`192.0.2.7`; an IPv6 entry covering every mapped address, such as
+`::ffff:0:0/96` or `::/64`, is rejected like `/0`.
+
+| Request                                          | `ctx.ja4()`                                      |
+| ------------------------------------------------ | ------------------------------------------------ |
+| From a trusted proxy, one valid header           | `Captured { source: TrustedProxyHeader, .. }`    |
+| From a trusted proxy, no or empty header         | `Unavailable(Missing)`                           |
+| From a trusted proxy, invalid or repeated header | `Unavailable(Malformed)`                         |
+| From any other peer                              | `Unavailable(NotExposed)`; the header is ignored |
+
+::: warning The proxy must overwrite the header
+The peer check proves which hop sent the request, not who wrote the header.
+Configure the proxy to set the header on every request and drop any copy the
+client sent, including when it has no JA4. With FoxIO's nginx module,
+`proxy_set_header` does both, because it replaces the client's header and
+omits it when the value is empty:
+
+```nginx
+proxy_set_header X-JA4 $http_ssl_ja4;
+```
+
+Without FoxIO's module, `$http_ssl_ja4` is not JA4: nginx resolves it as the
+client's own `Ssl-Ja4` request header, and `nginx -t` still accepts the
+configuration, so the client chooses the value Axum records. Before relying on
+it, send a request with a valid fingerprint in a client `Ssl-Ja4` header, over
+HTTPS and over plain HTTP, and confirm `ctx.ja4()` never reports that value.
+Also confirm the module is loaded: `nginx -V` lists it, or a `load_module`
+line loads it.
+
+nginx inherits `proxy_set_header` from an enclosing block only when the
+current block defines none. A `location` that sets its own
+`proxy_set_header Host …` silently drops an `X-JA4` set at the `server` or
+`http` level, and the client's own `X-JA4` then reaches Axum from a trusted
+peer. Set it in every block that has its own `proxy_set_header`, and in every
+server block that proxies to Axum, including plain-HTTP ones.
+:::
+
+::: danger Only list proxies you operate
+The allowlist works only when nobody else can send requests from those
+addresses. Do not list shared provider ranges such as CloudFront's: any AWS
+customer can point their own distribution at your origin and add any header
+they like, so its requests pass the peer check. Use
+[protected CloudFront JA4](#ja4-from-protected-cloudfront) instead.
+:::
+
+In code, build the setting with `TrustedJa4Header::parse(header, cidrs)` and
+pass it to `AxumDevServer::with_trusted_ja4_header`.
+
+The header cannot be `Forwarded` or an `X-Forwarded-*` name. The listener
+removes those before it reads JA4, so startup fails on one, from the variables
+or from `with_trusted_ja4_header`.
+
+The managed listener checks the peer against its own socket address. An
+application's received-head preparer cannot change the decision by editing
+request extensions.
+
+This allowlist covers JA4 only. Unless the trusted proxy policy also lists the
+proxy, [`ctx.client_info()`](#client-info) reports it as the visitor.
+
+### JA4 from protected CloudFront
+
+Behind CloudFront and an ALB, select the fixed `CloudFront-Viewer-JA4-Fingerprint`
+header in the manifest. It reuses the protected path of the
+[CloudFront Geo selection](../native-geo.md), so there are no separate JA4 network
+settings:
+
+```toml
+[adapters.axum.geo]
+provider = "cloudfront"
+origin_credential_header_name = "x-origin-verify"
+# alb_peer_cidrs usually comes from EDGEZERO__ADAPTER__GEO__ALB_PEER_CIDRS
+
+[adapters.axum.ja4]
+source = "protected-cloudfront"
+```
+
+| Request                                       | `ctx.ja4()`                                   |
+| --------------------------------------------- | --------------------------------------------- |
+| Admitted ALB peer, one valid header           | `Captured { source: TrustedProxyHeader, .. }` |
+| Admitted ALB peer, no or empty header         | `Unavailable(Missing)`                        |
+| Admitted ALB peer, invalid or repeated header | `Unavailable(Malformed)`                      |
+| Any other peer                                | `Unavailable(NotExposed)`; header not parsed  |
+
+Startup fails before listening when protected JA4 is selected and Geo is off, Geo uses
+KV, or the `EDGEZERO__ADAPTER__JA4_*` variables are also set. An unknown country or a failed
+Geo lookup does not change JA4. The credential header is removed before handlers, as for Geo.
+The ALB networks admit Geo and JA4 only. Unless the trusted proxy policy also lists them,
+[`ctx.client_info()`](#client-info) reports the ALB node as the visitor.
+The development runner reads settings only and ignores this manifest table, as it does for Geo.
+A generated project's `main` calls `run_generated_app`, which stays on the development runner
+unless `EDGEZERO__STORE_BINDINGS_FILE` selects a native bindings file. Without that file, call
+`run_production_app` or `run_production_app_with_initializer` from `main`; otherwise protected
+JA4 stays off, and `ctx.ja4()` reports `Unavailable(NotExposed)` unless the generic
+`EDGEZERO__ADAPTER__JA4_*` settings are configured.
+
+The peer check proves the route to Axum, not who generated the header. Before enabling this
+mode, meet two CloudFront requirements that EdgeZero cannot check:
+
+1. The origin request policy includes `CloudFront-Viewer-JA4-Fingerprint`, so CloudFront
+   generates it. CloudFront adds it only to HTTPS requests.
+2. No viewer-supplied header of that name reaches the origin. AWS does not document what
+   CloudFront does with one, so verify it on your distribution.
+
+Then check the live deployment: an HTTPS request carries a fingerprint, a plain HTTP request
+carries none, and a request with a forged `CloudFront-Viewer-JA4-Fingerprint` header arrives
+without the forged value.
 
 ## Next Steps
 

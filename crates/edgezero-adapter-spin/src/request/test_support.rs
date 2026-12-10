@@ -1,5 +1,6 @@
 //! Narrow request-conversion and timer bridges.
 use super::*;
+use crate::geo::SpinKvGeo;
 use bytes::Bytes;
 use edgezero_core::config_store::BoundedStoreRead;
 use edgezero_core::http::Uri;
@@ -197,6 +198,8 @@ pub async fn dispatch_request(
 /// Managed ingress with explicit test-only configuration, stores and timer injection.
 /// Synchronous guest tests use an injected timer; SDK timer cancellation is qualified
 /// through Spin's async HTTP export.
+/// `geo_config` resolves the `SpinClientSource` the way managed dispatch does, and the
+/// source is `Off` without it.
 ///
 /// # Errors
 /// Returns the managed admission, dispatch or delivery error.
@@ -222,10 +225,13 @@ where
         app,
         core_request,
         Stores {
-            geo: geo_config
-                .map(|(baked, env, metadata)| SpinKvGeo::from_config(baked, env, Some(metadata)))
-                .transpose()?
-                .flatten(),
+            client_source: match geo_config {
+                Some((baked, env, metadata)) => SpinClientSource::resolve(
+                    baked,
+                    SpinKvGeo::from_config(baked, env, Some(metadata))?,
+                )?,
+                None => SpinClientSource::Off,
+            },
             kv_registry,
             ..Stores::default()
         },

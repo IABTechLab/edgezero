@@ -484,7 +484,63 @@ async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
 ```
 
 Spin exposes this data through the `spin-client-addr` and `spin-full-url` headers
-rather than a separate runtime object.
+rather than a separate runtime object. Spin appends its own copies after the
+client's headers, so a client can send the same names first. The context reads
+the last field of each, which is the runtime's.
+
+## Client info
+
+[`ctx.client_info()`](../handlers.md#client-metadata) has two operator-declared
+sources for the client address. Both are off by default, and every field is then
+`NotExposed`.
+
+| Mode                 | Use when                                   | Effective client                                          | Direct peer             |
+| -------------------- | ------------------------------------------ | --------------------------------------------------------- | ----------------------- |
+| Direct ingress       | Visitors connect to the Spin host directly | Last `spin-client-addr`, source `DirectPeer`              | The same socket address |
+| Authenticated header | A proxy you run speaks for the visitor     | The KV Geo authenticated IP, source `AuthenticatedHeader` | `NotExposed`            |
+
+Viewer TLS is `NotExposed` in every mode: Spin passes the scheme in
+`spin-full-url` but no protocol version or cipher. `ctx.ja4()` stays
+`NotExposed`.
+
+### Direct ingress
+
+```toml
+[adapters.spin.client_info]
+direct_ingress = true
+```
+
+The setting declares that the Spin host sets `spin-client-addr` and that the peer
+it reports is the visitor. The component cannot verify either:
+
+- Spin's documentation says some runtimes do not set the header. On such a host
+  every copy is client-supplied. `wasmtime serve` sets none.
+- Behind a proxy, such as an ingress controller under SpinKube, the peer is the
+  proxy, not the visitor. Use the authenticated header mode there.
+
+Only the last `spin-client-addr` field is read, as the `ip:port` or `[ipv6]:port`
+form Spin writes. No field is `Missing`. A last field that is not UTF-8 or not a
+socket address is `Rejected`; earlier fields and `X-Forwarded-For` are never used.
+
+### Authenticated header
+
+The [KV Geo selection](#geographic-context-from-a-pinned-kv-dataset) already
+admits one visitor IP from `x-edgezero-geo-ip`, authenticated by
+`x-edgezero-geo-token`. When it is selected, `client_info()` reports that same IP,
+so `ctx.geo()` and `client_info()` always describe one address.
+
+| Request                                               | `effective_client()`  |
+| ----------------------------------------------------- | --------------------- |
+| Valid token and one valid IP                          | `AuthenticatedHeader` |
+| No token                                              | `Missing`             |
+| Malformed, repeated or wrong token; unreadable secret | `Rejected`            |
+| Valid token, no IP                                    | `Missing`             |
+| Valid token, repeated or malformed IP                 | `Rejected`            |
+
+A KV lookup failure or timeout after authentication does not change the client.
+Declaring `direct_ingress = true` together with this Geo selection is a
+configuration error in `run_app` and `dispatch_app`: one says visitors connect
+directly, the other that a proxy speaks for them.
 
 The Spin adapter does not trust-check forwarded hosts. `ForwardedHost` returns the raw
 `X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
@@ -574,6 +630,21 @@ operations invocation-local. Standard response delivery remains lazy under host
 backpressure; retention adds no whole-response buffer or collection cap. Restore `run_app`
 and remove the cache to roll back; default generated entry points are unchanged.
 
+## After-response tasks
+
+Spin does not run after-response tasks. Core checks the budget first: it must be positive and at
+most 30 seconds, or registration returns `500`. Registrations that pass reach Spin's scheduler and
+return `EdgeError::NotImplemented` (`501`) with the message
+`after-response tasks are not supported by the Spin adapter`, exported as
+`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`. The task is dropped without being polled.
+Every Spin entry point that converts a native request installs this scheduler, including
+`run_app`, `dispatch_app` and `request::into_core_request`. Branch on the status or the
+`not_implemented` kind rather than the message (core's constant of the same name does not match
+on Spin), and do the work inline or elsewhere. An application
+that cannot run without the tasks can declare `after-response-tasks` under
+`[capabilities] required`, so `edgezero build`, `serve` and `deploy` refuse Spin. See the
+[after-response task matrix](/guide/capabilities#after-response-task-matrix).
+
 ## Runtime ingress metadata
 
 Conversion captures SDK URI parts before rebuilding the core request. Origin
@@ -601,6 +672,10 @@ The full WASM library test artifact
 also imports Spin-specific host interfaces, so plain Wasmtime cannot execute
 that artifact. The real Spin HTTP fixture supplies runtime conversion evidence.
 See [the capability matrix](./overview#inbound-request-fidelity).
+
+Spin components never see the TLS handshake, so `ctx.ja4()` reports
+`Unavailable(NotExposed)`. See
+[Client TLS fingerprint](./overview#client-tls-fingerprint-ja4).
 
 ## Next Steps
 

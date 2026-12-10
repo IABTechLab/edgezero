@@ -149,6 +149,13 @@ const expectedOutboundRows = [
   ['outbound-batch-slot-isolation', 'Native', 'Native', 'BestEffort', 'Native'],
   ['outbound-cache-bypass', 'Native', 'Native', 'Native', 'Native'],
   [
+    'outbound-client-identity',
+    'Unsupported',
+    'Unsupported',
+    'Native',
+    'Unsupported',
+  ],
+  [
     'outbound-complete-resource-accounting',
     'Unsupported',
     'Unsupported',
@@ -230,6 +237,15 @@ const expectedResponseEgressRows = [
     'BestEffort',
     'BestEffort',
     'BestEffort',
+  ],
+]
+const expectedAfterResponseRows = [
+  [
+    'after-response-tasks',
+    'BoundedCooperative',
+    'BoundedCooperative',
+    'BoundedCooperative',
+    'Unsupported',
   ],
 ]
 const expectedLimitHeader = ['Control', 'Scope', 'Default']
@@ -1902,6 +1918,14 @@ const matrices = [
     readMatrix(
       findMatrixHeader('Response Egress Matrix', 'response egress'),
       'response egress'
+    ),
+  ],
+  [
+    'after-response task',
+    expectedAfterResponseRows,
+    readMatrix(
+      findMatrixHeader('After-Response Task Matrix', 'after-response task'),
+      'after-response task'
     ),
   ],
   [

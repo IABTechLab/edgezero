@@ -68,6 +68,47 @@ settings, and request records.
   Geo headers before the received-head preparer, admission and middleware run. Read
   `ctx.geo()` instead of those headers.
 
+### Admitted error response finalizer
+
+- Add `App::set_admitted_error_response_finalizer`, an optional synchronous callback for
+  rendered admitted dispatch errors. It runs once after the error renderer with the request's
+  existing `GeoOutcome` and `&mut Response`, and never resolves Geo again. EdgeZero then
+  restores the rendered status, required protocol headers and failure classification. Without
+  a finalizer, behavior is unchanged.
+- The callback covers errors from routing, extractors, middleware and handlers. Errors an
+  adapter raises after admission but before routing (opening the request body, record-store
+  requirement validation and Axum outbound transport initialization) bypass it even when Geo
+  was already resolved, as do detached and pre-admission errors. Use middleware for
+  successful responses, including application-returned error statuses. See
+  [Read the immutable request outcome](docs/guide/native-geo.md#read-the-immutable-request-outcome).
+
+### Outbound client identities (mTLS)
+
+- Declare a TLS client identity with `[capabilities.outbound.client-identities.<name>]`. Names are
+  1 to 64 characters of `[a-z0-9-]` and cannot start or end with `-`. The optional `config-store`
+  and `secret-store` fields default to the declared store defaults. The new
+  `outbound-client-identity` capability is `Native` on Fastly and `Unsupported` on Cloudflare,
+  Spin and Axum. Select an identity per request with
+  `OutboundRequest::client_identity(ClientIdentityName)`. Redirect hops keep the identity and are
+  checked again, and identity responses bypass the provider's response cache. See
+  [Client Certificates (mTLS)](docs/guide/proxying.md#client-certificates-mtls).
+- Refusals return `EdgeError::ClientIdentity`, and `EdgeError::client_identity_error()` gives the
+  `ClientIdentityError`. `Undeclared`, `RequiresHttps` and `Unsupported` answer 500.
+  `MaterialMissing`, `MaterialInvalid` and `HostNotAllowed` answer 503, or 502 for a redirect hop,
+  including a redirect to `http`. Response bodies carry only fixed text for the status.
+- `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
+  as router state. Build a client the application keeps elsewhere in `configure` with
+  `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- Only Fastly presents identities; Cloudflare, Spin and Axum reject them as `Unsupported`. On
+  Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
+  `<name>.private-key` in its Secret Store. `edgezero build`, `serve` and `deploy` reject an
+  identity whose stores cannot be resolved, through the new `Adapter::validate_client_identities`
+  hook, which the CLI capability gate calls for the selected adapter. Rotate by writing the key
+  before the certificate. See
+  [Fastly client certificates](docs/guide/adapters/fastly.md#client-certificates).
+- Fastly dynamic backend names now use the `ez_b31v2_` prefix instead of `ez_b31v1_`. Hashes for
+  backends without an identity are otherwise unchanged.
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
@@ -136,15 +177,109 @@ settings, and request records.
   error text. Spin keeps no state between instances, so it logs no `event=geo_lookup_recovered`.
 - Publish datasets with the operator-only loader in `examples/geo-spin-loader`. Serving performs
   exact-key reads and never writes to KV.
-- The Cloudflare guide now documents platform geography through `run_app`, `dispatch_app` and
-  `CloudflareService`: country from `cf.country`, subdivision from `cf.regionCode`, and
-  `MissingMetadata` for a missing country or Cloudflare's `XX` and `T1`, with no `CF-IPCountry`
-  fallback.
+- The Cloudflare guide now documents platform geography through `run_app` and `dispatch_app`
+  with `[adapters.cloudflare.client_info] direct_ingress = true`: country from `cf.country`,
+  subdivision from `cf.regionCode`, and `MissingMetadata` for a missing country or Cloudflare's
+  `XX` and `T1`, with no `CF-IPCountry` fallback. Without the declaration, and always through
+  `CloudflareService`, `ctx.geo()` reports `UntrustedIngress`; see Portable client info below.
 - `EnvConfig::keys_below` lists the keys under a settings prefix without their values.
 - Managed Spin dispatch now strips `x-edgezero-geo-ip` and `x-edgezero-geo-token` before admission, middleware
   and handlers, even when geo is off. Rename application headers that use these names. Axum
   rejects `credential_variable` in `[adapters.axum.geo]` and
   `EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE`.
+
+### After-Response Tasks (#476, #478)
+
+- Cloudflare runs gated `waitUntil` tasks after terminal response egress, with fresh
+  outbound scopes and budgets measured from release. Workers lifetime limits
+  still apply; tasks have no persistence or automatic retries.
+
+- Add `RequestContext::after_response(budget, task)` and the adapter-facing
+  `edgezero_core::after_response::{AfterResponseScheduler, AfterResponseHandle}`. A task becomes
+  eligible after the response attempt ends; its budget starts then, and the adapter cancels it
+  before its next poll once the budget expires. A request may register at most 64 tasks, each with
+  a budget of at most 30 s (`MAX_AFTER_RESPONSE_TASKS`, `MAX_AFTER_RESPONSE_BUDGET`). Adapters
+  without support return `501 Not Implemented` when no handle is installed or after an installed
+  handle's budget and task-limit checks pass.
+- Add the `after-response-tasks` capability: Axum and Fastly `BoundedCooperative`,
+  Cloudflare `BoundedCooperative` (#478), and Spin `Unsupported`.
+- Spin installs a rejecting after-response scheduler on every converted request. Registrations
+  that pass core's budget and task-limit checks receive a `501` naming the adapter
+  (`edgezero_adapter_spin::AFTER_RESPONSE_UNSUPPORTED`), instead of core's generic message (#483).
+  A zero or over-limit budget on Spin now returns `500` before reaching the scheduler, instead
+  of the generic `501` returned when no handle was installed.
+- Axum production shutdown (`run_production_app*`, `run_app_with_options*`,
+  `run_app_with_native_stores`) now waits for registered after-response tasks within the existing
+  shutdown grace, after connections drain. Tasks still pending at the grace make shutdown fail with
+  `grace exhausted`. The development `run_app` and `AxumDevServer` paths cancel pending tasks and
+  log how many were abandoned.
+
+### Portable client info
+
+- Add `RequestContext::client_info()` and `PreDispatchRequest::client_info()`. They return the
+  adapter's `ClientInfo` snapshot: `direct_peer()`, `effective_client()` with its
+  `ClientIpSource`, `effective_client_ip()`, and the viewer's `tls_version()` and `tls_cipher()`.
+  Each field is a `Capture`: `Captured`, or `Unavailable` with `Missing`, `NotExposed` or
+  `Rejected`. `None` means the adapter made no claim. Header or extension changes by application
+  code do not alter the snapshot, and `Debug` output redacts addresses. See
+  [Client metadata](docs/guide/handlers.md#client-metadata).
+- Fastly reports its runtime client address, TLS protocol and OpenSSL cipher name. Axum reports
+  the listener's socket peer and the client accepted by its trusted proxy policy, or
+  `PeerFallback` when a trusted proxy names no usable client; viewer TLS is `NotExposed`.
+- Cloudflare and Spin expose nothing until the baked manifest declares a source.
+  `[adapters.cloudflare.client_info] direct_ingress = true` reads `CF-Connecting-IP`,
+  `cf.tlsVersion` and `cf.tlsCipher`. `[adapters.spin.client_info] direct_ingress = true` reads
+  the last `spin-client-addr`. A Spin authenticated-header KV Geo selection reports the same
+  visitor IP that `ctx.geo()` uses. Combining the two Spin sources fails assembly, so every
+  request gets a redacted 500. Spin viewer TLS is always `NotExposed`. `direct_ingress` has no
+  runtime override, and other adapters reject a `client_info` table. See
+  [Client info](docs/guide/configuration.md#client-info-cloudflare-and-spin).
+- Cloudflare `ctx.geo()` and `ctx.ja4()` now read `cf` only with `direct_ingress = true`, because
+  a service-binding caller can supply the whole `cf` object. Without it, geo reports
+  `GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress)` and JA4 reports
+  `Unavailable(NotExposed)`. `CloudflareService` has no manifest, so every dispatch through it
+  gets both outcomes, and the `into_core_request` converter now reports JA4 as `NotExposed`.
+  Declare direct ingress once Cloudflare routes only direct visitor traffic to the Worker, and
+  dispatch through `run_app` or `dispatch_app` to keep Cloudflare geo and JA4.
+- `SpinRequestContext`'s `client_addr` and `full_url` now come from the last `spin-client-addr`
+  and `spin-full-url` field. Spin appends its own copy after any the client sent.
+
+### JA4 request interface
+
+- Add `RequestContext::ja4()`, which returns the adapter's `CapturedJa4` for the request.
+  `Captured` holds a validated `Ja4Fingerprint` and its `Ja4Source` (`RuntimeTls` or
+  `TrustedProxyHeader`). `Unavailable` gives the reason: `Missing` when the provider exposes JA4
+  but supplied none for this request (an empty value counts as none), `Malformed` when the
+  provider's value failed validation and was discarded, or `NotExposed` when no trusted JA4
+  source exists. `None` means the adapter made no claim, as for a custom adapter or a
+  hand-built request. Adapters record the value with `RequestIngress::with_ja4`, and
+  pre-dispatch hooks can read it through `RequestIngress::ja4`. JA4 is read from a request
+  header only on Axum, and only from a configured trusted proxy or protected CloudFront peer.
+- Fastly captures JA4 from the runtime TLS accessor (`get_tls_ja4()`) and reports `Missing` for
+  plain HTTP, local development and tests. Cloudflare reads `cf.botManagement.ja4` only with
+  `[adapters.cloudflare.client_info] direct_ingress = true`, and then reports `Missing` on zones
+  without Enterprise Bot Management and in local development and tests; without the
+  declaration it reports `NotExposed`. Spin reports `NotExposed`.
+- Axum serves plain HTTP, so it reports `NotExposed` by default and ignores JA4 headers. To read
+  JA4 computed by a TLS-terminating proxy, set `EDGEZERO__ADAPTER__JA4_HEADER` and
+  `EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS` for `run_app`, or pass a `TrustedJa4Header` to
+  `AxumDevServer::with_trusted_ja4_header`. The header is read only when the direct peer is in
+  that allowlist, and the proxy must overwrite it on every request. Startup fails when only one
+  variable is set, or on an invalid entry, an empty list or a `/0` network. IPv4-mapped entries
+  such as `::ffff:192.0.2.7` are stored as IPv4, and an IPv6 entry spanning `::ffff:0:0/96` is
+  rejected because it would trust every IPv4 peer. Startup also fails, including through
+  `with_trusted_ja4_header`, when the header is `Forwarded` or an `X-Forwarded-*` name, because
+  the listener removes those before it reads JA4. See
+  [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
+- Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
+  `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.
+  Startup fails when Geo is off or uses KV, or when `EDGEZERO__ADAPTER__JA4_*` is also set.
+  Other adapters reject a `ja4` table. See
+  [JA4 from protected CloudFront](docs/guide/adapters/axum.md#ja4-from-protected-cloudfront).
+- `Ja4Fingerprint::parse` accepts only the 36-character `a_b_c` form. Its `Debug` output is
+  redacted, and it has no `Display` or `Serialize`.
+- Fastly applications that copy `get_tls_ja4()` into extensions through `run_app_with_hooks`
+  can read `ctx.ja4()` instead.
 
 ### Axum buffered JSON limits and body API
 
@@ -211,6 +346,16 @@ settings, and request records.
   structure only:
   `config validate --adapter axum --store-bindings <path>`. See the
   [native celld stores guide](docs/guide/native-celld-stores.md).
+
+### Bounded record update (#535)
+
+`RecordHandle::update` reads a record, asks a caller's planner for its replacement and writes
+it with `IfGenerationMatch`, or `Add` after a miss. After a lost precondition it reads and
+plans again, up to a caller-supplied number of attempts, and reports `Written`, `Skipped`,
+`Conflict` or `StaleRead` with the number of conflicts. A re-read that returns the rejected
+generation or misses ends the update as `StaleRead`. Errors are not retried and
+`MutationUncertain` is never replayed. Providers without record operations report
+`Unsupported`.
 
 ### Portable HTTP And Request Lifecycles (PR #275)
 

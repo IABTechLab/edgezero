@@ -6,10 +6,13 @@ use std::{
     mem,
     rc::Rc,
     task::Poll,
+    time::Duration,
 };
 
+use crate::after_response::{AfterResponseHandle, schedule_with};
 use crate::app::FrameworkErrorDetail;
 use crate::body::{Body, BodyStream, BodyTransfer, BufferedJsonPolicy};
+use crate::client_info::ClientInfo;
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::{
     BadGatewayReason, BudgetSource, EdgeError, RequestBodyOverflowOrigin, ResponseLimitReason,
@@ -22,8 +25,9 @@ use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use crate::http::{
     Extensions, HeaderMap, HeaderValue, Method, Request, RequestParts, Uri, Version,
 };
-use crate::ingress::{AdmittedIngress, IngressGrant};
-use crate::outbound::{ForwardedReadDeadline, HttpClient};
+use crate::ingress::{AdmittedIngress, IngressGrant, RequestIngress};
+use crate::ja4::CapturedJa4;
+use crate::outbound::{ClientIdentityError, ForwardedReadDeadline, HttpClient};
 use crate::params::PathParams;
 use crate::router::RouteMetadata;
 use crate::store_registry::{
@@ -181,6 +185,7 @@ impl InputGuard {
 enum StoredError {
     BadGateway(String, BadGatewayReason, Option<ProviderFailureDetail>),
     BadRequest(String, Option<ProviderFailureDetail>),
+    ClientIdentity(String, ClientIdentityError),
     ConfigOutOfDate(String, String),
     GatewayTimeout(String, BudgetSource, Option<ProviderFailureDetail>),
     Internal(String, Option<ProviderFailureDetail>),
@@ -245,6 +250,9 @@ impl StoredError {
                 message,
                 field_path,
             } => Self::StoreExtraction(*reason, message.clone(), field_path.clone()),
+            EdgeError::ClientIdentity { name, reason } => {
+                Self::ClientIdentity(name.clone(), reason.clone())
+            }
             EdgeError::UriTooLong { message } => Self::UriTooLong(message.clone()),
             EdgeError::Validation { message } => Self::Validation(message.clone()),
         }
@@ -295,6 +303,10 @@ impl StoredError {
             Self::StoreExtraction(reason, message, field_path) => {
                 EdgeError::store_extraction(*reason, message.clone(), field_path.clone())
             }
+            Self::ClientIdentity(name, reason) => EdgeError::ClientIdentity {
+                name: name.clone(),
+                reason: reason.clone(),
+            },
             Self::UriTooLong(message) => EdgeError::uri_too_long(message.clone()),
             Self::Validation(message) => EdgeError::validation(message.clone()),
         }
@@ -305,6 +317,7 @@ impl StoredError {
 pub struct RequestContext {
     body: RefCell<BodyState>,
     body_policy: Option<BufferedJsonPolicy>,
+    client_info: Option<ClientInfo>,
     config_extraction_limits: ConfigExtractionLimits,
     framework_error_detail: FrameworkErrorDetail,
     geo: GeoOutcome,
@@ -344,6 +357,35 @@ impl Drop for DrainGuard<'_> {
 }
 
 impl RequestContext {
+    /// Registers `task` to run after this request's response leaves the adapter.
+    ///
+    /// The task becomes eligible once the response attempt ends at the adapter's terminal egress
+    /// boundary, whatever its outcome. The budget starts at that point. Once it expires, the
+    /// adapter cancels the task before its next poll; it cannot interrupt a running poll.
+    /// Start outbound requests inside `task`: a send future created beforehand belongs to the
+    /// request's scope.
+    ///
+    /// # Errors
+    /// Without an installed handle, returns [`EdgeError::NotImplemented`] for any budget.
+    /// An installed handle first returns an internal error for a zero `budget`, a `budget` above
+    /// [`MAX_AFTER_RESPONSE_BUDGET`](crate::after_response::MAX_AFTER_RESPONSE_BUDGET), or once the
+    /// request registered
+    /// [`MAX_AFTER_RESPONSE_TASKS`](crate::after_response::MAX_AFTER_RESPONSE_TASKS) tasks. If those
+    /// checks pass, returns the adapter's scheduling error, including
+    /// [`EdgeError::NotImplemented`] from an unsupported scheduler. The task is dropped unpolled
+    /// on error.
+    #[inline]
+    pub fn after_response<F>(&self, budget: Duration, task: F) -> Result<(), EdgeError>
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        schedule_with(
+            self.parts.extensions.get::<AfterResponseHandle>(),
+            budget,
+            task,
+        )
+    }
+
     /// Drains and caches the inbound body under the caller's byte cap. If the adapter
     /// classified the original ingress as JSON, its buffering ceiling can lower `max`.
     ///
@@ -471,6 +513,16 @@ impl RequestContext {
         }
     }
 
+    /// Returns the client network facts a managed adapter captured at ingress.
+    ///
+    /// `None` means no adapter snapshot was attached, for example on an unmanaged
+    /// request. Public headers and extensions never replace or synthesize it.
+    #[must_use]
+    #[inline]
+    pub fn client_info(&self) -> Option<&ClientInfo> {
+        self.client_info.as_ref()
+    }
+
     #[must_use]
     #[inline]
     pub fn config_extraction_limits(&self) -> ConfigExtractionLimits {
@@ -568,7 +620,8 @@ impl RequestContext {
     ) -> Self {
         self.path_params = params;
         self.route_metadata = route_metadata;
-        if let Some(admitted) = ingress {
+        if let Some(mut admitted) = ingress {
+            self.client_info = admitted.take_client_info();
             let (request_start, read_deadline, grant, limits, clock, geo) = admitted.into_parts();
             self.geo = geo;
             self.config_extraction_limits = limits;
@@ -657,6 +710,16 @@ impl RequestContext {
                 .insert(ForwardedReadDeadline::new(deadline));
         }
         Ok(Request::from_parts(parts, body))
+    }
+
+    /// The adapter's JA4 capture for this request, read from [`RequestIngress`].
+    /// `None` if the request has no ingress metadata or the adapter made no claim.
+    #[inline]
+    pub fn ja4(&self) -> Option<&CapturedJa4> {
+        self.parts
+            .extensions
+            .get::<RequestIngress>()
+            .and_then(RequestIngress::ja4)
     }
 
     pub(crate) fn json_body_default(&self) -> usize {
@@ -770,6 +833,7 @@ impl RequestContext {
             body: RefCell::new(BodyState::from_transfer(transfer)),
             body_policy,
             geo: GeoOutcome::NoSelection,
+            client_info: None,
             config_extraction_limits: ConfigExtractionLimits::default(),
             framework_error_detail: FrameworkErrorDetail::Default,
             ingress_grant: RefCell::new(None),
@@ -783,6 +847,7 @@ impl RequestContext {
         }
     }
     pub(crate) fn new_pre_dispatch(request: Request, ingress: Option<&AdmittedIngress>) -> Self {
+        let client_info = ingress.and_then(AdmittedIngress::client_info);
         let clock = ingress.map_or_else(MonotonicClock::default, AdmittedIngress::monotonic_clock);
         let deadline = ingress.map(AdmittedIngress::read_deadline);
         let guard = Rc::new(InputGuard {
@@ -812,6 +877,7 @@ impl RequestContext {
             input_guard: Some(guard),
             monotonic_clock: clock,
             geo: GeoOutcome::NoSelection,
+            client_info,
             parts,
             path_params: PathParams::default(),
             read_deadline: deadline,
@@ -2691,5 +2757,23 @@ mod tests {
             ctx.config_store_binding("undeclared").is_none(),
             "unknown id must yield None"
         );
+    }
+
+    #[test]
+    fn ja4_reads_adapter_ingress_claim() {
+        use crate::ingress::{CapturedTarget, HeaderFidelity, TargetUnavailable};
+        use crate::ja4::{CapturedJa4, Ja4Unavailable};
+        let mut context = ctx("/", Body::empty(), PathParams::default());
+        assert!(context.ja4().is_none());
+        let unavailable = CapturedJa4::Unavailable(Ja4Unavailable::NotExposed);
+        context.parts.extensions.insert(
+            RequestIngress::new(
+                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                None,
+                HeaderFidelity::default(),
+            )
+            .with_ja4(unavailable.clone()),
+        );
+        assert_eq!(context.ja4(), Some(&unavailable));
     }
 }

@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::{env, fs, io};
 use validator::{Validate, ValidationError};
 
+/// Longest accepted client identity name.
+pub const MAX_CLIENT_IDENTITY_NAME_LEN: usize = 64;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct AtomicHost {
     pub host: HostPat,
@@ -19,6 +22,32 @@ pub struct AtomicHost {
 }
 
 impl AtomicHost {
+    /// Whether this canonical allowlist entry admits one concrete origin.
+    ///
+    /// `host` must already be canonical: lowercase ASCII, with IPv6 literals in
+    /// brackets as [`canonicalize_outbound_host`] renders them. A wildcard
+    /// subdomain admits subdomains only, never its apex.
+    #[inline]
+    #[must_use]
+    pub fn permits(&self, scheme: Scheme, host: &str, port: u16) -> bool {
+        if self.scheme != scheme {
+            return false;
+        }
+        let port_admitted = match self.port {
+            Port::Any => true,
+            Port::Exact(exact) => exact == port,
+        };
+        let host_admitted = match &self.host {
+            HostPat::Any => true,
+            HostPat::Exact(exact) => exact == host,
+            HostPat::WildcardSubdomain(suffix) => host
+                .strip_suffix(suffix.as_str())
+                .and_then(|prefix| prefix.strip_suffix('.'))
+                .is_some_and(|label| !label.is_empty()),
+        };
+        port_admitted && host_admitted
+    }
+
     fn render_host_and_port(&self, scheme: &str, host: &str) -> String {
         let mut rendered = format!("{scheme}://{host}");
         match self.port {
@@ -84,6 +113,8 @@ impl BakedManifest {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum Capability {
+    /// Bounded tasks that start after the response leaves the adapter.
+    AfterResponseTasks,
     BufferedResponseContentLength,
     ConfigReadAllocationBounds,
     ConfigReadDeadlines,
@@ -96,6 +127,8 @@ pub enum Capability {
     OutboundBatchCompletionOrder,
     OutboundBatchSlotIsolation,
     OutboundCacheBypass,
+    /// Presents a declared TLS client certificate on outbound requests that select it.
+    OutboundClientIdentity,
     OutboundCompleteResourceAccounting,
     OutboundConnectTimeout,
     OutboundDeadlines,
@@ -130,6 +163,7 @@ impl Capability {
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::AfterResponseTasks => "after-response-tasks",
             Self::BufferedResponseContentLength => "buffered-response-content-length",
             Self::ConfigReadAllocationBounds => "config-read-allocation-bounds",
             Self::ConfigReadDeadlines => "config-read-deadlines",
@@ -142,6 +176,7 @@ impl Capability {
             Self::OutboundBatchCompletionOrder => "outbound-batch-completion-order",
             Self::OutboundBatchSlotIsolation => "outbound-batch-slot-isolation",
             Self::OutboundCacheBypass => "outbound-cache-bypass",
+            Self::OutboundClientIdentity => "outbound-client-identity",
             Self::OutboundCompleteResourceAccounting => "outbound-complete-resource-accounting",
             Self::OutboundConnectTimeout => "outbound-connect-timeout",
             Self::OutboundDeadlines => "outbound-deadlines",
@@ -344,6 +379,8 @@ impl ManifestLoader {
 #[serde(deny_unknown_fields)]
 #[validate(schema(function = "validate_manifest_adapter_keys_case_unique"))]
 #[validate(schema(function = "validate_manifest_adapter_geo_placement"))]
+#[validate(schema(function = "validate_manifest_adapter_client_metadata_placement"))]
+#[validate(schema(function = "validate_manifest_client_identity_stores"))]
 #[validate(schema(
     function = "validate_manifest_fastly_logging",
     skip_on_field_errors = false
@@ -398,9 +435,63 @@ pub struct ManifestCapabilities {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ManifestOutboundCapability {
+    /// Named TLS client identities, keyed by identity name. Only logical store
+    /// IDs live here; hosts, certificates and keys are bound at runtime.
+    #[serde(
+        default,
+        rename = "client-identities",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[validate(custom(function = "validate_client_identity_names"))]
+    pub client_identities: BTreeMap<String, ClientIdentityDeclaration>,
     #[serde(default)]
     #[validate(length(min = 1_u64), custom(function = "validate_outbound_hosts"))]
     pub hosts: Option<Vec<String>>,
+}
+
+/// One `[capabilities.outbound.client-identities.<name>]` entry.
+///
+/// Both stores are optional. An omitted store resolves to that kind's declared
+/// default; adapters that read their binding from stores reject an identity
+/// whose store cannot be resolved.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ClientIdentityDeclaration {
+    #[serde(
+        default,
+        rename = "config-store",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub config_store: Option<String>,
+    #[serde(
+        default,
+        rename = "secret-store",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub secret_store: Option<String>,
+}
+
+impl ClientIdentityDeclaration {
+    /// The logical `[stores.config]` ID this identity reads from, if one resolves.
+    #[inline]
+    #[must_use]
+    pub fn resolved_config_store<'manifest>(
+        &'manifest self,
+        stores: &'manifest ManifestStores,
+    ) -> Option<&'manifest str> {
+        resolve_identity_store(self.config_store.as_deref(), stores.config.as_ref())
+    }
+
+    /// The logical `[stores.secrets]` ID this identity reads from, if one resolves.
+    #[inline]
+    #[must_use]
+    pub fn resolved_secret_store<'manifest>(
+        &'manifest self,
+        stores: &'manifest ManifestStores,
+    ) -> Option<&'manifest str> {
+        resolve_identity_store(self.secret_store.as_deref(), stores.secrets.as_ref())
+    }
 }
 
 impl Manifest {
@@ -423,6 +514,16 @@ impl Manifest {
         self.adapters
             .iter()
             .find(|(key, _cfg)| key.to_ascii_lowercase() == needle)
+    }
+
+    /// Whether `[adapters.<adapter>.client_info] direct_ingress` is on. Off when the adapter
+    /// or its `client_info` table is absent.
+    #[must_use]
+    #[inline]
+    pub fn client_info_direct_ingress(&self, adapter: &str) -> bool {
+        self.adapter_entry(adapter)
+            .and_then(|(_, config)| config.client_info)
+            .is_some_and(ManifestAdapterClientInfo::direct_ingress)
     }
 
     #[must_use]
@@ -680,6 +781,9 @@ pub struct ManifestAdapter {
     #[serde(default)]
     #[validate(nested)]
     pub build: ManifestAdapterBuild,
+    /// `ClientInfo` declarations for Cloudflare or Spin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_info: Option<ManifestAdapterClientInfo>,
     #[serde(default)]
     #[validate(nested)]
     pub commands: ManifestAdapterCommands,
@@ -687,8 +791,11 @@ pub struct ManifestAdapter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub geo: Option<ManifestAdapterGeo>,
+    /// Axum JA4 source selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<ManifestAdapterJa4>,
     /// Catch-all for any sub-table other than the canonical ones
-    /// (`adapter`, `build`, `commands`, `geo`, `logging`). The pre-rewrite
+    /// (`adapter`, `build`, `client_info`, `commands`, `geo`, `ja4`, `logging`). The pre-rewrite
     /// `[adapters.<name>.stores.*]` tables land here and are rejected by
     /// `validate_manifest_adapter` with the migration-guide message.
     #[serde(flatten)]
@@ -696,6 +803,48 @@ pub struct ManifestAdapter {
     #[serde(default)]
     #[validate(nested)]
     pub logging: ManifestLoggingConfig,
+}
+
+/// `[adapters.cloudflare.client_info]` or `[adapters.spin.client_info]`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ManifestAdapterClientInfo {
+    /// Operator declaration that visitors reach the managed entrypoint directly.
+    ///
+    /// On Cloudflare it also declares that service bindings do not reach the
+    /// entrypoint; on Spin, that the host sets `spin-client-addr` to the visitor's
+    /// socket. The runtime cannot verify either. Defaults to off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_ingress: Option<bool>,
+}
+
+impl ManifestAdapterClientInfo {
+    /// Whether the direct-ingress declaration is on.
+    #[inline]
+    #[must_use]
+    pub const fn direct_ingress(self) -> bool {
+        matches!(self.direct_ingress, Some(true))
+    }
+}
+
+/// `[adapters.axum.ja4]`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ManifestAdapterJa4 {
+    /// JA4 source. Absent keeps the existing environment-configured behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ManifestJa4Source>,
+}
+
+/// A JA4 source an Axum deployment selects in its manifest.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum ManifestJa4Source {
+    /// `CloudFront-Viewer-JA4-Fingerprint` from a peer the protected `CloudFront` Geo path admits.
+    #[serde(rename = "protected-cloudfront")]
+    ProtectedCloudFront,
 }
 
 /// `[adapters.axum.geo]` or `[adapters.spin.geo]`. Each key is a default that the matching
@@ -1171,6 +1320,37 @@ impl serde::Serialize for LogLevel {
     }
 }
 
+fn resolve_identity_store<'manifest>(
+    explicit: Option<&'manifest str>,
+    declaration: Option<&'manifest StoreDeclaration>,
+) -> Option<&'manifest str> {
+    let stores = declaration?;
+    match explicit {
+        Some(id) => stores
+            .ids
+            .iter()
+            .any(|declared| declared == id)
+            .then_some(id),
+        None => Some(stores.default_id()).filter(|id| !id.is_empty()),
+    }
+}
+
+/// Whether `name` is a valid client identity name: 1 to 64 characters of
+/// `[a-z0-9-]`, not starting or ending with `-`.
+///
+/// Derived entry names such as `<name>.certificate` are then valid Fastly
+/// secret names and config keys.
+#[inline]
+#[must_use]
+pub fn is_valid_client_identity_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_CLIENT_IDENTITY_NAME_LEN
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
 /// Canonicalizes one outbound host declaration into atomic scheme/host/port entries.
 ///
 /// # Errors
@@ -1429,6 +1609,66 @@ fn validate_capabilities_disjoint(
     Ok(())
 }
 
+fn validate_client_identity_names(
+    identities: &BTreeMap<String, ClientIdentityDeclaration>,
+) -> Result<(), ValidationError> {
+    if let Some(name) = identities
+        .keys()
+        .find(|name| !is_valid_client_identity_name(name))
+    {
+        let mut error = ValidationError::new("client_identity_name");
+        error.message = Some(
+            format!(
+                "client identity `{name}` must be 1 to {MAX_CLIENT_IDENTITY_NAME_LEN} characters of \
+                 [a-z0-9-], not starting or ending with `-`"
+            )
+            .into(),
+        );
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_manifest_client_identity_stores(manifest: &Manifest) -> Result<(), ValidationError> {
+    let stores = &manifest.stores;
+    for (name, identity) in &manifest.capabilities.outbound.client_identities {
+        for (kind, explicit, declaration) in [
+            (
+                "secret-store",
+                identity.secret_store.as_deref(),
+                stores.secrets.as_ref(),
+            ),
+            (
+                "config-store",
+                identity.config_store.as_deref(),
+                stores.config.as_ref(),
+            ),
+        ] {
+            let Some(id) = explicit else { continue };
+            let declared = declaration.is_some_and(|declared_stores| {
+                declared_stores.ids.iter().any(|declared| declared == id)
+            });
+            if !declared {
+                let mut error = ValidationError::new("client_identity_unknown_store");
+                error.message = Some(
+                    format!(
+                        "client identity `{name}` names {kind} `{id}`, which is not declared in \
+                         [stores.{}]",
+                        if kind == "secret-store" {
+                            "secrets"
+                        } else {
+                            "config"
+                        }
+                    )
+                    .into(),
+                );
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_outbound_hosts(hosts: &[String]) -> Result<(), ValidationError> {
     for host in hosts {
         if let Err(error) = canonicalize_outbound_host(host) {
@@ -1564,6 +1804,35 @@ fn validate_manifest_adapter_geo_placement(manifest: &Manifest) -> Result<(), Va
                      other adapters use their platform's geo"
                 )
                 .into(),
+            );
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_adapter_client_metadata_placement(
+    manifest: &Manifest,
+) -> Result<(), ValidationError> {
+    for (name, adapter) in &manifest.adapters {
+        if adapter.client_info.is_some()
+            && !name.eq_ignore_ascii_case("cloudflare")
+            && !name.eq_ignore_ascii_case("spin")
+        {
+            let mut error = ValidationError::new("client_info_adapter_unsupported");
+            error.message = Some(
+                format!(
+                    "`[adapters.{name}.client_info]` is not supported; only Cloudflare and Spin declare client-info ingress"
+                )
+                .into(),
+            );
+            return Err(error);
+        }
+        if adapter.ja4.is_some() && !name.eq_ignore_ascii_case("axum") {
+            let mut error = ValidationError::new("ja4_adapter_unsupported");
+            error.message = Some(
+                format!("`[adapters.{name}.ja4]` is not supported; only Axum selects a JA4 source")
+                    .into(),
             );
             return Err(error);
         }
@@ -1954,6 +2223,7 @@ env = "APP_TOKEN"
         let source = r#"
 [capabilities]
 required = [
+    "after-response-tasks",
     "buffered-response-content-length",
     "config-read-allocation-bounds",
     "config-read-deadlines",
@@ -1966,6 +2236,7 @@ required = [
     "outbound-batch-completion-order",
     "outbound-batch-slot-isolation",
     "outbound-cache-bypass",
+    "outbound-client-identity",
     "outbound-complete-resource-accounting",
     "outbound-connect-timeout",
     "outbound-deadlines",
@@ -1990,6 +2261,7 @@ hosts = ["*", "HTTPS://Example.COM", "api.example.com:8443"]
 "#;
         let loader = ManifestLoader::try_load_from_str(source).expect("capability manifest");
         let expected = [
+            Capability::AfterResponseTasks,
             Capability::BufferedResponseContentLength,
             Capability::ConfigReadAllocationBounds,
             Capability::ConfigReadDeadlines,
@@ -2002,6 +2274,7 @@ hosts = ["*", "HTTPS://Example.COM", "api.example.com:8443"]
             Capability::OutboundBatchCompletionOrder,
             Capability::OutboundBatchSlotIsolation,
             Capability::OutboundCacheBypass,
+            Capability::OutboundClientIdentity,
             Capability::OutboundCompleteResourceAccounting,
             Capability::OutboundConnectTimeout,
             Capability::OutboundDeadlines,
@@ -2030,6 +2303,7 @@ hosts = ["*", "HTTPS://Example.COM", "api.example.com:8443"]
             )
         );
         for (capability, expected_name) in expected.iter().zip([
+            "after-response-tasks",
             "buffered-response-content-length",
             "config-read-allocation-bounds",
             "config-read-deadlines",
@@ -2042,6 +2316,7 @@ hosts = ["*", "HTTPS://Example.COM", "api.example.com:8443"]
             "outbound-batch-completion-order",
             "outbound-batch-slot-isolation",
             "outbound-cache-bypass",
+            "outbound-client-identity",
             "outbound-complete-resource-accounting",
             "outbound-connect-timeout",
             "outbound-deadlines",
@@ -2088,6 +2363,142 @@ hosts = ["*", "HTTPS://Example.COM", "api.example.com:8443"]
                 "manifest unexpectedly accepted: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn client_identities_parse_resolve_and_round_trip() {
+        let source = r#"
+[capabilities.outbound.client-identities.prebid-server]
+secret-store = "keys"
+config-store = "certs"
+
+[capabilities.outbound.client-identities.defaulted]
+
+[stores.secrets]
+ids = ["default", "keys"]
+default = "default"
+
+[stores.config]
+ids = ["app_config", "certs"]
+default = "app_config"
+"#;
+        let loader = ManifestLoader::try_load_from_str(source).expect("identity manifest");
+        let manifest = loader.manifest();
+        let identities = &manifest.capabilities.outbound.client_identities;
+        assert_eq!(identities.len(), 2);
+
+        let explicit = &identities["prebid-server"];
+        assert_eq!(
+            explicit.resolved_secret_store(&manifest.stores),
+            Some("keys")
+        );
+        assert_eq!(
+            explicit.resolved_config_store(&manifest.stores),
+            Some("certs")
+        );
+        let defaulted = &identities["defaulted"];
+        assert_eq!(
+            defaulted.resolved_secret_store(&manifest.stores),
+            Some("default")
+        );
+        assert_eq!(
+            defaulted.resolved_config_store(&manifest.stores),
+            Some("app_config")
+        );
+
+        let serialized = toml::to_string(manifest).expect("serialize identity manifest");
+        let reparsed = ManifestLoader::try_load_from_str(&serialized).expect("round trip");
+        assert_eq!(
+            &reparsed.manifest().capabilities.outbound.client_identities,
+            identities
+        );
+    }
+
+    #[test]
+    fn client_identities_need_no_stores_and_stay_out_of_empty_manifests() {
+        let loader =
+            ManifestLoader::try_load_from_str("[capabilities.outbound.client-identities.mtls]\n")
+                .expect("identity without stores");
+        let manifest = loader.manifest();
+        let identity = &manifest.capabilities.outbound.client_identities["mtls"];
+        assert_eq!(identity.resolved_secret_store(&manifest.stores), None);
+        assert_eq!(identity.resolved_config_store(&manifest.stores), None);
+
+        let without =
+            ManifestLoader::try_load_from_str("[capabilities.outbound]\nhosts = [\"*\"]\n")
+                .expect("manifest without identities");
+        let serialized = toml::to_string(without.manifest()).expect("serialize");
+        assert!(
+            !serialized.contains("client-identities"),
+            "an empty identity table must not change serialized manifests: {serialized}"
+        );
+    }
+
+    #[test]
+    fn client_identities_reject_invalid_names_stores_and_fields() {
+        let too_long = format!(
+            "[capabilities.outbound.client-identities.{}]\n",
+            "a".repeat(MAX_CLIENT_IDENTITY_NAME_LEN + 1)
+        );
+        let invalid = [
+            "[capabilities.outbound.client-identities.Upper]\n",
+            "[capabilities.outbound.client-identities.-lead]\n",
+            "[capabilities.outbound.client-identities.trail-]\n",
+            "[capabilities.outbound.client-identities.under_score]\n",
+            "[capabilities.outbound.client-identities.\"dot.ted\"]\n",
+            "[capabilities.outbound.client-identities.\"\"]\n",
+            too_long.as_str(),
+            "[capabilities.outbound.client-identities.mtls]\nsecret-store = \"missing\"\n\
+             [stores.secrets]\nids = [\"default\"]\n",
+            "[capabilities.outbound.client-identities.mtls]\nsecret-store = \"default\"\n",
+            "[capabilities.outbound.client-identities.mtls]\nconfig-store = \"missing\"\n\
+             [stores.config]\nids = [\"app_config\"]\n",
+            "[capabilities.outbound.client-identities.mtls]\ncertificate = \"pem\"\n",
+            "[capabilities.outbound.client-identities.mtls]\nhosts = [\"https://a.example\"]\n",
+        ];
+        for source in invalid {
+            assert!(
+                ManifestLoader::try_load_from_str(source).is_err(),
+                "manifest unexpectedly accepted: {source}"
+            );
+        }
+
+        let longest = "a".repeat(MAX_CLIENT_IDENTITY_NAME_LEN);
+        for valid in ["a", "prebid-server", "x9", longest.as_str()] {
+            assert!(is_valid_client_identity_name(valid), "{valid}");
+        }
+    }
+
+    #[test]
+    fn atomic_host_permits_concrete_origins() {
+        let entry = |source: &str| {
+            canonicalize_outbound_host(source)
+                .expect("allowlist entry")
+                .remove(0)
+        };
+
+        let exact = entry("https://pbs.example.com");
+        assert!(exact.permits(Scheme::Https, "pbs.example.com", 443));
+        assert!(!exact.permits(Scheme::Https, "pbs.example.com", 8443));
+        assert!(!exact.permits(Scheme::Http, "pbs.example.com", 443));
+        assert!(!exact.permits(Scheme::Https, "other.example.com", 443));
+
+        let any_port = entry("https://pbs.example.com:*");
+        assert!(any_port.permits(Scheme::Https, "pbs.example.com", 8443));
+
+        let wildcard = entry("https://*.example.com");
+        assert!(wildcard.permits(Scheme::Https, "pbs.example.com", 443));
+        assert!(wildcard.permits(Scheme::Https, "a.b.example.com", 443));
+        assert!(!wildcard.permits(Scheme::Https, "example.com", 443));
+        assert!(!wildcard.permits(Scheme::Https, "badexample.com", 443));
+
+        let any = entry("https://*:*");
+        assert!(any.permits(Scheme::Https, "anything.test", 1));
+        assert!(!any.permits(Scheme::Http, "anything.test", 1));
+
+        let ipv6 = entry("https://[::1]:8443");
+        assert!(ipv6.permits(Scheme::Https, "[::1]", 8443));
+        assert!(!ipv6.permits(Scheme::Https, "[::2]", 8443));
     }
 
     #[test]
@@ -3717,6 +4128,74 @@ ids = ["default"]
                 .geo
                 .is_none()
         );
+    }
+
+    #[test]
+    fn client_metadata_tables_load_and_survive_baking() {
+        let loaded = ManifestLoader::try_load_from_str(
+            "[adapters.cloudflare.client_info]\ndirect_ingress = true\n\n[adapters.spin.client_info]\ndirect_ingress = false\n\n[adapters.axum.ja4]\nsource = \"protected-cloudfront\"\n",
+        )
+        .expect("client metadata tables");
+        let manifest = loaded.manifest();
+        let cloudflare = manifest.adapters["cloudflare"]
+            .client_info
+            .expect("cloudflare");
+        assert!(cloudflare.direct_ingress());
+        let spin = manifest.adapters["spin"].client_info.expect("spin");
+        assert!(!spin.direct_ingress());
+        assert_eq!(
+            manifest.adapters["axum"].ja4.and_then(|ja4| ja4.source),
+            Some(ManifestJa4Source::ProtectedCloudFront)
+        );
+        let json: &'static str = Box::leak(
+            serde_json::to_string(manifest)
+                .expect("serialize")
+                .into_boxed_str(),
+        );
+        let BakedManifest::Present(baked) = Manifest::from_baked_json(json) else {
+            panic!("baked manifest with client metadata must load: {json}");
+        };
+        assert_eq!(baked.adapters["cloudflare"].client_info, Some(cloudflare));
+        assert_eq!(baked.adapters["spin"].client_info, Some(spin));
+        assert_eq!(baked.adapters["axum"].ja4, manifest.adapters["axum"].ja4);
+        assert!(baked.client_info_direct_ingress("Cloudflare"));
+        assert!(!baked.client_info_direct_ingress("spin"));
+        assert!(!baked.client_info_direct_ingress("axum"));
+        assert!(!baked.client_info_direct_ingress("fastly"));
+        let empty = ManifestAdapterClientInfo::default();
+        assert!(!empty.direct_ingress());
+    }
+
+    #[test]
+    fn client_metadata_tables_reject_wrong_adapters_and_shapes() {
+        for (manifest, expected) in [
+            (
+                "[adapters.axum.client_info]\ndirect_ingress = true\n",
+                "only Cloudflare and Spin",
+            ),
+            (
+                "[adapters.fastly.client_info]\ndirect_ingress = true\n",
+                "only Cloudflare and Spin",
+            ),
+            (
+                "[adapters.spin.ja4]\nsource = \"protected-cloudfront\"\n",
+                "only Axum selects a JA4 source",
+            ),
+            (
+                "[adapters.cloudflare.client_info]\ntrusted = true\n",
+                "unknown field",
+            ),
+            (
+                "[adapters.axum.ja4]\nsource = \"cloudfront\"\n",
+                "unknown variant",
+            ),
+            ("[adapters.axum.ja4]\nheader = \"x-ja4\"\n", "unknown field"),
+        ] {
+            let err = ManifestLoader::try_load_from_str(manifest)
+                .err()
+                .unwrap_or_else(|| panic!("must reject: {manifest}"));
+            assert!(err.to_string().contains(expected), "{manifest}: {err}");
+        }
     }
 
     #[test]

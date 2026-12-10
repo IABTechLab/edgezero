@@ -112,8 +112,11 @@ caller owns a prebuilt app and wants fresh per-request store bindings.
 
 ## Geographic context
 
-Managed dispatch (`run_app`, `dispatch_app`, and `CloudflareService`) automatically exposes
-Cloudflare's request geography through `ctx.geo()`. No geo setting or store is required.
+`run_app` and `dispatch_app` expose Cloudflare's request geography through `ctx.geo()` once the
+manifest declares [direct ingress](#client-info). No geo setting or store is required.
+Without the declaration, including every `CloudflareService` dispatch, the adapter does not read
+`cf`, because a service-binding caller can supply it. `ctx.geo()` then reports provider
+`cloudflare` with `GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress)`.
 For `GeoOutcome::Selected` with `GeoStatus::Located`, read `location.country().as_str()` and
 `location.subdivision().map(|code| code.as_str())` using the types in `edgezero_core::geo`.
 The provider is `cloudflare`, source is `GeoSource::Cloudflare`, and trust basis is
@@ -130,6 +133,44 @@ fresh geography on every dispatch.
 Geography is an estimate, not proof of residence, identity, or consent. Local Worker tests
 with host-controlled metadata verify adapter wiring; they do not qualify Cloudflare's live
 IP geolocation accuracy or an application's permission policy.
+
+## Client info
+
+[`ctx.client_info()`](../handlers.md#client-metadata) reports the visitor address and viewer
+TLS, and [`ctx.geo()`](#geographic-context) and [`ctx.ja4()`](#context-access) read `cf`, only
+after the operator declares direct ingress in the baked manifest:
+
+```toml
+[adapters.cloudflare.client_info]
+direct_ingress = true
+```
+
+The default is off. Every `ClientInfo` field is then `NotExposed`, geography is
+`UntrustedIngress` and JA4 is `Unavailable(NotExposed)`. The setting is a declaration the Worker
+cannot check: Cloudflare routes only direct visitor traffic to this entrypoint, and no service
+binding reaches it. These facts can otherwise come from another Worker:
+
+- In same-zone Worker subrequests, `CF-Connecting-IP` takes the value of `x-real-ip`, which the
+  calling Worker can set ([Cloudflare HTTP headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/)).
+- A Worker can construct a request with its own `cf` object and send it through a service
+  binding, where it becomes the receiving Worker's `request.cf`.
+
+Enforce the routing at the edge, for example with the
+[`cf.worker.upstream_zone`](https://developers.cloudflare.com/ruleset-engine/rules-language/fields/reference/cf.worker.upstream_zone/)
+firewall field. Leave Pseudo IPv4 **Overwrite Headers** disabled: recovering the original IPv6
+address in that mode is not supported.
+
+| Field            | With `direct_ingress`                                    | Unavailable                                                                                 |
+| ---------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Direct peer      | Not exposed                                              | Always `NotExposed`                                                                         |
+| Effective client | `CF-Connecting-IP` parsed as one IP, source `Cloudflare` | `Missing` without the header; `Rejected` for any other value                                |
+| TLS version      | `cf.tlsVersion`, for example `TLSv1.3`                   | `Missing` for `""` (plaintext), no `cf`, `undefined` or `null`; `Rejected` for a non-string |
+| TLS cipher       | `cf.tlsCipher`, for example `AEAD-AES128-GCM-SHA256`     | Same as TLS version                                                                         |
+
+The adapter reads `cf` through `Reflect`, not `worker::Cf::tls_version()`, which panics when the
+value is missing. Manual `CloudflareService` dispatch and the `into_core_request` converter have
+no manifest, so direct ingress stays off there. Local and test Workers carry synthetic or absent
+`cf` data, which proves adapter wiring, not live provenance.
 
 ## Ingress Body Conversion
 
@@ -257,6 +298,13 @@ async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
 The Cloudflare adapter does not trust-check forwarded hosts. `ForwardedHost` returns the raw
 `X-Forwarded-Host` header when the request carries one, otherwise `Host`, so any client can
 choose the value. Only the managed Axum host checks it against trusted proxies.
+
+`ctx.ja4()` returns the client's JA4 fingerprint only with
+[direct ingress](#client-info) declared and on zones with Enterprise Bot
+Management. With the declaration but no fingerprint, including local
+development and tests (no `cf` object), it reports `Unavailable(Missing)`.
+Without the declaration it reports `Unavailable(NotExposed)` and does not read
+`cf`. See [Client TLS fingerprint](./overview#client-tls-fingerprint-ja4).
 
 ## Environment Variables
 
@@ -507,6 +555,29 @@ Method, URL, URI and header conversion errors use bounded messages without parse
 details. Primary routing still uses the existing SDK URL conversion, including
 Unicode percent encoding and backslash normalization; ingress target metadata is
 captured separately before that conversion.
+
+## After-response tasks
+
+`ctx.after_response(budget, task)` uses Workers `waitUntil` and keeps the task unpolled
+until the adapter's response writer terminates, or a bodyless response is handed off.
+Errors, cancellation and bounded fallback also release the tasks. This is a terminal
+host handoff, not confirmation that the client received the response.
+
+Before the first user-task poll, the adapter yields to a host event turn so synchronous
+work cannot delay the response Promise handoff, including for a 204 response.
+The cooperative budget (at most 30 seconds, enforced at registration) is measured from one
+shared release instant. Host-turn and executor scheduling delays consume that budget;
+a task first polled after expiry is cancelled without polling its user future.
+Construct outbound requests inside the task so they use its fresh callback scope.
+Registration requires the matching active request dispatch and closes at release.
+A handle retained from another request is rejected even while its original response
+is still streaming; late and recursive registrations also fail.
+
+Workers shares up to 30 seconds after response completion or disconnect across all
+`waitUntil` work, independently of these task budgets. CPU/memory limits and platform
+termination can shorten execution. Blocking code cannot be preempted within a poll.
+Tasks are not persistent and have no automatic retries. Use a durable queue for work
+that must survive invocation loss. See the [capability matrix](../capabilities.md#after-response-task-matrix).
 
 ## Next Steps
 
