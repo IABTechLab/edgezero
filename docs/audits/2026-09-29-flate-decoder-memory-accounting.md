@@ -3,17 +3,27 @@
 This audit pins the flate decoder graph used by `edgezero-core` for HTTP
 `deflate` and gzip response decoding. The audited graph is locked to:
 
-- `async-compression 0.4.43`
-- `compression-codecs 0.4.38`
-- `compression-core 0.4.32`
-- `flate2 1.1.9` with the Rust backend
-- `miniz_oxide 0.8.9`
-- `adler2 2.0.1`, `crc32fast 1.5.0`, and `simd-adler32 0.3.9`
+- `async-compression 0.4.54`
+- `compression-codecs 0.4.49`
+- `compression-core 0.4.34`
+- `flate2 1.1.11` with the Rust backend
+- `miniz_oxide 0.9.1`
+- `adler2 2.0.1`, `crc32fast 1.5.6`, and `simd-adler32 0.3.10`
 
 The lockfile versions, registry source, checksums, metadata graph, and direct
 normal dependencies are enforced by `scripts/test_integration.sh check dependencies`
 for the root, excluded `examples/app-demo` and reusable-fixture workspaces. Both
-decoder contracts share one metadata snapshot per workspace; audited values are unchanged.
+decoder contracts share one metadata snapshot per workspace.
+
+The audit was repeated on 2026-12-09 with Rust 1.100.1 for the move from
+`async-compression 0.4.43`, `compression-codecs 0.4.38`, `compression-core 0.4.32`,
+`flate2 1.1.9`, `miniz_oxide 0.8.9`, `crc32fast 1.5.0`, and `simd-adler32 0.3.9`.
+The audited values are unchanged. `miniz_oxide` still boxes one `InflateState`, which is
+43,296 bytes on 64-bit targets. The `compression-codecs` flate decoder is unchanged, and the
+gzip header parser only rejects a bad magic prefix earlier, without allocating. The gzip and
+zlib codec wrappers are 96 and 32 bytes. `flate2`'s default `runtime_detection` feature names
+`zlib-rs?/std`, so the lockfiles record `zlib-rs 0.6.9`, but no workspace enables
+`flate2/zlib-rs` and `cargo tree -i zlib-rs` is empty. The backend is still `miniz_oxide`.
 
 ## Charge
 

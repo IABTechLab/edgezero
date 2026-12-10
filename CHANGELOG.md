@@ -33,6 +33,18 @@
   after an empty frame from a live source. The timeout-readback and conditional KV insert repairs
   carry over unchanged, and CI's repair guard also requires the compressed-source timer test,
   which fails on stock 0.23.0.
+- The pinned response-decoder stack moves to `async-compression 0.4.54`,
+  `compression-codecs 0.4.49`, `compression-core 0.4.34`, `brotli 9.1.5`,
+  `brotli-decompressor 6.4.2`, `alloc-no-stdlib 3.0.0`, `alloc-stdlib 0.3.0`, `flate2 1.1.11`,
+  `miniz_oxide 0.9.1`, `crc32fast 1.5.6` and `simd-adler32 0.3.10`. Both decoder memory audits were repeated. The
+  Brotli subtotal rises from 3,442,530 to 13,610,932 bytes, because the decoder now regrows its
+  ring buffer and keeps the previous ring live while copying. The 16 MiB
+  `BROTLI_DECODER_FIXED_CHARGE_BYTES` still covers it, and the flate subtotal and charge are
+  unchanged.
+- **Behavior change:** the pinned Brotli decoder is now strict (RFC 7932). An upstream `br`
+  response that uses the large-window extension (RFC 9841) fails as `bad_gateway` with reason
+  `Decode(Brotli)` even within `max_brotli_window_bits` and `max_decoder_bytes`; it used to
+  decode. Over-limit windows still fail first with `BrotliWindow` or `DecoderMemory`.
 
 ### Axum diagnostics and proxy trust
 

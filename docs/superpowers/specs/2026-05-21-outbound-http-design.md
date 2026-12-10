@@ -3082,7 +3082,7 @@ concatenated members within one content-coding layer
 must preserve all decoded payload and observe late source errors before reporting success:
 
 - **Gzip:** enable `GzipDecoder::multiple_members(true)` in exact manifest-pinned
-  `async-compression` 0.4.43. Decode every member in order under the same absolute
+  `async-compression` 0.4.54. Decode every member in order under the same absolute
   deadline, including empty members. Any configured decoded-byte cap counts cumulatively
   across members in the separate output wrapper; no cap enters the decoder.
   Member boundaries reset neither budget. A truncated/corrupt later member or trailing bytes
@@ -3472,24 +3472,28 @@ These are per-response controls, not aggregate batch limits.
    ResponseLimitReason::EncodedBody)`.
 4. For a single `br` coding, parse only the fixed-size stream prefix needed to determine
    WBITS **before constructing the decoder or allocating its state**, then replay those
-   bytes unchanged. The parser handles both the standard one-byte encoding and the pinned
-   decoder's two-byte large-window extension (10 through 30 bits); the extension cannot
-   bypass the configured cap. A valid over-limit value is `BrotliWindow`; malformed or
-   truncated prefix syntax is `bad_gateway` with reason `Decode(Brotli)`.
+   bytes unchanged. The parser handles both the standard one-byte encoding and the
+   two-byte large-window extension (10 through 30 bits); the extension cannot bypass the
+   configured cap. A valid over-limit value is `BrotliWindow`; malformed or truncated prefix
+   syntax is `bad_gateway` with reason `Decode(Brotli)`. The pinned decoder is strict
+   (RFC 7932 only), so a large-window stream within the cap and memory charge is also
+   `bad_gateway` with reason `Decode(Brotli)`.
 5. Before decoder construction, compute
    `brotli_decoder_memory_charge(WBITS) = BROTLI_DECODER_FIXED_CHARGE_BYTES + 2^WBITS`
    with checked `u64` arithmetic. `BROTLI_DECODER_FIXED_CHARGE_BYTES` is 16 MiB and covers
-   the pinned Rust decoder's non-ring state; `2^WBITS` charges its maximum ring window. The
-   normal dependency graph is pinned exactly to `alloc-no-stdlib 2.0.4`, `alloc-stdlib 0.2.4`,
-   `async-compression 0.4.43`, `brotli 8.0.4`, `brotli-decompressor 5.0.1`,
-   `compression-codecs 0.4.38`, and `compression-core 0.4.32`. Core constructs
+   the pinned Rust decoder's state beyond its final ring, including the previous ring kept
+   during regrowth; `2^WBITS` charges its maximum ring window. The
+   normal dependency graph is pinned exactly to `alloc-no-stdlib 3.0.0`, `alloc-stdlib 0.3.0`,
+   `async-compression 0.4.54`, `brotli 9.1.5`, `brotli-decompressor 6.4.2`,
+   `compression-codecs 0.4.49`, and `compression-core 0.4.34`. Core constructs
    `async_compression`'s reader with the explicitly
    pinned `compression_codecs::BrotliDecoder`, and CI runs
    `scripts/test_integration.sh check dependencies` against root, demo and reusable-fixture
    lockfiles with one metadata snapshot per workspace shared by both decoder audits. The
    checked-in [decoder memory audit](../../audits/2026-09-27-brotli-decoder-memory-accounting.md)
-   derives a 3,442,530-byte allocation-payload subtotal for that graph, including the ring
-   allocation's 66-byte write-ahead/dictionary slack beyond `2^WBITS`. The 16 MiB fixed charge
+   derives a 13,610,932-byte allocation-payload subtotal for that graph, including the ring's
+   write-ahead/dictionary slack and the previous ring kept live while it regrows to `2^WBITS`.
+   The 16 MiB fixed charge
    is a conservative accounting reservation with explicit headroom for wrapper and allocator
    overhead; it is not represented as an exact total-heap bound. A core regression test checks
    compiled type and EdgeZero buffer sizes, while CI pins every audited normal dependency by
@@ -6891,7 +6895,8 @@ Required coverage:
   a compressed/passthrough-coded length is compared only with the encoded cap. Tests cover
   exact/over values, malformed/comma/conflicting lengths, no-poll rejection, and bodyless/205
   exclusions after nomination stripping. Brotli tests cover every
-  standard WBITS encoding plus the large-window extension, fragmented/empty prefixes,
+  standard WBITS encoding plus the large-window extension and its strict-decoder rejection,
+  fragmented/empty prefixes,
   truncation, replay fidelity, and zero decoder-constructor calls when the window rejects.
 - `OutboundRequest::into_parts` / `from_parts` round-trip every budget and response-resource
   setting without replacing configured values with defaults. Adapter conversion tests set
@@ -7151,10 +7156,10 @@ Required gates for implementation changes:
    and blocks only a proposed promotion to Native.
 
 Version-specific behavior is a manifest contract, not merely a property of whichever lockfile
-was inspected. The implementation phases pin `async-compression = "=0.4.43"`,
-`compression-codecs = "=0.4.38"`, `compression-core = "=0.4.32"`,
-`flate2 = "=1.1.9"`, `miniz_oxide = "=0.8.9"`, `adler2 = "=2.0.1"`,
-`crc32fast = "=1.5.0"`, and `simd-adler32 = "=0.3.9"` for the shared
+was inspected. The implementation phases pin `async-compression = "=0.4.54"`,
+`compression-codecs = "=0.4.49"`, `compression-core = "=0.4.34"`,
+`flate2 = "=1.1.11"`, `miniz_oxide = "=0.9.1"`, `adler2 = "=2.0.1"`,
+`crc32fast = "=1.5.6"`, and `simd-adler32 = "=0.3.10"` for the shared
 gzip/deflate decoder graph. The fixed flate decoder charge and checksum/source contract are
 recorded in `docs/audits/2026-09-29-flate-decoder-memory-accounting.md` and enforced by the
 separate flate dependency audit.

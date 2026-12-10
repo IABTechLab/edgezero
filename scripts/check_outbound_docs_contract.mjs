@@ -2431,13 +2431,15 @@ for (const [name, version, checksum] of expectedBrotliDependencies) {
 }
 for (const requiredFragment of [
   '`brotli-decompressor`',
-  '`5.0.1`',
+  '`6.4.2`',
   '`compression-codecs`',
-  '`0.4.38`',
+  '`0.4.49`',
   '`alloc-stdlib`',
-  '`0.2.4`',
-  '3 * 256 * 1080 * 4',
-  '3,442,530',
+  '`0.3.0`',
+  '`BrotliState::new_strict`',
+  '384 * (632 + 1080 + 896) * 4',
+  '`2^23 = 8,388,608`',
+  '13,610,932',
   '16,777,216',
   'Source-audited payload subtotal',
   "The ring buffer's `2^WBITS` bytes are excluded from the fixed term",
@@ -2499,16 +2501,16 @@ for (const currentRow of [
 }
 
 for (const dependency of [
-  'async-compression 0.4.43',
+  'async-compression 0.4.54',
   'adler2 = "=2.0.1"',
-  'brotli 8.0.4',
-  'brotli-decompressor 5.0.1',
-  'compression-codecs 0.4.38',
-  'compression-core 0.4.32',
-  'crc32fast = "=1.5.0"',
-  'flate2 = "=1.1.9"',
-  'miniz_oxide = "=0.8.9"',
-  'simd-adler32 = "=0.3.9"',
+  'brotli 9.1.5',
+  'brotli-decompressor 6.4.2',
+  'compression-codecs 0.4.49',
+  'compression-core 0.4.34',
+  'crc32fast = "=1.5.6"',
+  'flate2 = "=1.1.11"',
+  'miniz_oxide = "=0.9.1"',
+  'simd-adler32 = "=0.3.10"',
 ]) {
   if (!outboundSpecSource.includes(`\`${dependency}\``)) {
     fail(
