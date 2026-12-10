@@ -4,15 +4,15 @@
 
 EdgeZero is a portable HTTP workload toolkit in Rust. Write once, deploy to
 Fastly Compute, Cloudflare Workers, Fermyon Spin, or native Axum servers. The
-codebase is a Cargo workspace with 8 crates under `crates/`, an example app
-under `examples/app-demo/`, a VitePress documentation site under `docs/`, and
-CI workflows under `.github/workflows/`.
+codebase has a ten-crate production Cargo workspace and an isolated test
+runner under `crates/`, an example app under `examples/app-demo/`, a VitePress
+documentation site under `docs/`, and CI workflows under `.github/workflows/`.
 
 ## Workspace Layout
 
 ```
 crates/
-  edgezero-core/              # Core: routing, extractors, middleware, proxy, body, errors
+  edgezero-core/              # Core: routing, extractors, middleware, outbound HTTP, body, errors
   edgezero-macros/            # Proc macros: #[action], #[app]
   edgezero-adapter/           # Adapter registry and traits
   edgezero-adapter-fastly/    # Fastly Compute bridge (wasm32-wasip1)
@@ -20,6 +20,9 @@ crates/
   edgezero-adapter-spin/      # Fermyon Spin bridge (wasm32-wasip2)
   edgezero-adapter-axum/      # Axum/Tokio bridge (native, dev server)
   edgezero-cli/               # CLI lib + bin: new, build, deploy, serve, auth, provision, config (validate|push), demo
+  edgezero-store-aws/         # Native AWS stores for Axum: AppConfig Agent, Secrets Manager, DynamoDB KV
+  edgezero-store-celld/       # Native live KV for Axum through the EdgeZero store service on stock celld
+  edgezero-test-harness/      # Standalone native integration-test runner (own workspace/lockfile)
 examples/app-demo/            # Reference app with all 4 adapters (excluded from workspace)
 docs/                         # VitePress documentation site (Node.js)
 scripts/                      # Build/deploy/test helper scripts
@@ -29,7 +32,7 @@ scripts/                      # Build/deploy/test helper scripts
 
 - **Rust**: 1.98.1 (from `.tool-versions`)
 - **Node.js**: 24.20.0 (for docs site only)
-- **Fastly CLI**: 16.0.0
+- **Fastly CLI**: 17.2.0
 - **Edition**: 2024
 - **Resolver**: 2
 - **License**: Apache-2.0
@@ -134,17 +137,19 @@ impl Middleware for MyMiddleware {
 }
 ```
 
-### Proxy
+### Outbound HTTP
 
-Use `ProxyService` with adapter-specific clients (`FastlyProxyClient`,
-`CloudflareProxyClient`, `SpinProxyClient`). Keep proxy logic provider-agnostic
-in core.
+Handlers obtain `HttpClient` from `RequestContext::http_client()`, construct
+`OutboundRequest` values, and consume `OutboundResponse` or per-slot
+`OutboundSlotResult` outcomes. Keep provider transport logic in adapter-specific
+`*OutboundClient` implementations and use the capability matrix for behavioral
+differences.
 
 ### Logging
 
-- Adapter-specific init: `edgezero_adapter_fastly::init_logger()`,
-  `edgezero_adapter_cloudflare::init_logger()`,
-  `edgezero_adapter_spin::init_logger()`.
+- Standard runners initialize managed logging before assembly unless `owns_logging` is true.
+  Cloudflare and Spin manual setup requires `init_logger(level)`; Fastly additionally requires
+  its endpoint and stdout policy. See the adapter guides for exact signatures.
 - Use `simple_logger` for local/Axum builds.
 - Use the `log` / `tracing` facade, not direct dependencies.
 
@@ -157,6 +162,9 @@ in core.
 - **Async tests** use `futures::executor::block_on` (not Tokio) for WASM compat.
 - **Minimal changes**: every change should impact as little code as possible.
   Avoid unnecessary refactoring, docstrings on untouched code, or premature abstractions.
+- **JSON construction**: use `serde_json::json!` for ordinary JSON values and fixtures;
+  serialize typed structs directly. Keep raw JSON for syntax or exact-byte tests,
+  static-input APIs, and last-resort fallbacks that must avoid serialization.
 - **Feature gates**: platform-specific code goes behind `fastly`, `cloudflare`,
   `spin`, or `axum` features. Core stays `default-features = false` for WASM targets.
 - **No direct `http` crate imports** in application code — use `edgezero_core` re-exports.
@@ -168,7 +176,7 @@ Each adapter follows the same structure:
 - `context.rs` — platform-specific request context
 - `request.rs` — platform request → core request conversion
 - `response.rs` — core response → platform response conversion
-- `proxy.rs` — platform-specific proxy client
+- `outbound.rs` — platform-specific outbound HTTP client
 - `logger.rs` — platform-specific logging init
 - `cli.rs` — adapter dispatch behind the `cli` feature: `build` / `deploy` / `serve` (legacy) plus `Adapter::execute` for `auth` (login/logout/status) and dedicated trait methods `provision` (Stage 6 — platform-resource creation) and `push_config_entries` (Stage 7 — `config push` writeback). Self-registers via `#[ctor]` into the `edgezero-adapter` registry.
 
@@ -188,6 +196,14 @@ Every PR must pass:
 3. `cargo test --workspace --all-targets`
 4. `cargo check --workspace --all-targets --features "fastly cloudflare spin"`
 5. `cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin`
+
+The isolated integration harness has its own workspace and lockfile. Also run
+`cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml`.
+The complete prescribed suite is `scripts/run_tests.sh`; it includes the
+adapter feature matrices, excluded demo/generated projects and harness checks.
+It requires `VICEROY_BIN` to name the repaired Viceroy built per
+`patches/viceroy/README.md`; the pinned stock release cannot pass the Fastly suite.
+Runtime/hosted qualification is separate; see `crates/edgezero-test-harness/SUITES.md`.
 
 Docs CI additionally runs ESLint + Prettier on the `docs/` directory.
 
