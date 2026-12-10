@@ -130,7 +130,7 @@ Also run Q2's five primary Rust gates, excluded demo/generated/fixture checks, s
 feature matrices and actual target sentinels. Those exact commands remain in the qualification
 plan; compilation, routing sentinels and local smoke are not hosted outbound acceptance.
 
-Worktree tool pins are Rust 1.100.1, Node 26.15.0, Fastly CLI 17.2.0, Spin 4.1.0,
+Worktree tool pins are Rust 1.100.1, Node 26.15.0, Fastly CLI 17.3.0, Spin 4.1.0,
 standalone Viceroy 0.22.0 and Wasmtime 48.0.2. SDK requirements are Fastly 0.13.3,
 worker 0.8.5 and registry spin-sdk 8.0.0 (`wasip3 0.10.0` / `wit-bindgen 0.63.0`).
 Record actual executable identities rather than borrowing

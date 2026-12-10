@@ -9,6 +9,8 @@
   projects that copy EdgeZero's strict lint table need the same allow.
 - Node.js moves to `26.15.0` (the active LTS line) for docs, wrangler and scaffolded Cloudflare
   projects; the docs toolchain moves to the newest releases of its dev dependencies.
+- Fastly CLI moves to `17.3.0` in `.tool-versions`, scaffolded Fastly projects and the deploy
+  action's verified installer pin.
 
 ### Axum diagnostics and proxy trust
 
