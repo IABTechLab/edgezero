@@ -404,7 +404,7 @@ pub(super) fn fastly(exe: &Path, run: &Path, records: &mut Records) -> Result<()
         let log = run.join(format!("assembly-{case}.log"));
         let config = run.join(format!("assembly-{case}.toml"));
         let mut contents =
-            fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.toml"))?;
+            fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"))?;
         contents.push_str(&format!("\n[local_server.config_stores.assembly]\nformat = \"inline-toml\"\n[local_server.config_stores.assembly.contents]\ncase = {case:?}\n"));
         fs::write(&config, contents)?;
         let outcome = (|| -> Result<()> {

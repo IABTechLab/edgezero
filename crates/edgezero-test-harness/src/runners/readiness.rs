@@ -241,7 +241,7 @@ pub(super) fn run(
         "source_state":"working-tree-characterization", "sdk":"0.13.3", "artifact":artifact(&binary)?}))?;
     let config = run.join("fastly.toml");
     fs::copy(
-        fixture_root().join("crates/fixture-fastly/fastly.toml"),
+        fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"),
         &config,
     )?;
     let log = run.join("readiness.log");

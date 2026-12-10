@@ -580,11 +580,33 @@ store = "state"
         target.join("debug/celld-proof-adapter-axum")
     }
 
+    // Scaffolding provisions metadata before any app starts. Preserve every
+    // entry and byte so remote bindings cannot add local data or rewrite it.
+    #[expect(
+        clippy::filetype_is_file,
+        reason = "reject special files and symlinks before reading local-state bytes"
+    )]
+    fn local_state_snapshot(project: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(project.join(".edgezero"))
+            .expect("scaffolded local metadata")
+            .map(|result| {
+                let entry = result.expect("local metadata entry");
+                assert!(
+                    entry.file_type().expect("local entry type").is_file(),
+                    "unexpected local directory or symlink"
+                );
+                let bytes = fs::read(entry.path()).expect("local metadata bytes");
+                (entry.path(), bytes)
+            })
+            .collect()
+    }
+
     #[test]
     #[ignore = "builds generated apps offline and runs loopback requests; select with cargo test -- --ignored"]
     fn generated_celld_default_off_kv_restart() {
         let temp = TempDir::new().expect("project");
         let project = generate(temp.path());
+        let provisioned_state = local_state_snapshot(&project);
         let fixture = Fixture::start();
         let binding = bindings(&project, &fixture.endpoint, false);
         let default_off = build(&project, None);
@@ -634,8 +656,8 @@ store = "state"
         );
         drop(coexistence);
         assert!(
-            !project.join(".edgezero").exists(),
-            "remote-bound IDs create no local roots"
+            local_state_snapshot(&project) == provisioned_state,
+            "remote-bound IDs must not add local data or change provisioned metadata"
         );
     }
 
@@ -847,6 +869,7 @@ store = "state"
         let service_dir = StoreService::prepare(temp.path());
         let service = StoreService::start(temp.path(), &service_dir);
         let project = generate_records(temp.path());
+        let provisioned_state = local_state_snapshot(&project);
         let binding = record_bindings(&project, &service.endpoint);
         let disabled = build(&project, None);
         let mut blocked = App::start(
@@ -897,7 +920,10 @@ store = "state"
                 && restarted_response.contains("body=[110, 97, 116, 105, 118, 101, 45, 110, 111, 45, 101, 120, 112, 105, 114, 121]"),
             "record no-expiry row survives app and stock service restart: {restarted_response}"
         );
-        assert!(!project.join(".edgezero").exists());
+        assert!(
+            local_state_snapshot(&project) == provisioned_state,
+            "remote-bound IDs must not add local data or change provisioned metadata"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -908,6 +934,7 @@ store = "state"
         let service_dir = StoreService::prepare(temp.path());
         let service = StoreService::start(temp.path(), &service_dir);
         let project = generate(temp.path());
+        let provisioned_state = local_state_snapshot(&project);
         let binding = bindings(&project, &service.endpoint, true);
         let binary = build(&project, Some("celld-kv"));
         let mut first = App::start(
@@ -979,6 +1006,9 @@ store = "state"
                 && !diagnostic.contains(wrong)
                 && !diagnostic.contains(&restarted_service.endpoint)
         );
-        assert!(!project.join(".edgezero").exists());
+        assert!(
+            local_state_snapshot(&project) == provisioned_state,
+            "remote-bound IDs must not add local data or change provisioned metadata"
+        );
     }
 }

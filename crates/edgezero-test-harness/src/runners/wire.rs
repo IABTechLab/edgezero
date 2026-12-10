@@ -948,8 +948,7 @@ pub(super) fn run(name: &str, run: &Path, records: &mut Records) -> Result<()> {
     let relative_wasm = "crates/edgezero-test-harness/fixtures/reusable-app/target/wasm32-wasip2/debug/fixture_spin_wire.wasm";
     let wasm = run.join(relative_wasm);
     copy_tree(&repo.join(relative_wasm), &wasm)?;
-    let relative_manifest =
-        "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin-wire/spin.toml";
+    let relative_manifest = "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin-wire/spin.fixture.toml";
     let manifest = run.join(relative_manifest);
     copy_tree(&repo.join(relative_manifest), &manifest)?;
     records.push(json!({"event":"build","adapter":"spin","artifact":artifact(&wasm)?,"root_lockfile":artifact(&repo.join("Cargo.lock"))?,"qualification":false}))?;

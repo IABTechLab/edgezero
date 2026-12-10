@@ -354,7 +354,8 @@ fn fastly_failure_controls(
 }
 
 pub(super) fn fastly(exe: &Path, run: &Path, records: &mut Records) -> Result<()> {
-    let base = fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.toml"))?;
+    let base =
+        fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"))?;
     let mut failures = 0;
     for mode in ["custom", "standard", "run"] {
         for (case, value, expected, ceiling, owned) in [
@@ -666,7 +667,8 @@ mod tests {
             json!({"event":"build","adapter":"fastly","variant":"assembly",
             "artifact":artifact(&artifact_path)?,"qualification":false}),
         )?;
-        let base = fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.toml"))?;
+        let base =
+            fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"))?;
         fastly_failure_controls(&exe, &run, &mut records, &base)
     }
 

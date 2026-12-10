@@ -95,7 +95,7 @@ def publish(spin, wasm, artifact, runtime_config, store, readiness_timeout=30, p
         shutil.copytree(artifact, root / "artifact")
         objects, pin = expected_report(root / "artifact")
         manifest = root / "spin.toml"
-        template = Path(__file__).with_name("spin.toml").read_text()
+        template = Path(__file__).with_name("spin.template.toml").read_text()
         replacements = {"WASM": str(wasm), "STORE": store}
         manifest.write_text(re.sub(r"@LOADER_(WASM|STORE)@",
                                    lambda match: json.dumps(replacements[match[1]]), template))

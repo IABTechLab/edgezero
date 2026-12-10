@@ -296,7 +296,7 @@ pub(super) fn run(exe: &Path, parent: &Path, records: &mut Records) -> Result<()
     let wasm = stage(&built_executable(&fs::read(stdout)?, BIN)?, &run)?;
     let config = run.join("fastly.toml");
     fs::copy(
-        fixture_root().join("crates/fixture-fastly/fastly.toml"),
+        fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"),
         &config,
     )?;
     records.push(json!({
