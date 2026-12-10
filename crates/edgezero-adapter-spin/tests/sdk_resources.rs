@@ -15,8 +15,9 @@ mod tests {
     use bytes::Bytes;
     use edgezero_adapter_spin::outbound::SpinOutboundClient;
     use edgezero_adapter_spin::outbound::test_support::{
-        map_spin_dispatch_error, map_spin_host_error, map_spin_preparation_header, request_fields,
-        request_options, request_target_errors, request_timeout_settings, set_timeout_option,
+        describes_request_body, map_spin_dispatch_error, map_spin_host_error,
+        map_spin_preparation_header, request_fields, request_options, request_target_errors,
+        request_timeout_settings, set_timeout_option,
     };
     use edgezero_core::error::{BadGatewayReason, BudgetSource, EdgeError};
     use edgezero_core::error_detail::{
@@ -1108,6 +1109,26 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn only_request_body_codes_keep_request_completion_failures_in_upload() {
+        let body_codes: Vec<ErrorCode> = known_error_codes()
+            .into_iter()
+            .map(|(code, _expected)| code)
+            .filter(describes_request_body)
+            .collect();
+        assert!(
+            matches!(
+                body_codes.as_slice(),
+                [
+                    ErrorCode::HttpRequestBodySize(Some(1)),
+                    ErrorCode::HttpRequestTrailerSectionSize(Some(1)),
+                    ErrorCode::HttpRequestTrailerSize(_),
+                ]
+            ),
+            "{body_codes:?}"
+        );
     }
 
     #[test]
