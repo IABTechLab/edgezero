@@ -137,7 +137,7 @@ fn serve(
         .conn
         .peer_certificates()
         .and_then(|chain| chain.first())
-        .map(|leaf| hex(&Sha256::digest(leaf.as_ref())));
+        .map(|leaf| crate::lower_hex(&Sha256::digest(leaf.as_ref())));
     let Some(fingerprint) = presented else {
         records
             .lock()
@@ -176,10 +176,6 @@ fn serve(
     let _ = tls.conn.complete_io(&mut tls.sock);
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn certificate_authority(name: &str) -> Result<CertifiedIssuer<'static, KeyPair>> {
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -198,7 +194,7 @@ fn client_certificate(
     let key = KeyPair::generate()?;
     let certificate = params.signed_by(&key, issuer)?;
     Ok(ClientCertificate {
-        fingerprint: hex(&Sha256::digest(certificate.der().as_ref())),
+        fingerprint: crate::lower_hex(&Sha256::digest(certificate.der().as_ref())),
         key_pem: key.serialize_pem(),
         pem: certificate.pem(),
     })
