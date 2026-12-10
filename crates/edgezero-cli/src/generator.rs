@@ -269,7 +269,7 @@ fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     );
     deps.insert(
         "worker".to_owned(),
-        "worker = { version = \"=0.8.5\", default-features = false, features = [\"http\"] }"
+        "worker = { version = \"=0.9.0\", default-features = false, features = [\"http\"] }"
             .to_owned(),
     );
     deps.insert("fastly".to_owned(), "fastly = \"=0.13.3\"".to_owned());
@@ -1860,7 +1860,7 @@ git = "https://example.invalid/spin-sdk-test"
         );
         assert!(
             cargo_toml.contains(concat!(
-                "worker = { version = \"=0.8.5\", default-features = false, ",
+                "worker = { version = \"=0.9.0\", default-features = false, ",
                 "features = [\"http\"] }",
             )),
             "generated Cloudflare adapter must use the current SDK release"
@@ -2074,17 +2074,21 @@ git = "https://example.invalid/spin-sdk-test"
         )
         .expect("read Cloudflare wrangler.toml");
         let parsed: toml::Value = toml::from_str(&manifest).expect("parse Wrangler manifest");
+        let date = parsed
+            .get("compatibility_date")
+            .and_then(toml::Value::as_str)
+            .expect("Cloudflare compatibility date");
         let flags = parsed
             .get("compatibility_flags")
             .and_then(toml::Value::as_array)
-            .expect("Cloudflare compatibility flags");
-        for required in [
-            "enable_request_signal",
-            "enable_weak_ref",
-            "cache_option_enabled",
+            .map_or(&[][..], Vec::as_slice);
+        for (required, default_from) in [
+            ("enable_request_signal", "2026-11-17"),
+            ("enable_weak_ref", "2025-05-05"),
+            ("cache_option_enabled", "2024-11-11"),
         ] {
             assert!(
-                flags.iter().any(|flag| flag.as_str() == Some(required)),
+                date >= default_from || flags.iter().any(|flag| flag.as_str() == Some(required)),
                 "generated Cloudflare manifest must enable {required}"
             );
         }

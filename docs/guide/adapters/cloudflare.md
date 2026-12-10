@@ -4,8 +4,8 @@ Deploy EdgeZero applications to Cloudflare Workers using WebAssembly.
 
 ## Prerequisites
 
-- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/)
-- worker-build: `cargo install worker-build`
+- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/) 4.159 or newer
+- worker-build 0.9, matching the `worker` 0.9 crate: `cargo install worker-build --version 0.9.0 --locked`
 - Rust `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
 
 ## Project Setup
@@ -28,22 +28,24 @@ The Wrangler manifest configures your Worker:
 ```toml
 name = "my-app"
 main = "build/worker/shim.mjs"
-compatibility_date = "2023-05-01"
-compatibility_flags = ["enable_request_signal", "enable_weak_ref", "cache_option_enabled"]
+compatibility_date = "2026-12-07"
 
 [build]
 command = "worker-build --release"
 ```
 
-Keep all three compatibility flags when migrating an existing application. `enable_request_signal`
-exposes incoming-request cancellation. Bounded config KV reads require `FinalizationRegistry`
-for wasm-bindgen cleanup callbacks and fail before dispatch if it is absent; `enable_weak_ref`
-enables that support even with an older compatibility date. GC timing is nondeterministic and
-does not provide a certified allocation or teardown bound. See
-[Cloudflare's compatibility contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
-`OutboundCachePolicy::Bypass` sends `cache: "no-store"`, which workerd rejects before compatibility
-date `2024-11-11` unless `cache_option_enabled` is set; without it, a bypass request fails with an
-internal error. Drop the flag only when the compatibility date is `2024-11-11` or later.
+This compatibility date enables by default everything the adapter needs. An existing application
+that keeps an older date must set the flag for each feature whose default date it predates. Drop
+each flag once the date reaches its default; workerd reports it as redundant from then on.
+
+- `enable_request_signal` (default from `2026-11-17`) exposes incoming-request cancellation.
+- `enable_weak_ref` (default from `2025-05-05`) provides `FinalizationRegistry`. Bounded config
+  KV reads require it for wasm-bindgen cleanup callbacks and fail before dispatch if it is absent.
+  GC timing is nondeterministic and does not provide a certified allocation or teardown bound. See
+  [Cloudflare's compatibility contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
+- `cache_option_enabled` (default from `2024-11-11`) allows the fetch `cache` option.
+  `OutboundCachePolicy::Bypass` sends `cache: "no-store"`; without the option, a bypass request
+  fails with an internal error.
 
 ### Entrypoint
 
@@ -537,7 +539,7 @@ outbound runtime unit tests remain Node-based. The historical local workerd
 observations imported from main `87456c70` distinguish pre-Worker rejections:
 its HTTP parser returns 501 for extension methods. These are not results from
 the merged candidate; rerun the locked fixture before citing current evidence.
-Real Worker tests assert valid UTF-8 values C3 A9 and C4 80 survive conversion. Local wire FF becomes U+FFFD in Web Headers before Rust, so its runtime UTF-8 copy EF BF BD cannot prove original bytes. Common octet and multiplicity fidelity is `Unknown`: the observed transformations do not prove every particular field changed. Local absolute-form and duplicate Content-Length requests return 500 without a hook verdict. These transport/runtime limits remain separate from runtime-to-core conversion correctness.
+Real Worker tests assert valid UTF-8 values C3 A9 and C4 80 survive conversion. Local wire FF becomes U+FFFD in Web Headers before Rust, so its runtime UTF-8 copy EF BF BD cannot prove original bytes. Common octet and multiplicity fidelity is `Unknown`: the observed transformations do not prove every particular field changed. Local absolute-form and identical duplicate Content-Length requests reach the hook; conflicting Content-Length values return 400 before Worker invocation. These transport/runtime limits remain separate from runtime-to-core conversion correctness.
 See [the capability matrix](./overview#inbound-request-fidelity).
 
 Captured runtime-target preservation is `Unknown`. Fetch URL normalization is

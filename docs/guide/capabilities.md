@@ -218,7 +218,7 @@ An acquisition owner cancels any stream that arrives after abandonment. Cancel-p
 rejections are consumed without publishing provider diagnostics. Ready reads check the
 application clock before and after each pull and yield to the task queue every 16 chunks.
 Bounded KV reads require `FinalizationRegistry` and fail before provider dispatch without it.
-Generated/demo Workers explicitly enable `enable_weak_ref`; GC timing remains nondeterministic,
+Generated/demo Workers get it from their compatibility date (older dates need `enable_weak_ref`); GC timing remains nondeterministic,
 not part of the payload charge. See [Workers compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
 Opaque KV buffering, JS wrapper/GC retention and host teardown remain unqualified.
 

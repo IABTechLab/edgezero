@@ -2,7 +2,7 @@
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 mod platform {
-    use super::{Gate, LocalBoxFuture, ReleaseGuard, run_bounded};
+    use super::{AssertUnwindSafe, Future, Gate, LocalBoxFuture, ReleaseGuard, run_bounded};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -10,6 +10,9 @@ mod platform {
     use edgezero_core::error::EdgeError;
     use edgezero_core::time::MonotonicClock;
     use worker::Context;
+    use worker::wasm_bindgen::JsValue;
+    use worker::wasm_bindgen_futures::future_to_promise;
+    use worker::worker_sys::Context as JsContext;
 
     use crate::outbound::{native_time, yield_to_host};
 
@@ -27,7 +30,7 @@ mod platform {
             self.gate.check_current()?;
             let released = self.gate.register()?;
             let clock = self.gate.clock.clone();
-            self.context.wait_until(async move {
+            wait_until(&self.context, async move {
                 let Ok(released_at) = released.await else {
                     return;
                 };
@@ -54,10 +57,31 @@ mod platform {
         });
         (handle, release)
     }
+
+    /// Extends the invocation until `task` completes, through the raw `waitUntil`.
+    ///
+    /// `worker::Context::wait_until` re-enters the caller's Workers Observability span on every
+    /// poll, which imports `tracing` from `cloudflare:workers`. That module exists only in
+    /// workerd, so the import would keep the adapter's wasm-bindgen tests (run under Node and
+    /// headless Chrome) from loading. Tasks scheduled here are polled under whatever span the
+    /// executor's microtask carries.
+    ///
+    /// `future_to_promise` spawns `task` before `waitUntil` runs, so a rejected registration
+    /// cannot unschedule it; it is logged instead.
+    pub(crate) fn wait_until(context: &Context, task: impl Future<Output = ()> + 'static) {
+        let promise = future_to_promise(AssertUnwindSafe(async move {
+            task.await;
+            Ok(JsValue::UNDEFINED)
+        }));
+        let raw: &JsContext = context.as_ref();
+        if let Err(error) = raw.wait_until(&promise) {
+            log::warn!("Workers waitUntil rejected a background task: {error:?}");
+        }
+    }
 }
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub(crate) use platform::arm;
+pub(crate) use platform::{arm, wait_until};
 
 use std::cell::RefCell;
 use std::future::Future;

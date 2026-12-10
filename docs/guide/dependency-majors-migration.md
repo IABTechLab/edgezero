@@ -32,7 +32,7 @@ time as the EdgeZero dependency:
 | `rusqlite`   | `0.32` | `0.40`                  | Only if you use it directly |
 
 Keep the audited SDK requirements exact, including
-`worker = { version = "=0.8.5", default-features = false, features = ["http"] }`
+`worker = { version = "=0.9.0", default-features = false, features = ["http"] }`
 for Cloudflare applications. Spin applications that name the SDK directly must use
 `spin-sdk = "=8.0.0"` from crates.io, not the superseded Git fork.
 The [Spin dependency audit](https://github.com/IABTechLab/edgezero/blob/main/docs/audits/2026-10-27-spin-sdk-eager-progress.md) records that source

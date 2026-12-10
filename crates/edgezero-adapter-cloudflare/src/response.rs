@@ -466,7 +466,7 @@ mod platform {
     use worker::worker_sys::FixedLengthStream;
     use worker::{AbortSignal, Context, Delay, EncodeBody, Response as CfResponse};
 
-    use crate::after_response::ReleaseGuard;
+    use crate::after_response::{ReleaseGuard, wait_until};
     use crate::outbound::{copy_header_values, native_time};
 
     const fn public_message(error: DeliveryError) -> &'static str {
@@ -568,7 +568,7 @@ mod platform {
         fn spawn(&mut self, task: LocalBoxFuture<'static, ()>) {
             let release = self.0.release.take();
             let identity = release.as_ref().map(ReleaseGuard::identity);
-            self.0.context.wait_until(async move {
+            wait_until(&self.0.context, async move {
                 let retained = async move {
                     let _release = release;
                     task.await;
