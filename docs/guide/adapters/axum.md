@@ -286,7 +286,7 @@ scheduled: blocking application code can delay all work on the connection execut
 
 ### Wire Limits And Parser Storage
 
-Let `H = max_raw_head_bytes()` and `N = max_header_count()`. The pinned Hyper 1.12.0 parser
+Let `H = max_raw_head_bytes()` and `N = max_header_count()`. The pinned Hyper 1.13.1 parser
 rejects a complete raw head above `H` bytes or above `N` field lines **before** constructing an
 admitted request. The byte budget includes the entire request line, field names, colons,
 whitespace, line endings, and the final empty line. Duplicate field lines count separately.
@@ -298,8 +298,7 @@ syntax may receive a bounded 400 response. Expiry or disconnect can prevent resp
 Application admission and rendering hooks do not run for raw parser rejections.
 
 `parser_buffer_bytes()` is Hyper's logical threshold `H`, **not** a hard allocation ceiling.
-The receive scratch audit pins Hyper 1.12.0, bytes 1.12.1, http 1.4.2, and Rust 1.95.0
-(not yet repeated on the workspace's Rust 1.100.1):
+The receive scratch audit pins Hyper 1.13.1, bytes 1.12.2, http 1.6.0, and Rust 1.100.1:
 
 - `parser_read_allocation_bytes()` reports the conservative requested-capacity bound `R = 4H`
   for each receive backing allocation. Adaptive reads expose spare capacity and shared-buffer
@@ -316,8 +315,10 @@ The receive scratch audit pins Hyper 1.12.0, bytes 1.12.1, http 1.4.2, and Rust 
   charge covering both ordinary and adversarial collision-driven growth, duplicate-value storage,
   and capacity retained across clear/reuse. For `P = max(100, N) + 1`, raw index capacity is bounded
   by the largest power of two at most `10P`, bucket capacity by three quarters of that number,
-  and duplicate capacity by `next_power_of_two(max(4, P - 1))`. The getter uses public header-type
-  sizes plus conservative machine-word padding for private map nodes. Charge up to `1.5M` for
+  and duplicate capacity by `next_power_of_two(max(4, P - 1))`. http 1.6 moves the duplicate list
+  and adaptive hash state into one lazily boxed node, charged once per map as
+  `size_of::<RandomState>()` plus eight machine words. The getter uses public header-type sizes
+  plus conservative machine-word padding for private map nodes. Charge up to `1.5M` for
   one map's reallocating peak, or `3.5M` for overlapping request, response/cache, and trailer maps.
   An application-retained request map or admission's temporary header clone is an additional
   owner, not included in those three maps.
@@ -717,8 +718,7 @@ For wire cap `W`, staging reserves `5 * max(W, 32)` bytes: input growth, escaped
 decoder growth (including old/new allocation overlap), and temporary decoded key/value
 strings. A separate 4096-byte read buffer lives on the stack. The startup limit must
 cover staging; every index/payload reservation also checks residency plus staging.
-This decoder allowance is audited against pinned `serde_json 1.0.150` and Rust 1.95.0
-(not yet repeated on the workspace's Rust 1.100.1);
+This decoder allowance is audited against pinned `serde_json 1.0.157` and Rust 1.100.1;
 changing those allocation implementations requires repeating the audit.
 
 The sorted snapshot index reserves `MAX_ENTRIES * size_of::<(String, ConfigValue)>()`

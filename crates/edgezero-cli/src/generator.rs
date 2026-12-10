@@ -246,7 +246,7 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
 
 fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     let mut deps = BTreeMap::new();
-    deps.insert("bytes".to_owned(), "bytes = \"=1.12.1\"".to_owned());
+    deps.insert("bytes".to_owned(), "bytes = \"=1.12.2\"".to_owned());
     deps.insert("anyhow".to_owned(), "anyhow = \"1\"".to_owned());
     deps.insert(
         "futures".to_owned(),

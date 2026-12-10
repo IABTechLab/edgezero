@@ -45,6 +45,18 @@
   response that uses the large-window extension (RFC 9841) fails as `bad_gateway` with reason
   `Decode(Brotli)` even within `max_brotli_window_bits` and `max_decoder_bytes`; it used to
   decode. Over-limit windows still fail first with `BrotliWindow` or `DecoderMemory`.
+- `http` moves to `1.6.0`, `hyper` to `1.13.1`, `bytes` to `1.12.2` and `serde_json` to
+  `1.0.157`; scaffolded projects pin `bytes = "=1.12.2"`. The Axum receive-scratch, header-map
+  and config-store JSON decoder allocation audits were repeated on Rust 1.100.1. Their
+  formulas still hold, but http 1.6 now heap-allocates one node per header map for the
+  duplicate list and adaptive hash state. `parser_header_map_allocation_bytes()` therefore
+  charges `size_of::<RandomState>()` plus eight machine words more, which is 80 bytes on 64-bit
+  hosts. Hyper 1.13 rejects bare-LF line endings in chunked trailers. Its client also drops
+  `Content-Length` from responses that carry `Transfer-Encoding`.
+- **Behavior change:** with http 1.6, `HeaderValue::from_str` and `TryFrom<&str | String>`
+  reject non-ASCII characters. Build opaque (obs-text) field values with
+  `HeaderValue::from_bytes` instead. Every adapter builds received field values from bytes, so
+  wire values are unaffected.
 
 ### Axum diagnostics and proxy trust
 

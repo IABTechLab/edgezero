@@ -412,7 +412,10 @@ mod tests {
             ("\u{a0}x-private", false),
         ] {
             let mut headers = HeaderMap::new();
-            headers.insert("connection", HeaderValue::from_str(value).unwrap());
+            headers.insert(
+                "connection",
+                HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            );
             headers.insert("x-private", HeaderValue::from_static("removed"));
             assert_eq!(super::strip_connection_fields(&mut headers).is_ok(), valid);
             if valid && value.contains("x-private") {

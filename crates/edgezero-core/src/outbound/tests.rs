@@ -3797,7 +3797,7 @@ fn request_normalization_rejects_malformed_connection() {
         let mut request = OutboundRequest::get("https://example.com").expect("request");
         request.headers_mut().append(
             "connection",
-            HeaderValue::from_str(value).expect("header value"),
+            HeaderValue::from_bytes(value.as_bytes()).expect("header value"),
         );
         assert!(
             normalize_for_dispatch(&mut request).is_err(),

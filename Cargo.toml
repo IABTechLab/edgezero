@@ -53,7 +53,7 @@ base16ct = { version = "1", features = ["alloc"] }
 base64 = "=0.23.1"
 brotli = "=9.1.5"
 brotli-decompressor = "=6.4.2"
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 chrono = "0.4"
 compression-codecs = { version = "=0.4.49", default-features = false, features = ["brotli", "gzip", "zlib"] }
 compression-core = "=0.4.34"
@@ -77,11 +77,11 @@ futures = { version = "0.3", features = ["std", "executor"] }
 futures-util = { version = "0.3", features = ["alloc", "io"] }
 getrandom = "0.4.4"
 handlebars = "6"
-http = "=1.4.2"
+http = "=1.6.0"
 http-body = "1"
 http-body-util = "0.1"
 httparse = "=1.10.1"
-hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper = { version = "=1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = "2.12"
 log = "0.4"
@@ -107,7 +107,7 @@ rusqlite = { version = "0.43", default-features = false, features = ["bundled"] 
 rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 ryu = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.150"
+serde_json = "=1.0.157"
 serde_path_to_error = "0.1"
 serde_urlencoded = "0.7"
 sha2 = "0.11"
