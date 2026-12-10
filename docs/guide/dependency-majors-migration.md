@@ -75,7 +75,7 @@ those moved too:
 | --------- | ----------- | ----------- | --------------------------- |
 | `rust`    | 1.95.0      | **1.100.1** | every app                   |
 | `fastly`  | 15.1.0      | **17.3.0**  | Fastly adapter              |
-| `viceroy` | 0.17.0      | **0.22.0**  | Fastly local testing        |
+| `viceroy` | 0.17.0      | **0.23.0**  | Fastly local testing        |
 | `spin`    | Unspecified | **4.3.1**   | Spin adapter                |
 | `nodejs`  | 24.12.0     | **26.15.0** | Cloudflare (wrangler), docs |
 

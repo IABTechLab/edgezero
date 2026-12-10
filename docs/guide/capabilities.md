@@ -507,11 +507,13 @@ a separate measured policy decision. Native Image Optimizer dispatch remains syn
 Cold backend registration can still delay dispatch; synchronous provider work and SDK cleanup
 remain non-preemptible. Progress is cooperative, not autonomous during application CPU work,
 and does not establish hosted isolation.
-Local error-preserving readiness and bounded subsequent reads require the explicitly selected
-[Viceroy repair](https://github.com/IABTechLab/edgezero/blob/main/patches/viceroy/README.md);
-stock Viceroy 0.22.0, like 0.21.0, both loses source errors and can report empty frames as ready even though
-the SDK read skips them and waits again. A stock-runtime read after fresh readiness can therefore
-block past the deadline or cutoff; it does not establish the bounded-read guarantee.
+Local bounded readiness requires the explicitly selected
+[Viceroy repair](https://github.com/IABTechLab/edgezero/blob/main/patches/viceroy/README.md).
+Stock Viceroy 0.23.0 keeps source errors and no longer reports empty frames as ready, but its
+readiness poll keeps polling a live source through empty frames, or through compressed input that
+decodes to nothing yet, without yielding. While such a source stays ready, the deadline, the
+cutoff and sibling exchanges cannot run, so a stock-runtime wait does not establish the
+bounded-read guarantee.
 Hosted runtime behavior and resource ownership remain unqualified, so support stays BestEffort.
 
 ⁵ Spin's host may reject phase

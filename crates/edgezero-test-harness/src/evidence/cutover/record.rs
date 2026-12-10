@@ -381,7 +381,7 @@ pub(super) fn inspect_release(
     for (tool, version) in [
         ("rust", "1.100.1"),
         ("fastly_sdk", "0.13.3"),
-        ("viceroy", "0.22.0"),
+        ("viceroy", "0.23.0"),
         ("spin", "4.3.1"),
     ] {
         check(

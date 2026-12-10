@@ -788,7 +788,8 @@ watchdog. Finish/Drop wakes, closes and joins its workers, retaining errors and 
 Harness-forced cleanup is not SDK cancellation evidence. A stuck guest is contained by the
 12-second client timeout and runtime process-group cleanup, not counted as successful cancellation.
 
-Pinned Viceroy 0.21.0 loses source errors on the readiness path and fails validation. The suite
+Stock Viceroy 0.23.0 keeps readiness errors but lets empty compressed frames hold a readiness
+poll, so it fails validation. The suite
 is separate from normal smoke/unit gates. Even a complete primitive matrix exits 2: migrated
 production paths, exact-version review, backend policy and hosted qualification remain separate.
 Working-tree characterization is labelled as such, never as exact-commit release evidence.
@@ -1248,7 +1249,7 @@ shared dependencies, and keep its Fastly SDK requirement aligned with the root.
 
 Select executables with `VICEROY_BIN`, `WORKER_BUILD_BIN`, `WRANGLER_BIN`, and
 `SPIN_BIN`. Install tools explicitly; the runner never deploys or installs them.
-The PR pins Fastly SDK 0.13.3, Viceroy 0.22.0, `worker` 0.8.5, and registry `spin-sdk` 8.0.0,
+The PR pins Fastly SDK 0.13.3, Viceroy 0.23.0, `worker` 0.8.5, and registry `spin-sdk` 8.0.0,
 using its
 `wasip3 0.10.0` / `wit-bindgen 0.63.0` re-export and `spawn_local`. See the
 [dependency audit](../../docs/audits/2026-10-27-spin-sdk-eager-progress.md).

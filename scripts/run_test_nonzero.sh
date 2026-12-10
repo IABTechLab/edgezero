@@ -104,7 +104,7 @@ REQUIRED_TEST_SENTINELS="$sentinels" awk -v exact="$exact" '
             substr(name, length(name) - length(sentinel) - 1) == ("::" sentinel))
     }
     function host_diagnostic(line) {
-        return line ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z[[:space:]]+ERROR[[:space:]]+Backend connection error for [^[:space:]]/
+        return line ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z[[:space:]]+ERROR[[:space:]]+(error=)?Backend connection error for [^[:space:]]/
     }
     function completed(line) {
         return line == "ok" || (substr(line, 1, 2) == "ok" && host_diagnostic(substr(line, 3)))

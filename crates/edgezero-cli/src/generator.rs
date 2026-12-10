@@ -622,7 +622,7 @@ fn build_tool_versions(adapter_ids: &[String]) -> String {
     }
     if has("fastly") {
         lines.push("fastly 17.3.0".to_owned());
-        lines.push("viceroy 0.22.0".to_owned());
+        lines.push("viceroy 0.23.0".to_owned());
     }
     if has("spin") {
         lines.push("spin 4.3.1".to_owned());
@@ -1316,7 +1316,7 @@ git = "https://example.invalid/spin-sdk-test"
         // requirement.
         let out = build_tool_versions(&["fastly".to_owned()]);
         assert!(out.contains("fastly 17.3.0"), "must pin fastly: {out}");
-        assert!(out.contains("viceroy 0.22.0"), "must pin viceroy: {out}");
+        assert!(out.contains("viceroy 0.23.0"), "must pin viceroy: {out}");
         assert!(out.contains("rust 1.100.1"));
         assert!(
             !out.contains("nodejs"),
@@ -1362,7 +1362,7 @@ git = "https://example.invalid/spin-sdk-test"
             "nodejs 26.15.0",
             "fastly 17.3.0",
             "spin 4.3.1",
-            "viceroy 0.22.0",
+            "viceroy 0.23.0",
             "rust 1.100.1",
         ] {
             assert_eq!(

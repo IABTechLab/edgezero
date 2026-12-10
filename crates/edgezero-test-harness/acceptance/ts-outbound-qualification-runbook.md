@@ -131,7 +131,7 @@ feature matrices and actual target sentinels. Those exact commands remain in the
 plan; compilation, routing sentinels and local smoke are not hosted outbound acceptance.
 
 Worktree tool pins are Rust 1.100.1, Node 26.15.0, Fastly CLI 17.3.0, Spin 4.3.1,
-standalone Viceroy 0.22.0 and Wasmtime 51.0.1. SDK requirements are Fastly 0.13.3,
+standalone Viceroy 0.23.0 and Wasmtime 51.0.1. SDK requirements are Fastly 0.13.3,
 worker 0.8.5 and registry spin-sdk 8.0.0 (`wasip3 0.10.0` / `wit-bindgen 0.63.0`).
 Record actual executable identities rather than borrowing
 historical paths. Local fixture runners accept `VICEROY_BIN`, `SPIN_BIN`, `WRANGLER_BIN` and
