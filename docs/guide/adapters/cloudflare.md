@@ -4,7 +4,7 @@ Deploy EdgeZero applications to Cloudflare Workers using WebAssembly.
 
 ## Prerequisites
 
-- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/) 4.159 or newer
+- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/) 4.172.1 or newer for new scaffolds. The adapter supports 4.159 or newer when the bundled workerd supports your app's compatibility date.
 - worker-build 0.9, matching the `worker` 0.9 crate: `cargo install worker-build --version 0.9.0 --locked`
 - Rust `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
 

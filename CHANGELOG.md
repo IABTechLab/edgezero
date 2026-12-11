@@ -72,8 +72,9 @@
   `waitUntil`, so unlike `worker::Context::wait_until` they do not re-enter that span.
   Scaffolded projects and app-demo move `compatibility_date` from `2023-05-01` to `2026-12-07`,
   the date of the workerd that Wrangler 4.172.1 bundles, and drop `enable_request_signal`,
-  `enable_weak_ref` and `cache_option_enabled`, which that date enables by default. Applications
-  that keep an older date keep the flags their date predates.
+  `enable_weak_ref` and `cache_option_enabled`, which that date enables by default. New scaffolds
+  therefore need Wrangler 4.172.1 or newer, whose bundled workerd supports that date.
+  Applications that keep an older date keep the flags their date predates.
 - The Fastly adapter and the CLI replace `chrono`, unmaintained per RUSTSEC-2026-0543, with
   `time` 0.3, which the Fastly SDK and `simple_logger` already use. Fastly log timestamps,
   `config gc` age parsing and the `generated_at` field of config blobs keep their exact formats.
