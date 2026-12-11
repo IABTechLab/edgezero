@@ -57,6 +57,14 @@ export default defineConfig({
             text: 'Axum diagnostics and trusted proxies',
             link: '/guide/axum-diagnostics',
           },
+          {
+            text: 'Publishing Axum containers',
+            link: '/guide/publishing-axum-containers',
+          },
+          {
+            text: 'Deploying Axum containers',
+            link: '/guide/deploying-axum-containers',
+          },
           { text: 'Native Geo providers', link: '/guide/native-geo' },
           { text: 'Native AWS stores', link: '/guide/native-aws-stores' },
           { text: 'Native celld stores', link: '/guide/native-celld-stores' },
