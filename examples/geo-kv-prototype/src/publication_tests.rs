@@ -91,11 +91,78 @@ async fn fixture() -> (tempfile::TempDir, Artifact) {
 
 #[tokio::test]
 async fn manifest_last_identical_resume_and_serving_read_only() {
-    {
-        let (_dir, artifact) = fixture().await;
+    let (_dir, artifact) = fixture().await;
+    let raw = Arc::new(Remote::default());
+    let remote = KvHandle::new(raw.clone());
+    raw.0.lock().unwrap().uncertain_after = Some(2);
+    assert!(publish(&artifact, &remote).await.is_err());
+    assert!(
+        !raw.0
+            .lock()
+            .unwrap()
+            .data
+            .contains_key(&artifact.receipt.manifest_key)
+    );
+    raw.0.lock().unwrap().uncertain_after = None;
+    let report = publish(&artifact, &remote).await.unwrap();
+    assert_eq!(report.identical, 2);
+    assert_eq!(
+        raw.0.lock().unwrap().puts.last(),
+        Some(&artifact.receipt.manifest_key)
+    );
+    let before = raw.0.lock().unwrap().puts.len();
+    let report = publish(&artifact, &remote).await.unwrap();
+    assert_eq!(report.written, 0);
+    assert_eq!(report.identical, artifact.inventory.len());
+    assert_eq!(before, raw.0.lock().unwrap().puts.len());
+    raw.0.lock().unwrap().deny_writes = true;
+    let resolver = verify(&artifact, remote).await.unwrap();
+    assert_eq!(
+        resolver.lookup("0.0.0.1".parse().unwrap()).await.unwrap(),
+        Some(Location::new("US", "CA").unwrap())
+    );
+    assert_eq!(
+        resolver.lookup("0.0.0.2".parse().unwrap()).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn resume_after_every_write_including_manifest() {
+    let (_dir, artifact) = fixture().await;
+    for stop in 1..=artifact.inventory.len() {
         let raw = Arc::new(Remote::default());
         let remote = KvHandle::new(raw.clone());
-        raw.0.lock().unwrap().uncertain_after = Some(2);
+        raw.0.lock().unwrap().uncertain_after = Some(stop);
+        assert!(publish(&artifact, &remote).await.is_err());
+        raw.0.lock().unwrap().uncertain_after = None;
+        publish(&artifact, &remote).await.unwrap();
+        verify(&artifact, remote).await.unwrap();
+        assert_eq!(raw.0.lock().unwrap().puts.len(), artifact.inventory.len());
+    }
+}
+
+#[tokio::test]
+async fn remote_conflict_and_bad_readback_do_not_publish_manifest() {
+    let (_dir, artifact) = fixture().await;
+    for corrupt_readback in [false, true] {
+        let raw = Arc::new(Remote::default());
+        let remote = KvHandle::new(raw.clone());
+        {
+            let mut state = raw.0.lock().unwrap();
+            state.corrupt_after_write = corrupt_readback;
+            if !corrupt_readback {
+                let key = &artifact
+                    .inventory
+                    .iter()
+                    .find(|i| i.key != artifact.receipt.manifest_key)
+                    .unwrap()
+                    .key;
+                state
+                    .data
+                    .insert(key.clone(), Bytes::from_static(b"conflict"));
+            }
+        }
         assert!(publish(&artifact, &remote).await.is_err());
         assert!(
             !raw.0
@@ -104,163 +171,85 @@ async fn manifest_last_identical_resume_and_serving_read_only() {
                 .data
                 .contains_key(&artifact.receipt.manifest_key)
         );
-        raw.0.lock().unwrap().uncertain_after = None;
-        let report = publish(&artifact, &remote).await.unwrap();
-        assert_eq!(report.identical, 2);
-        assert_eq!(
-            raw.0.lock().unwrap().puts.last(),
-            Some(&artifact.receipt.manifest_key)
-        );
-        let before = raw.0.lock().unwrap().puts.len();
-        let report = publish(&artifact, &remote).await.unwrap();
-        assert_eq!(report.written, 0);
-        assert_eq!(report.identical, artifact.inventory.len());
-        assert_eq!(before, raw.0.lock().unwrap().puts.len());
-        raw.0.lock().unwrap().deny_writes = true;
-        let resolver = verify(&artifact, remote).await.unwrap();
-        assert_eq!(
-            resolver.lookup("0.0.0.1".parse().unwrap()).await.unwrap(),
-            Some(Location::new("US", "CA").unwrap())
-        );
-        assert_eq!(
-            resolver.lookup("0.0.0.2".parse().unwrap()).await.unwrap(),
-            None
-        );
-    };
-}
-
-#[tokio::test]
-async fn resume_after_every_write_including_manifest() {
-    {
-        let (_dir, artifact) = fixture().await;
-        for stop in 1..=artifact.inventory.len() {
-            let raw = Arc::new(Remote::default());
-            let remote = KvHandle::new(raw.clone());
-            raw.0.lock().unwrap().uncertain_after = Some(stop);
-            assert!(publish(&artifact, &remote).await.is_err());
-            raw.0.lock().unwrap().uncertain_after = None;
-            publish(&artifact, &remote).await.unwrap();
-            verify(&artifact, remote).await.unwrap();
-            assert_eq!(raw.0.lock().unwrap().puts.len(), artifact.inventory.len());
-        }
-    };
-}
-
-#[tokio::test]
-async fn remote_conflict_and_bad_readback_do_not_publish_manifest() {
-    {
-        let (_dir, artifact) = fixture().await;
-        for corrupt_readback in [false, true] {
-            let raw = Arc::new(Remote::default());
-            let remote = KvHandle::new(raw.clone());
-            {
-                let mut state = raw.0.lock().unwrap();
-                state.corrupt_after_write = corrupt_readback;
-                if !corrupt_readback {
-                    let key = &artifact
-                        .inventory
-                        .iter()
-                        .find(|i| i.key != artifact.receipt.manifest_key)
-                        .unwrap()
-                        .key;
-                    state
-                        .data
-                        .insert(key.clone(), Bytes::from_static(b"conflict"));
-                }
-            }
-            assert!(publish(&artifact, &remote).await.is_err());
-            assert!(
-                !raw.0
-                    .lock()
-                    .unwrap()
-                    .data
-                    .contains_key(&artifact.receipt.manifest_key)
-            );
-        }
-    };
+    }
 }
 
 #[tokio::test]
 async fn serving_verification_detects_incomplete_visibility_and_corruption() {
-    {
-        let (_dir, artifact) = fixture().await;
-        let raw = Arc::new(Remote::default());
-        let remote = KvHandle::new(raw.clone());
-        publish(&artifact, &remote).await.unwrap();
-        raw.0.lock().unwrap().deny_writes = true;
-        let key = &artifact
-            .inventory
-            .iter()
-            .find(|i| i.key != artifact.receipt.manifest_key)
-            .unwrap()
-            .key;
-        let bytes = raw.0.lock().unwrap().data.remove(key).unwrap();
-        assert!(verify(&artifact, remote.clone()).await.is_err());
-        raw.0
-            .lock()
-            .unwrap()
-            .data
-            .insert(key.clone(), Bytes::from_static(b"corrupt"));
-        assert!(verify(&artifact, remote.clone()).await.is_err());
-        raw.0.lock().unwrap().data.insert(key.clone(), bytes);
-        verify(&artifact, remote).await.unwrap();
-    };
+    let (_dir, artifact) = fixture().await;
+    let raw = Arc::new(Remote::default());
+    let remote = KvHandle::new(raw.clone());
+    publish(&artifact, &remote).await.unwrap();
+    raw.0.lock().unwrap().deny_writes = true;
+    let key = &artifact
+        .inventory
+        .iter()
+        .find(|i| i.key != artifact.receipt.manifest_key)
+        .unwrap()
+        .key;
+    let bytes = raw.0.lock().unwrap().data.remove(key).unwrap();
+    assert!(verify(&artifact, remote.clone()).await.is_err());
+    raw.0
+        .lock()
+        .unwrap()
+        .data
+        .insert(key.clone(), Bytes::from_static(b"corrupt"));
+    assert!(verify(&artifact, remote.clone()).await.is_err());
+    raw.0.lock().unwrap().data.insert(key.clone(), bytes);
+    verify(&artifact, remote).await.unwrap();
 }
 
 #[tokio::test]
 async fn artifact_rejects_tamper_duplicates_omissions_extras_and_cross_generation() {
-    {
-        for mode in [
-            "tamper",
-            "duplicate",
-            "omit",
-            "extra",
-            "cross-generation",
-            "pin",
-        ] {
-            let (dir, artifact) = fixture().await;
-            let mut items: Vec<InventoryEntry> =
-                serde_json::from_slice(&fs::read(dir.path().join("inventory.json")).unwrap())
-                    .unwrap();
-            let item = items
-                .iter()
-                .find(|i| i.key != artifact.receipt.manifest_key)
-                .unwrap();
-            match mode {
-                "tamper" => fs::write(dir.path().join(&item.key), b"bad").unwrap(),
-                "duplicate" => items.push(InventoryEntry {
-                    key: item.key.clone(),
-                    bytes: item.bytes,
-                    sha256: item.sha256.clone(),
-                }),
-                "omit" => {
-                    items.remove(1);
-                }
-                "extra" => items.push(InventoryEntry {
-                    key: item.key.replace(&item.sha256, &"0".repeat(64)),
-                    sha256: "0".repeat(64),
-                    bytes: 1,
-                }),
-                "cross-generation" => {
-                    items[1].key = items[1].key.replacen("geo/v1/", "geo/v1/wrong/", 1)
-                }
-                "pin" => {
-                    let mut receipt = artifact.receipt;
-                    receipt.manifest_hash[0] ^= 1;
-                    fs::write(
-                        dir.path().join("receipt.json"),
-                        serde_json::to_vec(&receipt).unwrap(),
-                    )
-                    .unwrap();
-                }
-                _ => unreachable!(),
-            }
-            fs::write(
-                dir.path().join("inventory.json"),
-                serde_json::to_vec(&items).unwrap(),
-            )
+    for mode in [
+        "tamper",
+        "duplicate",
+        "omit",
+        "extra",
+        "cross-generation",
+        "pin",
+    ] {
+        let (dir, artifact) = fixture().await;
+        let mut items: Vec<InventoryEntry> =
+            serde_json::from_slice(&fs::read(dir.path().join("inventory.json")).unwrap()).unwrap();
+        let item = items
+            .iter()
+            .find(|i| i.key != artifact.receipt.manifest_key)
             .unwrap();
-            assert!(Artifact::open(dir.path()).await.is_err(), "accepted {mode}");
+        match mode {
+            "tamper" => fs::write(dir.path().join(&item.key), b"bad").unwrap(),
+            "duplicate" => items.push(InventoryEntry {
+                key: item.key.clone(),
+                bytes: item.bytes,
+                sha256: item.sha256.clone(),
+            }),
+            "omit" => {
+                items.remove(1);
+            }
+            "extra" => items.push(InventoryEntry {
+                key: item.key.replace(&item.sha256, &"0".repeat(64)),
+                sha256: "0".repeat(64),
+                bytes: 1,
+            }),
+            "cross-generation" => {
+                items[1].key = items[1].key.replacen("geo/v1/", "geo/v1/wrong/", 1)
+            }
+            "pin" => {
+                let mut receipt = artifact.receipt;
+                receipt.manifest_hash[0] ^= 1;
+                fs::write(
+                    dir.path().join("receipt.json"),
+                    serde_json::to_vec(&receipt).unwrap(),
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
         }
-    };
+        fs::write(
+            dir.path().join("inventory.json"),
+            serde_json::to_vec(&items).unwrap(),
+        )
+        .unwrap();
+        assert!(Artifact::open(dir.path()).await.is_err(), "accepted {mode}");
+    }
 }

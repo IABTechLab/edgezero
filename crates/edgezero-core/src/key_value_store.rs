@@ -169,10 +169,12 @@ macro_rules! key_value_store_contract_tests {
                         )
                         .await
                         .unwrap();
+                    // Poll instead of sleeping once, but keep the budget under one
+                    // second so a backend that rounds TTLs up to whole seconds fails.
                     let started = std::time::Instant::now();
                     while store.get_bytes("ephemeral").await.unwrap().is_some() {
                         assert!(
-                            started.elapsed() < std::time::Duration::from_secs(2),
+                            started.elapsed() < std::time::Duration::from_millis(500),
                             "expired key is still visible",
                         );
                         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -196,6 +198,9 @@ macro_rules! key_value_store_contract_tests {
                     for (prefix, expected) in [
                         ("", &["app/one", "app/two", "other/three"][..]),
                         ("app/", &["app/one", "app/two"][..]),
+                        // `app/` keys sort before `other/`, so a backend that scans
+                        // from the start instead of seeking to the prefix fails here.
+                        ("other/", &["other/three"][..]),
                     ] {
                         let mut cursor = None;
                         let mut seen = HashSet::new();

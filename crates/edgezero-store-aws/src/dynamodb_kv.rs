@@ -981,6 +981,26 @@ mod tests {
                 KvError::Unavailable
             ));
         }
+        // These pairs pass the expiry/TTL cross-check numerically, so only the
+        // digit-only and canonical-form guards in `read_unsigned` reject them.
+        for (expiry, ttl) in [
+            ("+1001", "2"),
+            ("01001", "2"),
+            ("1001", "+2"),
+            ("1001", "02"),
+        ] {
+            let row = HashMap::from([
+                (
+                    "expires_at_ms".to_owned(),
+                    AttributeValue::N(expiry.to_owned()),
+                ),
+                ("ttl_epoch_s".to_owned(), AttributeValue::N(ttl.to_owned())),
+            ]);
+            assert!(
+                matches!(read_expiry(&row), Err(KvError::Unavailable)),
+                "noncanonical {expiry}/{ttl}"
+            );
+        }
         let mut inconsistent = valid;
         inconsistent.insert("ttl_epoch_s".to_owned(), AttributeValue::N("1".to_owned()));
         assert!(matches!(

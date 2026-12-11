@@ -1333,7 +1333,7 @@ mod tests {
         assert!(args.store.is_none());
     }
 
-    /// `--format unified` parses → `DiffFormat::Unified`.
+    /// `--format` parses each variant; omitted → `DiffFormat::Unified`.
     #[test]
     fn config_diff_args_parse_all_formats() {
         for (case, args, expected) in [
@@ -1358,30 +1358,43 @@ mod tests {
         }
     }
 
-    /// `--local` parses → `local: true`.
+    /// Each boolean flag sets only its own field; value options parse as given.
     #[test]
     fn config_diff_args_parse_flags_and_values() {
+        for (flags, expected) in [
+            (&[][..], (false, false, false)),
+            (&["--local"][..], (true, false, false)),
+            (&["--exit-code"][..], (false, true, false)),
+            (&["--no-env"][..], (false, false, true)),
+            (
+                &["--local", "--exit-code", "--no-env"][..],
+                (true, true, true),
+            ),
+        ] {
+            let mut tokens = vec!["--adapter", "spin"];
+            tokens.extend_from_slice(flags);
+            let args = parse_diff(&tokens);
+            assert_eq!(
+                (args.local, args.exit_code, args.no_env),
+                expected,
+                "{flags:?}: (local, exit_code, no_env)"
+            );
+        }
+
         let args = parse_diff(&[
             "--adapter",
             "spin",
-            "--local",
-            "--exit-code",
             "--key",
             "staging",
-            "--no-env",
             "--runtime-config",
             "path/to/rc.toml",
             "--store",
             "config_v2",
         ]);
-        assert!(args.local);
-        assert!(args.exit_code);
         assert_eq!(args.key.as_deref(), Some("staging"));
-        assert!(args.no_env);
         assert_eq!(args.runtime_config, Some(PathBuf::from("path/to/rc.toml")));
         assert_eq!(args.adapter, "spin");
         assert_eq!(args.store.as_deref(), Some("config_v2"));
-        assert!(!parse_diff(&["--adapter", "spin"]).exit_code);
     }
 
     /// Verify `--help` output for the stub `push` subcommand contains

@@ -292,7 +292,7 @@ mod tests {
             ("My App", "my-app"),
             ("my-edge-app", "my-edge-app"),
             ("my_app", "my_app"),
-            (" spaced ", "spaced"),
+            ("  spaced  ", "spaced"),
             ("a@@@b", "a-b"),
             ("-leading-", "leading"),
             ("123app", "_123app"),

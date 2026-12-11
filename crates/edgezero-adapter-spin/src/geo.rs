@@ -822,77 +822,62 @@ mod kv_tests {
 
     #[tokio::test]
     async fn pinned_lookup_reaches_real_objects_and_never_writes() {
-        {
-            let memory = Arc::new(Memory::default());
-            let kv = KvHandle::new(memory.clone());
-            let (receipt, _, _) = build(
-                &kv,
-                Source {
-                    edition: "synthetic".into(),
-                    files: vec![],
-                },
-                &[
-                    Range {
-                        start: 1,
-                        end: 10,
-                        location: Location::new("US", "CA").unwrap(),
-                    },
-                    Range {
-                        start: 20,
-                        end: 30,
-                        location: Location::new("GB", "").unwrap(),
-                    },
-                    Range {
-                        start: 40,
-                        end: 50,
-                        location: Location::new("XK", "").unwrap(),
-                    },
-                ],
-                &[Range {
+        let memory = Arc::new(Memory::default());
+        let kv = KvHandle::new(memory.clone());
+        let (receipt, _, _) = build(
+            &kv,
+            Source {
+                edition: "synthetic".into(),
+                files: vec![],
+            },
+            &[
+                Range {
                     start: 1,
                     end: 10,
                     location: Location::new("US", "CA").unwrap(),
-                }],
-                1024,
-            )
-            .await
+                },
+                Range {
+                    start: 20,
+                    end: 30,
+                    location: Location::new("GB", "").unwrap(),
+                },
+                Range {
+                    start: 40,
+                    end: 50,
+                    location: Location::new("XK", "").unwrap(),
+                },
+            ],
+            &[Range {
+                start: 1,
+                end: 10,
+                location: Location::new("US", "CA").unwrap(),
+            }],
+            1024,
+        )
+        .await
+        .unwrap();
+        let pin = format!(
+            "{}@{}",
+            receipt.manifest_key.split('/').nth(2).unwrap(),
+            hex(&receipt.manifest_hash)
+        );
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+            ("EDGEZERO__ADAPTER__GEO__PIN", pin.as_str()),
+            ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+            ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+        ]);
+        let selected = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
+            .unwrap()
             .unwrap();
-            let pin = format!(
-                "{}@{}",
-                receipt.manifest_key.split('/').nth(2).unwrap(),
-                hex(&receipt.manifest_hash)
-            );
-            let env = EnvConfig::from_vars([
-                ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
-                ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
-                ("EDGEZERO__ADAPTER__GEO__PIN", pin.as_str()),
-                ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
-                ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
-            ]);
-            let selected = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
-                .unwrap()
-                .unwrap();
-            let clock = MonotonicClock::default();
-            let token = "0123456789abcdef0123456789abcdef";
-            let writes = memory.writes.load(Ordering::SeqCst);
-            for ip in ["0.0.0.1", "::1", "::ffff:0.0.0.1"] {
-                let outcome = selected
-                    .resolve(
-                        inputs(Some(ip), token),
-                        &clock,
-                        clock.deadline_after(Duration::from_secs(1)),
-                        &Secret,
-                        Some(kv.clone()),
-                        |_| pending(),
-                    )
-                    .await;
-                assert!(
-                    matches!(outcome, GeoOutcome::Selected { status: GeoStatus::Located { location, source: GeoSource::Kv, trust_basis: GeoTrustBasis::AuthenticatedIngressHeader }, .. } if location.country().as_str() == "US" && location.subdivision().unwrap().as_str() == "CA")
-                );
-            }
-            let country_only = selected
+        let clock = MonotonicClock::default();
+        let token = "0123456789abcdef0123456789abcdef";
+        let writes = memory.writes.load(Ordering::SeqCst);
+        for ip in ["0.0.0.1", "::1", "::ffff:0.0.0.1"] {
+            let outcome = selected
                 .resolve(
-                    inputs(Some("0.0.0.20"), token),
+                    inputs(Some(ip), token),
                     &clock,
                     clock.deadline_after(Duration::from_secs(1)),
                     &Secret,
@@ -901,187 +886,199 @@ mod kv_tests {
                 )
                 .await;
             assert!(
-                matches!(country_only, GeoOutcome::Selected { status: GeoStatus::Located { location, .. }, .. } if location.country().as_str() == "GB" && location.subdivision().is_none())
+                matches!(outcome, GeoOutcome::Selected { status: GeoStatus::Located { location, source: GeoSource::Kv, trust_basis: GeoTrustBasis::AuthenticatedIngressHeader }, .. } if location.country().as_str() == "US" && location.subdivision().unwrap().as_str() == "CA")
             );
-            for (ip, reason) in [
-                (Some("0.0.0.40"), GeoUnavailableReason::UnsupportedGeography),
-                (Some("0.0.0.11"), GeoUnavailableReason::NoMatch),
-                (None, GeoUnavailableReason::MissingReaderIp),
-            ] {
-                let result = selected
-                    .resolve(
-                        inputs(ip, token),
-                        &clock,
-                        clock.deadline_after(Duration::from_secs(1)),
-                        &Secret,
-                        Some(kv.clone()),
-                        |_| pending(),
-                    )
-                    .await;
-                assert!(
-                    matches!(result, GeoOutcome::Selected { status: GeoStatus::Unavailable(actual), .. } if actual == reason)
-                );
-            }
-            let reads = memory.reads.load(Ordering::SeqCst);
-            for (ip, token) in [
-                (Some("0.0.0.1"), "ffffffffffffffffffffffffffffffff"),
-                (Some("0.0.0.1, 0.0.0.2"), token),
-                (Some("0.0.0.1:80"), token),
-            ] {
-                let result = selected
-                    .resolve(
-                        inputs(ip, token),
-                        &clock,
-                        clock.deadline_after(Duration::from_secs(1)),
-                        &Secret,
-                        Some(kv.clone()),
-                        |_| pending(),
-                    )
-                    .await;
-                assert!(matches!(
-                    result,
-                    GeoOutcome::Selected {
-                        status: GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress),
-                        ..
-                    }
-                ));
-            }
-            assert_eq!(reads, memory.reads.load(Ordering::SeqCst));
-            assert_eq!(writes, memory.writes.load(Ordering::SeqCst));
-            let elapsed = Arc::new(AtomicUsize::new(0));
-            let observed = elapsed.clone();
-            let started = clock.now();
-            let advancing_clock = MonotonicClock::new(move || {
-                started
-                    + Duration::from_millis(u64::try_from(observed.load(Ordering::SeqCst)).unwrap())
-            });
-            let slow = KvHandle::new(Arc::new(AdvancingKv {
-                inner: kv.clone(),
-                elapsed: elapsed.clone(),
-                step_ms: 100,
-                yield_before_read: false,
-            }));
+        }
+        let country_only = selected
+            .resolve(
+                inputs(Some("0.0.0.20"), token),
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                &Secret,
+                Some(kv.clone()),
+                |_| pending(),
+            )
+            .await;
+        assert!(
+            matches!(country_only, GeoOutcome::Selected { status: GeoStatus::Located { location, .. }, .. } if location.country().as_str() == "GB" && location.subdivision().is_none())
+        );
+        for (ip, reason) in [
+            (Some("0.0.0.40"), GeoUnavailableReason::UnsupportedGeography),
+            (Some("0.0.0.11"), GeoUnavailableReason::NoMatch),
+            (None, GeoUnavailableReason::MissingReaderIp),
+        ] {
             let result = selected
                 .resolve(
-                    inputs(Some("0.0.0.1"), token),
-                    &advancing_clock,
-                    advancing_clock.deadline_after(Duration::from_secs(1)),
+                    inputs(ip, token),
+                    &clock,
+                    clock.deadline_after(Duration::from_secs(1)),
                     &Secret,
-                    Some(slow),
+                    Some(kv.clone()),
                     |_| pending(),
                 )
                 .await;
             assert!(
-                matches!(
-                    result,
-                    GeoOutcome::Selected {
-                        status: GeoStatus::Error(_),
-                        ..
-                    }
-                ),
-                "four individually short reads must exceed one aggregate 250ms budget"
+                matches!(result, GeoOutcome::Selected { status: GeoStatus::Unavailable(actual), .. } if actual == reason)
             );
-            assert_eq!(
-                elapsed.load(Ordering::SeqCst),
-                300,
-                "a fourth read must not start after expiry"
-            );
-            elapsed.store(0, Ordering::SeqCst);
+        }
+        let reads = memory.reads.load(Ordering::SeqCst);
+        for (ip, token) in [
+            (Some("0.0.0.1"), "ffffffffffffffffffffffffffffffff"),
+            (Some("0.0.0.1, 0.0.0.2"), token),
+            (Some("0.0.0.1:80"), token),
+        ] {
             let result = selected
                 .resolve(
-                    inputs(Some("0.0.0.1"), token),
-                    &advancing_clock,
-                    advancing_clock.deadline_after(Duration::from_millis(150)),
-                    &Secret,
-                    Some(KvHandle::new(Arc::new(AdvancingKv {
-                        inner: kv.clone(),
-                        elapsed: elapsed.clone(),
-                        step_ms: 100,
-                        yield_before_read: false,
-                    }))),
-                    |_| pending(),
-                )
-                .await;
-            assert!(matches!(
-                result,
-                GeoOutcome::Selected {
-                    status: GeoStatus::Error(_),
-                    ..
-                }
-            ));
-            assert_eq!(
-                elapsed.load(Ordering::SeqCst),
-                200,
-                "the admitted deadline caps read admission"
-            );
-            elapsed.store(0, Ordering::SeqCst);
-            let late = selected
-                .resolve(
-                    inputs(Some("0.0.0.1"), token),
-                    &advancing_clock,
-                    advancing_clock.deadline_after(Duration::from_secs(1)),
-                    &Secret,
-                    Some(KvHandle::new(Arc::new(AdvancingKv {
-                        inner: kv.clone(),
-                        elapsed: elapsed.clone(),
-                        step_ms: 300,
-                        yield_before_read: true,
-                    }))),
-                    |_| pending(),
-                )
-                .await;
-            assert!(matches!(
-                late,
-                GeoOutcome::Selected {
-                    status: GeoStatus::Error(_),
-                    ..
-                }
-            ));
-            assert_eq!(
-                elapsed.load(Ordering::SeqCst),
-                300,
-                "a read resumed after expiry must not start another read"
-            );
-            let secret = YieldingSecret(AtomicUsize::new(0));
-            let reads_before = memory.reads.load(Ordering::SeqCst);
-            let expired = selected
-                .resolve(
-                    inputs(Some("0.0.0.1"), token),
+                    inputs(ip, token),
                     &clock,
-                    edgezero_core::time::Deadline::at_instant(clock.now()),
-                    &secret,
+                    clock.deadline_after(Duration::from_secs(1)),
+                    &Secret,
                     Some(kv.clone()),
                     |_| pending(),
                 )
                 .await;
             assert!(matches!(
-                expired,
+                result,
                 GeoOutcome::Selected {
-                    status: GeoStatus::Error(_),
+                    status: GeoStatus::Unavailable(GeoUnavailableReason::UntrustedIngress),
                     ..
                 }
             ));
-            assert_eq!(secret.0.load(Ordering::SeqCst), 0);
-            assert_eq!(memory.reads.load(Ordering::SeqCst), reads_before);
-            memory.data.lock().unwrap().remove(&receipt.manifest_key);
-            let result = selected
-                .resolve(
-                    inputs(Some("0.0.0.1"), token),
-                    &clock,
-                    clock.deadline_after(Duration::from_secs(1)),
-                    &Secret,
-                    Some(kv),
-                    |_| pending(),
-                )
-                .await;
-            assert!(matches!(
+        }
+        assert_eq!(reads, memory.reads.load(Ordering::SeqCst));
+        assert_eq!(writes, memory.writes.load(Ordering::SeqCst));
+        let elapsed = Arc::new(AtomicUsize::new(0));
+        let observed = elapsed.clone();
+        let started = clock.now();
+        let advancing_clock = MonotonicClock::new(move || {
+            started + Duration::from_millis(u64::try_from(observed.load(Ordering::SeqCst)).unwrap())
+        });
+        let slow = KvHandle::new(Arc::new(AdvancingKv {
+            inner: kv.clone(),
+            elapsed: elapsed.clone(),
+            step_ms: 100,
+            yield_before_read: false,
+        }));
+        let result = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &advancing_clock,
+                advancing_clock.deadline_after(Duration::from_secs(1)),
+                &Secret,
+                Some(slow),
+                |_| pending(),
+            )
+            .await;
+        assert!(
+            matches!(
                 result,
                 GeoOutcome::Selected {
                     status: GeoStatus::Error(_),
                     ..
                 }
-            ));
-        };
+            ),
+            "four individually short reads must exceed one aggregate 250ms budget"
+        );
+        assert_eq!(
+            elapsed.load(Ordering::SeqCst),
+            300,
+            "a fourth read must not start after expiry"
+        );
+        elapsed.store(0, Ordering::SeqCst);
+        let result = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &advancing_clock,
+                advancing_clock.deadline_after(Duration::from_millis(150)),
+                &Secret,
+                Some(KvHandle::new(Arc::new(AdvancingKv {
+                    inner: kv.clone(),
+                    elapsed: elapsed.clone(),
+                    step_ms: 100,
+                    yield_before_read: false,
+                }))),
+                |_| pending(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            GeoOutcome::Selected {
+                status: GeoStatus::Error(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            elapsed.load(Ordering::SeqCst),
+            200,
+            "the admitted deadline caps read admission"
+        );
+        elapsed.store(0, Ordering::SeqCst);
+        let late = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &advancing_clock,
+                advancing_clock.deadline_after(Duration::from_secs(1)),
+                &Secret,
+                Some(KvHandle::new(Arc::new(AdvancingKv {
+                    inner: kv.clone(),
+                    elapsed: elapsed.clone(),
+                    step_ms: 300,
+                    yield_before_read: true,
+                }))),
+                |_| pending(),
+            )
+            .await;
+        assert!(matches!(
+            late,
+            GeoOutcome::Selected {
+                status: GeoStatus::Error(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            elapsed.load(Ordering::SeqCst),
+            300,
+            "a read resumed after expiry must not start another read"
+        );
+        let secret = YieldingSecret(AtomicUsize::new(0));
+        let reads_before = memory.reads.load(Ordering::SeqCst);
+        let expired = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &clock,
+                edgezero_core::time::Deadline::at_instant(clock.now()),
+                &secret,
+                Some(kv.clone()),
+                |_| pending(),
+            )
+            .await;
+        assert!(matches!(
+            expired,
+            GeoOutcome::Selected {
+                status: GeoStatus::Error(_),
+                ..
+            }
+        ));
+        assert_eq!(secret.0.load(Ordering::SeqCst), 0);
+        assert_eq!(memory.reads.load(Ordering::SeqCst), reads_before);
+        memory.data.lock().unwrap().remove(&receipt.manifest_key);
+        let result = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                &Secret,
+                Some(kv),
+                |_| pending(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            GeoOutcome::Selected {
+                status: GeoStatus::Error(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1153,58 +1150,56 @@ mod kv_tests {
 
     #[tokio::test]
     async fn lookup_timeout_drops_pending_backend_work() {
-        {
-            let env = EnvConfig::from_vars([
-                ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
-                ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
-                ("EDGEZERO__ADAPTER__GEO__PIN", PIN),
-                ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
-                ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
-            ]);
-            let selection = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
-                .unwrap()
-                .unwrap();
-            // The clock advances only when a timer fires, by exactly the time it was armed for.
-            let elapsed = Arc::new(AtomicU64::new(0));
-            let observed = elapsed.clone();
-            let started = MonotonicClock::default().now();
-            let clock = MonotonicClock::new(move || {
-                started + Duration::from_nanos(observed.load(Ordering::SeqCst))
-            });
-            let drops = Arc::new(AtomicUsize::new(0));
-            let timers = std::cell::Cell::new(0);
-            let outcome = selection
-                .resolve(
-                    inputs(Some("192.0.2.1"), "0123456789abcdef0123456789abcdef"),
-                    &clock,
-                    clock.deadline_after(Duration::from_secs(1)),
-                    &Secret,
-                    Some(KvHandle::new(Arc::new(PendingKv(drops.clone())))),
-                    |remaining: Duration| {
-                        timers.set(timers.get() + 1);
-                        let advance = elapsed.clone();
-                        async move {
-                            yield_once().await;
-                            let nanos = u64::try_from(remaining.as_nanos()).unwrap();
-                            advance.fetch_add(nanos, Ordering::SeqCst);
-                        }
-                    },
-                )
-                .await;
-            assert!(matches!(
-                outcome,
-                GeoOutcome::Selected {
-                    status: GeoStatus::Error(_),
-                    ..
-                }
-            ));
-            assert_eq!(timers.get(), 1);
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                1,
-                "guest cancellation drops its pending read"
-            );
-        };
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+            ("EDGEZERO__ADAPTER__GEO__PIN", PIN),
+            ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+            ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+        ]);
+        let selection = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
+            .unwrap()
+            .unwrap();
+        // The clock advances only when a timer fires, by exactly the time it was armed for.
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let observed = elapsed.clone();
+        let started = MonotonicClock::default().now();
+        let clock = MonotonicClock::new(move || {
+            started + Duration::from_nanos(observed.load(Ordering::SeqCst))
+        });
+        let drops = Arc::new(AtomicUsize::new(0));
+        let timers = std::cell::Cell::new(0);
+        let outcome = selection
+            .resolve(
+                inputs(Some("192.0.2.1"), "0123456789abcdef0123456789abcdef"),
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                &Secret,
+                Some(KvHandle::new(Arc::new(PendingKv(drops.clone())))),
+                |remaining: Duration| {
+                    timers.set(timers.get() + 1);
+                    let advance = elapsed.clone();
+                    async move {
+                        yield_once().await;
+                        let nanos = u64::try_from(remaining.as_nanos()).unwrap();
+                        advance.fetch_add(nanos, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            GeoOutcome::Selected {
+                status: GeoStatus::Error(_),
+                ..
+            }
+        ));
+        assert_eq!(timers.get(), 1);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "guest cancellation drops its pending read"
+        );
     }
 
     struct AdvancingKv {
@@ -1538,100 +1533,98 @@ mod kv_tests {
 
     #[tokio::test]
     async fn early_timer_wakes_rearm_and_keep_in_flight_reads() {
-        {
-            let memory = Arc::new(Memory::default());
-            let kv = KvHandle::new(memory.clone());
-            let location = Range {
-                start: 1,
-                end: 10,
-                location: Location::new("US", "CA").unwrap(),
-            };
-            let (receipt, _, _) = build(
-                &kv,
-                Source {
-                    edition: "synthetic".into(),
-                    files: vec![],
-                },
-                &[location],
-                &[location],
-                1024,
-            )
-            .await
-            .unwrap();
-            let pin = format!(
-                "{}@{}",
-                receipt.manifest_key.split('/').nth(2).unwrap(),
-                hex(&receipt.manifest_hash)
-            );
-            let env = EnvConfig::from_vars([
-                ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
-                ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
-                ("EDGEZERO__ADAPTER__GEO__PIN", pin.as_str()),
-                ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
-                ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
-            ]);
-            let selected = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
-                .unwrap()
-                .unwrap();
-            let clock = MonotonicClock::default();
-            let token = "0123456789abcdef0123456789abcdef";
-            let before = memory.reads.load(Ordering::SeqCst);
-            let baseline = selected
-                .resolve(
-                    inputs(Some("0.0.0.1"), token),
-                    &clock,
-                    clock.deadline_after(Duration::from_secs(1)),
-                    &Secret,
-                    Some(kv.clone()),
-                    |_| pending(),
-                )
-                .await;
-            let lookup_reads = memory.reads.load(Ordering::SeqCst) - before;
-
-            // The first timer of each race fires at once, with nearly all of its budget left.
-            let secret = YieldingSecret(AtomicUsize::new(0));
-            let timers = std::cell::Cell::new(0_usize);
-            let before = memory.reads.load(Ordering::SeqCst);
-            let outcome = selected
-                .resolve(
-                    inputs(Some("0.0.0.1"), token),
-                    &clock,
-                    clock.deadline_after(Duration::from_secs(1)),
-                    &secret,
-                    Some(KvHandle::new(Arc::new(YieldingKv(kv)))),
-                    |_| {
-                        let call = timers.get();
-                        timers.set(call + 1);
-                        if call.is_multiple_of(2) {
-                            futures::future::Either::Left(futures::future::ready(()))
-                        } else {
-                            futures::future::Either::Right(pending())
-                        }
-                    },
-                )
-                .await;
-
-            assert!(
-                matches!(&outcome, GeoOutcome::Selected { status: GeoStatus::Located { location, .. }, .. } if location.country().as_str() == "US"),
-                "{outcome:?}"
-            );
-            assert_eq!(outcome, baseline);
-            assert_eq!(
-                timers.get(),
-                2,
-                "the KV race re-arms once after its early wake"
-            );
-            assert_eq!(
-                secret.0.load(Ordering::SeqCst),
-                1,
-                "the secret read is not restarted"
-            );
-            assert_eq!(
-                memory.reads.load(Ordering::SeqCst) - before,
-                lookup_reads,
-                "the KV lookup is not restarted"
-            );
+        let memory = Arc::new(Memory::default());
+        let kv = KvHandle::new(memory.clone());
+        let location = Range {
+            start: 1,
+            end: 10,
+            location: Location::new("US", "CA").unwrap(),
         };
+        let (receipt, _, _) = build(
+            &kv,
+            Source {
+                edition: "synthetic".into(),
+                files: vec![],
+            },
+            &[location],
+            &[location],
+            1024,
+        )
+        .await
+        .unwrap();
+        let pin = format!(
+            "{}@{}",
+            receipt.manifest_key.split('/').nth(2).unwrap(),
+            hex(&receipt.manifest_hash)
+        );
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__GEO__PROVIDER", "kv"),
+            ("EDGEZERO__ADAPTER__GEO__STORE_ID", "geo"),
+            ("EDGEZERO__ADAPTER__GEO__PIN", pin.as_str()),
+            ("EDGEZERO__ADAPTER__GEO__READER_IP", "authenticated-header"),
+            ("EDGEZERO__ADAPTER__GEO__CREDENTIAL_VARIABLE", "geo_token"),
+        ]);
+        let selected = SpinKvGeo::from_config(BakedManifest::Absent, &env, metadata())
+            .unwrap()
+            .unwrap();
+        let clock = MonotonicClock::default();
+        let token = "0123456789abcdef0123456789abcdef";
+        let before = memory.reads.load(Ordering::SeqCst);
+        let baseline = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                &Secret,
+                Some(kv.clone()),
+                |_| pending(),
+            )
+            .await;
+        let lookup_reads = memory.reads.load(Ordering::SeqCst) - before;
+
+        // The first timer of each race fires at once, with nearly all of its budget left.
+        let secret = YieldingSecret(AtomicUsize::new(0));
+        let timers = std::cell::Cell::new(0_usize);
+        let before = memory.reads.load(Ordering::SeqCst);
+        let outcome = selected
+            .resolve(
+                inputs(Some("0.0.0.1"), token),
+                &clock,
+                clock.deadline_after(Duration::from_secs(1)),
+                &secret,
+                Some(KvHandle::new(Arc::new(YieldingKv(kv)))),
+                |_| {
+                    let call = timers.get();
+                    timers.set(call + 1);
+                    if call.is_multiple_of(2) {
+                        futures::future::Either::Left(futures::future::ready(()))
+                    } else {
+                        futures::future::Either::Right(pending())
+                    }
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(&outcome, GeoOutcome::Selected { status: GeoStatus::Located { location, .. }, .. } if location.country().as_str() == "US"),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome, baseline);
+        assert_eq!(
+            timers.get(),
+            2,
+            "the KV race re-arms once after its early wake"
+        );
+        assert_eq!(
+            secret.0.load(Ordering::SeqCst),
+            1,
+            "the secret read is not restarted"
+        );
+        assert_eq!(
+            memory.reads.load(Ordering::SeqCst) - before,
+            lookup_reads,
+            "the KV lookup is not restarted"
+        );
     }
 
     thread_local! {
