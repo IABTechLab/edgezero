@@ -7,12 +7,15 @@ pub use edgezero_adapter_fastly::cli::secrets::{
     secret_exists, secret_exists_with_transport, write_secret, write_secret_with_transport,
 };
 
+use crate::manifest_source;
 use edgezero_core::manifest::ManifestLoader;
 use std::path::Path;
 
-/// Build the same manifest-selected paths, logical stores and variable defaults
-/// used by deployment. The caller supplies its effective application manifest
-/// path, including any existing `EDGEZERO_MANIFEST` selection.
+/// Build the same target, manifest-selected paths, logical stores and variable
+/// defaults used by a production deploy of this manifest. The caller supplies its
+/// effective application manifest path, including any existing
+/// `EDGEZERO_MANIFEST` selection; a relative path resolves against the current
+/// directory, as deploy resolves `EDGEZERO_MANIFEST`.
 ///
 /// # Errors
 /// Returns an error for invalid manifests, missing Fastly configuration or
@@ -22,7 +25,8 @@ pub fn context_from_manifest(
     path: &Path,
     service_id: Option<&str>,
 ) -> Result<AdapterDeployContext, String> {
-    let loader = ManifestLoader::from_path(path).map_err(|error| {
+    let canonical = manifest_source::canonical_regular_file(path, "explicit application manifest")?;
+    let loader = ManifestLoader::from_path(&canonical).map_err(|error| {
         // Parser errors can contain source lines, including inline values.
         format!(
             "failed to load application manifest {} for Fastly secret operations ({:?})",
@@ -30,10 +34,8 @@ pub fn context_from_manifest(
             error.kind()
         )
     })?;
-    crate::ensure_adapter_defined("fastly", Some(&loader))?;
-    let application_manifest_path = crate::checked_application_manifest_path(path)?;
-    let (context, path_error) =
-        crate::deploy_context_from_loader(Some(&loader), "fastly", Some(application_manifest_path));
+    let runtime = manifest_source::resolve_deploy_runtime_from_loaded("fastly", canonical, loader)?;
+    let (context, path_error) = crate::deploy_context_from_runtime(&runtime);
     if let Some(error) = path_error {
         return Err(error);
     }
@@ -46,7 +48,19 @@ pub fn context_from_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::Action;
     use std::fs;
+
+    fn deploy_context(manifest: &Path) -> Result<(AdapterDeployContext, Option<String>), String> {
+        let invocation = manifest.parent().expect("manifest directory");
+        let runtime = manifest_source::resolve_runtime_from(
+            "fastly",
+            Action::Deploy,
+            invocation,
+            Some(manifest.as_os_str().to_owned()),
+        )?;
+        Ok(crate::deploy_context_from_runtime(&runtime))
+    }
 
     #[test]
     fn manifest_errors_name_the_path_without_exposing_parser_source() {
@@ -54,7 +68,6 @@ mod tests {
         let manifest = dir.path().join("selected-edgezero.toml");
         let missing = context_from_manifest(&manifest, None).expect_err("missing manifest");
         assert!(missing.contains(&manifest.display().to_string()));
-        assert!(missing.contains("NotFound"));
         fs::write(
             &manifest,
             "[app]\nname = \"fixture\"\nprivate = \"private-canary-source\" trailing\n",
@@ -67,20 +80,30 @@ mod tests {
     }
 
     #[test]
-    fn shared_context_defers_adapter_path_errors_for_deploy_but_secret_helpers_reject() {
+    fn registered_target_platform_manifest_errors_match_deploy_resolution() {
         let dir = tempfile::tempdir().expect("directory");
         let manifest = dir.path().join("edgezero.toml");
         fs::write(&manifest, "[app]\nname = \"fixture\"\n[adapters.fastly.adapter]\ncrate = \"fixture\"\nmanifest = \"missing-fastly.toml\"\n")
             .expect("manifest");
-        let loader = ManifestLoader::from_path(&manifest).expect("loaded manifest");
-        let (context, path_error) = crate::deploy_context_from_loader(
-            Some(&loader),
-            "fastly",
-            Some(manifest.canonicalize().expect("path")),
-        );
+        let expected = deploy_context(&manifest)
+            .map(|_context| ())
+            .expect_err("deploy resolver rejects missing platform manifest");
+        assert!(expected.contains("missing-fastly.toml"), "{expected}");
+        let error = context_from_manifest(&manifest, None)
+            .expect_err("secret helpers reject the same platform manifest");
+        assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn shell_target_defers_adapter_path_errors_for_deploy_but_secret_helpers_reject() {
+        let dir = tempfile::tempdir().expect("directory");
+        let manifest = dir.path().join("edgezero.toml");
+        fs::write(&manifest, "[app]\nname = \"fixture\"\n[adapters.fastly.adapter]\ncrate = \"fixture\"\nmanifest = \"missing-fastly.toml\"\n[adapters.fastly.commands]\ndeploy = \"fictional-deploy\"\n")
+            .expect("manifest");
+        let (context, path_error) = deploy_context(&manifest).expect("shell deploy context");
         assert!(context.adapter_manifest_path.is_none());
         let expected = path_error.expect("deferred deploy error");
-        assert!(expected.contains("missing-fastly.toml"));
+        assert!(expected.contains("missing-fastly.toml"), "{expected}");
         let error = context_from_manifest(&manifest, None)
             .expect_err("secret helpers require adapter path");
         assert_eq!(error, expected);
@@ -123,17 +146,18 @@ adapters = ["fastly"]
             context.application_manifest_path,
             Some(manifest.canonicalize().expect("path"))
         );
-        let loader = ManifestLoader::from_path(&manifest).expect("loaded manifest");
-        let (mut deploy_context, path_error) = crate::deploy_context_from_loader(
-            Some(&loader),
-            "fastly",
-            Some(manifest.canonicalize().expect("path")),
-        );
+        let (mut deploy_context, path_error) = deploy_context(&manifest).expect("deploy context");
         assert!(path_error.is_none());
         deploy_context.service_id = Some("FictionalService".to_owned());
         assert_eq!(
             context, deploy_context,
             "secret helpers use deployment-selected context"
+        );
+        let target = context.execution_target.as_ref().expect("pinned target");
+        assert_eq!(target.app_root(), dir.path().canonicalize().expect("root"));
+        assert_eq!(
+            target.platform_manifest(),
+            Some(adapter.canonicalize().expect("path").as_path())
         );
         assert_eq!(context.service_id.as_deref(), Some("FictionalService"));
         assert_eq!(context.stores.secrets, ["fictional_secrets"]);
