@@ -48,6 +48,16 @@ struct Inner<const N: usize, D> {
 /// The callback may return owned values, but cannot retain `data` beyond the call.
 /// Durations are unrounded; output conversion and exposure are application policy.
 ///
+/// Owned projections compile, so the borrow-escape case below fails only on the
+/// borrow itself:
+///
+/// ```
+/// use edgezero_core::request_timing::RequestTimings;
+/// let timings = RequestTimings::<1, String>::new();
+/// let owned = timings.snapshot(|view| view.data.clone()).unwrap();
+/// assert!(owned.is_empty());
+/// ```
+///
 /// ```compile_fail
 /// use edgezero_core::request_timing::RequestTimings;
 /// let timings = RequestTimings::<1, String>::new();

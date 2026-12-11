@@ -288,14 +288,17 @@ remain application-owned. Unmatched routes bypass middleware, and
 `RouterService::oneshot` renders handler errors outside the chain. The available
 measurement boundary depends on the adapter. On every adapter, a
 [pre-dispatch hook](./routing#intercepting-before-dispatch) can install or reuse
-request extensions after adapter conversion but before route lookup, router state
-injection and middleware. This includes unmatched 404/405 requests. The hook
-cannot observe downstream results or mark their completion.
+request extensions after adapter conversion and before router state injection,
+middleware, the handler and 404/405 fallback rendering. Adapter dispatch has already
+resolved the route by then; direct router calls resolve it after the hook. This
+includes unmatched 404/405 requests. The hook cannot observe downstream results or
+mark their completion.
 
-- **Fastly:** `run_app_with_request_extensions` and
-  `serve_app_with_request_extensions` can preinstall a handle. Applications that
-  own dispatch and delivery can use `lifecycle::run_custom`. See
-  [Fastly request extensions](./adapters/fastly.md#capturing-raw-request-signals-ja4-h2-fingerprint).
+- **Fastly:** the request closure of `run_app_with_hooks` or
+  `serve_app_with_hooks` can preinstall a handle before conversion; their response
+  closure runs only for routed responses. Applications that own dispatch and
+  delivery can use `lifecycle::run_custom`. See
+  [Fastly raw-request signals](./adapters/fastly.md#capturing-raw-request-signals-h2-fingerprint-and-others).
 - **Axum:** wrap `RouterService` in an application-owned tower service to retain
   the handle across dispatch, including unmatched routes and rendered errors.
 - **Cloudflare and Spin:** use `PreDispatchHook` for installation within standard
@@ -373,7 +376,9 @@ error it precedes `oneshot`'s error-response rendering; it does not observe that
 final response or add its headers. Unmatched 404/405 requests bypass this boundary,
 and returning a streamed body does not measure its consumption, delivery or
 completion. Request completion must still be marked where it is actually
-observable. An after-dispatch hook that observes final responses remains deferred;
+observable. An observer registered with `App::set_response_egress_observer`
+reports terminal delivery but does not receive request extensions, so it cannot
+reach the handle. An after-dispatch hook with handle access remains deferred;
 pre-dispatch installation is available today.
 
 Outer layers must retain a clone of the handle they preinstall; attachment does

@@ -441,8 +441,8 @@ These review suggestions remain outside this release's scope:
   adapter conversion. A wrapper must preserve application measurement boundaries.
 - [After-dispatch observation](https://github.com/IABTechLab/edgezero/pull/389#discussion_r4451956407):
   `PreDispatchHook` can now install or reuse request extensions on every adapter,
-  before route lookup, including unmatched 404/405 requests. It cannot observe
-  downstream results. Application boundary middleware can mark matched-route
+  before middleware and 404/405 fallback rendering, including unmatched requests.
+  It cannot observe downstream results. Application boundary middleware can mark matched-route
   success/error results, but misses unmatched routes, final error rendering and
   streamed-body completion. A future after-dispatch hook must preserve manifest
   store registries, existing collector identity and application measurement
