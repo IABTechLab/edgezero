@@ -3,7 +3,7 @@ using Workerd = import "/workerd/workerd.capnp";
 # Direct ingress avoids Wrangler's development proxy URL normalization.
 const config :Workerd.Config = (
   services = [(name = "fixture", worker = (
-    compatibilityDate = "2026-04-01",
+    compatibilityDate = "2026-12-07",
     modules = [
       (name = "index.js", esModule = embed "build/cloudflare/index.js"),
       (name = "index_bg.wasm", wasm = embed "build/cloudflare/index_bg.wasm")
