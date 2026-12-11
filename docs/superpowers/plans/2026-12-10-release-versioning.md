@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-10-release-versioning-design.md`
 
-**Decisions:** The owner settled the spec's seven decisions on 2026-12-11. They are recorded in the spec's Decisions section, and this plan follows them: composite actions with a `-dev` bump, `main` at `1.1.0-dev`, `X.(Y+1).0-dev` after a release with patch releases only from `main`, a branch-snapshot prerelease path where every tag starts with `v`, a release App whose key lives in `main`-only `release` and `release-candidate` environments, with every candidate run approved by a reviewer, two tag rulesets without immutable releases, and Keep a Changelog headings with today's section relabeled `1.0.0`.
+**Decisions:** The owner settled the spec's seven decisions on 2026-12-11. They are recorded in the spec's Decisions section, and this plan follows them: composite actions with a `-dev` bump, `main` at `1.1.0-dev`, `X.(Y+1).0-dev` after a release with patch releases only from `main`, a branch-snapshot prerelease path where every tag starts with `v`, a release App whose key lives in `main`-only `release` and `release-candidate` environments, with every candidate run approved by a reviewer for one exact commit, candidates on no branch with no GitHub release and no Trusted Server adoption for now, two tag rulesets without immutable releases, and Keep a Changelog headings with today's section relabeled `1.0.0`.
 
 **Delivery:**
 
@@ -65,8 +65,9 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 **Files:**
 - Create: `.github/actions/version-core/scripts/version-lib.sh`
 - Create: `.github/actions/version-core/tests/make-fixture.sh`
-- Create: `.github/actions/version-core/tests/fake-curl`
-- Create: `.github/actions/version-core/tests/git-shim/git`
+- Create: `.github/actions/version-core/tests/fake-curl.sh`
+- Create: `.github/actions/version-core/tests/git-shim.sh`
+- Create: `.github/actions/version-core/tests/cargo-shim.sh`
 - Create: `.github/actions/version-core/tests/run.sh`
 
 **Interfaces:**
@@ -76,6 +77,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `vc_next_dev_version <X.Y.Z>` prints `X.(Y+1).0-dev`.
   - `vc_read_workspace_version` reads a manifest on stdin and prints `[workspace.package] version`. It returns 1 if that is missing.
   - `vc_write_workspace_version <manifest> <version>` replaces only that line, through a temporary file and `mv`.
+  - `vc_check_inheritance <root>` reads each member's `manifest_path` from `cargo metadata --no-deps` and fails, naming each member whose `[package]` section has neither `version.workspace = true` nor `version = { workspace = true }`.
   - `vc_check_members <root> <version>` checks every package from `cargo metadata --no-deps` and fails, naming each one that reports another version.
   - `vc_lockfile_workspaces <root>` prints the relative directories to refresh, one per line. It prints `::warning::skipping <path>: not a workspace root` to stderr for every skipped file.
   - `vc_refresh_lockfiles <root>` runs `cargo metadata --format-version 1 >/dev/null`, without `--offline`, in each of those directories.
@@ -102,8 +104,10 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
     - `crates/beta/Cargo.lock`, a committed copy of an older root lockfile. Cargo never writes a lockfile there.
     - `CHANGELOG.md` with `## [Unreleased]`, one entry, then `## [0.0.9] - 2026-01-01`, ending with `[Unreleased]: https://example.invalid/compare/v0.0.9...HEAD` and `[0.0.9]: https://example.invalid/releases/tag/v0.0.9`.
   - The root and nested lockfiles come from `cargo generate-lockfile` and are committed.
-- `fake-curl` serves canned responses from `$FAKE_GH_DIR/<METHOD><path with / as _>.json` and `.status`, where a missing file means 404. It appends `METHOD URL BODY` to `$FAKE_GH_LOG`, with the URL's query string included. It also appends `ARGV-LEAK` to the log when any argument contains the token.
-- `git-shim/git` appends each call's arguments and its `GIT_CONFIG_KEY_0` value to `$FAKE_GIT_LOG`, plus `ARGV-LEAK` when any argument contains the token or its encoding. Before a `push` it runs `$FAKE_GIT_BEFORE_PUSH` when that is set, so tests can move a remote ref between a lookup and a push. Then it runs the real git, found through `$FAKE_GIT_REAL`.
+- The test runner links the three shims into a temporary `bin` directory as `curl`, `git` and `cargo`, placed first on `PATH`. Their `.sh` names put them under the ShellCheck globs.
+- `fake-curl.sh` serves canned responses from `$FAKE_GH_DIR/<METHOD><path with / as _>.json` and `.status`, where a missing file means 404. It appends `METHOD URL BODY` to `$FAKE_GH_LOG`, with the URL's query string included. It also appends `ARGV-LEAK` to the log when any argument contains the token.
+- `git-shim.sh` appends each call's arguments and its `GIT_CONFIG_KEY_0` value to `$FAKE_GIT_LOG`, plus `ARGV-LEAK` when any argument contains the token or its encoding. Before a `push` it runs `$FAKE_GIT_BEFORE_PUSH` when that is set, so tests can move a remote ref between a lookup and a push. Then it runs the real git, found through `$FAKE_GIT_REAL`.
+- `cargo-shim.sh` appends `TOKEN-IN-ENV` to `$FAKE_CARGO_LOG` when `EDGEZERO__VERSION__GITHUB_TOKEN` is set, then runs the real cargo, found through `$FAKE_CARGO_REAL`.
 
 - [ ] **Step 1: Write the failing tests in `tests/run.sh`.** Use the pass and fail counters from `require-github-environment/tests/run.sh`. Each test runs in a fresh fixture.
   - `version patterns`: release accepts `1.2.3` and rejects `v1.2.3`, `1.2` and `01.2.3`. Dev accepts `1.2.3-dev`. Prerelease accepts `1.2.3-rc.1` and `1.2.3-rc-axum.202612.1`, and rejects `1.2.3-rc`, `1.2.3-rc.01`, `1.2.3-beta.1` and `1.2.3-dev`.
@@ -111,7 +115,9 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `next dev version of 1.1.0 is 1.2.0-dev`
   - `write changes only the workspace.package line`: after writing `1.1.0-dev`, `git diff --unified=0 Cargo.toml` shows exactly one removed and one added line, and `[workspace.metadata.example]` still says `0.1.0`.
   - `write fails when [workspace.package] has no version`
-  - `check_members names a member that does not inherit`: set `crates/beta` to `version = "0.0.1"` and expect a failure whose stderr contains `beta`.
+  - `check_members names a member that reports another version`: set `crates/beta` to `version = "0.0.1"` and expect a failure whose stderr contains `beta`.
+  - `check_inheritance names a member with a literal version equal to the workspace's`: set `crates/beta` to `version = "0.1.0"` and expect a failure whose stderr contains `beta`.
+  - `check_inheritance accepts both inheritance spellings`: `crates/alpha` uses `version.workspace = true` and `crates/beta` uses `version = { workspace = true }`.
   - `lockfile discovery picks root and nested, skips member-internal`: the fixture is reached through a symlinked directory (`<dir>/link -> <dir>/real`). The output is exactly `.` and `examples/nested`, and stderr contains `skipping crates/beta/Cargo.lock`.
   - `refresh rewrites only member version lines`: after a write and a refresh, every changed line in `Cargo.lock` and `examples/nested/Cargo.lock` matches `^[-+]version = `.
   - `preflight fails on an existing heading at another version`: add `## [1.2.0] - 2025-01-01`, then expect failure for `1.2.0` with the workspace at `0.1.0`.
@@ -164,7 +170,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - Tasks 4 to 7 add their actions in the same three places.
 
 **Interfaces:**
-- Consumes: from Task 1, `vc_is_release_version`, `vc_is_dev_version`, `vc_is_prerelease_version`, `vc_read_workspace_version`, `vc_write_workspace_version`, `vc_check_members`, `vc_preflight_changelog`, `vc_refresh_lockfiles` and `vc_cut_changelog`.
+- Consumes: from Task 1, `vc_is_release_version`, `vc_is_dev_version`, `vc_is_prerelease_version`, `vc_read_workspace_version`, `vc_write_workspace_version`, `vc_check_inheritance`, `vc_check_members`, `vc_preflight_changelog`, `vc_refresh_lockfiles` and `vc_cut_changelog`.
 - Produces:
   - `set-workspace-version.sh <version>`, run from the repository root. It reads `EDGEZERO__VERSION__CHANGELOG` (default `CHANGELOG.md`, where empty means skip) and `EDGEZERO__VERSION__RELEASE_DATE` (default today's UTC date). Tasks 3 to 6 call it.
   - The action has inputs `version` (required) and `changelog` (default `CHANGELOG.md`), and output `version`, written with `append_output version`.
@@ -177,6 +183,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `rejects 1.1` and leaves the tree unchanged.
   - `a heading collision fails twice and leaves the tree unchanged`: the workspace is at `0.1.0`, the changelog has `## [1.2.0]`, and both runs of `1.2.0` fail with `git status --porcelain` empty.
   - `a non-inheriting member fails before anything is written`
+  - `a member with a literal version equal to the current one fails before anything is written`
   - `changelog '' skips the cut`
   - `runs from a checkout with GITHUB_ACTION_PATH unset`
   - `action.yml passes inputs through env only`: `yq '.runs.steps[].run' action.yml` contains no `${{`.
@@ -186,9 +193,10 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 
 - [ ] **Step 3: Implement the script and `action.yml`.** The script validates, reads the current version, runs every preflight check, then writes, checks members, refreshes lockfiles and cuts the changelog, in that order. `action.yml` follows `require-github-environment/action.yml`, including blanking `BASH_ENV`, `ENV` and the provider credential variables.
 
-- [ ] **Step 4: Run the action tests and the dispatcher.**
+- [ ] **Step 4: Run the action tests, the dispatcher and the standalone ShellCheck gate.**
   Run: `bash .github/actions/set-workspace-version/tests/run.sh && bash .github/actions/deploy-core/tests/run.sh`
-  Expected: both exit 0. The dispatcher lists the new section, the public-surface and scrub assertions for `set-workspace-version`, and passes `test_action_output_contracts`.
+  Then run the `ShellCheck action scripts` command from `deploy-action.yml`: `shellcheck -e SC1091 .github/actions/*/scripts/*.sh .github/actions/*/tests/*.sh .github/actions/deploy-core/tests/*.sh scripts/install-actionlint.sh scripts/install-yq.sh`
+  Expected: all three exit 0. The dispatcher lists the new section, the public-surface and scrub assertions for `set-workspace-version`, and passes `test_action_output_contracts`.
 
 - [ ] **Step 5: Commit.**
   `git add .github/actions && git commit -m "Add set-workspace-version action"`
@@ -216,9 +224,10 @@ The parser is `pub struct Args` at `args.rs:15`. Generated app CLIs declare thei
   Run: `git fetch origin --tags && git diff --quiet v1.0.0 -- CHANGELOG.md`
   Expected: exit 0. Then relabel the whole section. If it exits 1, the changelog changed after `v1.0.0`. Move only the text that `git show v1.0.0:CHANGELOG.md` contains under `## [1.0.0] - 2026-12-07`, and keep every later addition or edit under `## [Unreleased]`.
 - [ ] **Step 6: Edit the overview link text.**
-- [ ] **Step 7: Run the formatting and lint gates.**
+- [ ] **Step 7: Run the formatting, lint and script gates.**
   Run: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings`
-  Expected: both exit 0.
+  Then run the standalone ShellCheck command from Task 2 step 4 again, because this is the first PR's last change.
+  Expected: all three exit 0.
 - [ ] **Step 8: Run the full prescribed suite.** This is the first prerelease version to go through every gate.
   Run: `VICEROY_BIN=<repaired viceroy> scripts/run_tests.sh`, with Viceroy built per `patches/viceroy/README.md`. It runs the workspace tests, the native harness, the feature compilation checks, the adapter feature matrices and integration suites, the generated project, `examples/app-demo` and the outbound documentation contracts. It does not run `cargo fmt` or `cargo clippy`, which is why Step 7 runs them.
   Then run `bash .github/actions/deploy-core/tests/run.sh`.
@@ -278,6 +287,7 @@ The parser is `pub struct Args` at `args.rs:15`. Generated app CLIs declare thei
   - `does nothing on a -dev version when the base is -dev` checks that the curl log is empty and no tag is pushed.
   - `fails on a -dev version when the base says an untagged release`: the run's tree says `1.1.0-dev`, the remote `main` says `1.1.0`, and the error names `1.1.0`.
   - `fails on a prerelease version`
+  - `an older stable run's retry fails while a newer release is untagged`: the run's tree says `1.1.0`, `v1.1.0` and its release exist, and the remote `main` says `1.2.0` with no `v1.2.0`. The run fails naming `1.2.0`, with no `POST` and no push.
   - `fails when the event is not push`, and `fails when GITHUB_REF is not refs/heads/main`. In both, the remote has no `v1.1.0`.
   - `fails when GITHUB_SHA is not HEAD`
   - `fails when the version is not above the newest remote tag`
@@ -314,19 +324,21 @@ The parser is `pub struct Args` at `args.rs:15`. Generated app CLIs declare thei
 - Modify: `.github/actions/deploy-core/tests/run.sh` in the three places from Task 2.
 
 **Interfaces:**
-- Consumes: `set-workspace-version.sh`. From Task 1: `vc_init_credentials`, `vc_is_prerelease_version`, `vc_is_dev_version`, `vc_release_core`, `vc_newest_release_tag`, `vc_version_gt`, `vc_remote_ref_sha`, `vc_manifest_at_ref`, `vc_git` and `vc_github_api`.
+- Consumes: `set-workspace-version.sh`, found from the action's own path. From Task 1: `vc_init_credentials`, `vc_is_prerelease_version`, `vc_is_dev_version`, `vc_release_core`, `vc_newest_release_tag`, `vc_version_gt`, `vc_remote_ref_sha`, `vc_manifest_at_ref` and `vc_git`.
 - Produces:
-  - Inputs: `version`, `branch` (required), `github-token`, `create-release` (default `false`), `git-user-name` and `git-user-email`.
+  - Inputs: `version`, `branch` and `source-sha` (all required), `github-token`, `git-user-name` and `git-user-email`.
   - Outputs: `tag` and `commit`, written with `append_output`.
 
-- [ ] **Step 1: Write the failing tests.** The fixture's remote has `main` and `integration/axum`, both at `1.1.0-dev`, and the tag `v1.0.0`.
-  - `tags a snapshot of a branch`: for `1.1.0-rc-axum.202612.1` on `integration/axum`, the remote gets a lightweight tag whose commit says that version and whose parent is the branch tip. `integration/axum` is unchanged, no branch was pushed, the changelog in the tagged commit is unchanged, and the curl log is empty.
+- [ ] **Step 1: Write the failing tests.** The fixture's remote has `main` and `integration/axum`, both at `1.1.0-dev`, and the tag `v1.0.0`. The action runs from a clone of `main`, and `source-sha` is the tip of `integration/axum` unless a test says otherwise.
+  - `tags a snapshot of the approved commit`: for `1.1.0-rc-axum.202612.1`, the remote gets a lightweight tag whose commit says that version and whose parent is `source-sha`. `integration/axum` is unchanged, no branch was pushed, the changelog in the tagged commit is unchanged, and the curl log is empty.
+  - `tags the approved SHA after the branch advanced`: a commit is pushed to `integration/axum` after `source-sha` is taken. The tag's parent is still `source-sha`.
+  - `uses the action's own scripts, not the snapshot's`: on `integration/axum`, `.github/actions/set-workspace-version/scripts/set-workspace-version.sh` writes a marker file and exits 1, and in a second case `.github/actions/` is deleted. Both runs succeed, no marker exists, and the caller's clone has an unchanged `HEAD` and an empty `git status --porcelain`.
+  - `the token is not in set-workspace-version's environment`: the cargo shim's log has no `TOKEN-IN-ENV`.
   - `rejects 1.1.0, 1.1.0-dev, 1.1.0-rc and 1.1.0-beta.1`
   - `rejects a candidate whose release is not above the newest tag`: with `v1.1.0` on the remote, `1.1.0-rc.2` fails.
-  - `rejects a branch that is not a development version`
+  - `rejects a source commit that is not a development version`
   - `re-run with the tag present and matching does nothing`, and `fails when the existing tag's manifest disagrees`.
   - `a tag that appears before the push gets the existing-tag check`: `FAKE_GIT_BEFORE_PUSH` pushes `v1.1.0-rc.1` on another commit. The push is rejected, the run fails because that tag's manifest disagrees, and the remote tag keeps the other commit.
-  - `create-release true makes a prerelease`: the log has `POST .../releases` with `"prerelease":true`.
   - `the token stays out of arguments and .git/config`, as in Task 4.
 - [ ] **Step 2: Run them and confirm they fail.** Then implement the spec's steps, run them again, and confirm they pass. Run `bash .github/actions/deploy-core/tests/run.sh`.
 - [ ] **Step 3: Commit.**
@@ -375,7 +387,9 @@ This task is done by an org admin, before Task 9's workflows merge. It produces 
 **Files:**
 - Create: `.github/workflows/release-prepare.yml`. It runs on `workflow_dispatch` with a required `version` input, under `concurrency: { group: release-prepare, cancel-in-progress: false }`. Its steps are checkout, the token, the toolchain from `.tool-versions` as in `test.yml:45-55`, and `./.github/actions/open-release-pr`.
 - Create: `.github/workflows/release.yml`. It runs on `push` to `main` with `paths: [Cargo.toml]`, under `concurrency: { group: release, cancel-in-progress: false }`. Its steps are checkout, the token, the toolchain, and `./.github/actions/finish-release` with `create-release: true`.
-- Create: `.github/workflows/release-candidate.yml`. It runs on `workflow_dispatch` with required `version` and `branch` inputs, under `concurrency: { group: release-candidate, cancel-in-progress: false }`. Its steps are checkout, the token, the toolchain, and `./.github/actions/tag-prerelease`.
+- Create: `.github/workflows/release-candidate.yml`. It runs on `workflow_dispatch` with required `version` and `branch` inputs, under `concurrency: { group: release-candidate, cancel-in-progress: false }`. It has two jobs:
+  - `resolve`, with `contents: read`, no environment and no secrets. It runs `gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha` with `GH_TOKEN: ${{ github.token }}`, writes the branch, SHA and version to `$GITHUB_STEP_SUMMARY`, and outputs `sha`.
+  - `tag`, which needs `resolve`. Its steps are checkout of `main`, the token, the toolchain, and `./.github/actions/tag-prerelease` with `source-sha: ${{ needs.resolve.outputs.sha }}`.
 - Create: `.github/workflows/release-tag-guard.yml`. It runs on `push` of tags `v*` with `contents: read`, and its steps are checkout and `./.github/actions/verify-release-tag`.
 
 The three token-minting jobs:
@@ -402,7 +416,9 @@ The three token-minting jobs:
   - the App setup: `release` and `release-candidate` environments limited to the base branch, required reviewers on `release-candidate`, `environment:` on the token jobs, and a narrowed token.
   - one workflow example per action, pinned by full SHA with the tag in a comment, and the reason: the actions receive write tokens.
   - how to recover a cancelled or failed release run.
-  - the Trusted Server setup from the spec, in its adoption order. It covers `## [Unreleased]` and #1799, moving `main` to a `-dev` version above every tag and changelog heading before `release-finish.yml` lands, and enabling publication or creating the release by hand. It also covers `verify-release-tag` in the `checks` job of `release-build.yml` with `if: ${{ startsWith(github.ref, 'refs/tags/v') }}`, and the `phase1.test.mjs` assertion it must relax.
+  - the Trusted Server setup from the spec, in its adoption order. It covers `## [Unreleased]` and #1799, moving `main` to a `-dev` version above every tag and changelog heading before `release-finish.yml` lands, and enabling publication or creating the release by hand. It also covers `verify-release-tag` in the `checks` job of `release-build.yml` with `if: ${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}`, and the `phase1.test.mjs` assertion it must relax.
+  - why Trusted Server does not adopt `tag-prerelease` yet: its build refuses tags on commits outside every branch, and candidate commits are on no branch.
+  - how a caller of `tag-prerelease` resolves `source-sha` in an unprivileged job before the approval-gated job.
   - the note that no tag before `v1.1.0` contains the actions.
 - Modify: `docs/.vitepress/config.mts`. Add the page next to the `deploy-github-actions` entry at about line 77.
 - Modify: `CHANGELOG.md`. Add an entry under `## [Unreleased]` for the actions and `edgezero --version`.
@@ -442,8 +458,9 @@ This task is manual and produces no code. Record each result in the second PR's 
   - Merge the bump PR, then release `1.3.0` with a rebase merge of a release PR that has a second commit editing the changelog. Expected: the tag points at that second commit. Merge the `1.4.0-dev` bump PR.
 - [ ] **Step 5: Tag a candidate.** Push a branch `integration/x` from `main`, then dispatch `release-candidate.yml` on `main` with `branch: integration/x` and `version: 1.4.0-rc-x.1`.
   Expected:
-  - The run waits for a reviewer's approval, and nothing is tagged before it.
-  - After approval, `v1.4.0-rc-x.1` points at a commit whose `Cargo.toml` says `1.4.0-rc-x.1`.
+  - The resolve job's summary shows `integration/x`, its SHA and the version.
+  - The tag job waits for a reviewer's approval, and nothing is tagged before it. Push one more commit to `integration/x` while it waits, then approve.
+  - `v1.4.0-rc-x.1` points at a commit whose parent is the SHA from the summary and whose `Cargo.toml` says `1.4.0-rc-x.1`.
   - `integration/x` is unchanged.
   - `release-tag-guard.yml` passes.
   - Dispatching the workflow on `integration/x` itself fails, because the `release-candidate` environment rejects the job.
