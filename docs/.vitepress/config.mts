@@ -9,8 +9,10 @@ export default defineConfig({
   // part of the published site. They sit in `docs/` so the doc tooling
   // (prettier, eslint) covers them, but VitePress should skip them: the
   // raw spec text contains literal `{{ … }}` interpolations inside inline
-  // code that Vue's compiler would otherwise try to evaluate.
-  srcExclude: ['superpowers/**'],
+  // code that Vue's compiler would otherwise try to evaluate. `audits/`
+  // holds internal audit records and raw local evidence, which are not
+  // published either.
+  srcExclude: ['superpowers/**', 'audits/**'],
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config
     nav: [
@@ -36,9 +38,11 @@ export default defineConfig({
           { text: 'Routing', link: '/guide/routing' },
           { text: 'Handlers & Extractors', link: '/guide/handlers' },
           { text: 'Middleware', link: '/guide/middleware' },
+          { text: 'Capabilities', link: '/guide/capabilities' },
           { text: 'Streaming', link: '/guide/streaming' },
-          { text: 'Proxying', link: '/guide/proxying' },
+          { text: 'Outbound HTTP', link: '/guide/proxying' },
           { text: 'KV Storage', link: '/guide/kv' },
+          { text: 'Conditional records', link: '/guide/kv-records' },
         ],
       },
       {
@@ -50,6 +54,10 @@ export default defineConfig({
           { text: 'Fermyon Spin', link: '/guide/adapters/spin' },
           { text: 'Axum (Native)', link: '/guide/adapters/axum' },
           {
+            text: 'Axum diagnostics and trusted proxies',
+            link: '/guide/axum-diagnostics',
+          },
+          {
             text: 'Publishing Axum containers',
             link: '/guide/publishing-axum-containers',
           },
@@ -57,6 +65,10 @@ export default defineConfig({
             text: 'Deploying Axum containers',
             link: '/guide/deploying-axum-containers',
           },
+          { text: 'Native Geo providers', link: '/guide/native-geo' },
+          { text: 'Native AWS stores', link: '/guide/native-aws-stores' },
+          { text: 'Native celld stores', link: '/guide/native-celld-stores' },
+          { text: 'DynamoDB KV', link: '/guide/dynamodb-kv' },
         ],
       },
       {

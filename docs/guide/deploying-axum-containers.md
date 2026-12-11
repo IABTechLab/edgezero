@@ -6,9 +6,11 @@ multi-platform index for scheduler-selected architecture, or the exact native
 child for a known host. Do not rebuild on the deployment host.
 
 The examples here prepare Docker and Compose operations. They do not claim
-production readiness, persistent recovery or graceful SIGTERM drain. The current
-generated entrypoint is the development `run_app`; `/` is a packaging response,
-not readiness. Production runtime work must be accepted before the remaining
+production readiness, persistent recovery or graceful SIGTERM drain. The generated
+`run_generated_app` runs the development `run_app` unless
+`EDGEZERO__STORE_BINDINGS_FILE` selects strict production startup; these examples
+exercise only the development path. `/` is a packaging response, not readiness.
+Production runtime behavior must be accepted through the image before the remaining
 [#400](https://github.com/IABTechLab/edgezero/issues/400) deployment checks.
 
 ## No-store Docker and Compose
@@ -52,11 +54,13 @@ The check verifies HTTP, UID, read-only root, capabilities, no-new-privileges,
 clean exit after stop, restart and teardown. It never builds or deletes the supplied image. Plain
 stop/start is not durable-state or bounded-drain evidence. The Compose 30-second
 stop budget is a placeholder; it must exceed the application's accepted drain
-budget before production use. The scaffold uses `STOPSIGNAL SIGINT` for the
-current entrypoint's graceful path. As container PID 1, that entrypoint ignores
-SIGTERM: a direct `docker kill -s TERM` or an orchestrator override to SIGTERM does
-not initiate graceful shutdown, and a stop operation can reach its kill timeout
-and send SIGKILL instead.
+budget before production use. The scaffold uses `STOPSIGNAL SIGINT`. On the
+development path it closes owned connections, including in-flight requests, and
+exits successfully. As container PID 1, that path ignores SIGTERM: a direct
+`docker kill -s TERM` or an orchestrator override to SIGTERM does not stop it,
+and a stop operation can reach its kill timeout and send SIGKILL instead. The
+production path drains on SIGINT or SIGTERM within its
+[shutdown grace](./adapters/axum.md#production-shutdown).
 
 ## External state, configuration and secrets
 
@@ -127,9 +131,9 @@ SIGTERM, a request exceeding the drain budget and final process exit behavior.
 The orchestrator termination budget must be longer than the configured runtime
 drain budget. Preserve logs, configs and artifact identities without secrets.
 
-The production-runtime draft stack is not accepted integration evidence. Changes
-to runtime behavior require a fresh candidate and repeat acceptance before
-publishing that new digest.
+The production runner is not yet exercised through a candidate image, so these
+checks remain outstanding. Changes to runtime behavior require a fresh candidate
+and repeat acceptance before publishing that new digest.
 
 ## Kubernetes
 
