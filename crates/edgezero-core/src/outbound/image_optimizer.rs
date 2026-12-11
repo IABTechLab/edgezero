@@ -346,16 +346,14 @@ mod tests {
         ] {
             assert_eq!(
                 OutboundImageOptimizerRegion::parse(token).expect("SDK region"),
-                region
+                region,
+                "{token:?}: parsed SDK region",
             );
-            assert_eq!(region.as_str(), token);
+            assert_eq!(region.as_str(), token, "{token:?}: wire token");
             let options = OutboundImageOptimizerOptions::new().region(region);
-            assert_eq!(options.region_setting(), Some(&region));
+            assert_eq!(options.region_setting(), Some(&region), "{token:?}: option");
         }
-    }
 
-    #[test]
-    fn image_optimizer_region_rejects_aliases_and_untrusted_tokens() {
         for token in [
             "",
             "US_EAST",
@@ -370,8 +368,14 @@ mod tests {
             "\u{e9}",
         ] {
             let error = OutboundImageOptimizerRegion::parse(token).expect_err("invalid region");
-            assert!(matches!(error, EdgeError::BadRequest { .. }));
-            assert!(!error.to_string().contains("token-secret"));
+            assert!(
+                matches!(error, EdgeError::BadRequest { .. }),
+                "{token:?}: category"
+            );
+            assert!(
+                !error.to_string().contains("token-secret"),
+                "{token:?}: redacted"
+            );
         }
     }
 

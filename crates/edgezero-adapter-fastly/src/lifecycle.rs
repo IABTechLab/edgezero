@@ -320,6 +320,7 @@ mod tests {
 
     use edgezero_core::logging::ManagedLoggerError;
     use edgezero_core::{EdgeError, OutboundBatch, OutboundBatchDriverEvent};
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::stream::poll_fn;
     use std::task::Poll;

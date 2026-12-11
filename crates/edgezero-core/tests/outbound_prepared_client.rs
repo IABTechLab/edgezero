@@ -19,7 +19,6 @@ mod tests {
         OutboundPreparedBatch, OutboundProxyMarker, OutboundRequest, OutboundResponse,
         OutboundSendMode, OutboundTime,
     };
-    use futures::executor::block_on;
     use futures_util::future::ready;
     use futures_util::stream::poll_fn;
     use futures_util::task::{ArcWake, waker_ref};
@@ -400,8 +399,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tagged_metadata_survives_send_begin_and_batch_preparation() {
+    #[tokio::test]
+    async fn tagged_metadata_survives_send_begin_and_batch_preparation() {
         let fixture = Fixture::new();
         let client = fixture.client(false);
         let policy = OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
@@ -415,11 +414,16 @@ mod tests {
                 .body("payload")
                 .cache_policy(policy.clone())
         };
-        drop(block_on(client.send(request())).expect("send"));
-        let pending = block_on(client.begin(request())).expect("begin");
-        drop(block_on(pending.collect()).expect("begun response"));
+        drop(client.send(request()).await.expect("send"));
+        let pending = client.begin(request()).await.expect("begin");
+        drop(pending.collect().await.expect("begun response"));
         let cutoff = fixture.clock.clock().deadline_after(Duration::from_secs(1));
-        drop(block_on(client.send_all_until(vec![request()], cutoff)).expect("batch"));
+        drop(
+            client
+                .send_all_until(vec![request()], cutoff)
+                .await
+                .expect("batch"),
+        );
         let recording = fixture.state.lock().expect("recording");
         assert_eq!(recording.requests.len(), 3);
         for (record, mode) in recording.requests.iter().zip([
@@ -442,8 +446,8 @@ mod tests {
         assert_eq!(recording.exchanges_released, 3);
     }
 
-    #[test]
-    fn malformed_surrogate_keys_fail_before_upload_or_dispatch() {
+    #[tokio::test]
+    async fn malformed_surrogate_keys_fail_before_upload_or_dispatch() {
         use std::convert::Infallible;
 
         use edgezero_core::{OutboundFollowFailure, OutboundRedirectLimit};
@@ -477,21 +481,25 @@ mod tests {
                 assert!(error.message().contains("surrogate"));
             };
 
-            check(&block_on(client.send(streamed())).expect_err("malformed send"));
-            check(&block_on(client.begin(streamed())).expect_err("malformed begin"));
-            let follow = block_on(client.follow(
-                streamed(),
-                OutboundRedirectLimit::new(1).expect("limit"),
-                |_| -> Result<_, Infallible> { panic!("malformed request must not redirect") },
-            ))
-            .expect_err("malformed first hop");
+            check(&client.send(streamed()).await.expect_err("malformed send"));
+            check(&client.begin(streamed()).await.expect_err("malformed begin"));
+            let follow = client
+                .follow(
+                    streamed(),
+                    OutboundRedirectLimit::new(1).expect("limit"),
+                    |_| -> Result<_, Infallible> { panic!("malformed request must not redirect") },
+                )
+                .await
+                .expect_err("malformed first hop");
             let OutboundFollowFailure::Hop { index: 0, error } = follow else {
                 panic!("expected first-hop preflight error");
             };
             check(&error);
             let cutoff = fixture.clock.clock().deadline_after(Duration::from_secs(1));
-            let batch =
-                block_on(client.send_all_until(vec![request()], cutoff)).expect("batch outcomes");
+            let batch = client
+                .send_all_until(vec![request()], cutoff)
+                .await
+                .expect("batch outcomes");
             let [OutboundCollectedSlot::Resolved(slot)] = batch.slots() else {
                 panic!("expected a resolved preflight slot");
             };
@@ -501,8 +509,8 @@ mod tests {
         assert!(fixture.state.lock().expect("recording").requests.is_empty());
     }
 
-    #[test]
-    fn tagged_optimizer_preflight_has_no_upload_or_provider_io_in_any_mode() {
+    #[tokio::test]
+    async fn tagged_optimizer_preflight_has_no_upload_or_provider_io_in_any_mode() {
         let fixture = Fixture::new();
         let client = fixture.client(false);
         let polls = Arc::new(AtomicUsize::new(0));
@@ -522,11 +530,19 @@ mod tests {
                     Poll::Pending
                 })))
         };
-        block_on(client.send(request())).expect_err("tagged optimizer send");
-        block_on(client.begin(request())).expect_err("tagged optimizer begin");
+        client
+            .send(request())
+            .await
+            .expect_err("tagged optimizer send");
+        client
+            .begin(request())
+            .await
+            .expect_err("tagged optimizer begin");
         let cutoff = fixture.clock.clock().deadline_after(Duration::from_secs(1));
-        let batch =
-            block_on(client.send_all_until(vec![request()], cutoff)).expect("batch outcomes");
+        let batch = client
+            .send_all_until(vec![request()], cutoff)
+            .await
+            .expect("batch outcomes");
         assert!(
             matches!(&batch.slots()[0], OutboundCollectedSlot::Resolved(slot) if slot.outcome.is_err())
         );
@@ -534,8 +550,8 @@ mod tests {
         assert!(fixture.state.lock().expect("recording").requests.is_empty());
     }
 
-    #[test]
-    fn batch_producer_uses_prepared_context() {
+    #[tokio::test]
+    async fn batch_producer_uses_prepared_context() {
         for shared_constructor in [false, true] {
             let fixture = Fixture::new();
             let client = fixture.client(shared_constructor);
@@ -565,7 +581,7 @@ mod tests {
             assert_eq!(first.index(), 0);
             accumulator.insert(first).expect("first receipt stored");
             let OutboundBatchNext::Item(preflight) =
-                block_on(batch.next()).expect("preflight observation")
+                batch.next().await.expect("preflight observation")
             else {
                 panic!("preflight receipt");
             };
@@ -578,8 +594,10 @@ mod tests {
                 .insert(preflight)
                 .expect("preflight receipt stored");
             fixture.clock.advance(Duration::from_millis(200));
-            let collected =
-                block_on(batch.collect()).expect("recorded outcomes survive late collection");
+            let collected = batch
+                .collect()
+                .await
+                .expect("recorded outcomes survive late collection");
             assert_eq!(collected.termination(), OutboundBatchTermination::Completed);
             assert!(matches!(
                 collected.slots().first(),
@@ -617,75 +635,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn configured_connect_timeout_reaches_dispatch() {
-        let fixture = Fixture::new();
-        let entered_at = fixture.clock.clock().now();
-        let deadline = fixture.clock.clock().deadline_after(Duration::from_secs(2));
-        let operation: OutboundFuture<OutboundResponse> = {
-            let client = fixture.client(true).with_proxy_marker(false);
-            let request = OutboundRequest::get("https://example.com/send")
-                .expect("request")
-                .connect_timeout(Duration::from_secs(1))
-                .timeout(Duration::from_secs(3))
-                .deadline(deadline);
-            assert!(!client.effective_proxy_marker_enabled(&request));
-            client.send(request)
-        };
-        assert_eq!(
-            fixture
-                .state
-                .lock()
-                .expect("synchronous support hook")
-                .support_calls
-                .len(),
-            1
-        );
-        fixture.clock.advance(Duration::from_millis(10));
-        let response = block_on(operation).expect("owned send after client drop");
-        assert!(!response.headers().contains_key("x-edgezero-proxy"));
-        let recording = fixture.state.lock().expect("dispatch recording");
-        let captured = recording.requests.first().expect("prepared request");
-        assert_eq!(captured.connect_timeout, Some(Duration::from_secs(1)));
-        assert_eq!(captured.entered_at, entered_at);
-        assert_eq!(captured.budget.deadline.instant(), deadline.instant());
-        assert_eq!(captured.budget.duration, Duration::from_secs(2));
-        assert_eq!(captured.budget.cause, BudgetSource::RequestDeadline);
-        assert_eq!(captured.mode, OutboundSendMode::Send);
+    #[tokio::test]
+    async fn configured_and_rebuilt_connect_timeouts_reach_dispatch() {
+        for (case, round_trip) in [("configured", false), ("rebuilt", true)] {
+            let fixture = Fixture::new();
+            let entered_at = fixture.clock.clock().now();
+            let deadline = fixture.clock.clock().deadline_after(Duration::from_secs(2));
+            let connect = if round_trip {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(1)
+            };
+            let operation: OutboundFuture<OutboundResponse> = {
+                let client = fixture.client(!round_trip).with_proxy_marker(false);
+                let original = OutboundRequest::get("https://example.com/send")
+                    .expect(case)
+                    .connect_timeout(Duration::from_secs(1));
+                let request = if round_trip {
+                    let mut parts = original.proxy_marker(OutboundProxyMarker::Off).into_parts();
+                    assert_eq!(
+                        parts.connect_timeout,
+                        Some(Duration::from_secs(1)),
+                        "{case}: original part"
+                    );
+                    parts.connect_timeout = Some(connect);
+                    let rebuilt = OutboundRequest::from_parts(parts).expect(case);
+                    assert_eq!(
+                        rebuilt.connect_timeout_setting(),
+                        Some(connect),
+                        "{case}: changed part"
+                    );
+                    rebuilt
+                } else {
+                    original.timeout(Duration::from_secs(3)).deadline(deadline)
+                };
+                assert!(
+                    !client.effective_proxy_marker_enabled(&request),
+                    "{case}: disabled proxy marker"
+                );
+                client.send(request)
+            };
+            assert_eq!(
+                fixture.state.lock().expect(case).support_calls.len(),
+                1,
+                "{case}: synchronous support"
+            );
+            fixture.clock.advance(Duration::from_millis(10));
+            let response = operation.await.expect(case);
+            assert!(
+                !response.headers().contains_key("x-edgezero-proxy"),
+                "{case}: no marker on wire"
+            );
+            let recording = fixture.state.lock().expect(case);
+            let captured = recording.requests.first().expect(case);
+            assert_eq!(
+                captured.connect_timeout,
+                Some(connect),
+                "{case}: dispatched connect timeout"
+            );
+            if !round_trip {
+                assert_eq!(captured.entered_at, entered_at, "{case}: entered at");
+                assert_eq!(
+                    captured.budget.deadline.instant(),
+                    deadline.instant(),
+                    "{case}: deadline"
+                );
+                assert_eq!(
+                    captured.budget.duration,
+                    Duration::from_secs(2),
+                    "{case}: budget"
+                );
+                assert_eq!(
+                    captured.budget.cause,
+                    BudgetSource::RequestDeadline,
+                    "{case}: cause"
+                );
+                assert_eq!(captured.mode, OutboundSendMode::Send, "{case}: send mode");
+            }
+        }
     }
 
-    #[test]
-    fn connect_timeout_survives_request_parts_round_trip() {
-        let fixture = Fixture::new();
-        let request = OutboundRequest::get("https://example.com/parts")
-            .expect("request")
-            .connect_timeout(Duration::from_secs(1))
-            .proxy_marker(OutboundProxyMarker::Off);
-        let mut parts = request.into_parts();
-        assert_eq!(parts.connect_timeout, Some(Duration::from_secs(1)));
-        parts.connect_timeout = Some(Duration::from_secs(2));
-        let rebuilt = OutboundRequest::from_parts(parts).expect("round trip");
-        assert_eq!(
-            rebuilt.connect_timeout_setting(),
-            Some(Duration::from_secs(2))
-        );
-        let response = block_on(fixture.client(false).send(rebuilt)).expect("round-trip dispatch");
-        assert!(!response.headers().contains_key("x-edgezero-proxy"));
-        assert_eq!(
-            fixture
-                .state
-                .lock()
-                .expect("dispatch recording")
-                .requests
-                .first()
-                .expect("prepared request")
-                .connect_timeout,
-            Some(Duration::from_secs(2))
-        );
-    }
-
-    #[test]
-    fn exact_observation_cutoff_is_unresolved_without_dispatch() {
+    #[tokio::test]
+    async fn exact_observation_cutoff_is_unresolved_without_dispatch() {
         for shared_constructor in [false, true] {
             let fixture = Fixture::new();
             let observation_cutoff = Deadline::at_instant(fixture.clock.clock().now());
@@ -697,8 +728,10 @@ mod tests {
                 ],
                 observation_cutoff,
             );
-            let result =
-                block_on(batch.collect()).expect("exact cutoff is a normal unresolved batch");
+            let result = batch
+                .collect()
+                .await
+                .expect("exact cutoff is a normal unresolved batch");
             assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
             assert!(matches!(
                 result.slots(),
@@ -723,16 +756,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn supplied_begin_returns_owned_ready_exchange() {
+    #[tokio::test]
+    async fn supplied_begin_returns_owned_ready_exchange() {
         let fixture = Fixture::new();
         let operation: OutboundFuture<OutboundPending> = fixture
             .client(false)
             .begin(OutboundRequest::get("https://example.com/begin").expect("request"));
-        let mut pending = block_on(operation).expect("owned begin");
+        let mut pending = operation.await.expect("owned begin");
         assert_eq!(fixture.state.lock().expect("eager begin").requests.len(), 1);
         assert!(pending.is_ready());
-        let response = block_on(pending.collect()).expect("completed exchange");
+        let response = pending.collect().await.expect("completed exchange");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             fixture

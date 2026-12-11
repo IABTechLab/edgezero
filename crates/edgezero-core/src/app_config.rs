@@ -806,59 +806,36 @@ timeout_ms = 1500
     }
 
     #[test]
-    fn load_app_config_errors_with_io_variant_for_missing_file() {
-        let path = PathBuf::from("/definitely/not/a/real/path/app.toml");
-        let err = load_app_config::<FixtureConfig>(&path, "fixture")
-            .expect_err("missing file must error");
-        assert!(
-            matches!(err, AppConfigError::Io { .. }),
-            "expected Io variant, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn load_app_config_errors_with_parse_variant_for_bad_toml() {
-        let file = write_fixture("{not toml");
-        let err = load_app_config::<FixtureConfig>(file.path(), "fixture")
-            .expect_err("bad TOML must error");
-        assert!(
-            matches!(err, AppConfigError::Parse { .. }),
-            "expected Parse variant, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn load_app_config_errors_with_deserialize_variant_for_unknown_fields() {
-        let file = write_fixture(
-            r#"
-greeting = "hello"
-timeout_ms = 1500
-extra_unknown = "rejected by deny_unknown_fields"
-"#,
-        );
-        let err = load_app_config::<FixtureConfig>(file.path(), "fixture")
-            .expect_err("unknown field must error");
-        assert!(
-            matches!(err, AppConfigError::Deserialize { .. }),
-            "expected Deserialize variant, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn load_app_config_errors_with_validation_variant() {
-        // `timeout_ms = 99` violates `range(min = 100, ..)`.
-        let file = write_fixture(
-            r#"
-greeting = "hello"
-timeout_ms = 99
-"#,
-        );
-        let err = load_app_config::<FixtureConfig>(file.path(), "fixture")
-            .expect_err("validation must error");
-        assert!(
-            matches!(err, AppConfigError::Validation { .. }),
-            "expected Validation variant, got {err:?}"
-        );
+    fn load_app_config_preserves_failure_stage() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join("fixture.toml");
+        for (case, contents) in [
+            ("missing file", None),
+            ("invalid syntax", Some("{not toml")),
+            (
+                "unknown field",
+                Some("greeting = 'hello'\ntimeout_ms = 1500\nextra_unknown = 'denied'"),
+            ),
+            (
+                "invalid field value",
+                Some("greeting = 'hello'\ntimeout_ms = 99"),
+            ),
+        ] {
+            if let Some(text) = contents {
+                fs::write(&path, text).expect(case);
+            }
+            let error = load_app_config::<FixtureConfig>(&path, "fixture").expect_err(case);
+            assert!(
+                matches!(
+                    (case, &error),
+                    ("missing file", AppConfigError::Io { .. })
+                        | ("invalid syntax", AppConfigError::Parse { .. })
+                        | ("unknown field", AppConfigError::Deserialize { .. })
+                        | ("invalid field value", AppConfigError::Validation { .. })
+                ),
+                "{case}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -911,59 +888,46 @@ timeout_ms = 1500
     }
 
     #[test]
-    fn env_overlay_overrides_top_level_string() {
-        let mut table = parse_root_table(
-            r#"
-greeting = "hello"
-"#,
-        );
-        overlay_with_lookup(&mut table, "app-demo", &[("APP_DEMO__GREETING", "hola")])
-            .expect("overlay");
-        assert_eq!(table.get("greeting").and_then(Value::as_str), Some("hola"));
-    }
-
-    #[test]
-    fn env_overlay_overrides_nested_integer_with_coercion() {
-        let mut table = parse_root_table(
-            "
-[service]
-timeout_ms = 1500
-",
-        );
-        overlay_with_lookup(
-            &mut table,
-            "app-demo",
-            &[("APP_DEMO__SERVICE__TIMEOUT_MS", "3000")],
-        )
-        .expect("overlay");
-        assert_eq!(
-            table
-                .get("service")
-                .and_then(Value::as_table)
-                .and_then(|service| service.get("timeout_ms"))
-                .and_then(Value::as_integer),
-            Some(3000)
-        );
-    }
-
-    #[test]
-    fn env_overlay_coerces_boolean_from_true_false_or_numeric() {
-        for (raw, expected) in [("true", true), ("false", false), ("1", true), ("0", false)] {
-            let mut table = parse_root_table(
-                "
-feature_new_checkout = false
-",
-            );
+    fn env_overlay_updates_existing_scalar_types() {
+        let fixture = "greeting = 'hello'\nfeature_new_checkout = false\n[service]\ntimeout_ms = 1500\nratio = 1.5";
+        for (case, raw, expected) in [
+            ("true", "true", true),
+            ("false", "false", false),
+            ("numeric true", "1", true),
+            ("numeric false", "0", false),
+        ] {
+            let mut table = parse_root_table(fixture);
             overlay_with_lookup(
                 &mut table,
                 "app-demo",
-                &[("APP_DEMO__FEATURE_NEW_CHECKOUT", raw)],
+                &[
+                    ("APP_DEMO__GREETING", "hola"),
+                    ("APP_DEMO__SERVICE__TIMEOUT_MS", "3000"),
+                    ("APP_DEMO__FEATURE_NEW_CHECKOUT", raw),
+                    ("APP_DEMO__SERVICE__RATIO", "2.5"),
+                ],
             )
-            .expect("overlay");
+            .expect(case);
+            assert_eq!(
+                table.get("greeting").and_then(Value::as_str),
+                Some("hola"),
+                "{case}: string"
+            );
             assert_eq!(
                 table.get("feature_new_checkout").and_then(Value::as_bool),
                 Some(expected),
-                "raw={raw:?}"
+                "{case}: bool"
+            );
+            let service = table.get("service").and_then(Value::as_table).expect(case);
+            assert_eq!(
+                service.get("timeout_ms").and_then(Value::as_integer),
+                Some(3000),
+                "{case}: integral coercion"
+            );
+            let ratio = service.get("ratio").and_then(Value::as_float).expect(case);
+            assert!(
+                (ratio - 2.5_f64).abs() < f64::EPSILON,
+                "{case}: finite float {ratio}"
             );
         }
     }
@@ -1026,52 +990,26 @@ GREETING_A = "upper"
     }
 
     #[test]
-    fn env_overlay_rejects_scalar_key_containing_double_underscore() {
-        // PR #269 round 4 / F3: `foo__bar` (scalar) and
-        // `[foo] bar` (nested) both build env path
-        // `<PREFIX>__FOO__BAR`. A single env var would
-        // ambiguously override both, so reject at the source.
-        let mut table = parse_root_table(
-            r#"
-foo__bar = "ambiguous"
-"#,
-        );
-        let err = overlay_with_lookup(&mut table, "app-demo", &[])
-            .expect_err("`__` in a config key must error");
-        match err {
-            AppConfigError::EnvOverlay { message, .. } => {
-                assert!(
-                    message.contains("`foo__bar`")
-                        && message.contains("reserved")
-                        && message.contains("env-overlay segment separator"),
-                    "must explain the `__` collision: {message}"
-                );
-            }
-            other => panic!("expected EnvOverlay variant, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn env_overlay_rejects_double_underscore_in_nested_table_key_too() {
-        // The rule applies at every level, not just the root. A
-        // nested `[outer] inner__key` would alias
-        // `[outer.inner] key` under the same env path.
-        let mut table = parse_root_table(
-            r#"
-[outer]
-inner__key = "x"
-"#,
-        );
-        let err = overlay_with_lookup(&mut table, "app-demo", &[])
-            .expect_err("nested `__` keys must also error");
-        match err {
-            AppConfigError::EnvOverlay { message, .. } => {
-                assert!(
-                    message.contains("`inner__key`"),
-                    "must name the offending nested key: {message}"
-                );
-            }
-            other => panic!("expected EnvOverlay variant, got {other:?}"),
+    fn env_overlay_rejects_double_underscore_in_any_key_segment() {
+        // A literal separator aliases the corresponding nested path.
+        for (case, fixture, name) in [
+            ("root", "foo__bar = 'ambiguous'", "`foo__bar`"),
+            (
+                "nested",
+                "[outer]\ninner__key = 'ambiguous'",
+                "`inner__key`",
+            ),
+        ] {
+            let mut table = parse_root_table(fixture);
+            let error = overlay_with_lookup(&mut table, "app-demo", &[]).expect_err(case);
+            let AppConfigError::EnvOverlay { message, .. } = error else {
+                panic!("{case}: expected env overlay error, got {error:?}");
+            };
+            assert!(message.contains(name), "{case}: missing key in {message}");
+            assert!(
+                message.contains("reserved") && message.contains("env-overlay segment separator"),
+                "{case}: {message}"
+            );
         }
     }
 
@@ -1163,93 +1101,34 @@ greeting = "hello"
     }
 
     #[test]
-    fn rejects_non_finite_float_in_toml() {
-        // Spec 12.1 family 1: nan, inf, -inf via TOML literal.
-        // Each rejection produces InvalidValue with field_path="service.ratio"
-        // and a message substring identifying the offending value.
-        let dir = tempfile::tempdir().unwrap();
-        for (literal, expected_substr) in [("nan", "NaN"), ("inf", "inf"), ("-inf", "-inf")] {
-            let path = dir.path().join("app.toml");
-            fs::write(&path, format!("[service]\nratio = {literal}\n")).unwrap();
-            let err = load_app_config_raw_with_options(
+    fn rejects_non_finite_float_in_toml_and_env_overlay() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let path = dir.path().join("app.toml");
+        for (literal, diagnostic) in [("nan", "NaN"), ("inf", "inf"), ("-inf", "-inf")] {
+            fs::write(&path, format!("[service]\nratio = {literal}\n")).expect(literal);
+            let toml_error = load_app_config_raw_with_options(
                 &path,
                 "test",
                 &AppConfigLoadOptions { env_overlay: false },
             )
-            .expect_err(&format!("{literal} should be rejected"));
-            match err {
-                AppConfigError::InvalidValue {
+            .expect_err(literal);
+            let mut table = parse_root_table("[service]\nratio = 1.5\n");
+            let overlay_error =
+                overlay_with_lookup(&mut table, "test", &[("TEST__SERVICE__RATIO", literal)])
+                    .expect_err(literal);
+            for (case, error) in [("TOML", toml_error), ("environment", overlay_error)] {
+                let AppConfigError::InvalidValue {
                     field_path,
                     message,
                     ..
-                } => {
-                    assert_eq!(
-                        field_path, "service.ratio",
-                        "field_path mismatch for {literal}"
-                    );
-                    assert!(
-                        message.contains(expected_substr),
-                        "message {message:?} should contain {expected_substr:?} for {literal}"
-                    );
-                }
-                other => panic!("expected InvalidValue for {literal}, got {other:?}"),
+                } = error
+                else {
+                    panic!("{case}/{literal}: expected InvalidValue, got {error:?}");
+                };
+                assert_eq!(field_path, "service.ratio", "{case}/{literal}: path");
+                assert!(message.contains(diagnostic), "{case}/{literal}: {message}");
             }
         }
-    }
-
-    #[test]
-    fn rejects_non_finite_float_in_env_overlay() {
-        // Spec 12.1 family 2: nan, inf, -inf via env overlay.
-        // TOML has a finite value; env overlay pulls in the bad value
-        // and the overlay's is_finite() check rejects it with
-        // InvalidValue carrying the same field_path + message contract.
-        let path = Path::new("fixture.toml");
-        let prefix = app_name_prefix("test");
-        for (env_val, expected_substr) in [("nan", "NaN"), ("inf", "inf"), ("-inf", "-inf")] {
-            let lookup = EnvLookup::from_pairs([("TEST__SERVICE__RATIO", env_val)]);
-            let mut table: Value = toml::from_str("[service]\nratio = 1.5\n").unwrap();
-            let err = walk_and_overlay(&mut table, &prefix, "", &lookup, path)
-                .expect_err(&format!("env overlay {env_val} should be rejected"));
-            match err {
-                AppConfigError::InvalidValue {
-                    field_path,
-                    message,
-                    ..
-                } => {
-                    assert_eq!(
-                        field_path, "service.ratio",
-                        "field_path mismatch for env {env_val}"
-                    );
-                    assert!(
-                        message.contains(expected_substr),
-                        "message {message:?} should contain {expected_substr:?} for env {env_val}"
-                    );
-                }
-                other => panic!("expected InvalidValue for env {env_val}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn finite_env_overlay_succeeds() {
-        // Spec 12.1 family 3: TOML 1.5 + env override 2.5 both finite => Ok.
-        // The rule rejects non-finite values, not any specific magnitude.
-        let path = Path::new("fixture.toml");
-        let prefix = app_name_prefix("test");
-        let lookup = EnvLookup::from_pairs([("TEST__SERVICE__RATIO", "2.5")]);
-        let mut table: Value = toml::from_str("[service]\nratio = 1.5\n").unwrap();
-        walk_and_overlay(&mut table, &prefix, "", &lookup, path)
-            .expect("finite overlay should succeed");
-        // Confirm the overlay landed: the table's service.ratio is now 2.5.
-        let actual = table
-            .get("service")
-            .and_then(|svc| svc.get("ratio"))
-            .and_then(Value::as_float)
-            .expect("service.ratio should be a float");
-        assert!(
-            (actual - 2.5_f64).abs() < f64::EPSILON,
-            "expected 2.5, got {actual}"
-        );
     }
 
     #[test]
@@ -1326,39 +1205,36 @@ greeting = "hello"
                 }]
             }
         }
-        let cfg = Fixture {
-            api_token: "short".into(),
-            greeting: "hi".into(),
-        };
-        // Plain validate fails because api_token < 32 chars.
-        cfg.validate().unwrap_err();
-        // validate_excluding_secrets passes (api_token skipped, greeting OK).
-        validate_excluding_secrets(&cfg).unwrap();
-    }
-
-    #[test]
-    fn validate_excluding_secrets_keeps_non_secret_failures() {
-        #[derive(Validate)]
-        struct Fixture {
-            #[validate(length(min = 1))]
-            api_token: String,
-            #[validate(length(min = 32))]
-            greeting: String,
-        }
-        impl AppConfigMeta for Fixture {
-            fn secret_fields() -> Vec<SecretField> {
-                vec![SecretField {
-                    kind: SecretKind::KeyInDefault,
-                    path: vec![SecretPathSegment::Field(Cow::Borrowed("api_token"))],
-                    optional: false,
-                }]
+        for (case, token, greeting, bad_greeting) in [
+            ("short secret only", "short", "hi", false),
+            (
+                "non-secret failure",
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "",
+                true,
+            ),
+        ] {
+            let cfg = Fixture {
+                api_token: token.to_owned(),
+                greeting: greeting.to_owned(),
+            };
+            let original = cfg.validate().expect_err(case);
+            assert_eq!(
+                original.errors().contains_key("api_token"),
+                !bad_greeting,
+                "{case}: original secret validation"
+            );
+            let pruned = validate_excluding_secrets(&cfg);
+            if bad_greeting {
+                let errors = pruned.expect_err(case);
+                assert!(
+                    errors.errors().contains_key("greeting"),
+                    "{case}: sibling retained"
+                );
+            } else {
+                pruned.expect(case);
             }
         }
-        let cfg = Fixture {
-            api_token: "x".into(),
-            greeting: "short".into(),
-        };
-        validate_excluding_secrets(&cfg).unwrap_err();
     }
 
     #[test]
@@ -1385,41 +1261,7 @@ greeting = "hello"
     }
 
     #[test]
-    fn validate_excluding_secrets_prunes_nested_secret_leaf_validator() {
-        #[derive(Validate)]
-        struct Inner {
-            #[validate(length(min = 100))]
-            server_side_key: String, // holds a short KEY NAME at push time
-        }
-        #[derive(Validate)]
-        struct Outer {
-            #[validate(nested)]
-            integrations: Inner,
-        }
-        impl AppConfigMeta for Outer {
-            fn secret_fields() -> Vec<SecretField> {
-                vec![SecretField {
-                    kind: SecretKind::KeyInDefault,
-                    path: vec![
-                        SecretPathSegment::Field(Cow::Borrowed("integrations")),
-                        SecretPathSegment::Field(Cow::Borrowed("server_side_key")),
-                    ],
-                    optional: false,
-                }]
-            }
-        }
-
-        let cfg = Outer {
-            integrations: Inner {
-                server_side_key: "dd_key".to_owned(), // 6 chars < 100
-            },
-        };
-        // The only failure is the nested secret leaf's validator -> pruned -> Ok.
-        validate_excluding_secrets(&cfg).unwrap();
-    }
-
-    #[test]
-    fn validate_excluding_secrets_keeps_nested_non_secret_failures() {
+    fn validate_excluding_secrets_prunes_nested_leaf_and_keeps_sibling() {
         #[derive(Validate)]
         struct Inner {
             #[validate(length(min = 100))]
@@ -1445,17 +1287,29 @@ greeting = "hello"
             }
         }
 
-        let cfg = Outer {
-            integrations: Inner {
-                server_side_key: "dd_key".to_owned(),
-                note: "short".to_owned(),
-            },
-        };
-        validate_excluding_secrets(&cfg).unwrap_err(); // `note` still fails
+        for (case, note, invalid_note) in [
+            ("secret failure only", "x".repeat(100), false),
+            ("secret and sibling failures", "short".to_owned(), true),
+        ] {
+            let cfg = Outer {
+                integrations: Inner {
+                    server_side_key: "dd_key".to_owned(),
+                    note,
+                },
+            };
+            let result = validate_excluding_secrets(&cfg);
+            if invalid_note {
+                let errors = format!("{:?}", result.expect_err(case));
+                assert!(errors.contains("note"), "{case}: retain note");
+                assert!(!errors.contains("server_side_key"), "{case}: prune secret");
+            } else {
+                result.expect(case);
+            }
+        }
     }
 
     #[test]
-    fn validate_excluding_secrets_prunes_array_secret_leaf_keeps_siblings() {
+    fn validate_excluding_secrets_prunes_all_array_leaves_and_keeps_siblings() {
         #[derive(Validate)]
         struct Outer {
             #[validate(nested)]
@@ -1482,74 +1336,34 @@ greeting = "hello"
             }
         }
 
-        // Every element fails BOTH validators at push time.
-        let cfg = Outer {
-            partners: vec![
-                Partner {
-                    api_key: "k0".to_owned(),
-                    label: "s".to_owned(),
-                },
-                Partner {
-                    api_key: "k1".to_owned(),
-                    label: "s".to_owned(),
-                },
-            ],
-        };
-        // `api_key` (secret) pruned from every List element; `label`
-        // (non-secret) survives in every element -> overall Err.
-        let err = validate_excluding_secrets(&cfg).expect_err("non-secret siblings still fail");
-        let rendered = format!("{err:?}");
-        assert!(
-            rendered.contains("label"),
-            "non-secret sibling must survive"
-        );
-        assert!(
-            !rendered.contains("api_key"),
-            "secret leaf must be pruned from every array element"
-        );
-    }
-
-    #[test]
-    fn validate_excluding_secrets_prunes_array_all_secret_failures_to_ok() {
-        #[derive(Validate)]
-        struct Outer {
-            #[validate(nested)]
-            partners: Vec<Partner>,
-        }
-        #[derive(Validate)]
-        struct Partner {
-            #[validate(length(min = 100))]
-            api_key: String, // the ONLY validated field, and it's the secret leaf
-        }
-        impl AppConfigMeta for Outer {
-            fn secret_fields() -> Vec<SecretField> {
-                vec![SecretField {
-                    kind: SecretKind::KeyInDefault,
-                    path: vec![
-                        SecretPathSegment::Field(Cow::Borrowed("partners")),
-                        SecretPathSegment::ArrayEach,
-                        SecretPathSegment::Field(Cow::Borrowed("api_key")),
-                    ],
-                    optional: false,
-                }]
+        for (case, invalid_label) in [
+            ("only secret failures", false),
+            ("with sibling failures", true),
+        ] {
+            let cfg = Outer {
+                partners: ["k0", "k1"]
+                    .into_iter()
+                    .map(|key| Partner {
+                        api_key: key.to_owned(),
+                        label: "x".repeat(if invalid_label { 1 } else { 100 }),
+                    })
+                    .collect(),
+            };
+            let result = validate_excluding_secrets(&cfg);
+            if invalid_label {
+                let errors = format!("{:?}", result.expect_err(case));
+                assert!(
+                    errors.contains("label"),
+                    "{case}: retain non-secret sibling"
+                );
+                assert!(
+                    !errors.contains("api_key"),
+                    "{case}: prune secret from every element"
+                );
+            } else {
+                result.expect(case);
             }
         }
-
-        // Every element's only failure is the secret leaf -> each List element
-        // clears -> the empty List is pruned -> `partners` removed -> Ok.
-        let cfg = Outer {
-            partners: vec![
-                Partner {
-                    api_key: "k0".to_owned(),
-                },
-                Partner {
-                    api_key: "k1".to_owned(),
-                },
-            ],
-        };
-        validate_excluding_secrets(&cfg).expect(
-            "an array branch whose only failures are secret leaves must fully prune to Ok(())",
-        );
     }
 
     #[test]

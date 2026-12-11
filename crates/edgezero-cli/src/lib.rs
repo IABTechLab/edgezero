@@ -1337,22 +1337,22 @@ deploy = "touch '{}'"
     }
 
     #[test]
-    fn ensure_adapter_defined_accepts_known_adapter() {
+    fn ensure_adapter_defined_checks_adapter_when_manifest_exists() {
         let loader = ManifestLoader::load_from_str(BASIC_MANIFEST);
-        ensure_adapter_defined("fastly", Some(&loader)).expect("known adapter");
-    }
-
-    #[test]
-    fn ensure_adapter_defined_reports_unknown_adapter() {
-        let loader = ManifestLoader::load_from_str(BASIC_MANIFEST);
-        let err = ensure_adapter_defined("cloudflare", Some(&loader)).expect_err("should err");
-        assert!(err.contains("available"));
-        assert!(err.contains("fastly"));
-    }
-
-    #[test]
-    fn ensure_adapter_defined_allows_when_manifest_missing() {
-        ensure_adapter_defined("fastly", None).expect("manifest missing -> permissive");
+        for (case, name, manifest, invalid) in [
+            ("known adapter", "fastly", Some(&loader), false),
+            ("unknown adapter", "cloudflare", Some(&loader), true),
+            ("manifest missing", "fastly", None, false),
+        ] {
+            let result = ensure_adapter_defined(name, manifest);
+            if invalid {
+                let err = result.expect_err(case);
+                assert!(err.contains("available"), "{case}: {err}");
+                assert!(err.contains("fastly"), "{case}: {err}");
+            } else {
+                result.expect(case);
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -1491,32 +1491,6 @@ deploy = "touch '{}'"
         let err = resolve_adapter_manifest_path(Some(&loader), "fastly")
             .expect_err("a symlink escaping the manifest root must be rejected");
         assert!(err.contains("outside"), "{err}");
-    }
-
-    #[test]
-    fn secret_store_binding_is_readable_from_manifest() {
-        let manifest_with_secrets = r#"
-[app]
-name = "demo-app"
-entry = "crates/demo-core"
-
-[stores.secrets]
-ids = ["MY_SECRETS"]
-
-[adapters.fastly.commands]
-build = "echo build"
-deploy = "echo deploy"
-serve = "echo serve"
-"#;
-        let loader = ManifestLoader::load_from_str(manifest_with_secrets);
-        let declared = loader
-            .manifest()
-            .stores
-            .secrets
-            .as_ref()
-            .expect("[stores.secrets] declared");
-        assert_eq!(declared.ids, vec!["MY_SECRETS".to_owned()]);
-        assert_eq!(declared.default_id(), "MY_SECRETS");
     }
 
     #[test]

@@ -414,44 +414,63 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_inputs_reuse_a_content_identity_not_mtimes() {
+    fn build_identity_tracks_source_contents_not_timestamps_or_outputs() {
         let root = fixture();
         let first = identity(root.path());
         assert_eq!(first.len(), 64);
         assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
         write(root.path(), FILES[4], b"original");
-        assert_eq!(identity(root.path()), first);
-    }
-
-    #[test]
-    fn every_source_manifest_lock_and_config_mutation_changes_identity() {
-        let root = fixture();
-        let first = identity(root.path());
+        assert_eq!(identity(root.path()), first, "only mtime changed");
         for path in FILES {
             write(root.path(), path, b"dirty source");
-            assert_ne!(identity(root.path()), first, "ignored {path}");
+            assert_ne!(identity(root.path()), first, "edit to {path}");
             write(root.path(), path, b"original");
+            assert_eq!(identity(root.path()), first, "restored {path}");
         }
-    }
 
-    #[test]
-    fn untracked_sources_additions_renames_and_deletions_change_identity() {
-        let root = fixture();
-        let first = identity(root.path());
         let added = "crates/edgezero-core/src/untracked.rs";
+        let renamed = "crates/edgezero-core/src/renamed.rs";
         write(root.path(), added, b"new untracked source");
         let second = identity(root.path());
-        assert_ne!(second, first);
-        fs::rename(
-            root.path().join(added),
-            root.path().join("crates/edgezero-core/src/renamed.rs"),
-        )
-        .unwrap();
-        assert_ne!(identity(root.path()), second);
-        fs::remove_file(root.path().join("crates/edgezero-core/src/renamed.rs")).unwrap();
-        assert_eq!(identity(root.path()), first);
+        assert_ne!(second, first, "new source");
+        fs::rename(root.path().join(added), root.path().join(renamed)).unwrap();
+        assert_ne!(identity(root.path()), second, "renamed source");
+        fs::remove_file(root.path().join(renamed)).unwrap();
+        assert_eq!(identity(root.path()), first, "removed untracked source");
         fs::remove_file(root.path().join(FILES[4])).unwrap();
-        assert_ne!(identity(root.path()), first);
+        assert_ne!(identity(root.path()), first, "deleted original source");
+        write(root.path(), FILES[4], b"original");
+
+        for output in [
+            "crates/edgezero-core/target/a",
+            "crates/edgezero-core/node_modules/a",
+            "crates/edgezero-test-harness/fixtures/reusable-app/target/a",
+            "crates/edgezero-test-harness/fixtures/reusable-app/.runs/a",
+            "crates/edgezero-test-harness/fixtures/request-fidelity/node_modules/a",
+            "crates/edgezero-test-harness/fixtures/request-fidelity/build/a",
+            "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-cloudflare/build/a",
+        ] {
+            write(root.path(), output, b"ignored output");
+        }
+        let env = BTreeMap::from([
+            (
+                OsString::from(super::super::NONCE),
+                OsString::from(crate::token()),
+            ),
+            (
+                OsString::from("EDGEZERO_FIXTURE_BUILD_ID"),
+                OsString::from("prior build"),
+            ),
+            (
+                OsString::from("CARGO_TARGET_DIR"),
+                OsString::from("different output directory"),
+            ),
+        ]);
+        assert_eq!(
+            capture(root.path(), b"rustc fixture", b"cargo fixture", &env, &[]).unwrap(),
+            first,
+            "generated paths and per-launch variables",
+        );
     }
 
     #[test]
@@ -523,41 +542,6 @@ mod tests {
         assert_ne!(second, first);
         fs::write(&configs[0], "changed config").unwrap();
         assert_ne!(get(), second);
-    }
-
-    #[test]
-    fn generated_outputs_and_per_launch_values_do_not_change_build_identity() {
-        let root = fixture();
-        let first = identity(root.path());
-        for output in [
-            "crates/edgezero-core/target/a",
-            "crates/edgezero-core/node_modules/a",
-            "crates/edgezero-test-harness/fixtures/reusable-app/target/a",
-            "crates/edgezero-test-harness/fixtures/reusable-app/.runs/a",
-            "crates/edgezero-test-harness/fixtures/request-fidelity/node_modules/a",
-            "crates/edgezero-test-harness/fixtures/request-fidelity/build/a",
-            "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-cloudflare/build/a",
-        ] {
-            write(root.path(), output, b"ignored output");
-        }
-        let env = BTreeMap::from([
-            (
-                OsString::from(super::super::NONCE),
-                OsString::from(crate::token()),
-            ),
-            (
-                OsString::from("EDGEZERO_FIXTURE_BUILD_ID"),
-                OsString::from("prior build"),
-            ),
-            (
-                OsString::from("CARGO_TARGET_DIR"),
-                OsString::from("different output directory"),
-            ),
-        ]);
-        assert_eq!(
-            capture(root.path(), b"rustc fixture", b"cargo fixture", &env, &[]).unwrap(),
-            first
-        );
     }
 
     #[test]

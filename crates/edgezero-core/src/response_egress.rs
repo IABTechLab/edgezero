@@ -1479,13 +1479,12 @@ mod tests {
         )
     }
 
-    #[test]
-    fn egress_body_scope_ends_at_terminal_not_source_eof() {
+    #[tokio::test]
+    async fn egress_body_scope_ends_at_terminal_not_source_eof() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
         use bytes::Bytes;
-        use futures::executor::block_on;
         use futures_util::stream;
 
         use crate::{IndependentOutboundProgress, OutboundScope, OutboundScopeOwner};
@@ -1519,7 +1518,11 @@ mod tests {
             )
             .expect("valid response");
         assert!(attempt.begin_writing());
-        let bytes = block_on(prepared.into_response().into_body().into_bytes_bounded(64))
+        let bytes = prepared
+            .into_response()
+            .into_body()
+            .into_bytes_bounded(64)
+            .await
             .expect("body bytes");
         assert_eq!(bytes.as_ref(), b"payload");
         let body_scope = captured.borrow_mut().take().expect("source was polled");
@@ -1592,12 +1595,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn source_disposal_keeps_body_scope_until_terminal() {
-        use std::task::Poll;
-
-        use futures::executor::block_on;
+    #[tokio::test]
+    async fn source_disposal_keeps_body_scope_until_terminal() {
         use futures_util::stream;
+        use std::task::Poll;
 
         for consume in [false, true] {
             let captured = Rc::new(RefCell::new(None));
@@ -1621,7 +1622,11 @@ mod tests {
             };
             assert!(attempt.begin_writing());
             if consume {
-                block_on(prepared.into_response().into_body().into_bytes_bounded(0))
+                prepared
+                    .into_response()
+                    .into_body()
+                    .into_bytes_bounded(0)
+                    .await
                     .expect("source EOF");
             } else {
                 drop(prepared);
@@ -1642,10 +1647,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn attached_work_survives_callback_and_eof_until_actual_egress_terminal() {
-        use futures::executor::block_on;
-
+    #[tokio::test]
+    async fn attached_work_survives_callback_and_eof_until_actual_egress_terminal() {
         use crate::outbound::{OutboundScopeOwner, Revocable};
 
         let callback = OutboundScopeOwner::callback();
@@ -1678,7 +1681,11 @@ mod tests {
         );
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert!(attempt.begin_writing());
-        let bytes = block_on(prepared.into_response().into_body().into_bytes_bounded(64))
+        let bytes = prepared
+            .into_response()
+            .into_body()
+            .into_bytes_bounded(64)
+            .await
             .expect("body is consumed");
         assert_eq!(bytes.as_ref(), b"payload");
         assert_eq!(
@@ -2188,14 +2195,13 @@ mod tests {
         assert!(reports[0].source_failure.is_none());
     }
 
-    #[test]
-    fn framing_observer_preserves_each_typed_reason() {
+    #[tokio::test]
+    async fn framing_observer_preserves_each_typed_reason() {
         use crate::response_egress_framing::test_support::{FRAMING_RULES, framing_fixture};
-        use futures::executor::block_on;
 
         for reason in FRAMING_RULES {
             for detached in [false, true] {
-                let fixture = block_on(framing_fixture(reason, detached)).expect("fixture");
+                let fixture = framing_fixture(reason, detached).await.expect("fixture");
                 let Err(failure) = fixture
                     .envelope
                     .begin(ResponseEgressFramingMode::ExplicitBufferedLength)
@@ -2482,45 +2488,10 @@ mod tests {
     }
 
     #[test]
-    fn detached_response_egress_head_deadline_is_anchored_to_request_start() {
-        let request_start = MonotonicInstant::now()
+    fn detached_egress_deadlines_anchor_cap_and_fail_closed() {
+        let early = MonotonicInstant::now()
             .checked_sub(Duration::from_mins(1))
-            .expect("earlier request start");
-        let head = DetachedResponseEgressHead::new(
-            &Method::GET,
-            request_start,
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-        );
-
-        assert_eq!(
-            head.write_deadline_after(Duration::from_secs(2)).instant(),
-            request_start
-                .checked_add(Duration::from_secs(2))
-                .expect("relative deadline")
-        );
-    }
-
-    #[test]
-    fn detached_response_egress_head_deadline_clamps_to_far_future() {
-        let request_start = MonotonicInstant::now();
-        let head = DetachedResponseEgressHead::new(
-            &Method::GET,
-            request_start,
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-        );
-
-        assert_eq!(
-            head.write_deadline_after(Duration::MAX).instant(),
-            request_start
-                .checked_add(DEADLINE_FAR_FUTURE)
-                .expect("maximum deadline")
-        );
-    }
-
-    #[test]
-    fn detached_response_egress_head_deadline_overflow_fails_closed() {
+            .expect("request start");
         let origin = MonotonicInstant::now();
         let mut low = 0_u64;
         let mut high = u64::MAX;
@@ -2532,21 +2503,41 @@ mod tests {
                 high = midpoint - 1;
             }
         }
-        let request_start = origin
+        let latest = origin
             .checked_add(Duration::from_secs(low))
             .expect("latest representable instant");
-        assert!(request_start.checked_add(Duration::from_secs(1)).is_none());
-        let head = DetachedResponseEgressHead::new(
-            &Method::GET,
-            request_start,
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-        );
-
-        assert_eq!(
-            head.write_deadline_after(Duration::from_secs(1)).instant(),
-            request_start
-        );
+        assert!(latest.checked_add(Duration::from_secs(1)).is_none());
+        for (case, start, budget, expected) in [
+            (
+                "relative",
+                early,
+                Duration::from_secs(2),
+                early
+                    .checked_add(Duration::from_secs(2))
+                    .expect("relative deadline"),
+            ),
+            (
+                "capped",
+                early,
+                Duration::MAX,
+                early
+                    .checked_add(DEADLINE_FAR_FUTURE)
+                    .expect("capped deadline"),
+            ),
+            ("overflow", latest, Duration::from_secs(1), latest),
+        ] {
+            let head = DetachedResponseEgressHead::new(
+                &Method::GET,
+                start,
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+            );
+            assert_eq!(
+                head.write_deadline_after(budget).instant(),
+                expected,
+                "{case}: deadline"
+            );
+        }
     }
 
     #[test]
@@ -2659,34 +2650,53 @@ mod tests {
     }
 
     #[test]
-    fn late_bound_install_before_terminal_releases_at_terminal_once() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (resource, mut completion) = ResponseEgressCompletion::late_bound();
-        resource
-            .install(ResourceDropProbe(Arc::clone(&drops)))
-            .expect("first installation");
-
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
-        completion.complete(&completed_report(MonotonicInstant::now()));
-        completion.complete(&completed_report(MonotonicInstant::now()));
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-
-        drop(completion);
-        drop(resource);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn late_bound_terminal_before_install_rejects_and_releases_candidate() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (resource, mut completion) = ResponseEgressCompletion::late_bound();
-        completion.complete(&completed_report(MonotonicInstant::now()));
-
-        assert_eq!(
-            resource.install(ResourceDropProbe(Arc::clone(&drops))),
-            Err(ResponseEgressResourceInstallError::Closed)
-        );
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    fn late_bound_resource_releases_or_rejects_around_completion() {
+        for (case, install_first, complete) in [
+            ("install then complete", true, true),
+            ("complete before install", false, true),
+            ("abandon before install", false, false),
+            ("install then abandon", true, false),
+        ] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (resource, mut completion) = ResponseEgressCompletion::late_bound();
+            if install_first {
+                resource
+                    .install(ResourceDropProbe(Arc::clone(&drops)))
+                    .expect(case);
+                assert_eq!(
+                    drops.load(Ordering::SeqCst),
+                    0,
+                    "{case}: not released early"
+                );
+            }
+            if complete {
+                let report = completed_report(MonotonicInstant::now());
+                completion.complete(&report);
+                completion.complete(&report);
+                assert_eq!(
+                    drops.load(Ordering::SeqCst),
+                    usize::from(install_first),
+                    "{case}: released at terminal"
+                );
+            }
+            drop(completion);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                usize::from(install_first),
+                "{case}: released on abandon"
+            );
+            assert_eq!(
+                resource.install(ResourceDropProbe(Arc::clone(&drops))),
+                Err(ResponseEgressResourceInstallError::Closed),
+                "{case}: surviving installer rejected",
+            );
+            drop(resource);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                usize::from(install_first) + 1,
+                "{case}: each probe released once"
+            );
+        }
     }
 
     #[test]
@@ -2707,36 +2717,6 @@ mod tests {
 
         drop(completion);
         assert_eq!(installed_drops.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn late_bound_abandonment_before_install_closes_surviving_installer() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (resource, completion) = ResponseEgressCompletion::late_bound();
-        drop(completion);
-
-        assert_eq!(
-            resource.install(ResourceDropProbe(Arc::clone(&drops))),
-            Err(ResponseEgressResourceInstallError::Closed)
-        );
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn late_bound_abandonment_after_install_releases_with_surviving_installer() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (resource, completion) = ResponseEgressCompletion::late_bound();
-        resource
-            .install(ResourceDropProbe(Arc::clone(&drops)))
-            .expect("first installation");
-
-        drop(completion);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            resource.install(ResourceDropProbe(Arc::clone(&drops))),
-            Err(ResponseEgressResourceInstallError::Closed)
-        );
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -3025,71 +3005,93 @@ mod tests {
     }
 
     #[test]
-    fn completed_cannot_skip_the_writing_state() {
-        let observer = RecordingObserver::default();
-        let started_at = MonotonicInstant::now();
-        let mut attempt = attempt(&observer, started_at);
-
-        assert!(attempt.complete(started_at));
-        assert_eq!(observer.reports().len(), 1);
-        assert_eq!(
-            observer.reports()[0].outcome,
-            ResponseEgressOutcome::ConversionError
-        );
-    }
-
-    #[test]
-    fn host_handoff_cannot_skip_the_writing_state() {
-        let observer = RecordingObserver::default();
-        let started_at = MonotonicInstant::now();
-        let mut attempt = attempt(&observer, started_at);
-
-        assert!(attempt.terminate(ResponseEgressOutcome::HostHandoff, started_at));
-        assert_eq!(observer.reports().len(), 1);
-        assert_eq!(
-            observer.reports()[0].outcome,
-            ResponseEgressOutcome::ConversionError
-        );
+    fn terminal_success_cannot_skip_the_writing_state() {
+        for outcome in [
+            ResponseEgressOutcome::Completed,
+            ResponseEgressOutcome::HostHandoff,
+        ] {
+            let observer = RecordingObserver::default();
+            let started = MonotonicInstant::now();
+            let mut attempt = attempt(&observer, started);
+            let accepted = if outcome == ResponseEgressOutcome::Completed {
+                attempt.complete(started)
+            } else {
+                attempt.terminate(outcome, started)
+            };
+            assert!(accepted, "{outcome:?}: first terminal transition");
+            let reports = observer.reports();
+            assert_eq!(reports.len(), 1, "{outcome:?}: one report");
+            assert_eq!(
+                reports[0].outcome,
+                ResponseEgressOutcome::ConversionError,
+                "{outcome:?}: converted to failure"
+            );
+        }
     }
 
     #[test]
     fn writing_completion_records_metadata_bytes_and_elapsed_once() {
-        let observer = RecordingObserver::default();
-        let started_at = MonotonicInstant::now();
-        let terminal_at = started_at
-            .checked_add(Duration::from_millis(25))
-            .expect("terminal instant");
-        let request_start = started_at
-            .checked_sub(Duration::from_millis(10))
-            .expect("request start");
-        let route = RouteMetadata::new(Method::POST, "/submit");
-        let headers = HeaderMap::new();
-        let head = head(&headers, request_start, Some(&route));
-        let mut attempt = ResponseEgressAttempt::new(
-            &head,
-            started_at,
-            ResponseEgressCompletion::empty(),
-            ResponseEgressObserverHandle::new(observer.clone()),
-            MonotonicClock::default(),
-        );
+        for (case, bytes, elapsed_ms) in [("body", 7, 25), ("zero bytes", 0, 0)] {
+            let observer = RecordingObserver::default();
+            let started_at = MonotonicInstant::now();
+            let terminal_at = started_at
+                .checked_add(Duration::from_millis(elapsed_ms))
+                .expect("terminal instant");
+            let request_start = started_at
+                .checked_sub(Duration::from_millis(10))
+                .expect("request start");
+            let route = RouteMetadata::new(Method::POST, "/submit");
+            let headers = HeaderMap::new();
+            let head = head(&headers, request_start, Some(&route));
+            let mut attempt = ResponseEgressAttempt::new(
+                &head,
+                started_at,
+                ResponseEgressCompletion::empty(),
+                ResponseEgressObserverHandle::new(observer.clone()),
+                MonotonicClock::default(),
+            );
 
-        assert!(attempt.begin_writing());
-        assert!(attempt.account_bytes(0, started_at));
-        assert!(attempt.account_bytes(7, started_at));
-        assert!(attempt.complete(terminal_at));
-        assert!(!attempt.complete(terminal_at));
-        assert!(!attempt.terminate(ResponseEgressOutcome::TransportError, terminal_at));
-        drop(attempt);
+            assert!(attempt.begin_writing(), "{case}");
+            if bytes != 0 {
+                assert!(
+                    attempt.account_bytes(0, started_at),
+                    "{case}: zero-length write"
+                );
+                assert!(
+                    attempt.account_bytes(bytes, started_at),
+                    "{case}: body write"
+                );
+            }
+            assert!(attempt.complete(terminal_at), "{case}");
+            assert!(!attempt.complete(terminal_at), "{case}");
+            assert!(
+                !attempt.terminate(ResponseEgressOutcome::TransportError, terminal_at),
+                "{case}"
+            );
+            drop(attempt);
 
-        let reports = observer.reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].bytes_written, 7);
-        assert_eq!(reports[0].body_kind, ResponseEgressBodyKind::Application);
-        assert_eq!(reports[0].elapsed, Duration::from_millis(25));
-        assert_eq!(reports[0].fallback_disposition, None);
-        assert_eq!(reports[0].outcome, ResponseEgressOutcome::Completed);
-        assert_eq!(reports[0].request_start, request_start);
-        assert_eq!(reports[0].route, Some(route));
+            let reports = observer.reports();
+            assert_eq!(reports.len(), 1, "{case}");
+            assert_eq!(reports[0].bytes_written, bytes, "{case}");
+            assert_eq!(
+                reports[0].body_kind,
+                ResponseEgressBodyKind::Application,
+                "{case}"
+            );
+            assert_eq!(
+                reports[0].elapsed,
+                Duration::from_millis(elapsed_ms),
+                "{case}"
+            );
+            assert_eq!(reports[0].fallback_disposition, None, "{case}");
+            assert_eq!(
+                reports[0].outcome,
+                ResponseEgressOutcome::Completed,
+                "{case}"
+            );
+            assert_eq!(reports[0].request_start, request_start, "{case}");
+            assert_eq!(reports[0].route, Some(route), "{case}");
+        }
     }
 
     #[test]
@@ -3362,16 +3364,6 @@ mod tests {
                 (3, Some(terminal))
             ]
         );
-    }
-
-    #[test]
-    fn zero_byte_completion_has_zero_accounting() {
-        let completed_observer = RecordingObserver::default();
-        let started_at = MonotonicInstant::now();
-        let mut completed = attempt(&completed_observer, started_at);
-        assert!(completed.begin_writing());
-        assert!(completed.complete(started_at));
-        assert_eq!(completed_observer.reports()[0].bytes_written, 0);
     }
 
     #[test]
@@ -3729,36 +3721,36 @@ mod tests {
     }
 
     #[test]
-    fn response_relative_deadline_zero_expires_at_egress_start() {
-        let egress_started_at = MonotonicInstant::now();
-        let deadline = ResponseEgressDeadline::after(Duration::ZERO).resolve_at(egress_started_at);
-
-        assert_eq!(deadline.instant(), egress_started_at);
-        assert!(deadline.is_expired_at(egress_started_at));
-    }
-
-    #[test]
-    fn response_relative_deadline_clamps_to_portable_far_future() {
-        let egress_started_at = MonotonicInstant::now();
-        let expected = egress_started_at
-            .checked_add(DEADLINE_FAR_FUTURE)
-            .expect("portable far-future deadline");
-        let deadline = ResponseEgressDeadline::after(Duration::MAX).resolve_at(egress_started_at);
-
-        assert_eq!(deadline.instant(), expected);
-    }
-
-    #[test]
-    fn response_absolute_deadline_is_not_reanchored_at_egress_start() {
+    fn response_deadline_resolves_zero_unbounded_and_absolute_inputs() {
         let absolute = MonotonicInstant::now();
-        let egress_started_at = absolute
+        let start = absolute
             .checked_add(Duration::from_secs(1))
             .expect("egress start");
-        let deadline = ResponseEgressDeadline::at(Deadline::at_instant(absolute))
-            .resolve_at(egress_started_at);
-
-        assert_eq!(deadline.instant(), absolute);
-        assert!(deadline.is_expired_at(egress_started_at));
+        let maximum = start.checked_add(DEADLINE_FAR_FUTURE).expect("far future");
+        for (case, policy, expected, expired) in [
+            (
+                "zero duration",
+                ResponseEgressDeadline::after(Duration::ZERO),
+                start,
+                true,
+            ),
+            (
+                "capped duration",
+                ResponseEgressDeadline::after(Duration::MAX),
+                maximum,
+                false,
+            ),
+            (
+                "absolute",
+                ResponseEgressDeadline::at(Deadline::at_instant(absolute)),
+                absolute,
+                true,
+            ),
+        ] {
+            let deadline = policy.resolve_at(start);
+            assert_eq!(deadline.instant(), expected, "{case}: deadline");
+            assert_eq!(deadline.is_expired_at(start), expired, "{case}: expiry");
+        }
     }
 
     #[test]

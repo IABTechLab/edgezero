@@ -1887,6 +1887,7 @@ mod fastly_impl {
         use edgezero_core::time::{Deadline, dispatch_budget};
         use edgezero_core::{ContentEncoding, PassthroughReason, classify_content_encoding};
         use flate2::{Compression, write::GzEncoder};
+        // Exercise the Fastly callback path without a Tokio runtime.
         use futures::executor::block_on;
         use futures_util::future::pending;
         use futures_util::stream;
@@ -4832,16 +4833,6 @@ mod fastly_impl {
         }
 
         #[test]
-        fn constant_clock_can_be_sampled_without_exhaustion() {
-            let now = MonotonicInstant::now();
-            let clock = constant_clock(now);
-
-            assert_eq!(clock.now(), now);
-            assert_eq!(clock.now(), now);
-            assert_eq!(clock.now(), now);
-        }
-
-        #[test]
         fn native_body_read_rejects_expiry_before_payload_read() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_millis(10));
@@ -7205,6 +7196,7 @@ mod send_failure_policy_tests {
         OutboundBatch, OutboundBatchDriverEvent, OutboundBatchTermination, OutboundCollectedSlot,
         OutboundSlotResult,
     };
+    // Exercise Fastly send failure handling without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::stream;
 

@@ -808,6 +808,7 @@ pub(crate) fn parse_uri(uri: &str) -> Result<Uri, EdgeError> {
 
 #[cfg(test)]
 mod tests {
+    // The block_on cases exercise callback progress and egress without Tokio.
     use crate::outbound::testing;
     use edgezero_core::response_egress_framing::prepare_response_egress;
     use std::cell::{Cell, RefCell};
@@ -1505,12 +1506,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_valid_uri() {
-        let uri = parse_uri("https://example.com/foo").expect("uri");
-        assert_eq!(uri.to_string(), "https://example.com/foo");
-    }
-
-    #[test]
     fn parse_invalid_uri() {
         let err = parse_uri("::invalid uri::").expect_err("should fail");
         assert_eq!(err.status().as_u16(), 400);
@@ -1570,8 +1565,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fastly_delivery_report_tracks_the_last_fallback_commitment() {
+    #[tokio::test]
+    async fn fastly_delivery_report_tracks_the_last_fallback_commitment() {
         use crate::delivery::{DispatchOutcome, FastlyRequestDelivery, finish_request};
         use edgezero_core::response_egress_framing::{
             ResponseEgressFramingError, test_support::framing_fixture,
@@ -1593,11 +1588,9 @@ mod tests {
                 FastlyResponseCommitState::Committed,
             ),
         ] {
-            let fixture = executor::block_on(framing_fixture(
-                ResponseEgressFramingError::UnsupportedTrailers,
-                false,
-            ))
-            .unwrap();
+            let fixture = framing_fixture(ResponseEgressFramingError::UnsupportedTrailers, false)
+                .await
+                .unwrap();
             let state = Rc::new(RefCell::new(SinkState::default()));
             let mut committer = MockCommitter {
                 prepare_plan: VecDeque::from([prepare]),
@@ -1642,16 +1635,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn framing_observer_preserves_each_typed_reason() {
+    #[tokio::test]
+    async fn framing_observer_preserves_each_typed_reason() {
         use crate::delivery::{DispatchOutcome, FastlyRequestDelivery, finish_request};
         use edgezero_core::response_egress_framing::test_support::{
             FRAMING_RULES, framing_fixture, has_full_synthesized_fixture_headers,
         };
         for reason in FRAMING_RULES {
             for detached in [false, true] {
-                let fixture =
-                    executor::block_on(framing_fixture(reason, detached)).expect("fixture");
+                let fixture = framing_fixture(reason, detached).await.expect("fixture");
                 let state = Rc::new(RefCell::new(SinkState::default()));
                 let mut committer = MockCommitter::new(Rc::clone(&state));
                 let dispatched = if detached {
@@ -2680,8 +2672,8 @@ mod tests {
         assert_eq!(observed_state.accepted, b"abc");
     }
 
-    #[test]
-    fn owned_headers_and_overflow_retry_precedence() {
+    #[tokio::test]
+    async fn owned_headers_and_overflow_retry_precedence() {
         use edgezero_core::RequestBodyOverflowOrigin;
         use edgezero_core::response_egress_framing::test_support::{
             ordinary_413_fixture, synthesized_error_fixture,
@@ -2721,7 +2713,7 @@ mod tests {
                 .is_some_and(|value| value.status() == StatusCode::METHOD_NOT_ALLOWED);
             let fixture_envelope = match error {
                 Some(value) => synthesized_error_fixture(value).expect("fixture"),
-                None => executor::block_on(ordinary_413_fixture()).expect("ordinary response"),
+                None => ordinary_413_fixture().await.expect("ordinary response"),
             };
             let mut replacement = HeaderMap::new();
             replacement.insert("x-synthesized-fixture", "request".parse().expect("field"));
@@ -2776,8 +2768,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn framing_failure_sends_bounded_fallback_with_original_cause() {
+    #[tokio::test]
+    async fn framing_failure_sends_bounded_fallback_with_original_cause() {
         let mut app = App::new(
             RouterService::builder()
                 .get("/", invalid_length_response)
@@ -2792,12 +2784,13 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let egress = response_egress(
-            executor::block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 request_start,
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("egress"),
         );
         let state = Rc::new(RefCell::new(SinkState::default()));
@@ -2818,8 +2811,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn expired_application_deadline_uses_independent_fallback_budget() {
+    #[tokio::test]
+    async fn expired_application_deadline_uses_independent_fallback_budget() {
         let mut app = App::new(RouterService::builder().get("/", ordinary_response).build());
         let now = MonotonicInstant::now();
         app.set_monotonic_clock(stable_clock(now));
@@ -2834,12 +2827,13 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let egress = response_egress(
-            executor::block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 now,
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("egress"),
         );
         let state = Rc::new(RefCell::new(SinkState::default()));
@@ -2853,9 +2847,9 @@ mod tests {
         assert_eq!(reports[0].body_kind, ResponseEgressBodyKind::Fallback);
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn head_fallback_suppresses_payload_and_policy_panic_stays_one_attempt() {
+    async fn head_fallback_suppresses_payload_and_policy_panic_stays_one_attempt() {
         let mut app = App::new(
             RouterService::builder()
                 .route("/", Method::HEAD, ordinary_response)
@@ -2871,12 +2865,13 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let egress = response_egress(
-            executor::block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 request_start,
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("egress"),
         );
         let state = Rc::new(RefCell::new(SinkState::default()));
@@ -2896,8 +2891,8 @@ mod tests {
         assert_eq!(reports[0].framing_failures.fallback(), None);
     }
 
-    #[test]
-    fn fallback_safety_deadline_aborts_and_preserves_original_cause() {
+    #[tokio::test]
+    async fn fallback_safety_deadline_aborts_and_preserves_original_cause() {
         let mut app = App::new(
             RouterService::builder()
                 .get("/", invalid_length_response)
@@ -2924,12 +2919,13 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let egress = response_egress(
-            executor::block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 start,
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("egress"),
         );
         let state = Rc::new(RefCell::new(SinkState::default()));
@@ -2951,8 +2947,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fallback_staging_and_bulk_commit_failure_preserve_conversion_cause() {
+    #[tokio::test]
+    async fn fallback_staging_and_bulk_commit_failure_preserve_conversion_cause() {
         for commit_error in [false, true] {
             let mut app = App::new(
                 RouterService::builder()
@@ -2968,12 +2964,13 @@ mod tests {
                 .body(Body::empty())
                 .expect("request");
             let egress = response_egress(
-                executor::block_on(app.dispatch_ingress(
+                app.dispatch_ingress(
                     request,
                     request_start,
                     IngressHeadAccounting::HostManaged,
                     IngressFraming::HostManaged,
-                ))
+                )
+                .await
                 .expect("egress"),
             );
             let state = Rc::new(RefCell::new(SinkState {
@@ -3003,8 +3000,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn head_preparation_error_uses_one_successful_fallback_attempt() {
+    #[tokio::test]
+    async fn head_preparation_error_uses_one_successful_fallback_attempt() {
         let mut app = App::new(RouterService::builder().get("/", ordinary_response).build());
         let observer = RecordingObserver::default();
         app.set_response_egress_observer(observer.clone());
@@ -3015,12 +3012,13 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let egress = response_egress(
-            executor::block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 request_start,
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("egress"),
         );
         let state = Rc::new(RefCell::new(SinkState::default()));

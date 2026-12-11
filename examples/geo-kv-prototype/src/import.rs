@@ -403,25 +403,30 @@ mod tests {
             .is_err()
         );
         let loc = locations(LOCATIONS.as_bytes(), true).unwrap();
-        for (csv, family) in [
-            ("network,geoname_id\n1.0.0.0/24,999\n", 4),
-            ("network,geoname_id\n::/0,1\n", 4),
-            ("network,geoname_id\n1.0.0.1/24,1\n", 4),
-            ("network,geoname_id\n1.0.0.0/24,1\n1.0.0.0/25,2\n", 4),
+        for (case, csv, expected) in [
+            ("unknown location", "1.0.0.0/24,999\n", None),
+            ("wrong family", "::/0,1\n", None),
+            ("host bits", "1.0.0.1/24,1\n", None),
+            ("nested network", "1.0.0.0/24,1\n1.0.0.0/25,2\n", None),
+            // An unlocated row would disappear during projection. Reject overlap during import.
+            (
+                "inclusive endpoint overlap",
+                "1.0.0.0/24,1\n1.0.0.255/32,\n",
+                Some("overlapping source networks"),
+            ),
         ] {
-            assert!(blocks(csv.as_bytes(), &loc, family).is_err());
+            let source = format!("network,geoname_id\n{csv}");
+            let err = blocks(source.as_bytes(), &loc, 4).expect_err(case);
+            if let Some(message) = expected {
+                assert_eq!(err.to_string(), message, "{case}");
+            }
         }
-    }
-
-    #[test]
-    fn inclusive_endpoint_overlap_is_rejected_before_projection() {
-        let loc = locations(LOCATIONS.as_bytes(), true).unwrap();
-        // An unlocated row would disappear during projection, so check the import error.
-        let equal_endpoint = "network,geoname_id\n1.0.0.0/24,1\n1.0.0.255/32,\n";
-        let result = blocks(equal_endpoint.as_bytes(), &loc, 4);
-        assert!(matches!(result, Err(err) if err.to_string() == "overlapping source networks"));
         let adjacent = "network,geoname_id\n1.0.0.0/24,1\n1.0.1.0/32,\n";
-        assert_eq!(blocks(adjacent.as_bytes(), &loc, 4).unwrap().len(), 2);
+        assert_eq!(
+            blocks(adjacent.as_bytes(), &loc, 4).unwrap().len(),
+            2,
+            "adjacent networks"
+        );
     }
 
     #[test]

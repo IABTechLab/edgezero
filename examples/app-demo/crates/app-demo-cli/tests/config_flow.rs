@@ -221,8 +221,8 @@ fn config_push_axum_writes_local_config_json_with_secret_key_names() {
     );
 }
 
-#[test]
-fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
+#[tokio::test]
+async fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
     // Verify the blob-model contract end-to-end: the `config_typed`
     // handler uses `AppConfig<AppDemoConfig>` to read the envelope,
     // perform the secret walk (resolving `api_token`), and return
@@ -241,7 +241,6 @@ fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
     use edgezero_core::store_registry::{
         BoundSecretStore, ConfigRegistry, ConfigStoreBinding, SecretRegistry, StoreRegistry,
     };
-    use futures::executor::block_on;
     use std::sync::Arc;
 
     // Hand-construct a blob envelope with api_token = "demo_api_token"
@@ -288,7 +287,7 @@ fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
     request.extensions_mut().insert(secret_registry);
     let ctx = RequestContext::new(request, PathParams::default());
 
-    let response = block_on(config_typed(ctx)).expect("config_typed handler ok");
+    let response = config_typed(ctx).await.expect("config_typed handler ok");
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().into_bytes().expect("buffered");
     assert_eq!(

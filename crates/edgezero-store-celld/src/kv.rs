@@ -646,61 +646,83 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn applied_then_lost_put_and_delete_are_not_replayed_fresh_or_reused() {
-        for reused in [false, true] {
-            for delete in [false, true] {
-                let replies = if reused {
-                    vec![Reply::response(404, "application/json", b""), Reply::Drop]
-                } else {
-                    vec![Reply::Drop]
+    async fn applied_mutations_with_lost_replies_are_not_replayed() {
+        for (case, reused, delete, stall) in [
+            ("fresh Put", false, false, false),
+            ("fresh Delete", false, true, false),
+            ("reused Put", true, false, false),
+            ("reused Delete", true, true, false),
+            ("timed-out Put", false, false, true),
+        ] {
+            let mut replies = Vec::new();
+            if reused {
+                replies.push(Reply::response(404, "application/json", b""));
+            }
+            replies.push(if stall { Reply::Stall } else { Reply::Drop });
+            let fixture = Fixture::new(replies).await;
+            fixture.seed("state", "mut", b"original").await;
+            let kv = if stall {
+                let limits = CelldPreparationLimits {
+                    operation_timeout_ms: 40,
+                    connect_timeout_ms: 10,
+                    ..CelldPreparationLimits::default()
                 };
-                let fixture = Fixture::new(replies).await;
-                fixture.seed("state", "mut", b"original").await;
-                let kv = store(&fixture, "state");
-                if reused {
-                    assert!(!kv.exists("warm").await.unwrap());
-                }
-                let result = if delete {
-                    kv.delete("mut").await
-                } else {
-                    kv.put_bytes("mut", Bytes::from_static(b"applied")).await
-                };
-                result.expect_err("lost mutation reply must return an error without replay");
-                assert_eq!(
-                    fixture.value("state", "mut").await,
-                    if delete {
-                        None
-                    } else {
-                        Some(b"applied".to_vec())
-                    }
+                let endpoint = Url::parse(fixture.endpoint()).unwrap();
+                let client = Arc::new(
+                    ScopedClient::new(endpoint.clone(), None, MonotonicClock::default(), limits)
+                        .unwrap(),
                 );
-                assert_eq!(fixture.count().await, if reused { 2 } else { 1 });
+                CelldKvStore::new(client, endpoint, "state".to_owned(), limits)
+            } else {
+                store(&fixture, "state")
+            };
+            if reused {
+                assert!(
+                    !kv.exists("warm").await.expect(case),
+                    "{case}: warm connection"
+                );
+            }
+            let started = MonotonicInstant::now();
+            let result = if delete {
+                kv.delete("mut").await
+            } else {
+                kv.put_bytes("mut", Bytes::from_static(b"applied")).await
+            };
+            let error = result.expect_err(case);
+            if stall {
+                assert!(
+                    matches!(error, KvError::Unavailable),
+                    "{case}: typed transport timeout"
+                );
+                assert!(
+                    (Duration::from_millis(40)..Duration::from_secs(5))
+                        .contains(&started.elapsed()),
+                    "{case}: deadline wins before the fixture closes"
+                );
+            }
+            let expected = if delete {
+                None
+            } else {
+                Some(b"applied".to_vec())
+            };
+            assert_eq!(
+                fixture.value("state", "mut").await,
+                expected,
+                "{case}: mutation applied"
+            );
+            assert_eq!(
+                fixture.count().await,
+                if reused { 2 } else { 1 },
+                "{case}: no replay"
+            );
+            if reused {
                 let requests = fixture.requests().await;
-                if reused {
-                    assert_eq!(requests[0].connection, requests[1].connection);
-                }
+                assert_eq!(
+                    requests[0].connection, requests[1].connection,
+                    "{case}: reused connection"
+                );
             }
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn timed_out_write_may_have_applied_and_is_not_replayed() {
-        let fixture = Fixture::new(vec![Reply::Stall]).await;
-        let limits = CelldPreparationLimits {
-            operation_timeout_ms: 40,
-            connect_timeout_ms: 10,
-            ..CelldPreparationLimits::default()
-        };
-        let endpoint = Url::parse(fixture.endpoint()).unwrap();
-        let client = Arc::new(
-            ScopedClient::new(endpoint.clone(), None, MonotonicClock::default(), limits).unwrap(),
-        );
-        let kv = CelldKvStore::new(client, endpoint, "state".to_owned(), limits);
-        kv.put_bytes("mut", Bytes::from_static(b"applied"))
-            .await
-            .expect_err("stalled mutation reply must reach the operation deadline");
-        assert_eq!(fixture.value("state", "mut").await.unwrap(), b"applied");
-        assert_eq!(fixture.count().await, 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -766,7 +788,22 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn every_mutation_is_a_post_with_a_fresh_unique_id_and_reads_carry_none() {
         let fixture = Fixture::new(vec![]).await;
-        let kv = store(&fixture, "state");
+        let endpoint = Url::parse(fixture.endpoint()).unwrap();
+        let now = MonotonicInstant::now();
+        let limits = CelldPreparationLimits {
+            operation_timeout_ms: 4_321,
+            ..CelldPreparationLimits::default()
+        };
+        let client = Arc::new(
+            ScopedClient::new(
+                endpoint.clone(),
+                None,
+                MonotonicClock::new(move || now),
+                limits,
+            )
+            .unwrap(),
+        );
+        let kv = CelldKvStore::new(client, endpoint, "state".to_owned(), limits);
         kv.put_bytes("k", Bytes::from_static(b"v")).await.unwrap();
         kv.put_bytes("k", Bytes::from_static(b"v")).await.unwrap();
         kv.put_bytes_with_ttl("k", Bytes::from_static(b"v"), Duration::from_mins(1))
@@ -782,6 +819,22 @@ mod tests {
             .filter(|request| request.method == "POST")
             .collect();
         assert_eq!(mutations.len(), 4);
+        let budgets: Vec<_> = requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.apply_before.as_deref()))
+            .collect();
+        assert_eq!(
+            budgets,
+            [
+                ("POST", Some("4321")),
+                ("POST", Some("4321")),
+                ("POST", Some("4321")),
+                ("POST", Some("4321")),
+                ("GET", None),
+                ("HEAD", None),
+                ("GET", None),
+            ]
+        );
         assert!(
             mutations[..3]
                 .iter()
@@ -806,47 +859,6 @@ mod tests {
                 .iter()
                 .filter(|request| request.method != "POST")
                 .all(|request| request.mutation_id.is_none())
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn mutations_send_their_remaining_budget_and_reads_send_none() {
-        let fixture = Fixture::new(vec![]).await;
-        let endpoint = Url::parse(fixture.endpoint()).unwrap();
-        let now = MonotonicInstant::now();
-        let limits = CelldPreparationLimits {
-            operation_timeout_ms: 4_321,
-            ..CelldPreparationLimits::default()
-        };
-        let client = Arc::new(
-            ScopedClient::new(
-                endpoint.clone(),
-                None,
-                MonotonicClock::new(move || now),
-                limits,
-            )
-            .unwrap(),
-        );
-        let kv = CelldKvStore::new(client, endpoint, "state".to_owned(), limits);
-        kv.put_bytes("k", Bytes::from_static(b"v")).await.unwrap();
-        kv.delete("k").await.unwrap();
-        kv.get_bytes("k").await.unwrap();
-        kv.exists("k").await.unwrap();
-        kv.list_keys_page("", None, 1).await.unwrap();
-        let requests = fixture.requests().await;
-        let budgets: Vec<_> = requests
-            .iter()
-            .map(|request| (request.method.as_str(), request.apply_before.as_deref()))
-            .collect();
-        assert_eq!(
-            budgets,
-            [
-                ("POST", Some("4321")),
-                ("POST", Some("4321")),
-                ("GET", None),
-                ("HEAD", None),
-                ("GET", None),
-            ]
         );
     }
 

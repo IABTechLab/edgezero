@@ -41,7 +41,6 @@ mod tests {
         OutboundTime, ResponseDecoding, ResponseMode, validate_for_dispatch,
     };
     use edgezero_core::{BadGatewayReason, EdgeError, MonotonicClock, ResponseLimitReason};
-    use futures::executor::block_on;
     use futures_util::{StreamExt as _, future::pending, stream::poll_fn};
 
     const GZIP: &[u8] = &[
@@ -135,12 +134,12 @@ mod tests {
         fields
     }
 
-    #[test]
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "literal normalization cases retain input and assertions together"
     )]
-    fn adapter_visible_normalization_preserves_policy_precedence() {
+    async fn adapter_visible_normalization_preserves_policy_precedence() {
         for decoding in [ResponseDecoding::Decode, ResponseDecoding::Original] {
             for mode in [
                 ResponseMode::Buffered { max_bytes: 256 },
@@ -223,7 +222,7 @@ mod tests {
                         parts.response_decoding = decoding;
                         parts.max_decoded_response_bytes = Some(decoded_cap);
                         parts.max_encoded_response_bytes = Some(256);
-                        let outcome = block_on(async {
+                        let outcome = async {
                             let response = client
                                 .send(OutboundRequest::from_parts(parts).expect("request parts"))
                                 .await?;
@@ -278,7 +277,8 @@ mod tests {
                                 _ => {}
                             }
                             response.into_bytes_bounded(256).await
-                        });
+                        }
+                        .await;
                         if case == "malformed" {
                             assert!(
                                 matches!(
@@ -328,8 +328,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn adapter_visible_bodyless_and_reset_dispositions_precede_caps() {
+    #[tokio::test]
+    async fn adapter_visible_bodyless_and_reset_dispositions_precede_caps() {
         for decoding in [ResponseDecoding::Decode, ResponseDecoding::Original] {
             for mode in [
                 ResponseMode::Buffered { max_bytes: 0 },
@@ -368,10 +368,10 @@ mod tests {
                         parts.max_encoded_response_bytes = Some(0);
                         parts.max_decoded_response_bytes = Some(0);
                         parts.max_decoder_bytes = 0;
-                        let response = block_on(
-                            client.send(OutboundRequest::from_parts(parts).expect("request parts")),
-                        )
-                        .expect("bodyless response");
+                        let response = client
+                            .send(OutboundRequest::from_parts(parts).expect("request parts"))
+                            .await
+                            .expect("bodyless response");
                         assert_eq!(response.headers()["content-encoding"], "gzip");
                         let expected = if status == StatusCode::NO_CONTENT {
                             None
@@ -393,7 +393,9 @@ mod tests {
                         assert_eq!(polls.load(Ordering::SeqCst), reads);
                         assert_eq!(releases.load(Ordering::SeqCst), 1);
                         assert!(
-                            block_on(response.into_bytes_bounded(0))
+                            response
+                                .into_bytes_bounded(0)
+                                .await
                                 .expect("empty body")
                                 .is_empty()
                         );

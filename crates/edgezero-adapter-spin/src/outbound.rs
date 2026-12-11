@@ -491,14 +491,16 @@ mod response_probe {
         use futures_util::future::pending;
         use futures_util::stream::{empty, iter};
 
-        #[test]
-        fn response_probe_rejects_an_operation_without_a_native_head() {
-            block_on(observe_operation(async {})).expect_err("native head is required");
+        #[tokio::test]
+        async fn response_probe_rejects_an_operation_without_a_native_head() {
+            observe_operation(async {})
+                .await
+                .expect_err("native head is required");
         }
 
-        #[test]
-        fn response_probe_distinguishes_pending_polls_from_delivered_items() {
-            let ((), polls, items, released) = block_on(observe_operation(async {
+        #[tokio::test]
+        async fn response_probe_distinguishes_pending_polls_from_delivered_items() {
+            let ((), polls, items, released) = observe_operation(async {
                 let mut pending_once = true;
                 let mut source = observe_response_head(
                     poll_fn(move |context| {
@@ -516,17 +518,18 @@ mod response_probe {
                     source.next().await.expect("item").expect("bytes"),
                     b"x".as_slice()
                 );
-            }))
+            })
+            .await
             .expect("attached source");
             assert_eq!(polls, 2);
             assert_eq!(items, 1);
             assert!(released);
         }
 
-        #[test]
-        fn response_probe_tracks_unread_and_consumed_source_release() {
+        #[tokio::test]
+        async fn response_probe_tracks_unread_and_consumed_source_release() {
             for consume in [false, true] {
-                let ((), polls, items, released) = block_on(observe_operation(async {
+                let ((), polls, items, released) = observe_operation(async {
                     let mut source =
                         observe_response_head(iter([Ok(Bytes::from_static(b"x"))]).boxed_local());
                     if consume {
@@ -536,7 +539,8 @@ mod response_probe {
                         );
                     }
                     drop(source);
-                }))
+                })
+                .await
                 .expect("attached source");
                 assert_eq!(polls, usize::from(consume));
                 assert_eq!(items, usize::from(consume));
@@ -1588,7 +1592,6 @@ mod exchange_tests {
     use edgezero_core::{
         BudgetSource, Deadline, DispatchBudget, MonotonicClock, MonotonicInstant, OutboundTime,
     };
-    use futures::executor::block_on;
     use futures_util::future::poll_fn;
     use futures_util::task::noop_waker_ref;
 
@@ -1756,8 +1759,8 @@ mod exchange_tests {
         (time, state, budget)
     }
 
-    #[test]
-    fn paired_timer_failure_precedes_ready_source_and_releases_it() {
+    #[tokio::test]
+    async fn paired_timer_failure_precedes_ready_source_and_releases_it() {
         let clock = MonotonicClock::default();
         let budget = DispatchBudget {
             cause: BudgetSource::PerCallTimeout,
@@ -1773,7 +1776,7 @@ mod exchange_tests {
         let mut guarded = Box::pin(race_deadline(source, budget, &time, &mut previous, |_| {
             None
         }));
-        let error = block_on(&mut guarded).expect_err("timer setup must win");
+        let error = (&mut guarded).await.expect_err("timer setup must win");
         assert_eq!(error.message(), "paired timer failed");
         assert_eq!(polls.get(), 0);
         assert_eq!(drops.get(), 1, "release before completed future is dropped");
@@ -1838,8 +1841,8 @@ mod exchange_tests {
         assert!(released.waiter.is_none());
     }
 
-    #[test]
-    fn paired_guard_rechecks_ready_source_for_expiry_and_backwards_time() {
+    #[tokio::test]
+    async fn paired_guard_rechecks_ready_source_for_expiry_and_backwards_time() {
         use edgezero_core::{
             BadGatewayReason, ProviderFailureDetail, ProviderFailurePhase, SpinFailureCause,
         };
@@ -1868,19 +1871,14 @@ mod exchange_tests {
                 ))
             };
             let mut previous = time.clock().now();
-            let error = block_on(race_deadline(
-                source,
-                budget,
-                &time,
-                &mut previous,
-                |result| {
-                    result
-                        .as_ref()
-                        .err()
-                        .and_then(EdgeError::provider_failure_detail)
-                        .copied()
-                },
-            ))
+            let error = race_deadline(source, budget, &time, &mut previous, |result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(EdgeError::provider_failure_detail)
+                    .copied()
+            })
+            .await
             .expect_err("post-ready clock check");
             if backwards {
                 assert!(matches!(error, EdgeError::Internal { .. }));
@@ -1898,17 +1896,15 @@ mod exchange_tests {
         }
     }
 
-    #[test]
-    fn already_expired_pair_drops_source_without_registering_timer() {
+    #[tokio::test]
+    async fn already_expired_pair_drops_source_without_registering_timer() {
         let (time, state, budget) = paired_time();
         state.lock().expect("expired clock").now = budget.deadline.instant();
         let (polls, drops) = counters();
         let source = ScriptedFuture::new([Poll::Ready(())], Rc::clone(&polls), Rc::clone(&drops));
         let mut previous = time.clock().now();
         assert!(matches!(
-            block_on(race_deadline(source, budget, &time, &mut previous, |()| {
-                None
-            })),
+            race_deadline(source, budget, &time, &mut previous, |()| { None }).await,
             Err(EdgeError::GatewayTimeout { .. })
         ));
         assert_eq!(polls.get(), 0);
@@ -1916,8 +1912,8 @@ mod exchange_tests {
         assert_eq!(state.lock().expect("no timer").creations, 0);
     }
 
-    #[test]
-    fn review_cross_chunk_regression_is_rejected_between_races() {
+    #[tokio::test]
+    async fn review_cross_chunk_regression_is_rejected_between_races() {
         let (time, state, budget) = paired_time();
         let start = state.lock().unwrap().now;
         let mut previous = start;
@@ -1929,23 +1925,20 @@ mod exchange_tests {
             1_u8
         };
         assert_eq!(
-            block_on(race_deadline(first, budget, &time, &mut previous, |_| None)).unwrap(),
+            race_deadline(first, budget, &time, &mut previous, |_| None)
+                .await
+                .unwrap(),
             1
         );
         state.lock().unwrap().now = regressed;
-        let error = block_on(race_deadline(
-            async { 2_u8 },
-            budget,
-            &time,
-            &mut previous,
-            |_| None,
-        ))
-        .expect_err("cross-chunk clock regression");
+        let error = race_deadline(async { 2_u8 }, budget, &time, &mut previous, |_| None)
+            .await
+            .expect_err("cross-chunk clock regression");
         assert!(matches!(error, EdgeError::Internal { .. }));
     }
 
-    #[test]
-    fn review_cross_chunk_regression_releases_retained_source() {
+    #[tokio::test]
+    async fn review_cross_chunk_regression_releases_retained_source() {
         use std::future::pending;
 
         use bytes::Bytes;
@@ -1968,11 +1961,13 @@ mod exchange_tests {
         .boxed_local();
         let mut guarded = deadline_stream(source, budget, time);
         assert_eq!(
-            block_on(guarded.next()).unwrap().unwrap(),
+            guarded.next().await.unwrap().unwrap(),
             Bytes::from_static(b"first")
         );
         state.lock().unwrap().now = regressed;
-        let error = block_on(guarded.next())
+        let error = guarded
+            .next()
+            .await
             .unwrap()
             .expect_err("cross-chunk clock regression");
         assert!(matches!(error, EdgeError::Internal { .. }));
@@ -1982,8 +1977,8 @@ mod exchange_tests {
         );
     }
 
-    #[test]
-    fn provider_diagnostics_distinguish_send_and_request_completion_phases() {
+    #[tokio::test]
+    async fn provider_diagnostics_distinguish_send_and_request_completion_phases() {
         for send_fails in [false, true] {
             let (send_polls, send_drops) = counters();
             let (pump_polls, pump_drops) = counters();
@@ -2009,10 +2004,11 @@ mod exchange_tests {
             } else {
                 edgezero_core::ProviderFailurePhase::RequestBodyUpload
             };
-            let outcome = block_on(run_exchange(send, pump, done, |_error, phase| {
+            let outcome = run_exchange(send, pump, done, |_error, phase| {
                 assert_eq!(phase, expected);
                 EdgeError::bad_gateway("host failed")
-            }));
+            })
+            .await;
             assert_eq!(outcome.expect_err("host error").message(), "host failed");
         }
     }
@@ -2073,8 +2069,8 @@ mod exchange_tests {
         assert_eq!(duration_nanos(Duration::MAX), u64::MAX);
     }
 
-    #[test]
-    fn cooperative_stream_stops_after_the_first_error() {
+    #[tokio::test]
+    async fn cooperative_stream_stops_after_the_first_error() {
         use bytes::Bytes;
         use futures_util::StreamExt as _;
         use futures_util::stream;
@@ -2087,10 +2083,10 @@ mod exchange_tests {
         let mut cooperative = cooperative_stream(source);
 
         assert!(matches!(
-            block_on(cooperative.next()),
+            cooperative.next().await,
             Some(Err(EdgeError::BadGateway { .. }))
         ));
-        assert!(block_on(cooperative.next()).is_none());
+        assert!(cooperative.next().await.is_none());
     }
 
     #[test]
@@ -2099,8 +2095,8 @@ mod exchange_tests {
         assert!(should_emit_response_chunk(1));
     }
 
-    #[test]
-    fn reset_content_settlement_is_bounded_and_releases_source() {
+    #[tokio::test]
+    async fn reset_content_settlement_is_bounded_and_releases_source() {
         use bytes::Bytes;
         use futures_util::StreamExt as _;
         use futures_util::stream::poll_fn;
@@ -2128,7 +2124,9 @@ mod exchange_tests {
         })
         .boxed_local();
 
-        block_on(settle_reset_content(source, false)).expect("205 settlement");
+        settle_reset_content(source, false)
+            .await
+            .expect("205 settlement");
 
         assert_eq!(polls.get(), 1);
         assert_eq!(drops.get(), 1);
@@ -2144,7 +2142,9 @@ mod exchange_tests {
         })
         .boxed_local();
 
-        block_on(settle_reset_content(declared_source, true)).expect("declared 205 settlement");
+        settle_reset_content(declared_source, true)
+            .await
+            .expect("declared 205 settlement");
 
         assert_eq!(declared_polls.get(), 0);
         assert_eq!(declared_drops.get(), 1);
@@ -2157,7 +2157,9 @@ mod exchange_tests {
         })
         .boxed_local();
 
-        block_on(settle_reset_content(error_source, false)).expect_err("205 source error");
+        settle_reset_content(error_source, false)
+            .await
+            .expect_err("205 source error");
 
         assert_eq!(error_drops.get(), 1);
     }
@@ -2216,8 +2218,8 @@ mod exchange_tests {
         ));
     }
 
-    #[test]
-    fn upload_failure_wins_over_simultaneously_ready_send() {
+    #[tokio::test]
+    async fn upload_failure_wins_over_simultaneously_ready_send() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2239,7 +2241,7 @@ mod exchange_tests {
             Rc::clone(&done_drops),
         );
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, map_host_error).await;
 
         assert!(matches!(
             outcome,
@@ -2255,8 +2257,8 @@ mod exchange_tests {
         assert_eq!(done_drops.get(), 1);
     }
 
-    #[test]
-    fn ready_send_after_pending_upload_is_authoritative() {
+    #[tokio::test]
+    async fn ready_send_after_pending_upload_is_authoritative() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2279,7 +2281,7 @@ mod exchange_tests {
             Rc::clone(&done_drops),
         );
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, map_host_error).await;
 
         assert_eq!(outcome.expect("send result"), 7);
         assert_eq!(pump_polls.get(), 1);
@@ -2290,8 +2292,8 @@ mod exchange_tests {
         assert_eq!(done_drops.get(), 1);
     }
 
-    #[test]
-    fn request_done_error_wins_over_retained_send() {
+    #[tokio::test]
+    async fn request_done_error_wins_over_retained_send() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2314,7 +2316,7 @@ mod exchange_tests {
         let observed_send_drops = Rc::clone(&send_drops);
         let observed_pump_drops = Rc::clone(&pump_drops);
         let observed_done_drops = Rc::clone(&done_drops);
-        let outcome = block_on(run_exchange(send, pump, done, move |_error, phase| {
+        let outcome = run_exchange(send, pump, done, move |_error, phase| {
             assert_eq!(
                 phase,
                 edgezero_core::ProviderFailurePhase::RequestBodyUpload
@@ -2323,15 +2325,16 @@ mod exchange_tests {
             assert_eq!(observed_pump_drops.get(), 1);
             assert_eq!(observed_done_drops.get(), 1);
             EdgeError::bad_gateway("scripted host failure")
-        }));
+        })
+        .await;
 
         assert!(matches!(outcome, Err(EdgeError::BadGateway { .. })));
         assert_eq!(send_polls.get(), 1);
         assert_eq!(done_polls.get(), 2);
     }
 
-    #[test]
-    fn request_done_success_releases_retained_send_without_repolling_it() {
+    #[tokio::test]
+    async fn request_done_success_releases_retained_send_without_repolling_it() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2347,15 +2350,15 @@ mod exchange_tests {
             done_drops,
         );
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, map_host_error).await;
 
         assert_eq!(outcome.expect("retained send result"), 7);
         assert_eq!(send_polls.get(), 1);
         assert_eq!(done_polls.get(), 2);
     }
 
-    #[test]
-    fn reader_gone_never_polls_request_done() {
+    #[tokio::test]
+    async fn reader_gone_never_polls_request_done() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2371,7 +2374,7 @@ mod exchange_tests {
         );
         let done = ScriptedFuture::new([Poll::Ready(Ok(()))], Rc::clone(&done_polls), done_drops);
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, map_host_error).await;
 
         assert_eq!(outcome.expect("early response"), 7);
         assert_eq!(send_polls.get(), 2);

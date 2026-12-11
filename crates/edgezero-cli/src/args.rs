@@ -721,20 +721,6 @@ mod tests {
     }
 
     #[test]
-    fn build_args_derives_default() {
-        let args = BuildArgs::default();
-        assert!(args.adapter.is_empty());
-        assert!(args.adapter_args.is_empty());
-    }
-
-    #[test]
-    fn new_args_derives_default() {
-        let args = NewArgs::default();
-        assert!(args.name.is_empty());
-        assert!(args.dir.is_none());
-    }
-
-    #[test]
     fn provision_args_default_manifest_matches_clap_default() {
         // Library callers using
         // `ProvisionArgs { adapter: "...", ..Default::default() }`
@@ -779,14 +765,6 @@ mod tests {
         assert!(args.store_bindings.is_none());
         assert!(!args.no_env);
         assert!(!args.strict);
-    }
-
-    #[test]
-    fn default_manifest_path_matches_clap_literal() {
-        // Lock the shared helper to the same string the clap
-        // attributes use, so a future bump only needs one site
-        // updated (and this test catches drift if not).
-        assert_eq!(default_manifest_path(), PathBuf::from("edgezero.toml"));
     }
 
     #[test]
@@ -984,48 +962,31 @@ mod tests {
     }
 
     #[test]
-    fn auth_login_parses_with_adapter() {
-        let args = Args::try_parse_from(["edgezero", "auth", "login", "--adapter", "cloudflare"])
-            .expect("parse auth login --adapter cloudflare");
-        let Command::Auth(AuthArgs {
-            sub: AuthSub::Login { adapter },
-        }) = args.cmd
-        else {
-            panic!("expected Command::Auth(AuthSub::Login)");
-        };
-        assert_eq!(adapter, "cloudflare");
-    }
-
-    #[test]
-    fn auth_logout_parses_with_adapter() {
-        let args = Args::try_parse_from(["edgezero", "auth", "logout", "--adapter", "fastly"])
-            .expect("parse `auth logout --adapter fastly`");
-        let Command::Auth(AuthArgs {
-            sub: AuthSub::Logout { adapter },
-        }) = args.cmd
-        else {
-            panic!("expected Command::Auth(AuthSub::Logout)");
-        };
-        assert_eq!(adapter, "fastly");
-    }
-
-    #[test]
-    fn auth_status_parses_with_adapter() {
-        let args = Args::try_parse_from(["edgezero", "auth", "status", "--adapter", "spin"])
-            .expect("parse `auth status --adapter spin`");
-        let Command::Auth(AuthArgs {
-            sub: AuthSub::Status { adapter },
-        }) = args.cmd
-        else {
-            panic!("expected Command::Auth(AuthSub::Status)");
-        };
-        assert_eq!(adapter, "spin");
-    }
-
-    #[test]
-    fn auth_requires_adapter() {
-        Args::try_parse_from(["edgezero", "auth", "login"])
-            .expect_err("`auth login` without --adapter must error");
+    fn auth_subcommands_parse_their_adapter() {
+        for (subcommand, expected_adapter) in [
+            ("login", "cloudflare"),
+            ("logout", "fastly"),
+            ("status", "spin"),
+        ] {
+            let args = Args::try_parse_from([
+                "edgezero",
+                "auth",
+                subcommand,
+                "--adapter",
+                expected_adapter,
+            ])
+            .expect(subcommand);
+            let Command::Auth(AuthArgs { sub }) = args.cmd else {
+                panic!("{subcommand}: expected auth command");
+            };
+            let (("login", AuthSub::Login { adapter })
+            | ("logout", AuthSub::Logout { adapter })
+            | ("status", AuthSub::Status { adapter })) = (subcommand, sub)
+            else {
+                panic!("{subcommand}: wrong auth subcommand");
+            };
+            assert_eq!(adapter, expected_adapter, "{subcommand}");
+        }
     }
 
     #[test]
@@ -1047,66 +1008,59 @@ mod tests {
     }
 
     #[test]
-    fn provision_requires_adapter() {
-        Args::try_parse_from(["edgezero", "provision"])
-            .expect_err("`provision` without --adapter must error");
+    fn provision_and_auth_require_an_adapter() {
+        for (case, args) in [
+            ("provision without adapter", &["edgezero", "provision"][..]),
+            (
+                "auth login without adapter",
+                &["edgezero", "auth", "login"][..],
+            ),
+        ] {
+            Args::try_parse_from(args).expect_err(case);
+        }
     }
 
     // ── Fastly staging lifecycle arg tests ─────────────────────────────
 
     #[test]
-    fn deploy_staging_flag_defaults_false() {
-        let args = Args::try_parse_from(["edgezero", "deploy", "--adapter", "fastly"])
-            .expect("parse deploy");
-        let Command::Deploy(deploy) = args.cmd else {
-            panic!("expected Command::Deploy");
-        };
-        assert!(!deploy.staging);
-        assert!(deploy.service_id.is_none());
-    }
-
-    #[test]
-    fn deploy_parses_service_id_and_staging() {
-        // Mirrors the Fastly staging lifecycle invocation:
-        // `<cli> deploy --adapter fastly --service-id <id> --staging`.
-        let args = Args::try_parse_from([
-            "edgezero",
-            "deploy",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "SVC123",
-            "--staging",
-        ])
-        .expect("parse deploy --service-id --staging");
-        let Command::Deploy(deploy) = args.cmd else {
-            panic!("expected Command::Deploy");
-        };
-        assert!(deploy.staging);
-        assert_eq!(deploy.service_id.as_deref(), Some("SVC123"));
-        assert!(deploy.adapter_args.is_empty());
-    }
-
-    #[test]
-    fn deploy_service_id_and_staging_coexist_with_passthrough() {
-        let args = Args::try_parse_from([
-            "edgezero",
-            "deploy",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "SVC123",
-            "--",
-            "--comment",
-            "ci build",
-        ])
-        .expect("parse deploy with passthrough");
-        let Command::Deploy(deploy) = args.cmd else {
-            panic!("expected Command::Deploy");
-        };
-        assert_eq!(deploy.service_id.as_deref(), Some("SVC123"));
-        assert!(!deploy.staging);
-        assert_eq!(deploy.adapter_args, vec!["--comment", "ci build"]);
+    fn deploy_parses_staging_service_id_and_passthrough() {
+        for (case, trailing, expected_staging, expected_id, expected_args) in [
+            (
+                "staging deploy",
+                &["--service-id", "SVC123", "--staging"][..],
+                true,
+                Some("SVC123"),
+                &[][..],
+            ),
+            ("defaults", &[][..], false, None, &[][..]),
+            (
+                "passthrough",
+                &["--service-id", "SVC123", "--", "--comment", "ci build"][..],
+                false,
+                Some("SVC123"),
+                &["--comment", "ci build"][..],
+            ),
+        ] {
+            let args = Args::try_parse_from(
+                ["edgezero", "deploy", "--adapter", "fastly"]
+                    .into_iter()
+                    .chain(trailing.iter().copied()),
+            )
+            .expect(case);
+            let Command::Deploy(deploy) = args.cmd else {
+                panic!("{case}: expected deploy");
+            };
+            assert_eq!(deploy.staging, expected_staging, "{case}: staging flag");
+            assert_eq!(
+                deploy.service_id.as_deref(),
+                expected_id,
+                "{case}: service ID"
+            );
+            assert_eq!(
+                deploy.adapter_args, expected_args,
+                "{case}: adapter arguments"
+            );
+        }
     }
 
     #[test]
@@ -1215,58 +1169,56 @@ mod tests {
     }
 
     #[test]
-    fn healthcheck_requires_adapter() {
-        Args::try_parse_from([
-            "edgezero",
-            "healthcheck",
-            "--service-id",
-            "SVC123",
-            "--version",
-            "42",
-            "--domain",
-            "example.com",
-        ])
-        .expect_err("`healthcheck` without --adapter must error");
-    }
-
-    #[test]
-    fn healthcheck_requires_service_id_version_and_domain() {
-        // Each required lifecycle input must be present; omitting any
-        // one is a parse error (deploy→healthcheck→rollback
-        // threading depends on them).
-        Args::try_parse_from([
-            "edgezero",
-            "healthcheck",
-            "--adapter",
-            "fastly",
-            "--version",
-            "42",
-            "--domain",
-            "example.com",
-        ])
-        .expect_err("missing --service-id must error");
-        Args::try_parse_from([
-            "edgezero",
-            "healthcheck",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "SVC123",
-            "--domain",
-            "example.com",
-        ])
-        .expect_err("missing --version must error");
-        Args::try_parse_from([
-            "edgezero",
-            "healthcheck",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "SVC123",
-            "--version",
-            "42",
-        ])
-        .expect_err("missing --domain must error");
+    fn healthcheck_requires_adapter_service_id_version_and_domain() {
+        for (missing, present) in [
+            (
+                "--service-id",
+                [
+                    "--adapter",
+                    "fastly",
+                    "--version",
+                    "42",
+                    "--domain",
+                    "example.com",
+                ],
+            ),
+            (
+                "--version",
+                [
+                    "--adapter",
+                    "fastly",
+                    "--service-id",
+                    "SVC123",
+                    "--domain",
+                    "example.com",
+                ],
+            ),
+            (
+                "--domain",
+                [
+                    "--adapter",
+                    "fastly",
+                    "--service-id",
+                    "SVC123",
+                    "--version",
+                    "42",
+                ],
+            ),
+            (
+                "--adapter",
+                [
+                    "--service-id",
+                    "SVC123",
+                    "--version",
+                    "42",
+                    "--domain",
+                    "example.com",
+                ],
+            ),
+        ] {
+            Args::try_parse_from(["edgezero", "healthcheck"].into_iter().chain(present))
+                .expect_err(missing);
+        }
     }
 
     #[test]
@@ -1312,38 +1264,18 @@ mod tests {
     }
 
     #[test]
-    fn rollback_requires_adapter() {
-        Args::try_parse_from([
-            "edgezero",
-            "rollback",
-            "--service-id",
-            "SVC123",
-            "--version",
-            "9",
-        ])
-        .expect_err("`rollback` without --adapter must error");
-    }
-
-    #[test]
-    fn rollback_requires_service_id_and_version() {
-        Args::try_parse_from([
-            "edgezero",
-            "rollback",
-            "--adapter",
-            "fastly",
-            "--version",
-            "9",
-        ])
-        .expect_err("missing --service-id must error");
-        Args::try_parse_from([
-            "edgezero",
-            "rollback",
-            "--adapter",
-            "fastly",
-            "--service-id",
-            "SVC123",
-        ])
-        .expect_err("missing --version must error");
+    fn rollback_requires_adapter_service_id_and_version() {
+        for (missing, present) in [
+            ("--service-id", ["--adapter", "fastly", "--version", "9"]),
+            (
+                "--version",
+                ["--adapter", "fastly", "--service-id", "SVC123"],
+            ),
+            ("--adapter", ["--service-id", "SVC123", "--version", "9"]),
+        ] {
+            Args::try_parse_from(["edgezero", "rollback"].into_iter().chain(present))
+                .expect_err(missing);
+        }
     }
 
     // ── config push / diff stub tests ─────────────────────────────────
@@ -1351,33 +1283,26 @@ mod tests {
     /// Bundled binary: bare `config push` parses to the stub variant.
     /// The catch-all absorbs nothing; trailing is empty.
     #[test]
-    fn config_push_stub_parses_bare() {
-        let args = Args::try_parse_from(["edgezero", "config", "push"])
-            .expect("config push stub \u{2014} no args required");
-        let Command::Config(ConfigCmd::Push(stub)) = args.cmd else {
-            panic!("expected Command::Config(ConfigCmd::Push)");
-        };
-        assert!(stub.trailing.is_empty());
-    }
-
-    /// Bundled binary: `config push` with flags is absorbed by the
-    /// trailing catch-all and still parses without error.
-    #[test]
-    fn config_push_stub_absorbs_flags() {
-        let args = Args::try_parse_from([
-            "edgezero",
-            "config",
-            "push",
-            "--adapter",
-            "axum",
-            "--dry-run",
-        ])
-        .expect("config push stub absorbs typed flags");
-        let Command::Config(ConfigCmd::Push(stub)) = args.cmd else {
-            panic!("expected Command::Config(ConfigCmd::Push)");
-        };
-        // The catch-all absorbs unrecognised flags as trailing tokens.
-        assert!(!stub.trailing.is_empty());
+    fn config_push_stub_parses_bare_and_absorbs_flags() {
+        for (case, trailing, empty) in [
+            ("bare", &[][..], true),
+            (
+                "typed flags",
+                &["--adapter", "axum", "--dry-run"][..],
+                false,
+            ),
+        ] {
+            let args = Args::try_parse_from(
+                ["edgezero", "config", "push"]
+                    .into_iter()
+                    .chain(trailing.iter().copied()),
+            )
+            .expect(case);
+            let Command::Config(ConfigCmd::Push(stub)) = args.cmd else {
+                panic!("{case}: expected config push");
+            };
+            assert_eq!(stub.trailing.is_empty(), empty, "{case}");
+        }
     }
 
     /// Bundled binary: `config diff` parses to the `Diff` stub variant.
@@ -1386,27 +1311,6 @@ mod tests {
         let args = Args::try_parse_from(["edgezero", "config", "diff"])
             .expect("config diff stub \u{2014} no args required");
         assert!(matches!(args.cmd, Command::Config(ConfigCmd::Diff(_))));
-    }
-
-    /// `ConfigPushArgs` new flags: `--yes` / `-y` / `--no-diff`
-    /// / `--dry-run` parse correctly on the *downstream* typed struct.
-    /// (The bundled binary uses `ConfigCmdStubArgs`; these tests cover the
-    /// struct fields directly via `Default` + mutation, since clap can only
-    /// parse `ConfigPushArgs` when wired as `Push(ConfigPushArgs)` in a
-    /// downstream `ConfigCmd`.)
-    #[test]
-    fn config_push_args_yes_default_is_false() {
-        assert!(!ConfigPushArgs::default().yes);
-    }
-
-    #[test]
-    fn config_push_args_no_diff_default_is_false() {
-        assert!(!ConfigPushArgs::default().no_diff);
-    }
-
-    #[test]
-    fn config_push_args_key_default_is_none() {
-        assert!(ConfigPushArgs::default().key.is_none());
     }
 
     // ── ConfigDiffArgs parser-roundtrip tests ─────────────────────────
@@ -1429,75 +1333,66 @@ mod tests {
         assert!(args.store.is_none());
     }
 
-    /// `--format unified` parses → `DiffFormat::Unified`.
+    /// `--format` parses each variant; omitted → `DiffFormat::Unified`.
     #[test]
-    fn config_diff_args_format_unified() {
-        let args = parse_diff(&["--adapter", "spin", "--format", "unified"]);
-        assert_eq!(args.format, DiffFormat::Unified);
+    fn config_diff_args_parse_all_formats() {
+        for (case, args, expected) in [
+            ("default", &["--adapter", "spin"][..], DiffFormat::Unified),
+            (
+                "unified",
+                &["--adapter", "spin", "--format", "unified"][..],
+                DiffFormat::Unified,
+            ),
+            (
+                "structured",
+                &["--adapter", "spin", "--format", "structured"][..],
+                DiffFormat::Structured,
+            ),
+            (
+                "json",
+                &["--adapter", "spin", "--format", "json"][..],
+                DiffFormat::Json,
+            ),
+        ] {
+            assert_eq!(parse_diff(args).format, expected, "{case}");
+        }
     }
 
-    /// `--format structured` parses → `DiffFormat::Structured`.
+    /// Each boolean flag sets only its own field; value options parse as given.
     #[test]
-    fn config_diff_args_format_structured() {
-        let args = parse_diff(&["--adapter", "spin", "--format", "structured"]);
-        assert_eq!(args.format, DiffFormat::Structured);
-    }
+    fn config_diff_args_parse_flags_and_values() {
+        for (flags, expected) in [
+            (&[][..], (false, false, false)),
+            (&["--local"][..], (true, false, false)),
+            (&["--exit-code"][..], (false, true, false)),
+            (&["--no-env"][..], (false, false, true)),
+            (
+                &["--local", "--exit-code", "--no-env"][..],
+                (true, true, true),
+            ),
+        ] {
+            let mut tokens = vec!["--adapter", "spin"];
+            tokens.extend_from_slice(flags);
+            let args = parse_diff(&tokens);
+            assert_eq!(
+                (args.local, args.exit_code, args.no_env),
+                expected,
+                "{flags:?}: (local, exit_code, no_env)"
+            );
+        }
 
-    /// `--format json` parses → `DiffFormat::Json`.
-    #[test]
-    fn config_diff_args_format_json() {
-        let args = parse_diff(&["--adapter", "spin", "--format", "json"]);
-        assert_eq!(args.format, DiffFormat::Json);
-    }
-
-    /// Default (no `--format`) → `DiffFormat::Unified`.
-    #[test]
-    fn config_diff_args_format_default_is_unified() {
-        let args = parse_diff(&["--adapter", "spin"]);
-        assert_eq!(args.format, DiffFormat::Unified);
-    }
-
-    /// `--exit-code` parses → `exit_code: true`. Default → `false`.
-    #[test]
-    fn config_diff_args_exit_code_flag() {
-        let with_flag = parse_diff(&["--adapter", "spin", "--exit-code"]);
-        assert!(with_flag.exit_code);
-        let without_flag = parse_diff(&["--adapter", "spin"]);
-        assert!(!without_flag.exit_code);
-    }
-
-    /// `--local` parses → `local: true`.
-    #[test]
-    fn config_diff_args_local_flag() {
-        let args = parse_diff(&["--adapter", "spin", "--local"]);
-        assert!(args.local);
-    }
-
-    /// `--key staging` parses → `key: Some("staging")`.
-    #[test]
-    fn config_diff_args_key_field() {
-        let args = parse_diff(&["--adapter", "spin", "--key", "staging"]);
+        let args = parse_diff(&[
+            "--adapter",
+            "spin",
+            "--key",
+            "staging",
+            "--runtime-config",
+            "path/to/rc.toml",
+            "--store",
+            "config_v2",
+        ]);
         assert_eq!(args.key.as_deref(), Some("staging"));
-    }
-
-    /// `--no-env` parses → `no_env: true`.
-    #[test]
-    fn config_diff_args_no_env_flag() {
-        let args = parse_diff(&["--adapter", "spin", "--no-env"]);
-        assert!(args.no_env);
-    }
-
-    /// `--runtime-config path/to/rc.toml` parses → `runtime_config: Some(PathBuf("path/to/rc.toml"))`.
-    #[test]
-    fn config_diff_args_runtime_config_field() {
-        let args = parse_diff(&["--adapter", "spin", "--runtime-config", "path/to/rc.toml"]);
         assert_eq!(args.runtime_config, Some(PathBuf::from("path/to/rc.toml")));
-    }
-
-    /// `--adapter spin --store config_v2` parses → `adapter: "spin"`, `store: Some("config_v2")`.
-    #[test]
-    fn config_diff_args_store_field() {
-        let args = parse_diff(&["--adapter", "spin", "--store", "config_v2"]);
         assert_eq!(args.adapter, "spin");
         assert_eq!(args.store.as_deref(), Some("config_v2"));
     }

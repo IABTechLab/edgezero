@@ -1300,8 +1300,8 @@ mod tests {
         use super::*;
         use std::num::NonZeroUsize;
 
-        #[test]
-        fn managed_form_family_keeps_caller_caps_and_typed_json_overflow() {
+        #[tokio::test]
+        async fn managed_form_family_keeps_caller_caps_and_typed_json_overflow() {
             use crate::extractor::{Form, FromRequest as _, ValidatedForm, ValidatedFormWithin};
             use validator::Validate;
             #[derive(Debug, Deserialize, Validate)]
@@ -1316,27 +1316,32 @@ mod tests {
                 )
             };
             assert_eq!(
-                block_on(make().form_within::<Fields>(100))
+                make()
+                    .form_within::<Fields>(100)
+                    .await
                     .expect_err("helper cap")
                     .status(),
                 StatusCode::PAYLOAD_TOO_LARGE
             );
             assert_eq!(
-                block_on(Form::<Fields>::from_request(&make()))
+                Form::<Fields>::from_request(&make())
+                    .await
                     .err()
                     .expect("Form cap")
                     .status(),
                 StatusCode::PAYLOAD_TOO_LARGE
             );
             assert_eq!(
-                block_on(ValidatedForm::<Fields>::from_request(&make()))
+                ValidatedForm::<Fields>::from_request(&make())
+                    .await
                     .err()
                     .expect("validated Form cap")
                     .status(),
                 StatusCode::PAYLOAD_TOO_LARGE
             );
             assert_eq!(
-                block_on(ValidatedFormWithin::<Fields, 100>::from_request(&make()))
+                ValidatedFormWithin::<Fields, 100>::from_request(&make())
+                    .await
                     .err()
                     .expect("within cap")
                     .status(),
@@ -1348,7 +1353,8 @@ mod tests {
                 PathParams::default(),
             );
             assert_eq!(
-                block_on(Form::<Fields>::from_request(&non_json))
+                Form::<Fields>::from_request(&non_json)
+                    .await
                     .expect("non-JSON generic")
                     .0
                     .name,
@@ -1356,22 +1362,25 @@ mod tests {
             );
         }
 
-        #[test]
-        fn managed_source_bad_request_is_not_translated_by_message() {
+        #[tokio::test]
+        async fn managed_source_bad_request_is_not_translated_by_message() {
             let source = Body::from_stream(stream::iter([Err(EdgeError::bad_request(
                 "request body too large",
             ))]));
             let context = ctx("/source", managed(source, 1, true), PathParams::default());
             assert_eq!(
-                block_on(context.body_bytes(100))
+                context
+                    .body_bytes(100)
+                    .await
                     .expect_err("source error")
                     .status(),
                 StatusCode::BAD_REQUEST
             );
         }
 
-        #[test]
-        fn managed_json_parse_errors_do_not_reflect_payload_but_unmanaged_errors_keep_detail() {
+        #[tokio::test]
+        async fn managed_json_parse_errors_do_not_reflect_payload_but_unmanaged_errors_keep_detail()
+        {
             for native in [true, false] {
                 let payload = serde_json::to_string("PAYLOAD_SENTINEL").expect("payload");
                 let body = Body::from(payload);
@@ -1381,7 +1390,10 @@ mod tests {
                     body
                 };
                 let context = ctx("/json", selected, PathParams::default());
-                let error = block_on(context.json_within::<u64>(64)).expect_err("wrong JSON type");
+                let error = context
+                    .json_within::<u64>(64)
+                    .await
+                    .expect_err("wrong JSON type");
                 assert_eq!(error.status(), StatusCode::BAD_REQUEST);
                 if native {
                     assert_eq!(error.message(), "invalid JSON payload");
@@ -1444,8 +1456,8 @@ mod tests {
             assert_eq!(drops.get(), 1);
         }
 
-        #[test]
-        fn managed_deadline_tie_wins_over_overflow_without_repolling() {
+        #[tokio::test]
+        async fn managed_deadline_tie_wins_over_overflow_without_repolling() {
             let start = MonotonicInstant::now();
             let deadline = start.checked_add(Duration::from_secs(1)).expect("deadline");
             let now = Arc::new(Mutex::new(start));
@@ -1462,11 +1474,13 @@ mod tests {
             context.monotonic_clock =
                 MonotonicClock::new(move || *observed_clock.lock().expect("clock"));
             context.read_deadline = Some(Deadline::at_instant(deadline));
-            let error = block_on(context.body_bytes(100)).expect_err("deadline wins");
+            let error = context.body_bytes(100).await.expect_err("deadline wins");
             assert!(matches!(error, EdgeError::RequestTimeout { .. }));
             *now.lock().expect("clock") = start;
             assert_eq!(
-                block_on(context.body_bytes(100))
+                context
+                    .body_bytes(100)
+                    .await
                     .expect_err("sticky deadline")
                     .status(),
                 StatusCode::REQUEST_TIMEOUT
@@ -1475,8 +1489,8 @@ mod tests {
             assert_eq!(polls.get(), 1);
         }
 
-        #[test]
-        fn managed_routed_reconstruction_restores_initial_and_cache_after_head_mutation() {
+        #[tokio::test]
+        async fn managed_routed_reconstruction_restores_initial_and_cache_after_head_mutation() {
             use crate::app::App;
             use crate::extractor::{FromRequest as _, Json};
             use crate::ingress::{
@@ -1535,7 +1549,7 @@ mod tests {
                     PathParams::default(),
                 );
                 if cached {
-                    block_on(original.body_bytes(cap)).expect("cache");
+                    original.body_bytes(cap).await.expect("cache");
                 }
                 let kind = original.body_kind();
                 let mut request = original.into_request().expect("reconstruct");
@@ -1560,14 +1574,17 @@ mod tests {
                     panic!("admit");
                 };
                 let (resolved, ingress, _completion) = prepared.into_parts();
-                let response = block_on(app.router().dispatch_resolved(resolved, request, ingress))
+                let response = app
+                    .router()
+                    .dispatch_resolved(resolved, request, ingress)
+                    .await
                     .expect("route with injected state");
                 assert_eq!(response.status(), StatusCode::NO_CONTENT);
             }
         }
 
-        #[test]
-        fn managed_initial_reconstruction_preserves_policy_without_polling() {
+        #[tokio::test]
+        async fn managed_initial_reconstruction_preserves_policy_without_polling() {
             let polls = Rc::new(Cell::new(0_usize));
             let observed = Rc::clone(&polls);
             let initial_source = Body::from_stream(stream::poll_fn(move |_| {
@@ -1590,12 +1607,17 @@ mod tests {
                 PathParams::default(),
             );
             assert_eq!(polls.get(), 0);
-            let error = block_on(reconstructed.body_bytes(100)).expect_err("original ceiling");
+            let error = reconstructed
+                .body_bytes(100)
+                .await
+                .expect_err("original ceiling");
             assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(error.kind(), "payload_too_large");
             assert_eq!(polls.get(), 1);
             assert_eq!(
-                block_on(reconstructed.body_bytes(1000))
+                reconstructed
+                    .body_bytes(1000)
+                    .await
                     .expect_err("sticky")
                     .status(),
                 error.status()
@@ -1614,14 +1636,14 @@ mod tests {
             assert_eq!(polls.get(), 1);
         }
 
-        #[test]
-        fn managed_cached_reconstruction_reuses_allocation_and_stateless_rechecks() {
+        #[tokio::test]
+        async fn managed_cached_reconstruction_reuses_allocation_and_stateless_rechecks() {
             let original = ctx(
                 "/body",
                 managed(Body::from("hello"), 5, true),
                 PathParams::default(),
             );
-            let bytes = block_on(original.body_bytes(5)).expect("exact cap");
+            let bytes = original.body_bytes(5).await.expect("exact cap");
             let mut request = original.into_request().expect("cached reconstruction");
             request.headers_mut().clear();
             request.extensions_mut().clear();
@@ -1632,54 +1654,64 @@ mod tests {
             );
             assert_eq!(reconstructed.body_kind(), BodyKind::Cached { len: 5 });
             assert_eq!(
-                block_on(reconstructed.body_bytes(4))
+                reconstructed
+                    .body_bytes(4)
+                    .await
                     .expect_err("stricter cap")
                     .status(),
                 StatusCode::PAYLOAD_TOO_LARGE
             );
-            let retry = block_on(reconstructed.body_bytes(100)).expect("intact cache");
+            let retry = reconstructed.body_bytes(100).await.expect("intact cache");
             assert_eq!(bytes.as_ptr(), retry.as_ptr());
             assert_eq!(reconstructed.body_kind(), BodyKind::Cached { len: 5 });
         }
 
-        #[test]
-        fn managed_json_helpers_cap_non_json_ingress_but_generic_reads_do_not() {
+        #[tokio::test]
+        async fn managed_json_helpers_cap_non_json_ingress_but_generic_reads_do_not() {
             let original = ctx(
                 "/body",
                 managed(Body::from("\"abcdef\""), 4, false),
                 PathParams::default(),
             );
-            let bytes = block_on(original.body_bytes(20)).expect("non-JSON generic read");
-            let error = block_on(original.json_within::<String>(20)).expect_err("JSON policy");
+            let bytes = original
+                .body_bytes(20)
+                .await
+                .expect("non-JSON generic read");
+            let error = original
+                .json_within::<String>(20)
+                .await
+                .expect_err("JSON policy");
             assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(original.body_kind(), BodyKind::Cached { len: 8 });
             let request = original.into_request().expect("cached round trip");
             let reconstructed = RequestContext::new(request, PathParams::default());
             assert_eq!(
-                block_on(reconstructed.body_bytes(20))
+                reconstructed
+                    .body_bytes(20)
+                    .await
                     .expect("generic retry")
                     .as_ptr(),
                 bytes.as_ptr()
             );
             assert_eq!(
-                block_on(reconstructed.json_within::<String>(20))
+                reconstructed
+                    .json_within::<String>(20)
+                    .await
                     .expect_err("preserved ceiling")
                     .status(),
                 StatusCode::PAYLOAD_TOO_LARGE
             );
         }
 
-        #[test]
-        fn managed_initial_once_overflow_is_sticky_and_taken_content_is_unmanaged() {
+        #[tokio::test]
+        async fn managed_initial_once_overflow_is_sticky_and_taken_content_is_unmanaged() {
             let initial = ctx(
                 "/body",
                 managed(Body::from("large"), 2, true),
                 PathParams::default(),
             );
             assert_eq!(
-                block_on(initial.body_bytes(10))
-                    .expect_err("overflow")
-                    .status(),
+                initial.body_bytes(10).await.expect_err("overflow").status(),
                 StatusCode::PAYLOAD_TOO_LARGE
             );
             assert_eq!(initial.body_kind(), BodyKind::Poisoned);
@@ -1692,7 +1724,7 @@ mod tests {
             .expect("take");
             assert!(taken.as_bytes().is_some());
             assert_eq!(
-                block_on(taken.into_bytes_bounded(5)).expect("manual cap"),
+                taken.into_bytes_bounded(5).await.expect("manual cap"),
                 "large"
             );
         }
@@ -1732,6 +1764,7 @@ mod tests {
     }
 
     impl OutboundHttpClient for DummyOutboundClient {
+        // This test bridge implements the synchronous provider API.
         fn begin(&self, request: OutboundDispatchRequest) -> Result<OutboundPending, EdgeError> {
             let head = block_on(self.dispatch_head(request))?;
             let outcome = block_on(head.finish());
@@ -1864,16 +1897,18 @@ mod tests {
     // present/absent behaviour is now covered by
     // `config_store_*` tests against a wired `ConfigRegistry`.
 
-    #[test]
-    fn form_deserialises_successfully() {
+    #[tokio::test]
+    async fn form_deserialises_successfully() {
         #[derive(Deserialize, PartialEq, Debug)]
         struct FormData {
             name: String,
         }
         let body = Body::from("name=demo");
         let ctx = ctx("/submit", body, PathParams::default());
-        let parsed: FormData =
-            block_on(ctx.form_within(DEFAULT_INBOUND_FORM_BYTES)).expect("form data");
+        let parsed: FormData = ctx
+            .form_within(DEFAULT_INBOUND_FORM_BYTES)
+            .await
+            .expect("form data");
         assert_eq!(
             parsed,
             FormData {
@@ -1884,64 +1919,83 @@ mod tests {
         assert!(debug.contains("demo"));
     }
 
-    #[test]
-    fn declared_overflow_does_not_read_or_poison_the_body() {
-        let (body, polls) = counted_body(Bytes::from_static(b"0123456789"));
-        let mut ctx = ctx("/body", body, PathParams::default());
-        ctx.headers_mut()
-            .insert("content-length", HeaderValue::from_static("10"));
-
-        let error = block_on(ctx.body_bytes(5)).expect_err("declared overflow");
-        assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(error.kind(), "payload_too_large");
-        assert_eq!(
-            error.request_body_overflow_origin(),
-            Some(RequestBodyOverflowOrigin::Inbound)
-        );
-        assert_eq!(polls.get(), 0);
-        assert_eq!(ctx.body_kind(), BodyKind::Initial);
-        assert_eq!(
-            block_on(ctx.body_bytes(10)).expect("larger cap").as_ref(),
-            b"0123456789"
-        );
-        assert_eq!(polls.get(), 2);
+    #[tokio::test]
+    async fn declared_overflow_does_not_read_or_poison_the_body() {
+        assert_declared_read_limit("ordinary length", "10", false, false).await;
     }
 
-    #[test]
-    fn padded_declared_length_rejects_without_consuming_the_body() {
-        let mut ctx = ctx("/body", Body::from("0123456789"), PathParams::default());
-        ctx.headers_mut()
-            .insert("content-length", HeaderValue::from_static(" 10 \t"));
-        assert_eq!(
-            block_on(ctx.body_bytes(5))
-                .expect_err("declared overflow")
-                .status(),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
-        assert_eq!(ctx.body_kind(), BodyKind::Initial);
-        assert_eq!(block_on(ctx.body_bytes(10)).expect("larger cap").len(), 10);
+    #[tokio::test]
+    async fn padded_declared_length_rejects_without_consuming_the_body() {
+        assert_declared_read_limit("padded length", " 10 \t", false, true).await;
     }
 
-    #[test]
-    fn expired_deadline_wins_over_declared_overflow_without_polling() {
-        let (body, polls) = counted_body(Bytes::from_static(b"0123456789"));
-        let mut ctx = ctx("/body", body, PathParams::default());
-        ctx.headers_mut()
-            .insert("content-length", HeaderValue::from_static("10"));
-        ctx.read_deadline = Some(Deadline::after(Duration::ZERO));
+    #[tokio::test]
+    async fn expired_deadline_wins_over_declared_overflow_without_polling() {
+        assert_declared_read_limit("expired deadline", "10", true, false).await;
+    }
 
-        for cap in [5, 10] {
+    async fn assert_declared_read_limit(
+        case: &str,
+        header: &'static str,
+        expired: bool,
+        buffered: bool,
+    ) {
+        let bytes = Bytes::from_static(b"0123456789");
+        let (body, polls) = if buffered {
+            (Body::from(bytes.clone()), Rc::new(Cell::new(0_usize)))
+        } else {
+            counted_body(bytes.clone())
+        };
+        let mut context = ctx("/body", body, PathParams::default());
+        context
+            .headers_mut()
+            .insert("content-length", HeaderValue::from_static(header));
+        if expired {
+            context.read_deadline = Some(Deadline::after(Duration::ZERO));
+        }
+        let error = context.body_bytes(5).await.expect_err(case);
+        assert_eq!(polls.get(), 0, "{case}: body not polled");
+        if expired {
             assert_eq!(
-                block_on(ctx.body_bytes(cap)).expect_err("expired").status(),
-                StatusCode::REQUEST_TIMEOUT
+                error.status(),
+                StatusCode::REQUEST_TIMEOUT,
+                "{case}: deadline beats length"
+            );
+            assert_eq!(
+                context.body_bytes(10).await.expect_err(case).status(),
+                StatusCode::REQUEST_TIMEOUT,
+                "{case}: replay"
+            );
+            assert_eq!(polls.get(), 0, "{case}: replay does not poll");
+            assert_eq!(context.body_kind(), BodyKind::Poisoned, "{case}: poisoned");
+        } else {
+            assert_eq!(
+                error.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{case}: status"
+            );
+            assert_eq!(error.kind(), "payload_too_large", "{case}: category");
+            assert_eq!(
+                error.request_body_overflow_origin(),
+                Some(RequestBodyOverflowOrigin::Inbound),
+                "{case}: origin"
+            );
+            assert_eq!(context.body_kind(), BodyKind::Initial, "{case}: no poison");
+            assert_eq!(
+                context.body_bytes(10).await.expect(case),
+                bytes,
+                "{case}: full body retained"
+            );
+            assert_eq!(
+                polls.get(),
+                if buffered { 0 } else { 2 },
+                "{case}: polls on retry"
             );
         }
-        assert_eq!(polls.get(), 0);
-        assert_eq!(ctx.body_kind(), BodyKind::Poisoned);
     }
 
-    #[test]
-    fn readers_classify_consumed_overflow_before_payload_parsing() {
+    #[tokio::test]
+    async fn readers_classify_consumed_overflow_before_payload_parsing() {
         for length in [8_usize, 9] {
             let json =
                 serde_json::to_vec(&serde_json::json!("x".repeat(length - 2))).expect("JSON");
@@ -1954,19 +2008,23 @@ mod tests {
                 for cap in [length - 1, length, length + 1] {
                     let (body, polls) = counted_body(Bytes::from(bytes.clone()));
                     let ctx = ctx("/body", body, PathParams::default());
-                    let read = |selected_reader, max| match selected_reader {
-                        0 => block_on(ctx.body_bytes(max)).map(|_| ()),
-                        1 => block_on(ctx.json_within::<serde_json::Value>(max)).map(|_| ()),
-                        _ => block_on(ctx.form_within::<BTreeMap<String, String>>(max)).map(|_| ()),
+                    let read = async |selected_reader, max| match selected_reader {
+                        0 => ctx.body_bytes(max).await.map(|_| ()),
+                        1 => ctx.json_within::<serde_json::Value>(max).await.map(|_| ()),
+                        _ => ctx
+                            .form_within::<BTreeMap<String, String>>(max)
+                            .await
+                            .map(|_| ()),
                     };
-                    let result = read(reader, cap);
+                    let result = read(reader, cap).await;
                     if cap < length {
                         let first = result.expect_err("overflow");
                         assert_eq!(polls.get(), 1);
                         for retry_reader in 0_u8..3 {
                             for retry_cap in [0, length - 1, length, length + 1, usize::MAX] {
-                                let replay =
-                                    read(retry_reader, retry_cap).expect_err("sticky overflow");
+                                let replay = read(retry_reader, retry_cap)
+                                    .await
+                                    .expect_err("sticky overflow");
                                 assert_eq!(replay.status(), StatusCode::PAYLOAD_TOO_LARGE);
                                 assert_eq!(replay.kind(), first.kind());
                                 assert_eq!(replay.message(), first.message());
@@ -1982,15 +2040,14 @@ mod tests {
                         result.expect("within cap");
                         assert_eq!(polls.get(), 2);
                         assert_eq!(
-                            block_on(ctx.body_bytes(length - 1))
+                            ctx.body_bytes(length - 1)
+                                .await
                                 .expect_err("cached cap")
                                 .status(),
                             StatusCode::PAYLOAD_TOO_LARGE
                         );
                         assert_eq!(
-                            block_on(ctx.body_bytes(length))
-                                .expect("reusable cache")
-                                .len(),
+                            ctx.body_bytes(length).await.expect("reusable cache").len(),
                             length
                         );
                         assert_eq!(polls.get(), 2);
@@ -2000,8 +2057,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn body_bytes_drains_once_and_rechecks_each_callers_cap() {
+    #[tokio::test]
+    async fn body_bytes_drains_once_and_rechecks_each_callers_cap() {
         let polls = Rc::new(Cell::new(0_u8));
         let observed_polls = Rc::clone(&polls);
         let body = Body::from_stream(stream::poll_fn(move |_cx| {
@@ -2015,20 +2072,20 @@ mod tests {
         let ctx = ctx("/body", body, PathParams::default());
 
         assert_eq!(
-            block_on(ctx.body_bytes(2)).expect("exact cap"),
+            ctx.body_bytes(2).await.expect("exact cap"),
             Bytes::from_static(b"ok")
         );
-        let stricter = block_on(ctx.body_bytes(1)).expect_err("stricter cached cap");
+        let stricter = ctx.body_bytes(1).await.expect_err("stricter cached cap");
         assert_eq!(stricter.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(
-            block_on(ctx.body_bytes(2)).expect("cached body remains usable"),
+            ctx.body_bytes(2).await.expect("cached body remains usable"),
             Bytes::from_static(b"ok")
         );
         assert_eq!(polls.get(), 2, "the source is drained exactly once");
     }
 
-    #[test]
-    fn initial_drain_overflow_is_sticky_and_never_retries_source() {
+    #[tokio::test]
+    async fn initial_drain_overflow_is_sticky_and_never_retries_source() {
         let polls = Rc::new(Cell::new(0_u8));
         let observed_polls = Rc::clone(&polls);
         let body = Body::from_stream(stream::poll_fn(move |_cx| {
@@ -2037,8 +2094,11 @@ mod tests {
         }));
         let ctx = ctx("/body", body, PathParams::default());
 
-        let first = block_on(ctx.body_bytes(3)).expect_err("overflow");
-        let second = block_on(ctx.body_bytes(usize::MAX)).expect_err("sticky overflow");
+        let first = ctx.body_bytes(3).await.expect_err("overflow");
+        let second = ctx
+            .body_bytes(usize::MAX)
+            .await
+            .expect_err("sticky overflow");
         assert_eq!(first.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(second.status(), first.status());
         assert_eq!(second.message(), first.message());
@@ -2050,29 +2110,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn source_error_replays_typed_fields_without_repolling() {
-        let body = Body::from_stream(stream::iter([Err(EdgeError::bad_gateway_with_reason(
-            "upstream body failed",
-            BadGatewayReason::Transport,
-        ))]));
-        let ctx = ctx("/body", body, PathParams::default());
-
-        for _ in 0_u8..2_u8 {
-            let error = block_on(ctx.body_bytes(32)).expect_err("sticky source error");
-            assert!(matches!(
-                error,
-                EdgeError::BadGateway {
-                    reason: BadGatewayReason::Transport,
-                    ..
-                }
-            ));
-            assert_eq!(error.message(), "upstream body failed");
-        }
-    }
-
-    #[test]
-    fn provider_diagnostics_survive_sticky_body_replay() {
+    #[tokio::test]
+    async fn source_errors_replay_typed_fields_and_diagnostics_without_repolling() {
         use crate::error_detail::{
             FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase,
         };
@@ -2082,6 +2121,7 @@ mod tests {
             cause: FastlyFailureCause::ConnectionRefused,
         };
         for source in [
+            EdgeError::bad_gateway_with_reason("upstream body failed", BadGatewayReason::Transport),
             EdgeError::bad_request_with_detail("fixed request rejection", detail),
             EdgeError::bad_gateway_with_detail(
                 "fixed transport category",
@@ -2096,6 +2136,7 @@ mod tests {
             EdgeError::internal_with_detail(anyhow::anyhow!("fixed internal category"), detail),
         ] {
             let expected_display = source.to_string();
+            let expected_detail = source.provider_failure_detail().copied();
             let expected_message = source.message();
             let expected_kind = source.kind();
             let expected_status = source.status();
@@ -2108,35 +2149,51 @@ mod tests {
             }));
             let context = ctx("/body", body, PathParams::default());
             for _ in 0_u8..2 {
-                let replayed =
-                    block_on(context.body_bytes(32)).expect_err("sticky provider failure");
-                assert_eq!(replayed.provider_failure_detail(), Some(&detail));
-                assert_eq!(replayed.kind(), expected_kind);
-                assert_eq!(replayed.status(), expected_status);
+                let replayed = context
+                    .body_bytes(32)
+                    .await
+                    .expect_err("sticky provider failure");
+                assert_eq!(
+                    replayed.provider_failure_detail(),
+                    expected_detail.as_ref(),
+                    "{expected_display}"
+                );
+                assert_eq!(replayed.kind(), expected_kind, "{expected_display}");
+                assert_eq!(replayed.status(), expected_status, "{expected_display}");
                 if let EdgeError::BadGateway { reason, .. } = &replayed {
                     assert_eq!(*reason, BadGatewayReason::Transport);
                 }
                 if let EdgeError::GatewayTimeout { cause, .. } = &replayed {
                     assert_eq!(*cause, BudgetSource::PerCallTimeout);
                 }
-                assert_eq!(replayed.to_string(), expected_display);
-                assert_eq!(replayed.message(), expected_message);
+                assert_eq!(
+                    replayed.to_string(),
+                    expected_display,
+                    "{expected_kind}: display"
+                );
+                assert_eq!(
+                    replayed.message(),
+                    expected_message,
+                    "{expected_kind}: message"
+                );
             }
             assert_eq!(
                 context
                     .take_body()
                     .expect_err("poisoned body")
                     .provider_failure_detail(),
-                Some(&detail)
+                expected_detail.as_ref(),
+                "{expected_display}: take_body"
             );
             assert_eq!(
                 context
                     .into_request()
                     .expect_err("poisoned request body")
                     .provider_failure_detail(),
-                Some(&detail)
+                expected_detail.as_ref(),
+                "{expected_display}: into_request"
             );
-            assert_eq!(polls.get(), 1);
+            assert_eq!(polls.get(), 1, "{expected_display}: no repoll");
         }
     }
 
@@ -2191,39 +2248,44 @@ mod tests {
         assert_eq!(ctx.body_kind(), BodyKind::Cached { len: 2 });
     }
 
-    #[test]
-    fn expired_read_deadline_wins_and_poison_is_request_timeout() {
-        let mut ctx = ctx("/body", Body::from("available"), PathParams::default());
-        ctx.read_deadline = Some(Deadline::after(Duration::ZERO));
-
-        let first = block_on(ctx.body_bytes(32)).expect_err("expired");
-        let second = block_on(ctx.body_bytes(32)).expect_err("sticky expired");
-        assert_eq!(first.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(second.status(), StatusCode::REQUEST_TIMEOUT);
-        assert!(matches!(second, EdgeError::RequestTimeout { .. }));
+    #[tokio::test]
+    async fn expired_read_deadlines_poison_the_body_under_either_clock() {
+        for (case, injected) in [("process clock", false), ("injected clock", true)] {
+            let mut context = ctx("/body", Body::from("available"), PathParams::default());
+            if injected {
+                let start = MonotonicInstant::now();
+                let now = Arc::new(Mutex::new(start));
+                let observed_now = Arc::clone(&now);
+                context.monotonic_clock =
+                    MonotonicClock::new(move || *observed_now.lock().expect("clock lock"));
+                let deadline = start.checked_add(Duration::from_secs(1)).expect("deadline");
+                context.read_deadline = Some(Deadline::at_instant(deadline));
+                *now.lock().expect("clock lock") = deadline;
+            } else {
+                context.read_deadline = Some(Deadline::after(Duration::ZERO));
+            }
+            let first = context.body_bytes(32).await.expect_err(case);
+            let replay = context.body_bytes(32).await.expect_err(case);
+            assert_eq!(
+                first.status(),
+                StatusCode::REQUEST_TIMEOUT,
+                "{case}: expiry"
+            );
+            assert_eq!(
+                replay.status(),
+                StatusCode::REQUEST_TIMEOUT,
+                "{case}: sticky expiry"
+            );
+            assert!(
+                matches!(replay, EdgeError::RequestTimeout { .. }),
+                "{case}: type"
+            );
+            assert_eq!(context.body_kind(), BodyKind::Poisoned, "{case}: poisoned");
+        }
     }
 
-    #[test]
-    fn injected_clock_controls_read_deadline_and_sticky_poison() {
-        let start = MonotonicInstant::now();
-        let now = Arc::new(Mutex::new(start));
-        let observed_now = Arc::clone(&now);
-        let mut ctx = ctx("/body", Body::from("available"), PathParams::default());
-        ctx.monotonic_clock =
-            MonotonicClock::new(move || *observed_now.lock().expect("clock lock"));
-        let deadline = start.checked_add(Duration::from_secs(1)).expect("deadline");
-        ctx.read_deadline = Some(Deadline::at_instant(deadline));
-        *now.lock().expect("clock lock") = deadline;
-
-        let first = block_on(ctx.body_bytes(32)).expect_err("expired");
-        let second = block_on(ctx.body_bytes(32)).expect_err("sticky expired");
-        assert_eq!(first.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(second.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(ctx.body_kind(), BodyKind::Poisoned);
-    }
-
-    #[test]
-    fn take_body_and_into_request_cover_initial_cached_and_taken() {
+    #[tokio::test]
+    async fn take_body_and_into_request_cover_initial_cached_and_taken() {
         let initial_stream = Body::from_stream(stream::iter([Ok(Bytes::from_static(b"stream"))]));
         let initial = ctx("/initial", initial_stream, PathParams::default());
         assert!(initial.take_body().expect("initial body").is_stream());
@@ -2238,7 +2300,7 @@ mod tests {
 
         let cached = ctx("/cached", Body::from("cached"), PathParams::default());
         assert_eq!(
-            block_on(cached.body_bytes(6)).expect("cache"),
+            cached.body_bytes(6).await.expect("cache"),
             Bytes::from_static(b"cached")
         );
         assert_eq!(
@@ -2248,7 +2310,7 @@ mod tests {
 
         let reassembled = ctx("/request", Body::from("body"), PathParams::default());
         assert_eq!(
-            block_on(reassembled.body_bytes(4)).expect("cache"),
+            reassembled.body_bytes(4).await.expect("cache"),
             Bytes::from_static(b"body")
         );
         let request = reassembled.into_request().expect("reassembled request");
@@ -2259,116 +2321,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn poisoned_into_request_returns_the_stored_error() {
+    #[tokio::test]
+    async fn poisoned_into_request_returns_the_stored_error() {
         let ctx = ctx("/request", Body::from("oversized"), PathParams::default());
-        let first = block_on(ctx.body_bytes(1)).expect_err("overflow");
+        let first = ctx.body_bytes(1).await.expect_err("overflow");
         let later = ctx.into_request().expect_err("poisoned request");
         assert_eq!(later.status(), first.status());
         assert_eq!(later.message(), first.message());
     }
 
-    #[test]
-    fn form_streaming_body_is_bounded_and_supported() {
-        let stream = stream::iter(vec![Ok::<Bytes, anyhow::Error>(Bytes::from("name=demo"))]);
-        let body = Body::from_external_stream(stream);
-        let ctx = ctx("/submit", body, PathParams::default());
-        let parsed: serde_json::Value =
-            block_on(ctx.form_within(DEFAULT_INBOUND_FORM_BYTES)).expect("form data");
-        assert_eq!(
-            parsed.get("name").and_then(|value| value.as_str()),
-            Some("demo")
-        );
-    }
-
-    #[test]
-    fn form_value_deserialises_successfully() {
-        let body = Body::from("name=demo");
-        let ctx = ctx("/submit", body, PathParams::default());
-        let parsed: serde_json::Value =
-            block_on(ctx.form_within(DEFAULT_INBOUND_FORM_BYTES)).expect("form data");
-        assert_eq!(
-            parsed.get("name").and_then(|value| value.as_str()),
-            Some("demo")
-        );
-    }
-
-    #[test]
-    fn invalid_form_returns_bad_request() {
+    #[tokio::test]
+    async fn form_deserializes_buffered_and_streamed_data_and_rejects_wrong_types() {
         #[expect(dead_code, reason = "field exercised only via Deserialize")]
         #[derive(Debug, Deserialize)]
         struct FormData {
             age: u8,
         }
-        let body = Body::from("age=not-a-number");
-        let ctx = ctx("/submit", body, PathParams::default());
-        let err = block_on(ctx.form_within::<FormData>(DEFAULT_INBOUND_FORM_BYTES))
-            .expect_err("expected error");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(err.message().contains("invalid form payload"));
-    }
 
-    #[test]
-    fn invalid_json_returns_bad_request() {
-        for cap in [8, DEFAULT_INBOUND_JSON_BYTES] {
-            let body = Body::from(&b"not json"[..]);
-            let ctx = ctx("/echo", body, PathParams::default());
-            let err =
-                block_on(ctx.json_within::<serde_json::Value>(cap)).expect_err("expected error");
-            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-            assert!(err.message().contains("invalid JSON payload"));
+        let body = Body::from_external_stream(stream::iter([Ok::<Bytes, anyhow::Error>(
+            Bytes::from("name=demo"),
+        )]));
+        for (case, input) in [("buffered", Body::from("name=demo")), ("streamed", body)] {
+            let context = ctx("/submit", input, PathParams::default());
+            let parsed: serde_json::Value = context
+                .form_within(DEFAULT_INBOUND_FORM_BYTES)
+                .await
+                .expect(case);
+            assert_eq!(
+                parsed.get("name").and_then(|value| value.as_str()),
+                Some("demo"),
+                "{case}: name"
+            );
         }
+        let invalid = ctx(
+            "/submit",
+            Body::from("age=not-a-number"),
+            PathParams::default(),
+        );
+        let error = invalid
+            .form_within::<FormData>(DEFAULT_INBOUND_FORM_BYTES)
+            .await
+            .expect_err("invalid form");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(error.message().contains("invalid form payload"));
     }
 
-    #[test]
-    fn invalid_path_returns_bad_request() {
-        #[expect(dead_code, reason = "field exercised only via Deserialize")]
-        #[derive(Debug, Deserialize)]
-        struct NumericPath {
-            id: u32,
-        }
-        let debug = format!("{:?}", NumericPath { id: 0 });
-        assert!(debug.contains('0'));
-        let ctx = ctx("/items/foo", Body::empty(), params(&[("id", "foo")]));
-        let err = ctx.path::<NumericPath>().expect_err("expected error");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(err.message().contains("invalid path parameters"));
-    }
-
-    #[test]
-    fn invalid_query_returns_bad_request() {
-        #[expect(dead_code, reason = "field exercised only via Deserialize")]
-        #[derive(Debug, Deserialize)]
-        struct Query {
-            page: u8,
-        }
-        let debug = format!("{:?}", Query { page: 0 });
-        assert!(debug.contains('0'));
-        let ctx = ctx("/items?page=foo", Body::empty(), PathParams::default());
-        let err = ctx.query::<Query>().expect_err("expected error");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(err.message().contains("invalid query string"));
-    }
-
-    #[test]
-    fn json_deserialises_from_body() {
+    #[tokio::test]
+    async fn json_deserializes_successfully() {
         #[derive(Debug, Deserialize, Serialize, PartialEq)]
         struct Payload {
             name: String,
         }
-        let body = Body::json(&Payload {
+        let data = Payload {
             name: "demo".into(),
-        })
-        .expect("json body");
-        let ctx = ctx("/echo", body, PathParams::default());
-        let parsed: Payload =
-            block_on(ctx.json_within(DEFAULT_INBOUND_JSON_BYTES)).expect("json payload");
-        assert_eq!(
-            parsed,
-            Payload {
-                name: "demo".into()
-            }
+        };
+        let valid = ctx(
+            "/echo",
+            Body::json(&data).expect("JSON body"),
+            PathParams::default(),
         );
+        assert_eq!(
+            valid
+                .json_within::<Payload>(DEFAULT_INBOUND_JSON_BYTES)
+                .await
+                .expect("JSON payload"),
+            data
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_json_returns_bad_request() {
+        for cap in [8, DEFAULT_INBOUND_JSON_BYTES] {
+            let invalid = ctx("/echo", Body::from(&b"not json"[..]), PathParams::default());
+            let error = invalid
+                .json_within::<serde_json::Value>(cap)
+                .await
+                .expect_err("expected bad request");
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "cap {cap}: status");
+            assert!(
+                error.message().contains("invalid JSON payload"),
+                "cap {cap}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2391,38 +2425,60 @@ mod tests {
     // tests against a wired `KvRegistry`.
 
     #[test]
-    fn path_deserialises_successfully() {
-        let ctx = ctx("/items/42", Body::empty(), params(&[("id", "42")]));
-        let parsed: PathData = ctx.path().expect("path parameters");
-        assert_eq!(parsed, PathData { id: "42".into() });
-        let serialized = serde_json::to_string(&parsed).expect("serialize");
-        assert!(serialized.contains("42"));
-    }
-
-    #[test]
-    fn query_defaults_to_empty_when_missing() {
-        #[derive(Debug, Deserialize, PartialEq)]
-        struct Query {
-            page: Option<u8>,
+    fn path_deserializes_or_reports_invalid_parameters() {
+        #[expect(dead_code, reason = "field exercised only via Deserialize")]
+        #[derive(Debug, Deserialize)]
+        struct NumericPath {
+            id: u32,
         }
-        let ctx = ctx("/items", Body::empty(), PathParams::default());
-        let parsed: Query = ctx.query().expect("query");
-        assert_eq!(parsed.page, None);
+
+        let valid = ctx("/items/42", Body::empty(), params(&[("id", "42")]));
+        let parsed: PathData = valid.path().expect("path parameters");
+        assert_eq!(parsed, PathData { id: "42".into() });
+        assert!(
+            serde_json::to_string(&parsed)
+                .expect("serialize")
+                .contains("42")
+        );
+
+        assert!(format!("{:?}", NumericPath { id: 0 }).contains('0'));
+        let invalid = ctx("/items/foo", Body::empty(), params(&[("id", "foo")]));
+        let error = invalid.path::<NumericPath>().expect_err("invalid path");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(error.message().contains("invalid path parameters"));
     }
 
     #[test]
-    fn query_deserialises_successfully() {
+    fn query_deserializes_or_reports_invalid_parameters() {
         #[derive(Debug, Deserialize, PartialEq)]
         struct Query {
             page: u8,
         }
-        let ctx = ctx("/items?page=5", Body::empty(), PathParams::default());
-        let parsed: Query = ctx.query().expect("query");
-        assert_eq!(parsed, Query { page: 5 });
+        #[derive(Debug, Deserialize)]
+        struct OptionalQuery {
+            page: Option<u8>,
+        }
+
+        let valid = ctx("/items?page=5", Body::empty(), PathParams::default());
+        assert_eq!(
+            valid.query::<Query>().expect("required page"),
+            Query { page: 5 }
+        );
+        let absent = ctx("/items", Body::empty(), PathParams::default());
+        assert_eq!(
+            absent.query::<OptionalQuery>().expect("missing page").page,
+            None
+        );
+
+        assert!(format!("{:?}", Query { page: 0 }).contains('0'));
+        let invalid = ctx("/items?page=foo", Body::empty(), PathParams::default());
+        let error = invalid.query::<Query>().expect_err("invalid query");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(error.message().contains("invalid query string"));
     }
 
-    #[test]
-    fn request_context_accessors_return_expected_values() {
+    #[tokio::test]
+    async fn request_context_accessors_return_expected_values() {
         let mut ctx = ctx(
             "/items/123",
             Body::from("payload"),
@@ -2439,7 +2495,7 @@ mod tests {
         );
         assert_eq!(ctx.path_params().get("id"), Some("123"));
         assert_eq!(
-            block_on(ctx.body_bytes(7)).expect("buffered"),
+            ctx.body_bytes(7).await.expect("buffered"),
             Bytes::from_static(b"payload")
         );
         assert!(ctx.route_metadata().is_none());
@@ -2476,9 +2532,16 @@ mod tests {
             .uri("/kv")
             .body(Body::empty())
             .expect("request");
-        request.extensions_mut().insert(registry);
-
-        let ctx = RequestContext::new(request, PathParams::default());
+        request
+            .extensions_mut()
+            .insert(KvHandle::new(Arc::new(NoopKvStore)));
+        let mut ctx = RequestContext::new(request, PathParams::default());
+        assert!(
+            ctx.kv_store("anything").is_none(),
+            "bare KV handle is not a registry"
+        );
+        assert!(ctx.kv_store_default().is_none(), "no synthetic KV default");
+        ctx.extensions_mut().insert(registry);
         assert!(ctx.kv_store("sessions").is_some());
         assert!(ctx.kv_store("cache").is_some());
         assert!(
@@ -2488,42 +2551,8 @@ mod tests {
         assert!(ctx.kv_store_default().is_some());
     }
 
-    #[test]
-    fn kv_store_returns_none_when_only_legacy_handle_wired() {
-        // Hard-cutoff: a bare `KvHandle` in extensions
-        // is ignored by the registry-aware accessor. Adapter
-        // dispatchers no longer insert bare handles — they
-        // always synthesise a `KvRegistry` from any wired handle
-        // first — so this code path only fires when a test or
-        // callsite bypasses the dispatcher and inserts a bare
-        // handle directly into extensions. The accessor must
-        // surface that as a missing registry (None) rather than
-        // silently upgrading.
-        use crate::key_value_store::{KvHandle, NoopKvStore};
-        use std::sync::Arc;
-
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/kv")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(KvHandle::new(Arc::new(NoopKvStore)));
-
-        let ctx = RequestContext::new(request, PathParams::default());
-        assert!(
-            ctx.kv_store("anything").is_none(),
-            "registry-aware accessor must not auto-upgrade a bare handle"
-        );
-        assert!(
-            ctx.kv_store_default().is_none(),
-            "registry-aware default accessor must not auto-upgrade a bare handle"
-        );
-    }
-
-    #[test]
-    fn config_store_resolves_named_handle_from_registry() {
+    #[tokio::test]
+    async fn config_store_resolves_named_handle_from_registry() {
         use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
         use crate::store_registry::{ConfigRegistry, ConfigStoreBinding, StoreRegistry};
         use std::collections::BTreeMap;
@@ -2574,13 +2603,13 @@ mod tests {
         let ctx = RequestContext::new(request, PathParams::default());
         let resolved = ctx.config_store("analytics").expect("analytics handle");
         assert_eq!(
-            block_on(resolved.get("key")).expect("config value"),
+            resolved.get("key").await.expect("config value"),
             Some(crate::ConfigValue::from("analytics"))
         );
         assert!(ctx.config_store("unknown").is_none());
         let default = ctx.config_store_default().expect("default handle");
         assert_eq!(
-            block_on(default.get("key")).expect("default config value"),
+            default.get("key").await.expect("default config value"),
             Some(crate::ConfigValue::from("primary"))
         );
     }
@@ -2609,96 +2638,25 @@ mod tests {
             .uri("/secrets")
             .body(Body::empty())
             .expect("request");
-        request.extensions_mut().insert(registry);
-
-        let ctx = RequestContext::new(request, PathParams::default());
+        request
+            .extensions_mut()
+            .insert(SecretHandle::new(Arc::new(NoopSecretStore)));
+        let mut ctx = RequestContext::new(request, PathParams::default());
+        assert!(
+            ctx.secret_store_default().is_none(),
+            "no synthetic secret default"
+        );
+        ctx.extensions_mut().insert(registry);
         let bound = ctx.secret_store("default").expect("default bound store");
         assert_eq!(bound.store_name(), "platform-secret-store");
         assert!(ctx.secret_store("unknown").is_none());
         assert!(ctx.secret_store_default().is_some());
     }
 
-    #[test]
-    fn secret_store_default_returns_none_when_only_legacy_handle_wired() {
-        // Hard-cutoff: same semantics as
-        // `kv_store_returns_none_when_only_legacy_handle_wired` —
-        // a bare `SecretHandle` in extensions (a state that
-        // only arises if a test bypasses the dispatcher) must
-        // not auto-upgrade into a synthetic registry.
-        use crate::secret_store::{NoopSecretStore, SecretHandle};
-        use std::sync::Arc;
-
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/secrets")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(SecretHandle::new(Arc::new(NoopSecretStore)));
-
-        let ctx = RequestContext::new(request, PathParams::default());
-        assert!(
-            ctx.secret_store_default().is_none(),
-            "registry-aware default accessor must not auto-upgrade a bare handle"
-        );
-    }
-
     // -- RequestContext::config_store_default_binding / config_store_binding (B8) --
 
     #[test]
-    fn config_store_default_binding_returns_binding_when_registry_present() {
-        use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
-        use crate::store_registry::{ConfigRegistry, ConfigStoreBinding, StoreRegistry};
-        use std::sync::Arc;
-
-        struct AnyStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for AnyStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(None)
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let binding = ConfigStoreBinding {
-            handle: ConfigStoreHandle::new(Arc::new(AnyStore)),
-            default_key: "resolved_key".to_owned(),
-        };
-        let registry: ConfigRegistry = StoreRegistry::single_id("app_config".to_owned(), binding);
-
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/config")
-            .body(Body::empty())
-            .expect("request");
-        request.extensions_mut().insert(registry);
-
-        let ctx = RequestContext::new(request, PathParams::default());
-        let def = ctx.config_store_default_binding().expect("default binding");
-        assert_eq!(def.default_key, "resolved_key");
-    }
-
-    #[test]
-    fn config_store_default_binding_returns_none_when_no_registry() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/config")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        assert!(
-            ctx.config_store_default_binding().is_none(),
-            "no registry -- default binding must be None"
-        );
-    }
-
-    #[test]
-    fn config_store_binding_returns_named_binding_and_none_for_unknown() {
+    fn config_store_bindings_require_a_registry_and_preserve_keys() {
         use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
         use crate::store_registry::{ConfigRegistry, ConfigStoreBinding, StoreRegistry};
         use std::collections::BTreeMap;
@@ -2723,7 +2681,7 @@ mod tests {
                     "primary".to_owned(),
                     ConfigStoreBinding {
                         handle: ConfigStoreHandle::new(Arc::new(AnyStore)),
-                        default_key: "pk".to_owned(),
+                        default_key: "resolved_key".to_owned(),
                     },
                 ),
                 (
@@ -2739,14 +2697,23 @@ mod tests {
             "primary".to_owned(),
         );
 
-        let mut request = request_builder()
+        let request = request_builder()
             .method(Method::GET)
             .uri("/config")
             .body(Body::empty())
             .expect("request");
-        request.extensions_mut().insert(registry);
-
-        let ctx = RequestContext::new(request, PathParams::default());
+        let mut ctx = RequestContext::new(request, PathParams::default());
+        assert!(
+            ctx.config_store_default_binding().is_none(),
+            "no default without a registry"
+        );
+        ctx.extensions_mut().insert(registry);
+        assert_eq!(
+            ctx.config_store_default_binding()
+                .expect("default binding")
+                .default_key,
+            "resolved_key"
+        );
 
         let sec = ctx
             .config_store_binding("secondary")

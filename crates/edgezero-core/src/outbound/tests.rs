@@ -474,8 +474,8 @@ fn proxy_marker_request_setting_round_trips() {
     );
 }
 
-#[test]
-fn proxy_marker_client_resolves_overrides_for_supplied_send_and_batch() {
+#[tokio::test]
+async fn proxy_marker_client_resolves_overrides_for_supplied_send_and_batch() {
     let default_client = HttpClient::with_client(MarkerClient);
     let default_arc = HttpClient::new(Arc::new(MarkerClient));
     assert!(default_client.proxy_marker_enabled());
@@ -506,7 +506,7 @@ fn proxy_marker_client_resolves_overrides_for_supplied_send_and_batch() {
                 setting,
                 "inspection is immutable"
             );
-            let response = block_on(client.send(request)).expect("supplied response");
+            let response = client.send(request).await.expect("supplied response");
             assert_eq!(response.headers().contains_key(PROXY_HEADER), expected);
         }
         let requests = [
@@ -521,9 +521,10 @@ fn proxy_marker_client_resolves_overrides_for_supplied_send_and_batch() {
                 .proxy_marker(setting)
         })
         .collect();
-        let results =
-            block_on(client.send_all_until(requests, Deadline::after(Duration::from_secs(1))))
-                .expect("batch");
+        let results = client
+            .send_all_until(requests, Deadline::after(Duration::from_secs(1)))
+            .await
+            .expect("batch");
         for (slot, expected) in
             results
                 .into_parts()
@@ -642,8 +643,8 @@ fn proxy_marker_off_preserves_upstream_and_consumes_no_header_budget() {
     }
 }
 
-#[test]
-fn ready_driver_retains_terminal_timestamps_before_delivering_preflight_failures() {
+#[tokio::test]
+async fn ready_driver_retains_terminal_timestamps_before_delivering_preflight_failures() {
     let fixture = BatchFixture::new();
     fixture
         .time
@@ -679,7 +680,7 @@ fn ready_driver_retains_terminal_timestamps_before_delivering_preflight_failures
         outcome: Err(EdgeError::bad_request("ready slot")),
     };
     let mut batch = OutboundBatch::from_driver(context, stream::iter([event]), no_owner());
-    let OutboundBatchNext::Item(first) = block_on(batch.next()).expect("preflight") else {
+    let OutboundBatchNext::Item(first) = batch.next().await.expect("preflight") else {
         panic!("expected preflight item");
     };
     assert_eq!(first.index(), 0);
@@ -687,7 +688,7 @@ fn ready_driver_retains_terminal_timestamps_before_delivering_preflight_failures
     fixture
         .time
         .advance_to(fixture.started_at + Duration::from_secs(2));
-    let OutboundBatchNext::Item(second) = block_on(batch.next()).expect("retained result") else {
+    let OutboundBatchNext::Item(second) = batch.next().await.expect("retained result") else {
         panic!("expected retained result");
     };
     assert_eq!(second.index(), 1);
@@ -702,13 +703,13 @@ fn ready_driver_retains_terminal_timestamps_before_delivering_preflight_failures
         "ready slot"
     );
     assert!(matches!(
-        block_on(batch.next()).expect("EOF"),
+        batch.next().await.expect("EOF"),
         OutboundBatchNext::Finished(OutboundBatchTermination::Completed)
     ));
 }
 
-#[test]
-fn ready_driver_cutoff_depends_on_observation_not_timeout_attribution() {
+#[tokio::test]
+async fn ready_driver_cutoff_depends_on_observation_not_timeout_attribution() {
     let fixture = BatchFixture::new();
     fixture
         .time
@@ -732,7 +733,7 @@ fn ready_driver_cutoff_depends_on_observation_not_timeout_attribution() {
         stream::iter([early, at_cutoff, OutboundBatchDriverEvent::Cutoff]),
         no_owner(),
     );
-    let result = block_on(batch.collect()).expect("observation_cutoff");
+    let result = batch.collect().await.expect("observation_cutoff");
     assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
     assert!(matches!(
         result.slots().first(),
@@ -750,8 +751,8 @@ fn ready_driver_cutoff_depends_on_observation_not_timeout_attribution() {
     ));
 }
 
-#[test]
-fn ready_driver_orders_controlled_completions_and_drops_cancelled_work() {
+#[tokio::test]
+async fn ready_driver_orders_controlled_completions_and_drops_cancelled_work() {
     let fixture = BatchFixture::new();
     let drops = Rc::new(Cell::new(0));
     let signal = BodyDropSignal(Rc::clone(&drops));
@@ -787,8 +788,7 @@ fn ready_driver_orders_controlled_completions_and_drops_cancelled_work() {
         .time
         .advance_to(fixture.started_at + Duration::from_millis(3));
     send_second.send(()).expect("second ready");
-    let OutboundBatchNext::Item(item) = block_on(batch.next()).expect("second completes first")
-    else {
+    let OutboundBatchNext::Item(item) = batch.next().await.expect("second completes first") else {
         panic!("expected completion");
     };
     assert_eq!(item.index(), 1);
@@ -798,13 +798,13 @@ fn ready_driver_orders_controlled_completions_and_drops_cancelled_work() {
     assert!(send_first.send(()).is_err());
 }
 
-#[test]
-fn ready_driver_validates_empty_and_premature_drivers() {
+#[tokio::test]
+async fn ready_driver_validates_empty_and_premature_drivers() {
     let fixture = BatchFixture::new();
-    let completed = block_on(
-        OutboundBatch::from_driver(fixture.context(0), stream::empty(), no_owner()).collect(),
-    )
-    .expect("empty completion");
+    let completed = OutboundBatch::from_driver(fixture.context(0), stream::empty(), no_owner())
+        .collect()
+        .await
+        .expect("empty completion");
     assert_eq!(completed.termination(), OutboundBatchTermination::Completed);
     let budget = dispatch_budget(
         &OutboundRequest::get("https://example.com").expect("request"),
@@ -824,9 +824,10 @@ fn ready_driver_validates_empty_and_premature_drivers() {
         )],
         super::OutboundScope::capture(Rc::new(super::IndependentOutboundProgress)),
     );
-    let failure =
-        block_on(OutboundBatch::from_driver(context, stream::empty(), no_owner()).collect())
-            .expect_err("missing future");
+    let failure = OutboundBatch::from_driver(context, stream::empty(), no_owner())
+        .collect()
+        .await
+        .expect_err("missing future");
     assert!(matches!(failure.error(), EdgeError::Internal { .. }));
     assert!(matches!(
         failure.slots().get(1),
@@ -834,8 +835,8 @@ fn ready_driver_validates_empty_and_premature_drivers() {
     ));
 }
 
-#[test]
-fn ready_driver_cutoff_releases_pending_work_before_reporting_finished() {
+#[tokio::test]
+async fn ready_driver_cutoff_releases_pending_work_before_reporting_finished() {
     let fixture = BatchFixture::new();
     let drops = Rc::new(Cell::new(0));
     let signal = BodyDropSignal(Rc::clone(&drops));
@@ -855,7 +856,7 @@ fn ready_driver_cutoff_releases_pending_work_before_reporting_finished() {
         }),
     );
     assert!(matches!(
-        block_on(batch.next()).expect("cutoff"),
+        batch.next().await.expect("cutoff"),
         OutboundBatchNext::Finished(OutboundBatchTermination::Cutoff)
     ));
     assert_eq!(
@@ -871,8 +872,8 @@ fn ready_driver_cutoff_releases_pending_work_before_reporting_finished() {
     );
 }
 
-#[test]
-fn batch_terminal_and_poisoned_states_release_the_driver_while_retained() {
+#[tokio::test]
+async fn batch_terminal_and_poisoned_states_release_the_driver_while_retained() {
     let fixture = BatchFixture::new();
     for (count, events) in [
         (1, vec![OutboundBatchDriverEvent::Cutoff]),
@@ -897,13 +898,13 @@ fn batch_terminal_and_poisoned_states_release_the_driver_while_retained() {
         });
         fixture.time.advance_to(fixture.cutoff.instant());
         let mut batch = OutboundBatch::from_driver(fixture.context(count), driver, no_owner());
-        while matches!(block_on(batch.next()), Ok(OutboundBatchNext::Item(_))) {}
+        while matches!(batch.next().await, Ok(OutboundBatchNext::Item(_))) {}
         assert_eq!(
             drops.get(),
             1,
             "a retained terminal batch must not retain its driver"
         );
-        let _terminal_again = block_on(batch.next());
+        let _terminal_again = batch.next().await;
         drop(batch);
         assert_eq!(drops.get(), 1, "driver must release exactly once");
     }
@@ -948,8 +949,8 @@ fn response_decoding_request_option_round_trips() {
     assert_eq!(choice, ResponseDecoding::Original);
 }
 
-#[test]
-fn original_coding_skips_decoder_but_keeps_transport_caps() {
+#[tokio::test]
+async fn original_coding_skips_decoder_but_keeps_transport_caps() {
     for (coding, payload, range) in ["gzip", "deflate", "br", "unknown", "gzip, br", "gzip;"]
         .into_iter()
         .map(|coding| (coding, b"raw!".as_slice(), "bytes 0-3/8"))
@@ -989,7 +990,7 @@ fn original_coding_skips_decoder_but_keeps_transport_caps() {
                 let output =
                     apply_response_body_policy(source, &mut headers, policy).expect("raw policy");
                 assert_eq!(headers, original, "{coding} {choice:?} {status}");
-                let chunks = block_on(output.collect::<Vec<_>>());
+                let chunks = output.collect::<Vec<_>>().await;
                 let mut bytes = Vec::new();
                 for chunk in chunks {
                     let chunk = chunk.expect("no decoder and no decoded cap");
@@ -1052,8 +1053,8 @@ fn original_coding_declared_caps_fail_before_polling() {
     }
 }
 
-#[test]
-fn original_coding_observed_caps_and_source_errors_are_preserved() {
+#[tokio::test]
+async fn original_coding_observed_caps_and_source_errors_are_preserved() {
     for response_mode in [
         ResponseMode::Buffered { max_bytes: 4 },
         ResponseMode::Streamed,
@@ -1069,7 +1070,7 @@ fn original_coding_observed_caps_and_source_errors_are_preserved() {
         let source = stream::iter([Ok(Bytes::from_static(b"raw!"))]).boxed_local();
         let output = apply_response_body_policy(source, &mut headers, policy).expect("lazy policy");
         assert!(matches!(
-            block_on(collect_response_stream(output, 4)),
+            collect_response_stream(output, 4).await,
             Err(EdgeError::ResponseTooLarge {
                 reason: ResponseLimitReason::EncodedBody,
                 ..
@@ -1083,7 +1084,7 @@ fn original_coding_observed_caps_and_source_errors_are_preserved() {
         .boxed_local();
         let output = apply_response_body_policy(source, &mut headers, policy).expect("lazy policy");
         assert!(matches!(
-            block_on(collect_response_stream(output, 4)),
+            collect_response_stream(output, 4).await,
             Err(EdgeError::GatewayTimeout {
                 cause: BudgetSource::RequestDeadline,
                 ..
@@ -1099,7 +1100,7 @@ fn original_coding_observed_caps_and_source_errors_are_preserved() {
     };
     let output = apply_response_body_policy(source, &mut headers, policy).expect("raw policy");
     assert!(matches!(
-        block_on(collect_response_stream(output, 3)),
+        collect_response_stream(output, 3).await,
         Err(EdgeError::ResponseTooLarge {
             reason: ResponseLimitReason::BufferedBody,
             ..
@@ -1107,8 +1108,8 @@ fn original_coding_observed_caps_and_source_errors_are_preserved() {
     ));
 }
 
-#[test]
-fn original_identity_retains_declared_and_observed_decoded_caps() {
+#[tokio::test]
+async fn original_identity_retains_declared_and_observed_decoded_caps() {
     for choice in [ResponseDecoding::Decode, ResponseDecoding::Original] {
         for status in [StatusCode::OK, StatusCode::PARTIAL_CONTENT] {
             for response_mode in [
@@ -1143,8 +1144,11 @@ fn original_identity_retains_declared_and_observed_decoded_caps() {
                             max_encoded_response_bytes: Some(20),
                             ..body_policy()
                         };
-                        let result = apply_response_body_policy(source, &mut headers, policy)
-                            .and_then(|output| block_on(collect_response_stream(output, 20)));
+                        let result = match apply_response_body_policy(source, &mut headers, policy)
+                        {
+                            Ok(output) => collect_response_stream(output, 20).await,
+                            Err(error) => Err(error),
+                        };
                         if exceeds {
                             assert!(matches!(
                                 result,
@@ -1193,8 +1197,8 @@ fn body_policy_rejects_declared_limits_without_polling_or_rewriting_headers() {
     assert!(headers.contains_key("content-length"));
 }
 
-#[test]
-fn original_coding_preserves_normalization_precedence() {
+#[tokio::test]
+async fn original_coding_preserves_normalization_precedence() {
     for choice in [ResponseDecoding::Decode, ResponseDecoding::Original] {
         for status in [StatusCode::OK, StatusCode::PARTIAL_CONTENT] {
             for response_mode in [
@@ -1231,7 +1235,7 @@ fn original_coding_preserves_normalization_precedence() {
                 assert!(!headers.contains_key("content-encoding"));
                 assert!(!headers.contains_key("content-length"));
                 assert!(matches!(
-                    block_on(collect_response_stream(output, 20)),
+                    collect_response_stream(output, 20).await,
                     Err(EdgeError::ResponseTooLarge {
                         reason: ResponseLimitReason::DecodedBody,
                         ..
@@ -1260,7 +1264,7 @@ fn original_coding_preserves_normalization_precedence() {
                     .expect("malformed coding passthrough");
                 assert_eq!(headers, normalized);
                 assert_eq!(
-                    block_on(collect_response_stream(output, 20)).expect("raw body"),
+                    collect_response_stream(output, 20).await.expect("raw body"),
                     b"ab".as_slice()
                 );
 
@@ -1277,8 +1281,8 @@ fn original_coding_preserves_normalization_precedence() {
     }
 }
 
-#[test]
-fn original_coding_retains_valid_compressed_bytes_and_representation_fields() {
+#[tokio::test]
+async fn original_coding_retains_valid_compressed_bytes_and_representation_fields() {
     let plain = b"decoded body";
     let mut gzip = GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(plain).expect("gzip");
@@ -1335,7 +1339,9 @@ fn original_coding_retains_valid_compressed_bytes_and_representation_fields() {
                     apply_response_body_policy(source, &mut headers, policy).expect("raw policy");
                 assert_eq!(headers, normalized);
                 assert_eq!(
-                    block_on(collect_response_stream(output, 256)).expect("original bytes"),
+                    collect_response_stream(output, 256)
+                        .await
+                        .expect("original bytes"),
                     encoded
                 );
             }
@@ -1343,8 +1349,8 @@ fn original_coding_retains_valid_compressed_bytes_and_representation_fields() {
     }
 }
 
-#[test]
-fn body_policy_decodes_recognized_codings_before_rechunking() {
+#[tokio::test]
+async fn body_policy_decodes_recognized_codings_before_rechunking() {
     let plain = b"decoded body";
     let mut gzip = GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(plain).expect("gzip");
@@ -1371,7 +1377,7 @@ fn body_policy_decodes_recognized_codings_before_rechunking() {
         let output = apply_response_body_policy(source, &mut headers, policy).expect("policy");
         assert!(!headers.contains_key("content-encoding"));
         assert!(!headers.contains_key("content-length"));
-        let chunks = block_on(output.collect::<Vec<_>>());
+        let chunks = output.collect::<Vec<_>>().await;
         let mut collected = Vec::new();
         for chunk in chunks {
             let bytes = chunk.expect("decoded chunk");
@@ -1415,8 +1421,8 @@ fn assert_preserved_source_variant(error: &EdgeError, case: usize) {
     }
 }
 
-#[test]
-fn provider_diagnostics_survive_response_body_policy_and_collection() {
+#[tokio::test]
+async fn provider_diagnostics_survive_response_body_policy_and_collection() {
     use crate::error_detail::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
 
     let detail = ProviderFailureDetail::Fastly {
@@ -1476,10 +1482,10 @@ fn provider_diagnostics_survive_response_body_policy_and_collection() {
                     policy.status = status;
                     let output =
                         apply_response_body_policy(source, &mut headers, policy).expect("policy");
-                    let retained = block_on(
-                        response_with_body(Body::from_stream(output)).into_bytes_bounded(512),
-                    )
-                    .expect_err("original source failure");
+                    let retained = response_with_body(Body::from_stream(output))
+                        .into_bytes_bounded(512)
+                        .await
+                        .expect_err("original source failure");
                     assert_eq!(retained.provider_failure_detail(), Some(&detail));
                     assert_eq!(retained.to_string(), expected_display);
                     assert_eq!(retained.message(), expected_message);
@@ -1540,8 +1546,8 @@ fn caller_collection_deadline_waits_for_a_pending_source_to_resume() {
     assert!(time.waiters.lock().unwrap().is_empty());
 }
 
-#[test]
-fn provider_diagnostics_survive_bounded_collection_deadline() {
+#[tokio::test]
+async fn provider_diagnostics_survive_bounded_collection_deadline() {
     use crate::error_detail::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
 
     let detail = ProviderFailureDetail::Fastly {
@@ -1576,21 +1582,18 @@ fn provider_diagnostics_survive_bounded_collection_deadline() {
             });
             let source = stream::iter(item).boxed_local();
             let result = if via_response {
-                block_on(
-                    OutboundResponse::new(
-                        Method::GET,
-                        StatusCode::OK,
-                        HeaderMap::new(),
-                        Body::from_stream(source),
-                        clock,
-                        super::ContentTypeProvenance::Unknown,
-                    )
-                    .into_bytes_bounded_until(32, deadline),
+                OutboundResponse::new(
+                    Method::GET,
+                    StatusCode::OK,
+                    HeaderMap::new(),
+                    Body::from_stream(source),
+                    clock,
+                    super::ContentTypeProvenance::Unknown,
                 )
+                .into_bytes_bounded_until(32, deadline)
+                .await
             } else {
-                block_on(super::collect_response_stream_until_with_clock(
-                    source, 32, deadline, &clock,
-                ))
+                super::collect_response_stream_until_with_clock(source, 32, deadline, &clock).await
             };
             let error = result.expect_err("post-ready deadline wins");
             assert_eq!(error.provider_failure_detail(), expected);
@@ -1606,8 +1609,8 @@ fn provider_diagnostics_survive_bounded_collection_deadline() {
     }
 }
 
-#[test]
-fn body_policy_passthrough_preserves_headers_and_bypasses_decoded_limit_only() {
+#[tokio::test]
+async fn body_policy_passthrough_preserves_headers_and_bypasses_decoded_limit_only() {
     for coding in ["unknown", "gzip, br", "gzip;"] {
         let mut headers = HeaderMap::new();
         headers.insert("content-encoding", HeaderValue::from_static(coding));
@@ -1623,7 +1626,9 @@ fn body_policy_passthrough_preserves_headers_and_bypasses_decoded_limit_only() {
         );
         assert!(headers.contains_key("content-length"));
         assert_eq!(
-            block_on(collect_response_stream(output, 4)).expect("passthrough"),
+            collect_response_stream(output, 4)
+                .await
+                .expect("passthrough"),
             Bytes::from_static(b"abcd")
         );
     }
@@ -1634,7 +1639,7 @@ fn body_policy_passthrough_preserves_headers_and_bypasses_decoded_limit_only() {
     let source = stream::iter([Ok(Bytes::from_static(b"ab"))]).boxed_local();
     let mut output = apply_response_body_policy(source, &mut headers, policy).expect("identity");
     assert!(matches!(
-        block_on(output.next()),
+        output.next().await,
         Some(Err(EdgeError::ResponseTooLarge {
             reason: ResponseLimitReason::DecodedBody,
             ..
@@ -1642,8 +1647,8 @@ fn body_policy_passthrough_preserves_headers_and_bypasses_decoded_limit_only() {
     ));
 }
 
-#[test]
-fn body_policy_encoded_limit_precedes_decoder_and_preserves_source_errors() {
+#[tokio::test]
+async fn body_policy_encoded_limit_precedes_decoder_and_preserves_source_errors() {
     let mut headers = HeaderMap::new();
     headers.insert("content-encoding", HeaderValue::from_static("gzip"));
     let mut policy = body_policy();
@@ -1651,7 +1656,7 @@ fn body_policy_encoded_limit_precedes_decoder_and_preserves_source_errors() {
     let source = stream::iter([Ok(Bytes::from_static(b"invalid gzip"))]).boxed_local();
     let output = apply_response_body_policy(source, &mut headers, policy).expect("policy");
     assert!(matches!(
-        block_on(collect_response_stream(output, 32)),
+        collect_response_stream(output, 32).await,
         Err(EdgeError::ResponseTooLarge {
             reason: ResponseLimitReason::EncodedBody,
             ..
@@ -1669,7 +1674,7 @@ fn body_policy_encoded_limit_precedes_decoder_and_preserves_source_errors() {
         let output =
             apply_response_body_policy(source, &mut headers, body_policy()).expect("policy");
         assert!(matches!(
-            block_on(collect_response_stream(output, 32)),
+            collect_response_stream(output, 32).await,
             Err(EdgeError::GatewayTimeout {
                 cause: BudgetSource::RequestDeadline,
                 ..
@@ -1678,8 +1683,8 @@ fn body_policy_encoded_limit_precedes_decoder_and_preserves_source_errors() {
     }
 }
 
-#[test]
-fn batch_ledger_preserves_an_on_time_terminal_outcome() {
+#[tokio::test]
+async fn batch_ledger_preserves_an_on_time_terminal_outcome() {
     let mut fixture = BatchFixture::new();
     fixture.cutoff = Deadline::at_instant(fixture.started_at + Duration::from_millis(10));
     fixture
@@ -1691,7 +1696,7 @@ fn batch_ledger_preserves_an_on_time_terminal_outcome() {
     fixture
         .time
         .advance_to(fixture.started_at + Duration::from_millis(20));
-    let OutboundBatchNext::Item(item) = block_on(batch.next()).expect("on-time outcome") else {
+    let OutboundBatchNext::Item(item) = batch.next().await.expect("on-time outcome") else {
         panic!("expected on-time terminal outcome");
     };
     assert_eq!(item.index(), 3);
@@ -1703,8 +1708,8 @@ fn batch_ledger_preserves_an_on_time_terminal_outcome() {
         .expect("successful on-time outcome");
 }
 
-#[test]
-fn batch_ledger_rejects_an_outcome_observed_at_observation_cutoff() {
+#[tokio::test]
+async fn batch_ledger_rejects_an_outcome_observed_at_observation_cutoff() {
     let mut fixture = BatchFixture::new();
     fixture.cutoff = Deadline::at_instant(fixture.started_at + Duration::from_millis(10));
     fixture.time.advance_to(fixture.cutoff.instant());
@@ -1720,7 +1725,7 @@ fn batch_ledger_rejects_an_outcome_observed_at_observation_cutoff() {
         ]),
         no_owner(),
     );
-    let result = block_on(batch.collect()).expect("cutoff");
+    let result = batch.collect().await.expect("cutoff");
     assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
     assert!(matches!(
         result.slots(),
@@ -1728,8 +1733,8 @@ fn batch_ledger_rejects_an_outcome_observed_at_observation_cutoff() {
     ));
 }
 
-#[test]
-fn batch_ledger_preserves_an_early_observation_cutoff_attributed_timeout() {
+#[tokio::test]
+async fn batch_ledger_preserves_an_early_observation_cutoff_attributed_timeout() {
     let mut fixture = BatchFixture::new();
     fixture.cutoff = Deadline::at_instant(fixture.started_at + Duration::from_millis(10));
     fixture
@@ -1745,7 +1750,7 @@ fn batch_ledger_preserves_an_early_observation_cutoff_attributed_timeout() {
     };
     let mut batch =
         OutboundBatch::from_driver(fixture.context(1), stream::iter([event]), no_owner());
-    let OutboundBatchNext::Item(item) = block_on(batch.next()).expect("early phase timeout") else {
+    let OutboundBatchNext::Item(item) = batch.next().await.expect("early phase timeout") else {
         panic!("expected early phase timeout");
     };
     assert_eq!(item.result().elapsed, Duration::from_millis(1));
@@ -1758,8 +1763,8 @@ fn batch_ledger_preserves_an_early_observation_cutoff_attributed_timeout() {
     ));
 }
 
-#[test]
-fn batch_ledger_maps_a_backward_terminal_sample_to_internal() {
+#[tokio::test]
+async fn batch_ledger_maps_a_backward_terminal_sample_to_internal() {
     let fixture = BatchFixture::new();
     let context = fixture.context(5);
     let completed_at = fixture
@@ -1769,8 +1774,7 @@ fn batch_ledger_maps_a_backward_terminal_sample_to_internal() {
     fixture.time.advance_to(completed_at);
     let mut batch =
         OutboundBatch::from_driver(context, stream::iter([fixture.observation(4)]), no_owner());
-    let OutboundBatchNext::Item(item) =
-        block_on(batch.next()).expect("clock fault remains terminal")
+    let OutboundBatchNext::Item(item) = batch.next().await.expect("clock fault remains terminal")
     else {
         panic!("expected clock fault outcome");
     };
@@ -1820,18 +1824,20 @@ fn response_with_body(body: Body) -> OutboundResponse {
     )
 }
 
-#[test]
-fn buffered_collection_limit_is_independent() {
+#[tokio::test]
+async fn buffered_collection_limit_is_independent() {
     let source = Body::from_stream(stream::iter([
         Ok(Bytes::from_static(b"ab")),
         Ok(Bytes::from_static(b"cd")),
     ]))
     .into_stream()
     .expect("stream");
-    let bytes = block_on(collect_response_stream(source, 4)).expect("exact cap");
+    let bytes = collect_response_stream(source, 4).await.expect("exact cap");
     assert_eq!(bytes, Bytes::from_static(b"abcd"));
 
-    let error = block_on(response_with_body(Body::from("raw-passthrough")).into_bytes_bounded(3))
+    let error = response_with_body(Body::from("raw-passthrough"))
+        .into_bytes_bounded(3)
+        .await
         .expect_err("final cap");
     assert!(matches!(
         error,
@@ -1975,8 +1981,8 @@ fn dispatch_budget_selects_and_attributes_minimum() {
     ));
 }
 
-#[test]
-fn encoded_limit_stops_before_decoder() {
+#[tokio::test]
+async fn encoded_limit_stops_before_decoder() {
     let polls = Rc::new(Cell::new(0_usize));
     let observed = Rc::clone(&polls);
     let source = Body::from_stream(
@@ -1989,7 +1995,9 @@ fn encoded_limit_stops_before_decoder() {
     .into_stream()
     .expect("stream");
     let mut limited = limit_encoded_stream(source, Some(3));
-    let error = block_on(limited.next())
+    let error = limited
+        .next()
+        .await
         .expect("limit result")
         .expect_err("over limit");
     assert!(matches!(
@@ -2000,11 +2008,11 @@ fn encoded_limit_stops_before_decoder() {
         }
     ));
     assert_eq!(polls.get(), 1);
-    assert!(block_on(limited.next()).is_none());
+    assert!(limited.next().await.is_none());
 }
 
-#[test]
-fn terminal_stream_error_releases_source_before_yield() {
+#[tokio::test]
+async fn terminal_stream_error_releases_source_before_yield() {
     struct DropSignal(Rc<Cell<usize>>);
 
     #[expect(
@@ -2025,7 +2033,9 @@ fn terminal_stream_error_releases_source_before_yield() {
     })
     .boxed_local();
     let mut limited = limit_encoded_stream(limit_source, Some(3));
-    block_on(limited.next())
+    limited
+        .next()
+        .await
         .expect("limit result")
         .expect_err("over limit");
     assert_eq!(limit_drops.get(), 1_usize);
@@ -2038,40 +2048,43 @@ fn terminal_stream_error_releases_source_before_yield() {
     })
     .boxed_local();
     let mut limited = limit_decoded_stream(source_error, Some(3));
-    block_on(limited.next())
+    limited
+        .next()
+        .await
         .expect("source result")
         .expect_err("source error");
     assert_eq!(source_drops.get(), 1_usize);
 }
 
-#[test]
-fn http_client_delegates_send_and_empty_batch_collection() {
+#[tokio::test]
+async fn http_client_delegates_send_and_empty_batch_collection() {
     let client = HttpClient::with_client(MockClient {
         batch_calls: AtomicUsize::new(0),
         send_calls: AtomicUsize::new(0),
         time: TestTime::new(MonotonicInstant::now()),
     });
 
-    let response = block_on(
-        client.send(
+    let response = client
+        .send(
             OutboundRequest::post("https://example.com")
                 .expect("request")
                 .body("request"),
-        ),
-    )
-    .expect("response");
+        )
+        .await
+        .expect("response");
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response.body().as_bytes(), Some(b"single".as_slice()));
 
-    let empty =
-        block_on(client.send_all_until(Vec::new(), Deadline::after(Duration::from_secs(1))))
-            .expect("valid empty batch");
+    let empty = client
+        .send_all_until(Vec::new(), Deadline::after(Duration::from_secs(1)))
+        .await
+        .expect("valid empty batch");
     assert!(empty.slots().is_empty());
     assert_eq!(empty.termination(), OutboundBatchTermination::Completed);
 }
 
-#[test]
-fn batch_next_yields_completion_order_and_collection_restores_input_order() {
+#[tokio::test]
+async fn batch_next_yields_completion_order_and_collection_restores_input_order() {
     let client = HttpClient::with_client(MockClient {
         batch_calls: AtomicUsize::new(0),
         send_calls: AtomicUsize::new(0),
@@ -2086,13 +2099,12 @@ fn batch_next_yields_completion_order_and_collection_restores_input_order() {
 
     let observation_cutoff = Deadline::after(Duration::from_secs(1));
     let mut batch = client.start_batch_until(requests, observation_cutoff);
-    let OutboundBatchNext::Item(first) = block_on(batch.next()).expect("valid batch driver") else {
+    let OutboundBatchNext::Item(first) = batch.next().await.expect("valid batch driver") else {
         panic!("expected first completion");
     };
     assert_eq!(first.index(), 2);
     assert_eq!(first.result().elapsed, Duration::from_millis(1));
-    let OutboundBatchNext::Item(second) = block_on(batch.next()).expect("valid batch driver")
-    else {
+    let OutboundBatchNext::Item(second) = batch.next().await.expect("valid batch driver") else {
         panic!("expected second completion");
     };
     assert_eq!(second.index(), 1);
@@ -2100,12 +2112,12 @@ fn batch_next_yields_completion_order_and_collection_restores_input_order() {
         second.result().outcome,
         Err(EdgeError::BadGateway { .. })
     ));
-    let OutboundBatchNext::Item(third) = block_on(batch.next()).expect("valid batch driver") else {
+    let OutboundBatchNext::Item(third) = batch.next().await.expect("valid batch driver") else {
         panic!("expected third completion");
     };
     assert_eq!(third.index(), 0);
     assert!(matches!(
-        block_on(batch.next()).expect("valid batch driver"),
+        batch.next().await.expect("valid batch driver"),
         OutboundBatchNext::Finished(OutboundBatchTermination::Completed)
     ));
 
@@ -2115,8 +2127,10 @@ fn batch_next_yields_completion_order_and_collection_restores_input_order() {
             .expect("two"),
         OutboundRequest::post("https://example.com/three").expect("three"),
     ];
-    let results =
-        block_on(client.send_all_until(requests, observation_cutoff)).expect("valid batch driver");
+    let results = client
+        .send_all_until(requests, observation_cutoff)
+        .await
+        .expect("valid batch driver");
     assert_eq!(results.termination(), OutboundBatchTermination::Completed);
     assert_eq!(results.slots().len(), 3);
     let [
@@ -2135,8 +2149,8 @@ fn batch_next_yields_completion_order_and_collection_restores_input_order() {
     third.outcome.as_ref().expect("third slot success");
 }
 
-#[test]
-fn two_slot_batches_separate_completion_and_input_index_order() {
+#[tokio::test]
+async fn two_slot_batches_separate_completion_and_input_index_order() {
     let time = TestTime::new(MonotonicInstant::now());
     let observation_cutoff = time.pair().clock().deadline_after(Duration::from_secs(1));
     let client = HttpClient::with_client(MockClient {
@@ -2152,7 +2166,7 @@ fn two_slot_batches_separate_completion_and_input_index_order() {
         ]
     };
     let mut batch = client.start_batch_until(requests(), observation_cutoff);
-    let OutboundBatchNext::Item(first) = block_on(batch.next()).expect("valid batch driver") else {
+    let OutboundBatchNext::Item(first) = batch.next().await.expect("valid batch driver") else {
         panic!("slot one completes first");
     };
     assert_eq!(first.index(), 1);
@@ -2161,19 +2175,20 @@ fn two_slot_batches_separate_completion_and_input_index_order() {
         first.result().outcome,
         Err(EdgeError::BadGateway { .. })
     ));
-    let OutboundBatchNext::Item(second) = block_on(batch.next()).expect("valid batch driver")
-    else {
+    let OutboundBatchNext::Item(second) = batch.next().await.expect("valid batch driver") else {
         panic!("slot zero completes second");
     };
     assert_eq!(second.index(), 0);
     assert_eq!(second.result().elapsed, Duration::from_millis(2));
     second.result().outcome.as_ref().expect("slot zero success");
     assert!(matches!(
-        block_on(batch.next()).expect("valid batch driver"),
+        batch.next().await.expect("valid batch driver"),
         OutboundBatchNext::Finished(OutboundBatchTermination::Completed)
     ));
 
-    let collected = block_on(client.send_all_until(requests(), observation_cutoff))
+    let collected = client
+        .send_all_until(requests(), observation_cutoff)
+        .await
         .expect("equivalent batch collection");
     assert_eq!(collected.termination(), OutboundBatchTermination::Completed);
     let [
@@ -2234,8 +2249,8 @@ fn batch_next_is_cancellation_safe_and_cancel_reports_unresolved_indices() {
     assert_eq!(batch.cancel(), vec![0, 2]);
 }
 
-#[test]
-fn batch_collection_reports_cutoff_and_preserves_unresolved_slots() {
+#[tokio::test]
+async fn batch_collection_reports_cutoff_and_preserves_unresolved_slots() {
     let fixture = BatchFixture::new();
     let event = fixture.observation(2);
     fixture.time.advance_to(fixture.cutoff.instant());
@@ -2245,7 +2260,7 @@ fn batch_collection_reports_cutoff_and_preserves_unresolved_slots() {
         no_owner(),
     );
 
-    let results = block_on(batch.collect()).expect("valid cutoff");
+    let results = batch.collect().await.expect("valid cutoff");
     assert_eq!(results.termination(), OutboundBatchTermination::Cutoff);
     assert!(matches!(
         results.slots().first(),
@@ -2261,12 +2276,14 @@ fn batch_collection_reports_cutoff_and_preserves_unresolved_slots() {
     ));
 }
 
-#[test]
-fn batch_cutoff_constructor_reports_every_slot_unresolved() {
+#[tokio::test]
+async fn batch_cutoff_constructor_reports_every_slot_unresolved() {
     let fixture = BatchFixture::new();
     fixture.time.advance_to(fixture.cutoff.instant());
-    let results =
-        block_on(OutboundBatch::cutoff(fixture.context(3)).collect()).expect("valid cutoff");
+    let results = OutboundBatch::cutoff(fixture.context(3))
+        .collect()
+        .await
+        .expect("valid cutoff");
 
     assert_eq!(results.termination(), OutboundBatchTermination::Cutoff);
     assert_eq!(results.slots().len(), 3);
@@ -2278,36 +2295,8 @@ fn batch_cutoff_constructor_reports_every_slot_unresolved() {
     );
 }
 
-#[test]
-fn batch_collection_rejects_premature_driver_end() {
-    let fixture = BatchFixture::new();
-    let batch = OutboundBatch::from_driver(
-        fixture.context(3),
-        stream::iter([fixture.observation(2)]),
-        no_owner(),
-    );
-
-    let failure = block_on(batch.collect()).expect_err("premature EOF must fail");
-    assert_eq!(
-        failure.error().to_string(),
-        "internal error: outbound batch driver ended before every slot resolved"
-    );
-    assert!(matches!(
-        failure.slots().first(),
-        Some(OutboundCollectedSlot::Unresolved)
-    ));
-    assert!(matches!(
-        failure.slots().get(1),
-        Some(OutboundCollectedSlot::Unresolved)
-    ));
-    assert!(matches!(
-        failure.slots().get(2),
-        Some(OutboundCollectedSlot::Resolved(_))
-    ));
-}
-
-#[test]
-fn batch_collection_preserves_driver_failure_and_completed_slots() {
+#[tokio::test]
+async fn batch_collection_preserves_driver_failure_and_completed_slots() {
     use crate::error_detail::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
 
     let detail = ProviderFailureDetail::Fastly {
@@ -2338,7 +2327,10 @@ fn batch_collection_preserves_driver_failure_and_completed_slots() {
         no_owner(),
     );
 
-    let failure = block_on(batch.collect()).expect_err("driver failure must surface");
+    let failure = batch
+        .collect()
+        .await
+        .expect_err("driver failure must surface");
     assert_eq!(
         failure.error().to_string(),
         "internal error: Fastly omitted a pending handle from selection"
@@ -2367,8 +2359,8 @@ fn batch_collection_preserves_driver_failure_and_completed_slots() {
     assert_eq!(retained.message(), "slot failed");
 }
 
-#[test]
-fn batch_collection_validates_events_after_the_final_slot() {
+#[tokio::test]
+async fn batch_collection_validates_events_after_the_final_slot() {
     let fixture = BatchFixture::new();
     for (event, diagnostic) in [
         (
@@ -2396,7 +2388,10 @@ fn batch_collection_validates_events_after_the_final_slot() {
             no_owner(),
         );
 
-        let failure = block_on(batch.collect()).expect_err("trailing event must be checked");
+        let failure = batch
+            .collect()
+            .await
+            .expect_err("trailing event must be checked");
         assert_eq!(failure.error().to_string(), diagnostic);
         assert_eq!(failure.slots().len(), 1);
         assert!(matches!(
@@ -2406,16 +2401,18 @@ fn batch_collection_validates_events_after_the_final_slot() {
     }
 }
 
-#[test]
-fn batch_zero_slot_driver_is_validated_before_completion() {
+#[tokio::test]
+async fn batch_zero_slot_driver_is_validated_before_completion() {
     let fixture = BatchFixture::new();
-    let completed = block_on(
-        OutboundBatch::from_driver(fixture.context(0), stream::empty(), no_owner()).collect(),
-    )
-    .expect("empty driver completes");
+    let completed = OutboundBatch::from_driver(fixture.context(0), stream::empty(), no_owner())
+        .collect()
+        .await
+        .expect("empty driver completes");
     assert_eq!(completed.termination(), OutboundBatchTermination::Completed);
-    let completed =
-        block_on(OutboundBatch::cutoff(fixture.context(0)).collect()).expect("no work to cut off");
+    let completed = OutboundBatch::cutoff(fixture.context(0))
+        .collect()
+        .await
+        .expect("no work to cut off");
     assert_eq!(completed.termination(), OutboundBatchTermination::Completed);
 
     for (event, diagnostic) in [
@@ -2434,11 +2431,11 @@ fn batch_zero_slot_driver_is_validated_before_completion() {
             "internal error: outbound batch driver emitted cutoff after every slot resolved",
         ),
     ] {
-        let failure = block_on(
+        let failure =
             OutboundBatch::from_driver(fixture.context(0), stream::iter([event]), no_owner())
-                .collect(),
-        )
-        .expect_err("zero slots do not hide malformed driver events");
+                .collect()
+                .await
+                .expect_err("zero slots do not hide malformed driver events");
         assert_eq!(failure.error().to_string(), diagnostic);
         assert!(failure.slots().is_empty());
     }
@@ -2520,54 +2517,63 @@ fn batch_cancel_releases_pending_finalization_after_every_slot_resolves() {
     assert_eq!(drops.get(), 1);
 }
 
-#[test]
-fn batch_collection_rejects_duplicate_driver_indices() {
-    let fixture = BatchFixture::new();
-    let batch = OutboundBatch::from_driver(
-        fixture.context(2),
-        stream::iter([fixture.observation(0), fixture.observation(0)]),
-        no_owner(),
-    );
-
-    let failure = block_on(batch.collect()).expect_err("duplicate index must fail");
-    assert_eq!(
-        failure.error().to_string(),
-        "internal error: outbound batch driver emitted a duplicate slot index"
-    );
-    assert!(matches!(
-        failure.slots().first(),
-        Some(OutboundCollectedSlot::Resolved(_))
-    ));
-    assert!(matches!(
-        failure.slots().get(1),
-        Some(OutboundCollectedSlot::Unresolved)
-    ));
-}
-
-#[test]
-fn batch_collection_rejects_out_of_range_driver_indices() {
-    let fixture = BatchFixture::new();
-    let batch = OutboundBatch::from_driver(
-        fixture.context(2),
-        stream::iter([fixture.observation(2)]),
-        no_owner(),
-    );
-
-    let failure = block_on(batch.collect()).expect_err("out-of-range index must fail");
-    assert_eq!(
-        failure.error().to_string(),
-        "internal error: outbound batch driver emitted an out-of-range slot index"
-    );
-    assert!(
-        failure
-            .slots()
+#[tokio::test]
+async fn batch_collection_rejects_invalid_driver_events_with_partial_slots() {
+    for (case, slots, observations, resolved, diagnostic) in [
+        (
+            "premature EOF",
+            3,
+            &[2][..],
+            Some(2),
+            "ended before every slot resolved",
+        ),
+        (
+            "duplicate index",
+            2,
+            &[0, 0][..],
+            Some(0),
+            "emitted a duplicate slot index",
+        ),
+        (
+            "out of range",
+            2,
+            &[2][..],
+            None,
+            "emitted an out-of-range slot index",
+        ),
+    ] {
+        let fixture = BatchFixture::new();
+        let events = observations
             .iter()
-            .all(|slot| matches!(slot, OutboundCollectedSlot::Unresolved))
-    );
+            .map(|&index| fixture.observation(index))
+            .collect::<Vec<_>>();
+        let batch =
+            OutboundBatch::from_driver(fixture.context(slots), stream::iter(events), no_owner());
+        let failure = batch.collect().await.expect_err(case);
+        assert_eq!(
+            failure.error().to_string(),
+            format!("internal error: outbound batch driver {diagnostic}"),
+            "{case}: error"
+        );
+        assert_eq!(failure.slots().len(), slots, "{case}: slot count");
+        for (index, slot) in failure.slots().iter().enumerate() {
+            if resolved == Some(index) {
+                assert!(
+                    matches!(slot, OutboundCollectedSlot::Resolved(_)),
+                    "{case}: resolved slot {index}"
+                );
+            } else {
+                assert!(
+                    matches!(slot, OutboundCollectedSlot::Unresolved),
+                    "{case}: unresolved slot {index}"
+                );
+            }
+        }
+    }
 }
 
-#[test]
-fn batch_poisoned_repoll_reports_the_guard_diagnostic() {
+#[tokio::test]
+async fn batch_poisoned_repoll_reports_the_guard_diagnostic() {
     let fixture = BatchFixture::new();
     let mut batch = OutboundBatch::from_driver(
         fixture.context(1),
@@ -2575,12 +2581,18 @@ fn batch_poisoned_repoll_reports_the_guard_diagnostic() {
         no_owner(),
     );
 
-    let first = block_on(batch.next()).expect_err("out-of-range index must poison driver");
+    let first = batch
+        .next()
+        .await
+        .expect_err("out-of-range index must poison driver");
     assert_eq!(
         first.to_string(),
         "internal error: outbound batch driver emitted an out-of-range slot index"
     );
-    let second = block_on(batch.next()).expect_err("poisoned driver must reject re-poll");
+    let second = batch
+        .next()
+        .await
+        .expect_err("poisoned driver must reject re-poll");
     assert_eq!(
         second.to_string(),
         "internal error: outbound batch driver was polled after an invariant failure"
@@ -2631,108 +2643,104 @@ fn outbound_response_parts_preserve_method_headers_and_body() {
 }
 
 #[test]
-fn payload_content_length_explicit_identity_rejects_before_body_poll() {
-    let mut headers = HeaderMap::new();
-    headers.append("content-encoding", HeaderValue::from_static("identity"));
-    headers.append("content-length", HeaderValue::from_static("11"));
-    let error = enforce_payload_content_length(
-        &headers,
-        &ContentEncoding::Identity,
-        Some(20),
-        Some(10),
-        Some(20),
-    )
-    .expect_err("decoded cap");
-    assert!(matches!(
-        error,
-        EdgeError::ResponseTooLarge {
-            reason: ResponseLimitReason::DecodedBody,
-            ..
+fn payload_content_length_uses_caps_for_the_selected_encoding() {
+    let passthrough =
+        || ContentEncoding::Passthrough(PassthroughReason::Unsupported(String::from("zstd")));
+    for (case, length, encoding, buffered, decoded, encoded, expected) in [
+        (
+            "encoded cap",
+            "21",
+            ContentEncoding::Identity,
+            30,
+            30,
+            20,
+            Some(ResponseLimitReason::EncodedBody),
+        ),
+        (
+            "explicit identity decoded cap",
+            "11",
+            ContentEncoding::Identity,
+            20,
+            10,
+            20,
+            Some(ResponseLimitReason::DecodedBody),
+        ),
+        (
+            "passthrough ignores decoded cap",
+            "15",
+            passthrough(),
+            20,
+            10,
+            20,
+            None,
+        ),
+        (
+            "passthrough enforces buffered cap",
+            "15",
+            passthrough(),
+            14,
+            100,
+            20,
+            Some(ResponseLimitReason::BufferedBody),
+        ),
+        (
+            "Brotli wire length",
+            "100",
+            ContentEncoding::Brotli,
+            1,
+            1,
+            100,
+            None,
+        ),
+        (
+            "gzip wire length",
+            "100",
+            ContentEncoding::Gzip,
+            1,
+            1,
+            100,
+            None,
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.append("content-length", HeaderValue::from_static(length));
+        if case == "explicit identity decoded cap" {
+            headers.append("content-encoding", HeaderValue::from_static("identity"));
         }
-    ));
-}
-
-#[test]
-fn payload_content_length_passthrough_uses_buffered_not_decoded_cap() {
-    let mut headers = HeaderMap::new();
-    headers.append("content-length", HeaderValue::from_static("15"));
-    enforce_payload_content_length(
-        &headers,
-        &ContentEncoding::Passthrough(PassthroughReason::Unsupported(String::from("zstd"))),
-        Some(20),
-        Some(10),
-        Some(20),
-    )
-    .expect("decoded cap bypassed");
-
-    let error = enforce_payload_content_length(
-        &headers,
-        &ContentEncoding::Passthrough(PassthroughReason::Unsupported(String::from("zstd"))),
-        Some(14),
-        Some(100),
-        Some(20),
-    )
-    .expect_err("buffered cap");
-    assert!(matches!(
-        error,
-        EdgeError::ResponseTooLarge {
-            reason: ResponseLimitReason::BufferedBody,
-            ..
+        let outcome = enforce_payload_content_length(
+            &headers,
+            &encoding,
+            Some(buffered),
+            Some(decoded),
+            Some(encoded),
+        );
+        if let Some(expected) = expected {
+            let error = outcome.expect_err(case);
+            assert!(
+                matches!(error, EdgeError::ResponseTooLarge { reason, .. } if reason == expected),
+                "{case}: {error:?}"
+            );
+        } else {
+            outcome.expect(case);
         }
-    ));
-}
+    }
 
-#[test]
-fn payload_content_length_rejects_before_body_poll() {
-    let mut headers = HeaderMap::new();
-    headers.append("content-length", HeaderValue::from_static("21"));
-    let error = enforce_payload_content_length(
-        &headers,
-        &ContentEncoding::Identity,
-        Some(30),
-        Some(30),
-        Some(20),
-    )
-    .expect_err("encoded cap");
-    assert!(matches!(
-        error,
-        EdgeError::ResponseTooLarge {
-            reason: ResponseLimitReason::EncodedBody,
-            ..
-        }
-    ));
-
-    for value in ["", "+1", "-1", "bad", "1, 1"] {
+    for value in [b"".as_slice(), b"+1", b"-1", b"bad", b"1, 1", b"\xc2\xa05"] {
         let mut headers = HeaderMap::new();
         headers.append(
             "content-length",
-            HeaderValue::from_bytes(value.as_bytes()).expect("header"),
+            HeaderValue::from_bytes(value).expect("header"),
         );
-        enforce_payload_content_length(&headers, &ContentEncoding::Identity, None, None, None)
-            .expect_err("malformed content-length");
-    }
-
-    let mut headers = HeaderMap::new();
-    headers.append(
-        "content-length",
-        HeaderValue::from_bytes(b"\xc2\xa05").expect("opaque whitespace"),
-    );
-    enforce_payload_content_length(&headers, &ContentEncoding::Identity, None, None, None)
-        .expect_err("non-HTTP whitespace must be rejected");
-}
-
-#[test]
-fn payload_content_length_skips_output_caps_for_compressed_body() {
-    let mut headers = HeaderMap::new();
-    headers.append("content-length", HeaderValue::from_static("100"));
-    for encoding in [ContentEncoding::Brotli, ContentEncoding::Gzip] {
-        enforce_payload_content_length(&headers, &encoding, Some(1), Some(1), Some(100))
-            .expect("wire length is not output length");
+        assert!(
+            enforce_payload_content_length(&headers, &ContentEncoding::Identity, None, None, None)
+                .is_err(),
+            "malformed content-length: {value:?}",
+        );
     }
 }
 
-#[test]
-fn rechunk_stream_is_lazy_and_ordered() {
+#[tokio::test]
+async fn rechunk_stream_is_lazy_and_ordered() {
     let source_polls = Rc::new(Cell::new(0_u8));
     let observed_polls = Rc::clone(&source_polls);
     let source = Body::from_stream(stream::poll_fn(move |_context| {
@@ -2750,25 +2758,19 @@ fn rechunk_stream_is_lazy_and_ordered() {
     let mut chunks = rechunk_stream(source, NonZeroU64::new(2));
     assert_eq!(observed_polls.get(), 0);
 
-    assert_eq!(
-        block_on(chunks.next()).expect("first").expect("bytes"),
-        "ab"
-    );
+    assert_eq!(chunks.next().await.expect("first").expect("bytes"), "ab");
+    assert_eq!(observed_polls.get(), 1);
+    assert_eq!(chunks.next().await.expect("second").expect("bytes"), "cd");
+    assert_eq!(observed_polls.get(), 1);
+    assert_eq!(chunks.next().await.expect("third").expect("bytes"), "e");
     assert_eq!(observed_polls.get(), 1);
     assert_eq!(
-        block_on(chunks.next()).expect("second").expect("bytes"),
-        "cd"
-    );
-    assert_eq!(observed_polls.get(), 1);
-    assert_eq!(block_on(chunks.next()).expect("third").expect("bytes"), "e");
-    assert_eq!(observed_polls.get(), 1);
-    assert_eq!(
-        block_on(chunks.next()).expect("empty").expect("bytes"),
+        chunks.next().await.expect("empty").expect("bytes"),
         Bytes::new()
     );
     assert_eq!(observed_polls.get(), 2);
     assert!(matches!(
-        block_on(chunks.next()).expect("error"),
+        chunks.next().await.expect("error"),
         Err(EdgeError::BadGateway { .. })
     ));
     assert_eq!(observed_polls.get(), 3);
@@ -2913,19 +2915,19 @@ fn response_resource_header_limit_count_wins_tie() {
     ));
 }
 
-#[test]
-fn decoded_limit_bypasses_raw_passthrough() {
+#[tokio::test]
+async fn decoded_limit_bypasses_raw_passthrough() {
     let source = Body::from_stream(stream::iter([
         Ok(Bytes::from_static(b"ab")),
         Ok(Bytes::from_static(b"cd")),
     ]))
     .into_stream()
     .expect("stream");
-    let error = block_on(async {
+    let error = {
         let mut limited = limit_decoded_stream(source, Some(3));
         assert_eq!(limited.next().await.expect("first").expect("bytes"), "ab");
         limited.next().await.expect("second").expect_err("over cap")
-    });
+    };
     assert!(matches!(
         error,
         EdgeError::ResponseTooLarge {
@@ -2937,7 +2939,7 @@ fn decoded_limit_bypasses_raw_passthrough() {
     let raw = Body::from_stream(stream::iter([Ok(Bytes::from_static(b"raw-body"))]))
         .into_stream()
         .expect("raw passthrough");
-    let bytes = block_on(async { raw.collect::<Vec<_>>().await });
+    let bytes = { raw.collect::<Vec<_>>().await };
     assert_eq!(bytes[0].as_ref().expect("raw").as_ref(), b"raw-body");
 }
 
@@ -3011,8 +3013,8 @@ fn outbound_response_into_response_drops_bodyless_status_stream_without_polling(
     }
 }
 
-#[test]
-fn outbound_response_json_error_classification() {
+#[tokio::test]
+async fn outbound_response_json_error_classification() {
     let response = response_with_body(Body::from(serde_json::json!({"ok": true}).to_string()));
     let value: serde_json::Value = response.json().expect("json");
     assert_eq!(value["ok"], true);
@@ -3045,18 +3047,20 @@ fn outbound_response_json_error_classification() {
     let streamed = response_with_body(Body::stream(stream::iter([Bytes::from(
         serde_json::json!({}).to_string(),
     )])));
-    let value: serde_json::Value = block_on(streamed.json_bounded(2)).expect("bounded json");
+    let value: serde_json::Value = streamed.json_bounded(2).await.expect("bounded json");
     assert_eq!(value, serde_json::json!({}));
 }
 
-#[test]
-fn outbound_response_until_deadline_wins_ready_result() {
+#[tokio::test]
+async fn outbound_response_until_deadline_wins_ready_result() {
     let deadline = Deadline::at_instant(MonotonicInstant::now());
     let response = response_with_body(Body::from_stream(stream::iter([Err(
         EdgeError::bad_gateway("ready source error"),
     )])));
-    let error =
-        block_on(response.into_bytes_bounded_until(100, deadline)).expect_err("expired deadline");
+    let error = response
+        .into_bytes_bounded_until(100, deadline)
+        .await
+        .expect_err("expired deadline");
     assert!(matches!(
         error,
         EdgeError::GatewayTimeout {
@@ -3066,8 +3070,8 @@ fn outbound_response_until_deadline_wins_ready_result() {
     ));
 }
 
-#[test]
-fn outbound_response_deadline_uses_its_injected_clock() {
+#[tokio::test]
+async fn outbound_response_deadline_uses_its_injected_clock() {
     let start = MonotonicInstant::now();
     let observed = Arc::new(Mutex::new(start));
     let clock_now = Arc::clone(&observed);
@@ -3083,7 +3087,9 @@ fn outbound_response_deadline_uses_its_injected_clock() {
     );
     *observed.lock().expect("clock lock") = deadline;
 
-    let error = block_on(response.into_bytes_bounded_until(100, Deadline::at_instant(deadline)))
+    let error = response
+        .into_bytes_bounded_until(100, Deadline::at_instant(deadline))
+        .await
         .expect_err("injected clock reached deadline");
 
     assert!(matches!(error, EdgeError::GatewayTimeout { .. }));
@@ -3638,8 +3644,8 @@ fn declared_upload_length_over_cap_is_rejected_during_common_preflight() {
     }
 }
 
-#[test]
-fn dispatch_validation_precedence_table() {
+#[tokio::test]
+async fn dispatch_validation_precedence_table() {
     for method in [
         Method::GET,
         Method::HEAD,
@@ -3682,7 +3688,9 @@ fn dispatch_validation_precedence_table() {
         .body(Body::stream(stream::iter([Bytes::new()])));
     assert!(request.is_stream_body());
     validate_for_dispatch(&request, OutboundSendMode::Send).expect("GET stream awaits settlement");
-    let response = block_on(HttpClient::with_client(MarkerClient).send(request))
+    let response = HttpClient::with_client(MarkerClient)
+        .send(request)
+        .await
         .expect("GET stream with only empty chunks settles to an empty request body");
     assert_eq!(response.status(), StatusCode::OK);
     let nonempty = OutboundRequest::get("https://example.com")
@@ -3690,7 +3698,9 @@ fn dispatch_validation_precedence_table() {
         .body(Body::stream(stream::iter([Bytes::from_static(b"data")])));
     assert_eq!(
         bad_request_message(
-            block_on(HttpClient::with_client(MarkerClient).send(nonempty))
+            HttpClient::with_client(MarkerClient)
+                .send(nonempty)
+                .await
                 .expect_err("GET payload rejected during settlement")
         ),
         "GET/HEAD request must not carry a body"
@@ -4024,6 +4034,10 @@ fn outbound_request_canonicalizes_url_table() {
         ("https://127.0.0.1", "https://127.0.0.1/"),
         ("https://[::1]:443/a", "https://[::1]/a"),
         ("https://caf%C3%A9.example/", "https://xn--caf-dma.example/"),
+        (
+            "https://example.com/a%23b?q=%40user",
+            "https://example.com/a%23b?q=%40user",
+        ),
     ];
 
     for (input, expected) in cases {
@@ -4054,49 +4068,33 @@ fn outbound_request_rejects_invalid_target_table() {
         "https:///missing",
         "https://user:pass@example.com",
         "https://example.com/path#fragment",
-    ] {
-        assert!(OutboundRequest::get(target).is_err(), "accepted {target}");
-    }
-}
-
-#[test]
-fn outbound_request_rejects_empty_userinfo() {
-    OutboundRequest::get("https://@example.com/").expect_err("empty userinfo");
-}
-
-#[test]
-fn typed_outbound_request_rejects_empty_userinfo() {
-    let typed = "https://@example.com/"
-        .parse::<Uri>()
-        .expect("typed URI retains empty userinfo syntax");
-    OutboundRequest::new(Method::GET, typed.clone()).expect_err("typed empty userinfo");
-
-    let mut parts = OutboundRequest::get("https://example.com/")
-        .expect("baseline request")
-        .into_parts();
-    parts.uri = typed;
-    OutboundRequest::from_parts(parts).expect_err("parts empty userinfo");
-}
-
-#[test]
-fn outbound_request_rejects_backslash_authority_forms() {
-    for target in [
+        "https://@example.com/",
         r"https:\\@example.com/",
         r"https:/\@example.com/",
         r"https:\/\@example.com/",
         r"https://example.com\path",
     ] {
-        assert!(OutboundRequest::get(target).is_err(), "accepted {target}");
+        assert!(
+            OutboundRequest::get(target).is_err(),
+            "string getter accepted {target}"
+        );
     }
-}
 
-#[test]
-fn outbound_request_preserves_percent_encoded_hash() {
-    let request =
-        OutboundRequest::get("https://example.com/a%23b?q=%40user").expect("encoded delimiters");
-    assert_eq!(
-        request.uri().to_string(),
-        "https://example.com/a%23b?q=%40user"
+    let typed = "https://@example.com/"
+        .parse::<Uri>()
+        .expect("typed URI retains empty userinfo syntax");
+    assert!(
+        OutboundRequest::new(Method::GET, typed.clone()).is_err(),
+        "typed constructor accepted empty userinfo"
+    );
+
+    let mut parts = OutboundRequest::get("https://example.com/")
+        .expect("baseline request")
+        .into_parts();
+    parts.uri = typed;
+    assert!(
+        OutboundRequest::from_parts(parts).is_err(),
+        "parts constructor accepted empty userinfo"
     );
 }
 
@@ -4211,8 +4209,8 @@ fn forwarding_parts_preserve_inbound_deadline_metadata() {
     );
 }
 
-#[test]
-fn callback_exit_revokes_the_entire_unpolled_send_future() {
+#[tokio::test]
+async fn callback_exit_revokes_the_entire_unpolled_send_future() {
     let owner = super::OutboundScopeOwner::callback();
     let drops = Rc::new(Cell::new(0));
     let captured = BodyDropSignal(Rc::clone(&drops));
@@ -4232,7 +4230,7 @@ fn callback_exit_revokes_the_entire_unpolled_send_future() {
         1,
         "retaining the future must not retain its request"
     );
-    assert!(matches!(block_on(future), Err(EdgeError::Internal { .. })));
+    assert!(matches!(future.await, Err(EdgeError::Internal { .. })));
     assert_eq!(drops.get(), 1);
 }
 
@@ -4295,8 +4293,8 @@ fn facade_begin_keeps_a_ready_pending_registered_after_begin_returns() {
     assert!(matches!(error, EdgeError::Internal { .. }));
 }
 
-#[test]
-fn facade_future_polled_in_another_scope_keeps_its_invocation_scope() {
+#[tokio::test]
+async fn facade_future_polled_in_another_scope_keeps_its_invocation_scope() {
     let initiating = super::OutboundScopeOwner::callback();
     let foreign = super::OutboundScopeOwner::callback();
     let original_scope = initiating
@@ -4328,7 +4326,10 @@ fn facade_future_polled_in_another_scope_keeps_its_invocation_scope() {
         .expect("request")
         .body(Body::from_stream(source));
     let future = initiating.with(|| client.send(request));
-    block_on(foreign.run(future)).expect("original callback is still open");
+    foreign
+        .run(future)
+        .await
+        .expect("original callback is still open");
     assert!(observed.get());
     assert_eq!(
         *foreign_scope
@@ -4338,8 +4339,8 @@ fn facade_future_polled_in_another_scope_keeps_its_invocation_scope() {
     );
 }
 
-#[test]
-fn batch_scope_exit_releases_only_producer_and_retains_recorded_partials() {
+#[tokio::test]
+async fn batch_scope_exit_releases_only_producer_and_retains_recorded_partials() {
     let owner = super::OutboundScopeOwner::callback();
     let fixture = BatchFixture::new();
     let stream_drops = Rc::new(Cell::new(0));
@@ -4375,7 +4376,7 @@ fn batch_scope_exit_releases_only_producer_and_retains_recorded_partials() {
         1,
         "producer cancellation released immediately"
     );
-    let failure = block_on(batch.collect()).expect_err("precise scope closure");
+    let failure = batch.collect().await.expect_err("precise scope closure");
     assert!(matches!(failure.error(), EdgeError::Internal { .. }));
     assert!(
         failure

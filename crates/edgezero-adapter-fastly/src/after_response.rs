@@ -315,26 +315,17 @@ mod tests {
     }
 
     #[test]
-    fn ready_task_at_its_deadline_is_cancelled_before_its_next_poll() {
-        assert_eq!(
-            observe_task_budget(Duration::from_millis(50), true),
-            (false, 1, 1)
-        );
-    }
-
-    #[test]
-    fn ready_task_before_its_deadline_completes() {
-        assert_eq!(
-            observe_task_budget(Duration::from_millis(49), true),
-            (true, 2, 1)
-        );
-    }
-
-    #[test]
-    fn expired_budget_before_the_first_executor_turn_drops_unpolled() {
-        assert_eq!(
-            observe_task_budget(Duration::from_millis(50), false),
-            (false, 0, 1)
-        );
+    fn task_budget_checks_expiry_before_each_poll() {
+        for (case, elapsed, first_poll, expected) in [
+            ("ready at deadline", 50, true, (false, 1, 1)),
+            ("ready before deadline", 49, true, (true, 2, 1)),
+            ("expired before first poll", 50, false, (false, 0, 1)),
+        ] {
+            assert_eq!(
+                observe_task_budget(Duration::from_millis(elapsed), first_poll),
+                expected,
+                "{case}"
+            );
+        }
     }
 }

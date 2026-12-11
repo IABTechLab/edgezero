@@ -1792,12 +1792,32 @@ mod tests {
     use crate::secret_store::{InMemorySecretStore, NoopSecretStore, SecretHandle, SecretStore};
     use crate::store_registry::StoreRegistry;
     use crate::time::{MonotonicClock, MonotonicInstant};
-    use futures::executor::block_on;
     use serde::{Deserialize, Serialize};
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use validator::Validate;
+
+    struct FixedConfigRead(Mutex<Option<Result<Option<crate::ConfigValue>, ConfigStoreError>>>);
+
+    impl FixedConfigRead {
+        fn one(result: Result<Option<crate::ConfigValue>, ConfigStoreError>) -> Self {
+            Self(Mutex::new(Some(result)))
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl ConfigStore for FixedConfigRead {
+        async fn get(&self, _key: &str) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
+            self.0
+                .lock()
+                .expect("fixture read")
+                .take()
+                .expect("only one config read")
+        }
+
+        ready_config_store_bounded_read!();
+    }
 
     #[derive(Clone, Debug, PartialEq)]
     struct AppStateFixture {
@@ -2016,8 +2036,8 @@ mod tests {
         PathParams::new(map)
     }
 
-    #[test]
-    fn body_extractors_preserve_overflow_category_at_every_boundary() {
+    #[tokio::test]
+    async fn body_extractors_preserve_overflow_category_at_every_boundary() {
         #[derive(Debug, Deserialize, Validate)]
         struct TinyPayload {
             n: u8,
@@ -2044,25 +2064,25 @@ mod tests {
                     Body::from(format!("username={}", "x".repeat(length - 9)))
                 };
                 let ctx = ctx(body, PathParams::default());
-                let result =
-                    match extractor {
-                        0 => block_on(Json::<Payload>::from_request(&ctx)).map(|_| ()),
-                        1 => block_on(ValidatedJson::<ValidatedPayload>::from_request(&ctx))
-                            .map(|_| ()),
-                        2 => block_on(ValidatedJsonWithin::<ValidatedPayload, 16>::from_request(
-                            &ctx,
-                        ))
+                let result = match extractor {
+                    0 => Json::<Payload>::from_request(&ctx).await.map(|_| ()),
+                    1 => ValidatedJson::<ValidatedPayload>::from_request(&ctx)
+                        .await
                         .map(|_| ()),
-                        3 => block_on(Form::<FormData>::from_request(&ctx)).map(|_| ()),
-                        4 => block_on(ValidatedForm::<ValidatedFormData>::from_request(&ctx))
-                            .map(|_| ()),
-                        5 => block_on(ValidatedFormWithin::<ValidatedFormData, 16>::from_request(
-                            &ctx,
-                        ))
+                    2 => ValidatedJsonWithin::<ValidatedPayload, 16>::from_request(&ctx)
+                        .await
                         .map(|_| ()),
-                        _ => block_on(ValidatedJsonWithin::<TinyPayload, 8>::from_request(&ctx))
-                            .map(|value| assert_eq!(value.0.n, 1)),
-                    };
+                    3 => Form::<FormData>::from_request(&ctx).await.map(|_| ()),
+                    4 => ValidatedForm::<ValidatedFormData>::from_request(&ctx)
+                        .await
+                        .map(|_| ()),
+                    5 => ValidatedFormWithin::<ValidatedFormData, 16>::from_request(&ctx)
+                        .await
+                        .map(|_| ()),
+                    _ => ValidatedJsonWithin::<TinyPayload, 8>::from_request(&ctx)
+                        .await
+                        .map(|value| assert_eq!(value.0.n, 1)),
+                };
                 if length > cap {
                     let error = result.expect_err("overflow");
                     assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -2078,141 +2098,132 @@ mod tests {
         }
     }
 
-    #[test]
-    fn json_extractor_parses_payload() {
-        let body = Body::json(&Payload {
-            name: "demo".into(),
-        })
-        .expect("json body");
-        let ctx = ctx(body, PathParams::default());
-        let payload = block_on(Json::<Payload>::from_request(&ctx)).expect("json");
-        assert_eq!(payload.0.name, "demo");
+    #[tokio::test]
+    async fn json_extractor_parses_payload_and_rejects_bad_json() {
+        for (case, body, valid) in [
+            (
+                "typed body",
+                Body::json(&Payload {
+                    name: "demo".into(),
+                })
+                .expect("JSON fixture"),
+                true,
+            ),
+            ("malformed", Body::from("not json"), false),
+        ] {
+            let request = ctx(body, PathParams::default());
+            match (valid, Json::<Payload>::from_request(&request).await) {
+                (true, Ok(mut payload)) => {
+                    assert_eq!(payload.0.name, "demo", "{case}: extracted");
+                    assert_eq!(payload.name, "demo", "{case}: deref");
+                    payload.name = "changed".into();
+                    assert_eq!(payload.name, "changed", "{case}: mutable deref");
+                    assert_eq!(payload.into_inner().name, "changed", "{case}: into_inner");
+                }
+                (false, Err(err)) => {
+                    assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{case}: status");
+                }
+                _ => panic!("{case}: unexpected extractor result"),
+            }
+        }
     }
 
-    #[test]
-    fn json_extractor_propagates_errors() {
-        let ctx = ctx(Body::from("not json"), PathParams::default());
-        let err = block_on(Json::<Payload>::from_request(&ctx))
-            .err()
-            .expect("expected error");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    #[tokio::test]
+    async fn path_extractor_reads_params() {
+        let request = ctx(Body::empty(), params(&[("id", "7")]));
+        let mut path = Path::<PathPayload>::from_request(&request)
+            .await
+            .expect("path");
+        assert_eq!(path.0.id, "7");
+        assert_eq!(path.id, "7");
+        path.id = "changed".into();
+        assert_eq!(path.id, "changed");
+        assert_eq!(path.into_inner().id, "changed");
     }
 
-    #[test]
-    fn validated_json_rejects_invalid_payloads() {
-        let body = Body::json(&ValidatedPayload {
-            name: String::new(),
-        })
-        .expect("json");
-        let ctx = ctx(body, PathParams::default());
-        let err = block_on(ValidatedJson::<ValidatedPayload>::from_request(&ctx))
-            .err()
-            .expect("expected validation error");
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[test]
-    fn path_extractor_reads_params() {
-        let ctx = ctx(Body::empty(), params(&[("id", "7")]));
-        let payload = block_on(Path::<PathPayload>::from_request(&ctx)).expect("path");
-        assert_eq!(payload.0.id, "7");
-    }
-
-    #[test]
-    fn headers_extractor_clones_request_headers() {
-        let mut ctx = ctx(Body::empty(), PathParams::default());
-        ctx.headers_mut()
+    #[tokio::test]
+    async fn headers_extractor_clones_request_headers() {
+        let mut request = ctx(Body::empty(), PathParams::default());
+        request
+            .headers_mut()
             .insert("x-test", HeaderValue::from_static("value"));
-        let headers = block_on(Headers::from_request(&ctx)).expect("headers");
+        let mut headers = Headers::from_request(&request).await.expect("headers");
         assert_eq!(
-            headers
-                .get("x-test")
-                .and_then(|value| value.to_str().ok())
-                .unwrap(),
-            "value"
+            headers.get("x-test").and_then(|value| value.to_str().ok()),
+            Some("value")
         );
+        headers.insert("x-new", HeaderValue::from_static("value"));
+        assert!(headers.get("x-new").is_some());
+        assert!(!request.headers().contains_key("x-new"));
+        assert!(headers.into_inner().get("x-test").is_some());
     }
 
-    #[test]
-    fn query_extractor_parses_params() {
-        let ctx = ctx_with_query("page=5&q=hello");
-        let query = block_on(Query::<QueryParams>::from_request(&ctx)).expect("query");
-        assert_eq!(query.page, Some(5));
-        assert_eq!(query.query_term.as_deref(), Some("hello"));
+    #[tokio::test]
+    async fn query_extractor_parses_params() {
+        for (case, uri, page, term) in [
+            ("all fields", "/test?page=5&q=hello", Some(5), Some("hello")),
+            ("no optional term", "/test?page=1", Some(1), None),
+            ("no query", "/test", None, None),
+        ] {
+            let request = request_builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .expect(case);
+            let context = RequestContext::new(request, PathParams::default());
+            let mut query = Query::<QueryParams>::from_request(&context)
+                .await
+                .expect(case);
+            assert_eq!(query.page, page, "{case}: page");
+            assert_eq!(query.query_term.as_deref(), term, "{case}: term");
+            query.page = Some(2);
+            assert_eq!(query.page, Some(2), "{case}: mutable deref");
+            assert_eq!(query.into_inner().page, Some(2), "{case}: into_inner");
+        }
     }
 
-    #[test]
-    fn query_extractor_handles_missing_optional_params() {
-        let ctx = ctx_with_query("page=1");
-        let query = block_on(Query::<QueryParams>::from_request(&ctx)).expect("query");
-        assert_eq!(query.page, Some(1));
-        assert_eq!(query.query_term, None);
-    }
-
-    #[test]
-    fn query_extractor_handles_empty_query() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        let query = block_on(Query::<QueryParams>::from_request(&ctx)).expect("query");
-        assert_eq!(query.page, None);
-        assert_eq!(query.query_term, None);
-    }
-
-    #[test]
-    fn validated_query_accepts_valid_params() {
-        let ctx = ctx_with_query("page=50");
-        let query =
-            block_on(ValidatedQuery::<ValidatedQueryParams>::from_request(&ctx)).expect("query");
+    #[tokio::test]
+    async fn validated_query_accepts_valid_params() {
+        let request = ctx_with_query("page=50");
+        let mut query = ValidatedQuery::<ValidatedQueryParams>::from_request(&request)
+            .await
+            .expect("query");
         assert_eq!(query.page, 50);
+        query.page = 20;
+        assert_eq!(query.page, 20);
+        assert_eq!(query.into_inner().page, 20);
     }
 
-    #[test]
-    fn validated_query_rejects_invalid_params() {
-        let ctx = ctx_with_query("page=200");
-        let err = block_on(ValidatedQuery::<ValidatedQueryParams>::from_request(&ctx))
-            .err()
-            .expect("expected validation error");
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    #[tokio::test]
+    async fn form_extractor_parses_urlencoded_body() {
+        for (case, input, username, age) in [
+            ("full", "username=alice&age=30", "alice", Some(30)),
+            ("no age", "username=bob", "bob", None),
+        ] {
+            let request = ctx_with_form(input);
+            let mut form = Form::<FormData>::from_request(&request).await.expect(case);
+            assert_eq!(form.username, username, "{case}: username");
+            assert_eq!(form.age, age, "{case}: age");
+            form.age = Some(31);
+            assert_eq!(form.age, Some(31), "{case}: mutable deref");
+            assert_eq!(form.into_inner().username, username, "{case}: into_inner");
+        }
     }
 
-    #[test]
-    fn form_extractor_parses_urlencoded_body() {
-        let ctx = ctx_with_form("username=alice&age=30");
-        let form = block_on(Form::<FormData>::from_request(&ctx)).expect("form");
+    #[tokio::test]
+    async fn validated_form_accepts_valid_data() {
+        let request = ctx_with_form("username=alice");
+        let mut form = ValidatedForm::<ValidatedFormData>::from_request(&request)
+            .await
+            .expect("form");
         assert_eq!(form.username, "alice");
-        assert_eq!(form.age, Some(30));
+        form.username = "changed".into();
+        assert_eq!(form.username, "changed");
+        assert_eq!(form.into_inner().username, "changed");
     }
 
-    #[test]
-    fn form_extractor_handles_missing_optional_fields() {
-        let ctx = ctx_with_form("username=bob");
-        let form = block_on(Form::<FormData>::from_request(&ctx)).expect("form");
-        assert_eq!(form.username, "bob");
-        assert_eq!(form.age, None);
-    }
-
-    #[test]
-    fn validated_form_accepts_valid_data() {
-        let ctx = ctx_with_form("username=alice");
-        let form = block_on(ValidatedForm::<ValidatedFormData>::from_request(&ctx)).expect("form");
-        assert_eq!(form.username, "alice");
-    }
-
-    #[test]
-    fn validated_form_rejects_invalid_data() {
-        let ctx = ctx_with_form("username=ab");
-        let err = block_on(ValidatedForm::<ValidatedFormData>::from_request(&ctx))
-            .err()
-            .expect("expected validation error");
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[test]
-    fn validation_errors_name_the_field_and_rule_without_the_rejected_value() {
+    #[tokio::test]
+    async fn validation_errors_name_the_field_and_rule_without_the_rejected_value() {
         let form = || ctx_with_form("username=zq");
         let json = || {
             let body = Body::json(&ValidatedPayload {
@@ -2223,45 +2234,47 @@ mod tests {
         };
         for (result, expected, rejected) in [
             (
-                block_on(ValidatedFormWithin::<ValidatedFormData, 64>::from_request(
-                    &form(),
-                ))
-                .err(),
+                ValidatedFormWithin::<ValidatedFormData, 64>::from_request(&form())
+                    .await
+                    .err(),
                 "username: failed `length` validation",
                 "zq",
             ),
             (
-                block_on(ValidatedForm::<ValidatedFormData>::from_request(&form())).err(),
+                ValidatedForm::<ValidatedFormData>::from_request(&form())
+                    .await
+                    .err(),
                 "username: failed `length` validation",
                 "zq",
             ),
             (
-                block_on(ValidatedQuery::<ValidatedQueryParams>::from_request(
-                    &ctx_with_query("page=200"),
-                ))
-                .err(),
+                ValidatedQuery::<ValidatedQueryParams>::from_request(&ctx_with_query("page=200"))
+                    .await
+                    .err(),
                 "page: failed `range` validation",
                 "200",
             ),
             (
-                block_on(ValidatedPath::<ValidatedPathParams>::from_request(&ctx(
+                ValidatedPath::<ValidatedPathParams>::from_request(&ctx(
                     Body::empty(),
                     params(&[("id", "this-id-is-way-too-long")]),
-                )))
+                ))
+                .await
                 .err(),
                 "id: failed `length` validation",
                 "this-id-is-way-too-long",
             ),
             (
-                block_on(ValidatedJson::<ValidatedPayload>::from_request(&json())).err(),
+                ValidatedJson::<ValidatedPayload>::from_request(&json())
+                    .await
+                    .err(),
                 "name: failed `length` validation",
                 "\"\"",
             ),
             (
-                block_on(ValidatedJsonWithin::<ValidatedPayload, 64>::from_request(
-                    &json(),
-                ))
-                .err(),
+                ValidatedJsonWithin::<ValidatedPayload, 64>::from_request(&json())
+                    .await
+                    .err(),
                 "name: failed `length` validation",
                 "\"\"",
             ),
@@ -2274,377 +2287,187 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validated_path_accepts_valid_params() {
-        let ctx = ctx(Body::empty(), params(&[("id", "abc123")]));
-        let path =
-            block_on(ValidatedPath::<ValidatedPathParams>::from_request(&ctx)).expect("path");
+    #[tokio::test]
+    async fn validated_path_accepts_valid_params() {
+        let request = ctx(Body::empty(), params(&[("id", "abc123")]));
+        let mut path = ValidatedPath::<ValidatedPathParams>::from_request(&request)
+            .await
+            .expect("path");
         assert_eq!(path.id, "abc123");
-    }
-
-    #[test]
-    fn validated_path_rejects_invalid_params() {
-        let ctx = ctx(Body::empty(), params(&[("id", "this-id-is-way-too-long")]));
-        let err = block_on(ValidatedPath::<ValidatedPathParams>::from_request(&ctx))
-            .err()
-            .expect("expected validation error");
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    // Deref/DerefMut and into_inner tests
-    #[test]
-    fn json_deref_and_into_inner() {
-        let json = Json(Payload {
-            name: "test".into(),
-        });
-        assert_eq!(json.name, "test"); // Deref
-        let inner = json.into_inner();
-        assert_eq!(inner.name, "test");
-    }
-
-    #[test]
-    fn json_deref_mut() {
-        let mut json = Json(Payload { name: "old".into() });
-        json.name = "new".into(); // DerefMut
-        assert_eq!(json.name, "new");
-    }
-
-    #[test]
-    fn query_deref_and_into_inner() {
-        let query = Query(QueryParams {
-            page: Some(1),
-            query_term: None,
-        });
-        assert_eq!(query.page, Some(1)); // Deref
-        let inner = query.into_inner();
-        assert_eq!(inner.page, Some(1));
-    }
-
-    #[test]
-    fn query_deref_mut() {
-        let mut query = Query(QueryParams {
-            page: Some(1),
-            query_term: None,
-        });
-        query.page = Some(2); // DerefMut
-        assert_eq!(query.page, Some(2));
-    }
-
-    #[test]
-    fn path_deref_and_into_inner() {
-        let path = Path(PathPayload { id: "123".into() });
-        assert_eq!(path.id, "123"); // Deref
-        let inner = path.into_inner();
-        assert_eq!(inner.id, "123");
-    }
-
-    #[test]
-    fn path_deref_mut() {
-        let mut path = Path(PathPayload { id: "old".into() });
-        path.id = "new".into(); // DerefMut
+        path.id = "new".into();
         assert_eq!(path.id, "new");
-    }
-
-    #[test]
-    fn form_deref_and_into_inner() {
-        let form = Form(FormData {
-            username: "alice".into(),
-            age: Some(25),
-        });
-        assert_eq!(form.username, "alice"); // Deref
-        let inner = form.into_inner();
-        assert_eq!(inner.username, "alice");
-    }
-
-    #[test]
-    fn form_deref_mut() {
-        let mut form = Form(FormData {
-            username: "alice".into(),
-            age: None,
-        });
-        form.age = Some(30); // DerefMut
-        assert_eq!(form.age, Some(30));
-    }
-
-    #[test]
-    fn headers_deref_and_into_inner() {
-        let mut map = HeaderMap::new();
-        map.insert("x-custom", HeaderValue::from_static("value"));
-        let headers = Headers(map);
-        assert!(headers.get("x-custom").is_some()); // Deref
-        let inner = headers.into_inner();
-        assert!(inner.get("x-custom").is_some());
-    }
-
-    #[test]
-    fn headers_deref_mut() {
-        let mut headers = Headers(HeaderMap::new());
-        headers.insert("x-new", HeaderValue::from_static("value")); // DerefMut
-        assert!(headers.get("x-new").is_some());
+        assert_eq!(path.into_inner().id, "new");
     }
 
     #[test]
     fn validated_json_deref_and_into_inner() {
-        let json = ValidatedJson(ValidatedPayload {
+        let mut json = ValidatedJson(ValidatedPayload {
             name: "test".into(),
         });
-        assert_eq!(json.name, "test"); // Deref
-        let inner = json.into_inner();
-        assert_eq!(inner.name, "test");
-    }
-
-    #[test]
-    fn validated_json_deref_mut() {
-        let mut json = ValidatedJson(ValidatedPayload { name: "old".into() });
-        json.name = "new".into(); // DerefMut
+        assert_eq!(json.name, "test");
+        json.name = "new".into();
         assert_eq!(json.name, "new");
-    }
-
-    #[test]
-    fn validated_query_into_inner() {
-        let query = ValidatedQuery(ValidatedQueryParams { page: 10 });
-        assert_eq!(query.page, 10); // Deref
-        let inner = query.into_inner();
-        assert_eq!(inner.page, 10);
-    }
-
-    #[test]
-    fn validated_query_deref_mut() {
-        let mut query = ValidatedQuery(ValidatedQueryParams { page: 10 });
-        query.page = 20; // DerefMut
-        assert_eq!(query.page, 20);
-    }
-
-    #[test]
-    fn validated_path_into_inner() {
-        let path = ValidatedPath(ValidatedPathParams { id: "abc".into() });
-        assert_eq!(path.id, "abc"); // Deref
-        let inner = path.into_inner();
-        assert_eq!(inner.id, "abc");
-    }
-
-    #[test]
-    fn validated_path_deref_mut() {
-        let mut path = ValidatedPath(ValidatedPathParams { id: "old".into() });
-        path.id = "new".into(); // DerefMut
-        assert_eq!(path.id, "new");
-    }
-
-    #[test]
-    fn validated_form_into_inner() {
-        let form = ValidatedForm(ValidatedFormData {
-            username: "alice".into(),
-        });
-        assert_eq!(form.username, "alice"); // Deref
-        let inner = form.into_inner();
-        assert_eq!(inner.username, "alice");
-    }
-
-    #[test]
-    fn validated_form_deref_mut() {
-        let mut form = ValidatedForm(ValidatedFormData {
-            username: "old".into(),
-        });
-        form.username = "new".into(); // DerefMut
-        assert_eq!(form.username, "new");
+        assert_eq!(json.into_inner().name, "new");
     }
 
     // Host extractor tests
-    #[test]
-    fn host_extractor_uses_host_header() {
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .headers_mut()
-            .insert("host", HeaderValue::from_static("example.com"));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(Host::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "example.com");
+    #[tokio::test]
+    async fn host_extractor_ignores_forwarded_host_and_defaults_when_missing() {
+        for (case, direct, forwarded, expected) in [
+            ("host only", Some("example.com"), None, "example.com"),
+            (
+                "forwarded host ignored",
+                Some("internal.local"),
+                Some("example.com"),
+                "internal.local",
+            ),
+            ("no headers", None, None, "localhost"),
+        ] {
+            let mut request = ctx(Body::empty(), PathParams::default());
+            for (header, raw) in [("host", direct), ("x-forwarded-host", forwarded)] {
+                if let Some(value) = raw {
+                    request
+                        .headers_mut()
+                        .insert(header, HeaderValue::from_static(value));
+                }
+            }
+            let host = Host::from_request(&request).await.expect(case);
+            assert_eq!(host.0, expected, "{case}: host");
+            assert_eq!(&*host, expected, "{case}: deref");
+            assert_eq!(host.into_inner(), expected, "{case}: into_inner");
+        }
     }
 
-    #[test]
-    fn host_extractor_ignores_x_forwarded_host() {
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .headers_mut()
-            .insert("host", HeaderValue::from_static("internal.local"));
-        request
-            .headers_mut()
-            .insert("x-forwarded-host", HeaderValue::from_static("example.com"));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(Host::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "internal.local");
-    }
-
-    #[test]
-    fn host_extractor_uses_default_when_no_headers() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(Host::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "localhost");
-    }
-
-    #[test]
-    fn host_deref_and_into_inner() {
-        let host = Host("example.com".to_owned());
-        assert_eq!(&*host, "example.com"); // Deref
-        let inner = host.into_inner();
-        assert_eq!(inner, "example.com");
-    }
-
-    // ForwardedHost extractor tests
-    #[test]
-    fn forwarded_host_checked_value_precedes_both_raw_headers() {
+    #[tokio::test]
+    async fn forwarded_host_extractor_prioritizes_checked_host_over_raw_headers() {
         use crate::ingress::CheckedHostSource;
-        let mut request = request_builder()
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .headers_mut()
-            .insert("host", HeaderValue::from_static("direct.example"));
-        request.headers_mut().insert(
-            "x-forwarded-host",
-            HeaderValue::from_static("spoofed.example"),
-        );
-        request
-            .extensions_mut()
-            .insert(CheckedEffectiveHost::from_ingress(
-                Some("verified.example:8443".parse().expect("authority")),
-                CheckedHostSource::TrustedForwarded,
-            ));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(ForwardedHost::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "verified.example:8443");
-    }
 
-    #[test]
-    fn forwarded_host_checked_unavailable_never_falls_through_to_raw_headers() {
-        use crate::ingress::CheckedHostSource;
-        let mut request = request_builder()
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .headers_mut()
-            .insert("host", HeaderValue::from_static("direct.example"));
-        request.headers_mut().insert(
-            "x-forwarded-host",
-            HeaderValue::from_static("spoofed.example"),
-        );
-        request
-            .extensions_mut()
-            .insert(CheckedEffectiveHost::from_ingress(
+        let checked = |authority: Option<&str>, source| {
+            CheckedEffectiveHost::from_ingress(
+                authority.map(|value| value.parse().expect("fixture authority")),
+                source,
+            )
+        };
+        for (case, direct, forwarded, ingress, expected) in [
+            (
+                "checked host",
+                Some("direct.example"),
+                Some("spoofed.example"),
+                Some(checked(
+                    Some("verified.example:8443"),
+                    CheckedHostSource::TrustedForwarded,
+                )),
+                "verified.example:8443",
+            ),
+            (
+                "checked unavailable",
+                Some("direct.example"),
+                Some("spoofed.example"),
+                Some(checked(None, CheckedHostSource::Unavailable)),
+                "localhost",
+            ),
+            (
+                "raw forwarded host",
+                Some("internal.local"),
+                Some("example.com"),
                 None,
-                CheckedHostSource::Unavailable,
-            ));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(ForwardedHost::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "localhost");
-    }
-
-    #[test]
-    fn forwarded_host_extractor_uses_x_forwarded_host_first() {
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .headers_mut()
-            .insert("host", HeaderValue::from_static("internal.local"));
-        request
-            .headers_mut()
-            .insert("x-forwarded-host", HeaderValue::from_static("example.com"));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(ForwardedHost::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "example.com");
-    }
-
-    #[test]
-    fn forwarded_host_extractor_falls_back_to_host_header() {
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .headers_mut()
-            .insert("host", HeaderValue::from_static("example.com"));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(ForwardedHost::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "example.com");
-    }
-
-    #[test]
-    fn forwarded_host_extractor_uses_default_when_no_headers() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/test")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        let host = block_on(ForwardedHost::from_request(&ctx)).expect("host");
-        assert_eq!(host.0, "localhost");
-    }
-
-    #[test]
-    fn forwarded_host_deref_and_into_inner() {
-        let host = ForwardedHost("example.com".to_owned());
-        assert_eq!(&*host, "example.com"); // Deref
-        let inner = host.into_inner();
-        assert_eq!(inner, "example.com");
+                "example.com",
+            ),
+            (
+                "raw direct host",
+                Some("example.com"),
+                None,
+                None,
+                "example.com",
+            ),
+            ("no headers", None, None, None, "localhost"),
+        ] {
+            let mut request = request_builder()
+                .method(Method::GET)
+                .uri("/test")
+                .body(Body::empty())
+                .expect(case);
+            for (header, raw) in [("host", direct), ("x-forwarded-host", forwarded)] {
+                if let Some(value) = raw {
+                    request
+                        .headers_mut()
+                        .insert(header, HeaderValue::from_static(value));
+                }
+            }
+            if let Some(checked_host) = ingress {
+                request.extensions_mut().insert(checked_host);
+            }
+            let context = RequestContext::new(request, PathParams::default());
+            let host = ForwardedHost::from_request(&context).await.expect(case);
+            assert_eq!(host.0, expected, "{case}: host");
+            assert_eq!(&*host, expected, "{case}: deref");
+            assert_eq!(host.into_inner(), expected, "{case}: into_inner");
+        }
     }
 
     // -- Kv / Secrets / Config extractors (registry-aware) -----------------
 
-    #[test]
-    fn kv_extractor_errors_when_only_legacy_handle_wired() {
-        // Hard-cutoff: the extractor used to synthesise
-        // a one-id registry from a lone `ctx.kv_handle()` when no
-        // `KvRegistry` was in extensions. That path silently
-        // masked missing registry wiring, which violates the
-        // spec's "no backward compatibility" promise for the
-        // runtime store API. Adapter dispatchers (axum /
-        // cloudflare / fastly / spin) now normalise legacy bare-
-        // handle inputs to a single-id `KvRegistry` at the
-        // dispatch boundary, so this code path only fires when a
-        // test or callsite bypasses a dispatcher. In that case
-        // the extractor must surface the wiring bug.
+    #[tokio::test]
+    async fn store_extractors_require_registries_not_legacy_handles() {
         use crate::key_value_store::{KvHandle, NoopKvStore};
-        use std::sync::Arc;
 
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/kv")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(KvHandle::new(Arc::new(NoopKvStore)));
+        for (case, legacy) in [("no stores", false), ("legacy handles only", true)] {
+            let mut context = ctx(Body::empty(), PathParams::default());
+            if legacy {
+                context
+                    .extensions_mut()
+                    .insert(KvHandle::new(Arc::new(NoopKvStore)));
+                context
+                    .extensions_mut()
+                    .insert(SecretHandle::new(Arc::new(NoopSecretStore)));
+                context
+                    .extensions_mut()
+                    .insert(ConfigStoreHandle::new(Arc::new(FixedConfigRead::one(Ok(
+                        Some("legacy".into()),
+                    )))));
+            }
+            let kv = Kv::from_request(&context).await.expect_err(case);
+            assert_eq!(
+                kv.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: KV status"
+            );
+            assert!(
+                kv.message().contains("no kv store configured"),
+                "{case}: {kv:?}"
+            );
+            assert!(kv.message().contains("check [stores.kv]"), "{case}: {kv:?}");
 
-        let ctx = RequestContext::new(request, PathParams::default());
-        let err = block_on(Kv::from_request(&ctx))
-            .expect_err("extractor must surface missing-registry as an error, not auto-upgrade");
-        assert!(
-            err.message().contains("no kv store configured"),
-            "error names the wiring gap: {err:?}"
-        );
+            let secret = Secrets::from_request(&context).await.expect_err(case);
+            assert_eq!(
+                secret.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: secret status"
+            );
+            assert!(
+                secret.message().contains("no secret store configured"),
+                "{case}: {secret:?}"
+            );
+
+            let config = Config::from_request(&context).await.expect_err(case);
+            assert_eq!(
+                config.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: config status"
+            );
+            assert!(
+                config.message().contains("no config store configured"),
+                "{case}: {config:?}"
+            );
+            assert!(
+                config.message().contains("check [stores.config]"),
+                "{case}: {config:?}"
+            );
+        }
     }
 
-    #[test]
-    fn kv_extractor_prefers_registry_over_legacy_handle() {
+    #[tokio::test]
+    async fn kv_extractor_prefers_registry_over_legacy_handle() {
         use crate::key_value_store::{KvHandle, NoopKvStore};
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -2667,52 +2490,17 @@ mod tests {
         request.extensions_mut().insert(registry);
 
         let ctx = RequestContext::new(request, PathParams::default());
-        let kv = block_on(Kv::from_request(&ctx)).expect("Kv extractor when registry present");
+        let kv = Kv::from_request(&ctx)
+            .await
+            .expect("Kv extractor when registry present");
         assert!(kv.named("sessions").is_some());
         assert!(kv.named("cache").is_some());
         assert!(kv.named("unknown").is_none());
         assert_eq!(kv.registry().default_id(), "sessions");
     }
 
-    #[test]
-    fn kv_extractor_returns_error_when_not_configured() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/kv")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        let err = block_on(Kv::from_request(&ctx)).expect_err("expected error");
-        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(err.message().contains("check [stores.kv]"));
-    }
-
-    #[test]
-    fn secrets_extractor_errors_when_only_legacy_handle_wired() {
-        // Hard-cutoff — same semantics as
-        // `kv_extractor_errors_when_only_legacy_handle_wired`.
-        use crate::secret_store::{NoopSecretStore, SecretHandle};
-        use std::sync::Arc;
-
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/secrets")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(SecretHandle::new(Arc::new(NoopSecretStore)));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let err = block_on(Secrets::from_request(&ctx))
-            .expect_err("extractor must surface missing-registry as an error");
-        assert!(
-            err.message().contains("no secret store configured"),
-            "error names the wiring gap: {err:?}"
-        );
-    }
-
-    #[test]
-    fn secrets_extractor_preserves_registry_per_id_platform_name() {
+    #[tokio::test]
+    async fn secrets_extractor_preserves_registry_per_id_platform_name() {
         use crate::secret_store::{NoopSecretStore, SecretHandle};
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -2740,8 +2528,9 @@ mod tests {
         request.extensions_mut().insert(registry);
         let ctx = RequestContext::new(request, PathParams::default());
 
-        let secrets =
-            block_on(Secrets::from_request(&ctx)).expect("Secrets extractor when registry present");
+        let secrets = Secrets::from_request(&ctx)
+            .await
+            .expect("Secrets extractor when registry present");
         // The per-id binding survives the extractor — each named store
         // resolves to its own platform name.
         assert_eq!(
@@ -2759,20 +2548,8 @@ mod tests {
         assert!(secrets.named("missing").is_none());
     }
 
-    #[test]
-    fn secrets_extractor_errors_when_absent() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/secrets")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        let err = block_on(Secrets::from_request(&ctx)).unwrap_err();
-        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn config_extractor_resolves_from_registry() {
+    #[tokio::test]
+    async fn config_extractor_resolves_from_registry() {
         use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
         use crate::store_registry::ConfigStoreBinding;
         use std::collections::BTreeMap;
@@ -2797,179 +2574,13 @@ mod tests {
                     "primary".to_owned(),
                     ConfigStoreBinding {
                         handle: ConfigStoreHandle::new(Arc::new(FixedStore("primary"))),
-                        default_key: "primary".to_owned(),
+                        default_key: "app_config_staging".to_owned(),
                     },
                 ),
                 (
                     "analytics".to_owned(),
                     ConfigStoreBinding {
                         handle: ConfigStoreHandle::new(Arc::new(FixedStore("analytics"))),
-                        default_key: "analytics".to_owned(),
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
-            "primary".to_owned(),
-        );
-
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/config")
-            .body(Body::empty())
-            .expect("request");
-        request.extensions_mut().insert(registry);
-
-        let ctx = RequestContext::new(request, PathParams::default());
-        let config =
-            block_on(Config::from_request(&ctx)).expect("Config extractor when registry present");
-        let analytics = config.named("analytics").expect("analytics handle");
-        assert_eq!(
-            block_on(analytics.get("any")).expect("config value"),
-            Some(crate::ConfigValue::from("analytics"))
-        );
-        assert!(config.named("missing").is_none());
-        assert!(config.default().is_some());
-    }
-
-    #[test]
-    fn config_extractor_errors_when_only_legacy_handle_wired() {
-        // Hard-cutoff — same semantics as
-        // `kv_extractor_errors_when_only_legacy_handle_wired`.
-        use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
-        use std::sync::Arc;
-
-        struct AnyStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for AnyStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(Some("legacy".into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/config")
-            .body(Body::empty())
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(ConfigStoreHandle::new(Arc::new(AnyStore)));
-        let ctx = RequestContext::new(request, PathParams::default());
-        let err = block_on(Config::from_request(&ctx))
-            .expect_err("extractor must surface missing-registry as an error");
-        assert!(
-            err.message().contains("no config store configured"),
-            "error names the wiring gap: {err:?}"
-        );
-    }
-
-    #[test]
-    fn config_extractor_errors_when_absent() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/config")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        let err = block_on(Config::from_request(&ctx)).expect_err("expected error");
-        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(err.message().contains("check [stores.config]"));
-    }
-
-    // -- Config::default_binding / named_binding (B8) ----------------------
-
-    #[test]
-    fn config_default_binding_returns_resolved_key() {
-        use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
-        use crate::store_registry::ConfigStoreBinding;
-        use std::sync::Arc;
-
-        struct AnyStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for AnyStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(None)
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let binding = ConfigStoreBinding {
-            handle: ConfigStoreHandle::new(Arc::new(AnyStore)),
-            default_key: "app_config_staging".to_owned(),
-        };
-        let registry: ConfigRegistry = StoreRegistry::single_id("app_config".to_owned(), binding);
-
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/config")
-            .body(Body::empty())
-            .expect("request");
-        request.extensions_mut().insert(registry);
-
-        let ctx = RequestContext::new(request, PathParams::default());
-        let config =
-            block_on(Config::from_request(&ctx)).expect("Config extractor when registry present");
-
-        let def_binding = config.default_binding().expect("default binding");
-        assert_eq!(def_binding.default_key, "app_config_staging");
-    }
-
-    #[test]
-    fn config_default_binding_returns_none_when_not_configured() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/config")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        // extractor itself errors when no registry — confirm it does not panic
-        let result = block_on(Config::from_request(&ctx));
-        assert!(result.is_err(), "no registry -- extractor must error");
-    }
-
-    #[test]
-    fn config_named_binding_returns_binding_for_declared_id() {
-        use crate::config_store::{ConfigStore, ConfigStoreError, ConfigStoreHandle};
-        use crate::store_registry::ConfigStoreBinding;
-        use std::collections::BTreeMap;
-        use std::sync::Arc;
-
-        struct AnyStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for AnyStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(None)
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let registry: ConfigRegistry = StoreRegistry::new(
-            [
-                (
-                    "primary".to_owned(),
-                    ConfigStoreBinding {
-                        handle: ConfigStoreHandle::new(Arc::new(AnyStore)),
-                        default_key: "primary_key".to_owned(),
-                    },
-                ),
-                (
-                    "secondary".to_owned(),
-                    ConfigStoreBinding {
-                        handle: ConfigStoreHandle::new(Arc::new(AnyStore)),
                         default_key: "secondary_key".to_owned(),
                     },
                 ),
@@ -2987,18 +2598,31 @@ mod tests {
         request.extensions_mut().insert(registry);
 
         let ctx = RequestContext::new(request, PathParams::default());
-        let config =
-            block_on(Config::from_request(&ctx)).expect("Config extractor when registry present");
-
-        let sec = config
-            .named_binding("secondary")
-            .expect("secondary binding");
-        assert_eq!(sec.default_key, "secondary_key");
-
-        assert!(
-            config.named_binding("undeclared").is_none(),
-            "unknown id must yield None"
+        let config = Config::from_request(&ctx)
+            .await
+            .expect("Config extractor when registry present");
+        let analytics = config.named("analytics").expect("analytics handle");
+        assert_eq!(
+            analytics.get("any").await.expect("config value"),
+            Some(crate::ConfigValue::from("analytics"))
         );
+        assert!(config.named("missing").is_none());
+        assert!(config.default().is_some());
+        assert_eq!(
+            config
+                .default_binding()
+                .expect("default binding")
+                .default_key,
+            "app_config_staging"
+        );
+        assert_eq!(
+            config
+                .named_binding("analytics")
+                .expect("named binding")
+                .default_key,
+            "secondary_key"
+        );
+        assert!(config.named_binding("undeclared").is_none());
     }
 
     // -- AppConfig<C> extractor tests ----------------------------------------
@@ -3107,8 +2731,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn app_config_extractor_happy_path() {
+    #[tokio::test]
+    async fn app_config_extractor_happy_path() {
         struct FixedStore(String);
         #[async_trait(?Send)]
         impl ConfigStore for FixedStore {
@@ -3125,76 +2749,15 @@ mod tests {
         let data = serde_json::json!({ "greeting": "hello", "timeout_ms": 500_u32 });
         let blob = make_envelope(data);
         let ctx = ctx_with_config_store(FixedStore(blob), "the_key");
-        let AppConfig(cfg) =
-            block_on(AppConfig::<FixtureCfg>::from_request(&ctx)).expect("happy path");
+        let AppConfig(cfg) = AppConfig::<FixtureCfg>::from_request(&ctx)
+            .await
+            .expect("happy path");
         assert_eq!(cfg.greeting, "hello");
         assert_eq!(cfg.timeout_ms, 500);
     }
 
-    #[test]
-    fn app_config_extractor_uses_bounded_root_read() {
-        use std::sync::Mutex;
-
-        use crate::config_store::{BoundedStoreRead, ConfigExtractionLimits};
-        use crate::time::Deadline;
-
-        struct BoundedOnlyStore {
-            blob: String,
-            observed: Arc<Mutex<Option<(Deadline, u64, u64)>>>,
-        }
-
-        #[async_trait(?Send)]
-        impl ConfigStore for BoundedOnlyStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                panic!("typed extraction must not call the unbounded config-store API");
-            }
-
-            async fn get_bounded(
-                &self,
-                _key: &str,
-                _clock: &MonotonicClock,
-                deadline: Deadline,
-                max_backend_bytes: u64,
-                max_value_bytes: u64,
-            ) -> Result<BoundedStoreRead<crate::ConfigValue>, ConfigStoreError> {
-                *self.observed.lock().expect("record bounded read") =
-                    Some((deadline, max_backend_bytes, max_value_bytes));
-                Ok(BoundedStoreRead {
-                    backend_bytes: u64::try_from(self.blob.len()).expect("fixture length"),
-                    value: Some(self.blob.clone().into()),
-                })
-            }
-        }
-
-        let observed = Arc::new(Mutex::new(None));
-        let blob =
-            make_envelope(serde_json::json!({ "greeting": "bounded", "timeout_ms": 500_u32 }));
-        let ctx = ctx_with_config_store(
-            BoundedOnlyStore {
-                blob,
-                observed: Arc::clone(&observed),
-            },
-            "the_key",
-        );
-
-        let AppConfig(cfg) =
-            block_on(AppConfig::<FixtureCfg>::from_request(&ctx)).expect("bounded extraction");
-        assert_eq!(cfg.greeting, "bounded");
-
-        let (_, max_backend_bytes, max_value_bytes) = observed
-            .lock()
-            .expect("read observation")
-            .expect("bounded read called");
-        let limits = ConfigExtractionLimits::default();
-        assert_eq!(max_backend_bytes, limits.max_backend_bytes);
-        assert_eq!(max_value_bytes, limits.max_blob_bytes);
-    }
-
-    #[test]
-    fn app_config_extractor_shares_deadline_and_budget_with_secret_reads() {
+    #[tokio::test]
+    async fn app_config_extractor_shares_deadline_and_budget_with_secret_reads() {
         use crate::ConfigValue;
         use crate::config_store::BoundedStoreRead;
         use crate::time::{Deadline, MonotonicInstant};
@@ -3285,374 +2848,167 @@ mod tests {
             "vault",
         );
 
-        let AppConfig(cfg) =
-            block_on(AppConfig::<SecretCfg>::from_request(&ctx)).expect("bounded extraction");
+        let AppConfig(cfg) = AppConfig::<SecretCfg>::from_request(&ctx)
+            .await
+            .expect("bounded extraction");
         assert_eq!(cfg.api_token, "secret");
+        assert_eq!(cfg.greeting, "bounded");
 
-        let locked_observations = observed.lock().expect("observations");
-        assert_eq!(locked_observations.len(), 2);
-        assert_eq!(
-            locked_observations[0].0, locked_observations[1].0,
-            "deadline must not reset"
-        );
-        assert_eq!(
-            locked_observations[1].1,
-            locked_observations[0].1 - blob_bytes,
-            "secret read receives the remaining backend allowance"
-        );
-        assert_eq!(
-            locked_observations[1].2,
-            ConfigExtractionLimits::default().max_secret_bytes
-        );
+        let observations = observed.lock().expect("observations");
+        let [root, secret] = observations.as_slice() else {
+            panic!("expected one config and one secret read: {observations:?}");
+        };
+        let limits = ConfigExtractionLimits::default();
+        assert_eq!(root.1, limits.max_backend_bytes);
+        assert_eq!(root.2, limits.max_blob_bytes);
+        assert_eq!(secret.0, root.0, "deadline must not reset");
+        assert_eq!(secret.1, root.1 - blob_bytes, "remaining backend allowance");
+        assert_eq!(secret.2, limits.max_secret_bytes);
     }
 
-    #[test]
-    fn app_config_extractor_returns_typed_missing_blob() {
-        struct EmptyStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for EmptyStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(None)
-            }
+    #[tokio::test]
+    async fn app_config_extractor_reports_missing_bindings_and_backend_failures() {
+        use StoreExtractionReason as Reason;
 
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(EmptyStore, "the_key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("missing blob must error");
+        let request = ctx(Body::empty(), PathParams::default());
+        let missing = AppConfig::<FixtureCfg>::from_request(&request)
+            .await
+            .expect_err("no registry must error");
         assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::MissingBlob)
+            missing.store_extraction_reason(),
+            Some(Reason::MissingRegistry)
         );
         assert!(
-            err.message().contains("missing typed app-config blob"),
-            "message names the gap: {err:?}"
+            missing
+                .message()
+                .contains("no default config store registered"),
+            "{missing:?}"
         );
-        assert!(
-            err.message().contains("run `<app-cli> config push`"),
-            "message names the remediation: {err:?}"
-        );
-    }
 
-    #[test]
-    fn app_config_extractor_maps_config_store_unavailable() {
-        struct DownStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for DownStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Err(ConfigStoreError::unavailable("backend offline"))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(DownStore, "the_key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("unavailable store must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::BackendUnavailable)
-        );
-    }
-
-    #[test]
-    fn app_config_extractor_maps_config_store_invalid_key() {
-        struct BadKeyStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for BadKeyStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Err(ConfigStoreError::invalid_key("key is malformed"))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(BadKeyStore, "the_key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("invalid key must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::InvalidKey)
-        );
-    }
-
-    #[test]
-    fn app_config_extractor_maps_config_store_internal() {
-        struct BrokenStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for BrokenStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Err(ConfigStoreError::internal(anyhow::anyhow!("disk on fire")))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(BrokenStore, "the_key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("internal store error must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::BackendFailure)
-        );
-    }
-
-    #[test]
-    fn app_config_extractor_returns_integrity_mismatch_on_sha_mismatch() {
-        const SENTINEL: &str = "SUPER_SECRET_STORED_HASH";
-        struct TamperedStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for TamperedStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                // A valid envelope whose stored sha is a SENTINEL secret. The
-                // stored hash is attacker-influenced (it comes from the config
-                // store), and this error becomes the HTTP 500 body — so the
-                // message must NOT echo it.
-                let mut env = BlobEnvelope::new(
-                    serde_json::json!({ "greeting": "hi", "timeout_ms": 100_u32 }),
-                    "2026-01-01T00:00:00Z".into(),
-                );
-                env.sha256 = SENTINEL.to_owned();
-                Ok(Some(serde_json::to_string(&env).unwrap().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(TamperedStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("sha mismatch must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::IntegrityMismatch)
-        );
-        // The client-facing message (the HTTP body) must not carry the stored
-        // hash, only a redacted category.
-        assert!(
-            !err.message().contains(SENTINEL),
-            "the stored hash must never reach the client-facing message: {err:?}"
-        );
-        assert!(
-            err.message().contains("integrity check"),
-            "message must still name the category: {err:?}"
-        );
-    }
-
-    #[test]
-    fn app_config_extractor_asks_to_redeploy_on_a_future_envelope_version() {
-        // The store returns a NEWER envelope version VERBATIM (its contract). The
-        // typed app-config layer -- NOT the store -- must give the upgrade/redeploy
-        // remediation, distinct from the corruption "re-push" path, because a
-        // build older than its config cannot be fixed by re-pushing the config.
-        struct FutureVersionStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for FutureVersionStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                // A v1-shaped envelope with the version bumped to 2.
-                let env = BlobEnvelope::new(
-                    serde_json::json!({ "greeting": "hi", "timeout_ms": 100_u32 }),
-                    "2026-01-01T00:00:00Z".into(),
-                );
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
-                value["version"] = serde_json::json!(2_u32);
-                Ok(Some(value.to_string().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(FutureVersionStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("a future envelope version must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::UnsupportedVersion)
-        );
-        let message = err.message().to_lowercase();
-        assert!(
-            message.contains("redeploy") && message.contains("version 2"),
-            "must ask to redeploy an updated build and name the version: {err:?}"
-        );
-        assert!(
-            !message.contains("re-run config push") && !message.contains("push to repair"),
-            "must NOT tell the operator to re-push a future format: {err:?}"
-        );
-    }
-
-    #[test]
-    fn app_config_extractor_asks_to_redeploy_on_an_unknown_edgezero_kind() {
-        // A v1-SHAPED envelope carrying an `edgezero_kind` discriminator. serde
-        // ignores the unknown field, so without the reason check the extractor
-        // would deserialize and APPLY it. It must instead ask to redeploy, matching
-        // the generic push's refusal of the same value.
-        struct KindTaggedStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for KindTaggedStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                let env = BlobEnvelope::new(
-                    serde_json::json!({ "greeting": "hi", "timeout_ms": 100_u32 }),
-                    "2026-01-01T00:00:00Z".into(),
-                );
-                let mut value: serde_json::Value =
-                    serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
-                value["edgezero_kind"] = serde_json::json!("new_format");
-                Ok(Some(value.to_string().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(KindTaggedStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("an unknown edgezero_kind must error");
-        let message = err.message().to_lowercase();
-        assert!(
-            err.store_extraction_reason() == Some(StoreExtractionReason::UnsupportedVersion)
-                && message.contains("redeploy")
-                && message.contains("edgezero_kind"),
-            "an unknown discriminator must ask to redeploy: {err:?}"
-        );
-    }
-
-    #[test]
-    fn app_config_extractor_rejects_an_escaped_edgezero_kind_key() {
-        struct EscapedKindTaggedStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for EscapedKindTaggedStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                let env = BlobEnvelope::new(
-                    serde_json::json!({ "greeting": "hi", "timeout_ms": 100_u32 }),
-                    "2026-01-01T00:00:00Z".into(),
-                );
-                let serialized = serde_json::to_string(&env).expect("envelope");
-                let serialized_body = serialized.strip_prefix('{').expect("JSON object");
-                Ok(Some(
-                    format!("{{\"edgezero_\\u006bind\":\"new_format\",{serialized_body}").into(),
-                ))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(EscapedKindTaggedStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("an escaped edgezero_kind must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::UnsupportedVersion)
-        );
-        assert!(err.message().contains("edgezero_kind"));
-    }
-
-    #[test]
-    fn app_config_extractor_does_not_leak_data_value_in_deserialize_error() {
-        const SENTINEL: &str = "SUPER_SECRET_FIELD_VALUE";
-        struct TypeErrorStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for TypeErrorStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                // A VALID envelope (verify passes) whose data has the wrong type
-                // for `timeout_ms` — a string sentinel where u32 is expected.
-                // The deserialize error names that value; it must not reach the
-                // client-facing message.
-                let env = BlobEnvelope::new(
-                    serde_json::json!({ "greeting": "hi", "timeout_ms": SENTINEL }),
-                    "2026-01-01T00:00:00Z".into(),
-                );
-                Ok(Some(serde_json::to_string(&env).unwrap().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(TypeErrorStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("a type mismatch in the typed config must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::Deserialization)
-        );
-        assert!(
-            !err.message().contains(SENTINEL),
-            "the stored field value must never reach the client-facing message: {err:?}"
-        );
-        // The field path segments are redacted (a map key is indistinguishable
-        // from a struct field and may be a secret); structure is kept.
-        if let EdgeError::StoreExtraction { field_path, .. } = &err {
-            assert!(
-                field_path.as_deref().is_some_and(|path| {
-                    !path.contains("timeout_ms") && path.contains("<redacted>")
-                }),
-                "the field path must be redacted: {field_path:?}"
+        for (case, result, expected) in [
+            ("missing blob", Ok(None), Reason::MissingBlob),
+            (
+                "offline",
+                Err(ConfigStoreError::unavailable("backend offline")),
+                Reason::BackendUnavailable,
+            ),
+            (
+                "invalid key",
+                Err(ConfigStoreError::invalid_key("key is malformed")),
+                Reason::InvalidKey,
+            ),
+            (
+                "internal",
+                Err(ConfigStoreError::internal(anyhow::anyhow!("disk on fire"))),
+                Reason::BackendFailure,
+            ),
+        ] {
+            let context = ctx_with_config_store(FixedConfigRead::one(result), "the_key");
+            let error = AppConfig::<FixtureCfg>::from_request(&context)
+                .await
+                .expect_err(case);
+            assert_eq!(
+                error.store_extraction_reason(),
+                Some(expected),
+                "{case}: reason"
             );
-        }
-    }
-
-    #[test]
-    fn app_config_extractor_returns_malformed_envelope_on_bad_json() {
-        struct GarbageStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for GarbageStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(Some("not-json-at-all".into()))
+            if expected == Reason::MissingBlob {
+                assert!(
+                    error.message().contains("missing typed app-config blob"),
+                    "{case}: {error:?}"
+                );
+                assert!(
+                    error.message().contains("run `<app-cli> config push`"),
+                    "{case}: {error:?}"
+                );
             }
-
-            ready_config_store_bounded_read!();
         }
-
-        let ctx = ctx_with_config_store(GarbageStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("bad envelope JSON must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::MalformedEnvelope)
-        );
-        assert!(
-            err.message().contains("not a valid envelope"),
-            "message names the problem: {err:?}"
-        );
-        // The offending input is not echoed (a serde error would embed it, and a
-        // stored value may hold secrets).
-        assert!(
-            !err.message().contains("not-json-at-all"),
-            "the offending stored value must not reach the client message: {err:?}"
-        );
     }
 
-    #[test]
-    fn app_config_extractor_rejects_structural_amplification_before_materializing() {
+    #[tokio::test]
+    async fn app_config_extractor_rejects_malformed_and_unsupported_envelopes() {
+        use StoreExtractionReason as Reason;
+        use serde_json::json;
+
+        const HASH: &str = "SUPER_SECRET_STORED_HASH";
+        let mut env = BlobEnvelope::new(
+            json!({ "greeting": "hi", "timeout_ms": 100_u32 }),
+            "2026-01-01T00:00:00Z".into(),
+        );
+        let mut future = serde_json::to_value(&env).expect("envelope");
+        let mut kind = future.clone();
+        future["version"] = json!(2_u32);
+        kind["edgezero_kind"] = json!("new_format");
+        let serialized = serde_json::to_string(&env).expect("envelope");
+        let body = serialized.strip_prefix('{').expect("JSON object");
+        let escaped = format!(r#"{{"edgezero_\u006bind":"new_format",{body}"#);
+        env.sha256 = HASH.to_owned();
+
+        for (case, raw, expected, includes, excludes) in [
+            (
+                "integrity mismatch",
+                serde_json::to_string(&env).expect("envelope"),
+                Reason::IntegrityMismatch,
+                &["integrity check"][..],
+                &[HASH][..],
+            ),
+            (
+                "future version",
+                future.to_string(),
+                Reason::UnsupportedVersion,
+                &["redeploy", "version 2"][..],
+                &["re-run config push", "push to repair"][..],
+            ),
+            (
+                "unknown kind",
+                kind.to_string(),
+                Reason::UnsupportedVersion,
+                &["redeploy", "edgezero_kind"][..],
+                &[][..],
+            ),
+            (
+                "escaped kind",
+                escaped,
+                Reason::UnsupportedVersion,
+                &["edgezero_kind"][..],
+                &[][..],
+            ),
+            (
+                "malformed",
+                "not-json-at-all".to_owned(),
+                Reason::MalformedEnvelope,
+                &["not a valid envelope"][..],
+                &["not-json-at-all"][..],
+            ),
+        ] {
+            let context = ctx_with_config_store(FixedConfigRead::one(Ok(Some(raw.into()))), "key");
+            let error = AppConfig::<FixtureCfg>::from_request(&context)
+                .await
+                .expect_err(case);
+            let message = error.message();
+            let folded = message.to_lowercase();
+            assert_eq!(
+                error.store_extraction_reason(),
+                Some(expected),
+                "{case}: reason"
+            );
+            for fragment in includes {
+                assert!(
+                    folded.contains(fragment),
+                    "{case}: expected {fragment:?}: {error:?}"
+                );
+            }
+            for fragment in excludes {
+                assert!(
+                    !folded.contains(&fragment.to_lowercase()),
+                    "{case}: diagnostic exposed {fragment:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn app_config_extractor_rejects_structural_amplification_before_materializing() {
         struct FixedStore(String);
         #[async_trait(?Send)]
         impl ConfigStore for FixedStore {
@@ -3680,7 +3036,8 @@ mod tests {
             })
             .to_string();
             let ctx = ctx_with_config_store(FixedStore(raw), "key");
-            let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
+            let err = AppConfig::<FixtureCfg>::from_request(&ctx)
+                .await
                 .expect_err("structural cap must reject before envelope materialization");
             assert_eq!(
                 err.store_extraction_reason(),
@@ -3713,47 +3070,30 @@ mod tests {
             .expect("escaped map keys are scanned without changing their semantics");
     }
 
-    #[test]
-    fn app_config_extractor_returns_deserialization_on_deserialise_failure() {
-        use crate::config_store::{ConfigStore, ConfigStoreError};
-
-        // Blob has wrong type for `timeout_ms` (string instead of u32).
-        struct BadDataStore;
-        #[async_trait(?Send)]
-        impl ConfigStore for BadDataStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                let data = serde_json::json!({
-                    "greeting": "hi",
-                    "timeout_ms": "not-a-number",
-                });
-                Ok(Some(make_envelope(data).into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        let ctx = ctx_with_config_store(BadDataStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("type mismatch must error");
+    #[tokio::test]
+    async fn app_config_extractor_redacts_deserialization_failures() {
+        const SENTINEL: &str = "SUPER_SECRET_FIELD_VALUE";
+        let blob = make_envelope(serde_json::json!({ "greeting": "hi", "timeout_ms": SENTINEL }));
+        let context = ctx_with_config_store(FixedConfigRead::one(Ok(Some(blob.into()))), "key");
+        let error = AppConfig::<FixtureCfg>::from_request(&context)
+            .await
+            .expect_err("wrong type");
         assert_eq!(
-            err.store_extraction_reason(),
+            error.store_extraction_reason(),
             Some(StoreExtractionReason::Deserialization)
         );
-        // The field path segment is redacted (indistinguishable from a map key).
-        if let EdgeError::StoreExtraction { field_path, .. } = &err {
-            assert_eq!(
-                field_path.as_deref(),
-                Some("<redacted>"),
-                "the field path must be redacted: {err:?}"
-            );
-        }
+        assert!(
+            !error.message().contains(SENTINEL),
+            "client message must not echo the stored field value"
+        );
+        let EdgeError::StoreExtraction { field_path, .. } = &error else {
+            panic!("expected typed store error: {error:?}");
+        };
+        assert_eq!(field_path.as_deref(), Some("<redacted>"));
     }
 
-    #[test]
-    fn app_config_extractor_returns_validation_on_validation_failure() {
+    #[tokio::test]
+    async fn app_config_extractor_returns_validation_on_validation_failure() {
         use crate::config_store::{ConfigStore, ConfigStoreError};
 
         // `timeout_ms = 0` violates `range(min = 1)`.
@@ -3772,7 +3112,8 @@ mod tests {
         }
 
         let ctx = ctx_with_config_store(ZeroTimeoutStore, "key");
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
+        let err = AppConfig::<FixtureCfg>::from_request(&ctx)
+            .await
             .expect_err("validation failure must error");
         assert_eq!(
             err.store_extraction_reason(),
@@ -3787,8 +3128,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn app_config_secret_walk_resolves_key_in_default_store() {
+    #[tokio::test]
+    async fn app_config_secret_walk_resolves_key_in_default_store() {
         use crate::config_store::{ConfigStore, ConfigStoreError};
         struct BlobStore(String);
         #[async_trait(?Send)]
@@ -3812,52 +3153,48 @@ mod tests {
             InMemorySecretStore::new([("vault/my_key_name", bytes::Bytes::from("s3cr3t"))]);
 
         let ctx = ctx_with_config_and_secrets(BlobStore(blob), "key", secret_store, "vault");
-        let AppConfig(cfg) =
-            block_on(AppConfig::<SecretCfg>::from_request(&ctx)).expect("secret walk");
+        let AppConfig(cfg) = AppConfig::<SecretCfg>::from_request(&ctx)
+            .await
+            .expect("secret walk");
         assert_eq!(
             cfg.api_token, "s3cr3t",
             "api_token must hold the RESOLVED secret"
         );
     }
 
-    #[test]
-    fn app_config_secret_walk_missing_key_has_typed_reason() {
-        use crate::config_store::{ConfigStore, ConfigStoreError};
-        struct BlobStore(String);
-        #[async_trait(?Send)]
-        impl ConfigStore for BlobStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(Some(self.0.clone().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        // Blob references a key that doesn't exist in the secret store.
-        let data = serde_json::json!({ "greeting": "hi", "api_token": "missing_key" });
-        let blob = make_envelope(data);
-        // NoopSecretStore returns None for everything.
-        let ctx = ctx_with_config_and_secrets(BlobStore(blob), "key", NoopSecretStore, "vault");
-        let err = block_on(AppConfig::<SecretCfg>::from_request(&ctx))
+    #[tokio::test]
+    async fn app_config_secret_walk_redacts_the_missing_key_name() {
+        const SENTINEL: &str = "SUPER_SECRET_KEY_NAME";
+        let blob = make_envelope(serde_json::json!({ "greeting": "hi", "api_token": SENTINEL }));
+        let context = ctx_with_config_and_secrets(
+            FixedConfigRead::one(Ok(Some(blob.into()))),
+            "key",
+            NoopSecretStore,
+            "vault",
+        );
+        let error = AppConfig::<SecretCfg>::from_request(&context)
+            .await
             .expect_err("missing secret must error");
         assert_eq!(
-            err.store_extraction_reason(),
+            error.store_extraction_reason(),
             Some(StoreExtractionReason::MissingSecret)
         );
-        if let EdgeError::StoreExtraction { field_path, .. } = &err {
-            assert_eq!(
-                field_path.as_deref(),
-                Some("api_token"),
-                "field_path names the secret field: {err:?}"
-            );
-        }
+        let EdgeError::StoreExtraction { field_path, .. } = &error else {
+            panic!("expected typed store error: {error:?}");
+        };
+        assert_eq!(
+            field_path.as_deref(),
+            Some("api_token"),
+            "names the secret field"
+        );
+        assert!(
+            !error.message().contains(SENTINEL),
+            "does not echo the referenced key"
+        );
     }
 
-    #[test]
-    fn app_config_secret_key_rejected_by_store_is_config_out_of_date() {
+    #[tokio::test]
+    async fn app_config_secret_key_rejected_by_store_is_config_out_of_date() {
         use crate::config_store::{BoundedStoreRead, ConfigStore, ConfigStoreError};
         use crate::response::IntoResponse as _;
         use bytes::Bytes;
@@ -3903,7 +3240,8 @@ mod tests {
         let blob = make_envelope(serde_json::json!({ "greeting": "hi", "api_token": "api-token" }));
         let ctx =
             ctx_with_config_and_secrets(BlobStore(blob), "key", RejectingSecretStore, "vault");
-        let err = block_on(AppConfig::<SecretCfg>::from_request(&ctx))
+        let err = AppConfig::<SecretCfg>::from_request(&ctx)
+            .await
             .expect_err("rejected secret key must error");
         assert_eq!(
             err.store_extraction_reason(),
@@ -3923,37 +3261,6 @@ mod tests {
                 .expect("JSON error body");
         assert_eq!(body["error"]["kind"], "config_out_of_date");
         assert_eq!(body["error"]["field_path"], "api_token");
-    }
-
-    #[test]
-    fn app_config_secret_walk_error_does_not_leak_the_stored_key_name() {
-        use crate::config_store::{ConfigStore, ConfigStoreError};
-        struct BlobStore(String);
-        #[async_trait(?Send)]
-        impl ConfigStore for BlobStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(Some(self.0.clone().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        // The blob's secret field holds the secret's KEY NAME — config data that
-        // may be sensitive. When resolution fails, that name (and any store id /
-        // provider message) must not reach the error, which becomes the HTTP body.
-        const SENTINEL: &str = "SUPER_SECRET_KEY_NAME";
-        let data = serde_json::json!({ "greeting": "hi", "api_token": SENTINEL });
-        let blob = make_envelope(data);
-        let ctx = ctx_with_config_and_secrets(BlobStore(blob), "key", NoopSecretStore, "vault");
-        let err = block_on(AppConfig::<SecretCfg>::from_request(&ctx))
-            .expect_err("missing secret must error");
-        assert!(
-            !err.message().contains(SENTINEL),
-            "the stored secret key name must never reach the error message: {err:?}"
-        );
     }
 
     // Build a RequestContext whose default secret store maps `default/{key}` ->
@@ -3999,168 +3306,146 @@ mod tests {
         RequestContext::new(request, PathParams::default())
     }
 
-    #[test]
-    fn secret_walk_resolves_nested_object_leaf() {
-        let ctx = ctx_with_default_secret_store("dd_key", "resolved-dd");
-        let mut data = serde_json::json!({
-            "integrations": { "datadome": { "server_side_key": "dd_key" } }
-        });
-        block_on(test_secret_walk::<NestedCfg>(&ctx, &mut data)).expect("walk");
+    #[tokio::test]
+    async fn secret_walk_replaces_nested_values() {
+        use serde_json::json;
+
+        let context = ctx_with_default_secret_store_map(&[
+            ("dd_key", "resolved-dd"),
+            ("k0", "v0"),
+            ("k1", "v1"),
+        ]);
+        let mut nested = json!({ "integrations": { "datadome": { "server_side_key": "dd_key" } } });
+        test_secret_walk::<NestedCfg>(&context, &mut nested)
+            .await
+            .expect("nested object");
         assert_eq!(
-            data["integrations"]["datadome"]["server_side_key"],
-            serde_json::json!("resolved-dd")
+            nested["integrations"]["datadome"]["server_side_key"],
+            "resolved-dd"
         );
-    }
+        let mut array = json!({ "partners": [{ "api_key": "k0" }, { "api_key": "k1" }] });
+        test_secret_walk::<ArrayCfg>(&context, &mut array)
+            .await
+            .expect("array");
+        assert_eq!(array["partners"][0]["api_key"], "v0");
+        assert_eq!(array["partners"][1]["api_key"], "v1");
 
-    #[test]
-    fn secret_walk_resolves_each_array_element() {
-        let ctx = ctx_with_default_secret_store_map(&[("k0", "v0"), ("k1", "v1")]);
-        let mut data = serde_json::json!({
-            "partners": [ { "api_key": "k0" }, { "api_key": "k1" } ]
-        });
-        block_on(test_secret_walk::<ArrayCfg>(&ctx, &mut data)).expect("walk");
-        assert_eq!(data["partners"][0]["api_key"], serde_json::json!("v0"));
-        assert_eq!(data["partners"][1]["api_key"], serde_json::json!("v1"));
-    }
+        let named = ctx_with_named_secret_store("named", "tok_key", "TOK");
+        let mut data = json!({ "vaulted": { "token": "tok_key", "vault": "named" } });
+        test_secret_walk::<NamedStoreCfg>(&named, &mut data)
+            .await
+            .expect("named store");
+        assert_eq!(data["vaulted"]["token"], "TOK");
+        assert_eq!(data["vaulted"]["vault"], "named");
 
-    #[test]
-    fn secret_walk_resolves_nested_named_store_via_sibling_in_parent() {
-        let ctx = ctx_with_named_secret_store("named", "tok_key", "TOK");
-        let mut data = serde_json::json!({
-            "vaulted": { "token": "tok_key", "vault": "named" }
-        });
-        block_on(test_secret_walk::<NamedStoreCfg>(&ctx, &mut data)).expect("walk");
-        assert_eq!(data["vaulted"]["token"], serde_json::json!("TOK"));
-        // The store_ref sibling is left intact (it names a store, not a secret).
-        assert_eq!(data["vaulted"]["vault"], serde_json::json!("named"));
-    }
-
-    #[test]
-    fn secret_walk_nested_named_store_missing_sibling_errors_with_dotted_path() {
-        let ctx = ctx_with_named_secret_store("named", "tok_key", "TOK");
-        let mut data = serde_json::json!({ "vaulted": { "token": "tok_key" } }); // no `vault`
-        let err = block_on(test_secret_walk::<NamedStoreCfg>(&ctx, &mut data))
+        let mut missing_sibling = json!({ "vaulted": { "token": "tok_key" } });
+        let error = test_secret_walk::<NamedStoreCfg>(&named, &mut missing_sibling)
+            .await
             .expect_err("missing store_ref sibling");
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(err.to_string().contains("vaulted.token"));
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.to_string().contains("vaulted.token"), "{error}");
     }
 
-    #[test]
-    fn secret_walk_skips_absent_optional_leaf() {
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "greeting": "hi" }); // no maybe_key
-        block_on(test_secret_walk::<OptionalCfg>(&ctx, &mut data))
-            .expect("absent optional is fine");
-        assert!(data.get("maybe_key").is_none());
+    #[tokio::test]
+    async fn secret_walk_leaves_absent_and_null_optional_fields_untouched() {
+        use serde_json::json;
+
+        let context = ctx_with_default_secret_store("unused", "unused");
+        for (case, mut data, nested) in [
+            ("absent top-level leaf", json!({ "greeting": "hi" }), false),
+            ("null top-level leaf", json!({ "maybe_key": null }), false),
+            ("absent intermediate", json!({ "integrations": {} }), true),
+            (
+                "null intermediate",
+                json!({ "integrations": { "datadome": null } }),
+                true,
+            ),
+            (
+                "absent nested leaf",
+                json!({ "integrations": { "datadome": {} } }),
+                true,
+            ),
+        ] {
+            let before = data.clone();
+            if nested {
+                test_secret_walk::<OptionalNestedCfg>(&context, &mut data)
+                    .await
+                    .expect(case);
+            } else {
+                test_secret_walk::<OptionalCfg>(&context, &mut data)
+                    .await
+                    .expect(case);
+            }
+            assert_eq!(data, before, "{case}: data unchanged");
+        }
     }
 
-    #[test]
-    fn secret_walk_skips_null_optional_leaf() {
-        // serde serializes `Option::None` as JSON `null` (the key is present,
-        // not omitted). The walk must skip a null optional leaf, not error it.
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "maybe_key": null });
-        block_on(test_secret_walk::<OptionalCfg>(&ctx, &mut data))
-            .expect("null optional is skipped, not treated as non-string");
-        assert_eq!(data["maybe_key"], serde_json::json!(null)); // left untouched
-    }
+    #[tokio::test]
+    async fn secret_walk_requires_intermediates_and_object_parents() {
+        use serde_json::json;
 
-    #[test]
-    fn secret_walk_missing_required_nested_leaf_errors_with_dotted_path() {
-        let ctx = ctx_with_default_secret_store("dd_key", "resolved-dd");
-        let mut data = serde_json::json!({ "integrations": { "datadome": {} } });
-        let err = block_on(test_secret_walk::<NestedCfg>(&ctx, &mut data))
-            .expect_err("missing required nested leaf");
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let context = ctx_with_default_secret_store("unused", "unused");
+        let mut missing_leaf = json!({ "integrations": { "datadome": {} } });
+        let leaf = test_secret_walk::<NestedCfg>(&context, &mut missing_leaf)
+            .await
+            .expect_err("required nested leaf");
+        assert_eq!(leaf.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            err.to_string()
-                .contains("integrations.datadome.server_side_key")
+            leaf.to_string()
+                .contains("integrations.datadome.server_side_key"),
+            "{leaf}"
         );
+        let mut missing_parent = json!({ "greeting": "hi" });
+        let parent = test_secret_walk::<OptionalNestedCfg>(&context, &mut missing_parent)
+            .await
+            .expect_err("required intermediate with optional leaf");
+        assert_eq!(parent.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(parent.to_string().contains("integrations"), "{parent}");
+
+        for (case, terminal, expected_path) in [
+            (
+                "scalar at optional intermediate parent",
+                false,
+                "integrations",
+            ),
+            (
+                "scalar at optional leaf parent",
+                true,
+                "integrations.webhook_key",
+            ),
+        ] {
+            let mut data = json!({ "integrations": "not-an-object" });
+            let outcome = if terminal {
+                test_secret_walk::<TerminalOptionalCfg>(&context, &mut data).await
+            } else {
+                test_secret_walk::<OptionalNestedCfg>(&context, &mut data).await
+            };
+            let error = outcome.expect_err(case);
+            assert_eq!(
+                error.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}: status"
+            );
+            if !terminal {
+                assert!(error.to_string().contains(expected_path), "{case}: {error}");
+            }
+            let EdgeError::StoreExtraction {
+                reason, field_path, ..
+            } = &error
+            else {
+                panic!("{case}: malformed parent must be typed: {error:?}");
+            };
+            assert_eq!(
+                *reason,
+                StoreExtractionReason::Deserialization,
+                "{case}: reason"
+            );
+            assert_eq!(field_path.as_deref(), Some(expected_path), "{case}: path");
+        }
     }
 
-    #[test]
-    fn secret_walk_missing_required_intermediate_errors_even_when_leaf_optional() {
-        // `optional` reflects only the LEAF (`Option<String>`). A missing
-        // INTERMEDIATE (the whole `integrations` subtree) is a stale blob and
-        // must error with the dotted path — NOT pass silently and degrade to a
-        // vaguer serde error downstream.
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "greeting": "hi" }); // no `integrations`
-        let err = block_on(test_secret_walk::<OptionalNestedCfg>(&ctx, &mut data))
-            .expect_err("missing required intermediate");
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(
-            err.to_string().contains("integrations"),
-            "error names the missing intermediate: {err}"
-        );
-    }
-
-    #[test]
-    fn secret_walk_skips_absent_optional_intermediate() {
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "integrations": {} });
-        block_on(test_secret_walk::<OptionalNestedCfg>(&ctx, &mut data))
-            .expect("absent optional intermediate is fine");
-    }
-
-    #[test]
-    fn secret_walk_skips_null_optional_intermediate() {
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "integrations": { "datadome": null } });
-        block_on(test_secret_walk::<OptionalNestedCfg>(&ctx, &mut data))
-            .expect("null optional intermediate is fine");
-    }
-
-    #[test]
-    fn secret_walk_rejects_scalar_parent_of_optional_intermediate() {
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "integrations": "not-an-object" });
-        let err = block_on(test_secret_walk::<OptionalNestedCfg>(&ctx, &mut data))
-            .expect_err("a present optional intermediate must have an object parent");
-
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(
-            err.to_string().contains("integrations"),
-            "error names the malformed parent: {err}"
-        );
-        let EdgeError::StoreExtraction {
-            reason, field_path, ..
-        } = &err
-        else {
-            panic!("malformed optional parent must be typed: {err:?}");
-        };
-        assert_eq!(*reason, StoreExtractionReason::Deserialization);
-        assert_eq!(field_path.as_deref(), Some("integrations"));
-    }
-
-    #[test]
-    fn secret_walk_rejects_scalar_parent_of_terminal_optional_field() {
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "integrations": "not-an-object" });
-        let err = block_on(test_secret_walk::<TerminalOptionalCfg>(&ctx, &mut data))
-            .expect_err("a terminal optional field must have an object parent");
-
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let EdgeError::StoreExtraction {
-            reason, field_path, ..
-        } = &err
-        else {
-            panic!("malformed optional parent must be typed: {err:?}");
-        };
-        assert_eq!(*reason, StoreExtractionReason::Deserialization);
-        assert_eq!(field_path.as_deref(), Some("integrations.webhook_key"));
-    }
-
-    #[test]
-    fn secret_walk_present_intermediate_absent_optional_leaf_is_ok() {
-        let ctx = ctx_with_default_secret_store("unused", "unused");
-        let mut data = serde_json::json!({ "integrations": { "datadome": {} } });
-        block_on(test_secret_walk::<OptionalNestedCfg>(&ctx, &mut data))
-            .expect("absent optional leaf under present intermediates is fine");
-    }
-
-    #[test]
-    fn app_config_named_reads_different_key() {
+    #[tokio::test]
+    async fn app_config_named_reads_different_key() {
         struct KeyEchoStore;
         #[async_trait(?Send)]
         impl ConfigStore for KeyEchoStore {
@@ -4175,13 +3460,14 @@ mod tests {
 
         let ctx = ctx_with_config_store(KeyEchoStore, "default_key");
         // `named` should use "custom_key", not the binding's default_key.
-        let cfg =
-            block_on(AppConfig::<FixtureCfg>::named(&ctx, "custom_key")).expect("named succeeds");
+        let cfg = AppConfig::<FixtureCfg>::named(&ctx, "custom_key")
+            .await
+            .expect("named succeeds");
         assert_eq!(cfg.greeting, "custom_key", "`named` used the explicit key");
     }
 
-    #[test]
-    fn app_config_from_store_reads_non_default_store() {
+    #[tokio::test]
+    async fn app_config_from_store_reads_non_default_store() {
         use std::collections::BTreeMap;
 
         struct NamedStore(&'static str);
@@ -4225,147 +3511,16 @@ mod tests {
         let ctx = RequestContext::new(request, PathParams::default());
 
         // from_store with store_id = "secondary", key = None (uses binding's default_key).
-        let cfg = block_on(AppConfig::<FixtureCfg>::from_store(&ctx, "secondary", None))
+        let cfg = AppConfig::<FixtureCfg>::from_store(&ctx, "secondary", None)
+            .await
             .expect("from_store secondary");
         assert_eq!(cfg.greeting, "from-secondary");
     }
 
-    #[test]
-    fn app_config_no_registry_returns_typed_error() {
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/cfg")
-            .body(Body::empty())
-            .expect("request");
-        let ctx = RequestContext::new(request, PathParams::default());
-        let err = block_on(AppConfig::<FixtureCfg>::from_request(&ctx))
-            .expect_err("no registry must error");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::MissingRegistry)
-        );
-        assert!(
-            err.message().contains("no default config store registered"),
-            "message names the gap: {err:?}"
-        );
-    }
-
     // -- Runtime validation of resolved secret values (spec 3.3.8) -----------
 
-    /// Spec 3.3.8: RUNTIME runs `cfg.validate()` after `secret_walk` so that
-    /// validators on secret fields run against the RESOLVED value, not the
-    /// key name. A key name that is too short must still pass push (validator
-    /// skipped), but a resolved secret that satisfies the rule must pass here.
-    #[test]
-    fn runtime_validates_resolved_secret_value_passes_when_long_enough() {
-        use crate::config_store::{ConfigStore, ConfigStoreError};
-
-        // A struct whose secret field has a `length(min = 10)` rule.
-        #[derive(Debug, Deserialize, Validate)]
-        struct SecretLen {
-            #[validate(length(min = 10_u64))]
-            api_token: String,
-        }
-
-        impl AppConfigMeta for SecretLen {
-            fn secret_fields() -> Vec<SecretField> {
-                vec![SecretField {
-                    kind: SecretKind::KeyInDefault,
-                    path: vec![SecretPathSegment::Field(Cow::Borrowed("api_token"))],
-                    optional: false,
-                }]
-            }
-        }
-
-        struct BlobStore(String);
-        #[async_trait(?Send)]
-        impl ConfigStore for BlobStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(Some(self.0.clone().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        // Blob carries the key name "short" (5 chars) — push skipped the
-        // validator. At runtime the secret store resolves it to a 32-char token.
-        let data = serde_json::json!({ "api_token": "short" });
-        let blob = make_envelope(data);
-        let resolved_value = "a-real-secret-longer-than-thirty-two-chars".to_owned();
-        let secret_store =
-            InMemorySecretStore::new([("vault/short", bytes::Bytes::from(resolved_value.clone()))]);
-        let ctx = ctx_with_config_and_secrets(BlobStore(blob), "key", secret_store, "vault");
-        let AppConfig(cfg) = block_on(AppConfig::<SecretLen>::from_request(&ctx))
-            .expect("long resolved secret passes");
-        assert_eq!(cfg.api_token, resolved_value);
-    }
-
-    /// Spec 3.3.8: a resolved secret that FAILS a validator on the secret
-    /// field must produce a typed schema mismatch; runtime runs the full validator.
-    #[test]
-    fn runtime_rejects_resolved_secret_failing_validator() {
-        use crate::config_store::{ConfigStore, ConfigStoreError};
-
-        // Same struct: `length(min = 10)` on `api_token`.
-        #[derive(Debug, Deserialize, Validate)]
-        struct SecretLen {
-            #[validate(length(min = 10_u64))]
-            api_token: String,
-        }
-
-        impl AppConfigMeta for SecretLen {
-            fn secret_fields() -> Vec<SecretField> {
-                vec![SecretField {
-                    kind: SecretKind::KeyInDefault,
-                    path: vec![SecretPathSegment::Field(Cow::Borrowed("api_token"))],
-                    optional: false,
-                }]
-            }
-        }
-
-        struct BlobStore(String);
-        #[async_trait(?Send)]
-        impl ConfigStore for BlobStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(Some(self.0.clone().into()))
-            }
-
-            ready_config_store_bounded_read!();
-        }
-
-        // The secret store resolves the key to a 5-char value — too short.
-        let data = serde_json::json!({ "api_token": "mykey" });
-        let blob = make_envelope(data);
-        let secret_store = InMemorySecretStore::new([("vault/mykey", bytes::Bytes::from("short"))]);
-        let ctx = ctx_with_config_and_secrets(BlobStore(blob), "key", secret_store, "vault");
-        let err = block_on(AppConfig::<SecretLen>::from_request(&ctx))
-            .expect_err("short resolved secret must fail validator");
-        assert_eq!(
-            err.store_extraction_reason(),
-            Some(StoreExtractionReason::Validation)
-        );
-        if let EdgeError::StoreExtraction { field_path, .. } = &err {
-            assert_eq!(
-                field_path.as_deref(),
-                Some("api_token"),
-                "field_path names the violating secret field: {err:?}"
-            );
-        }
-    }
-
-    /// SECURITY (P1): a resolved secret that FAILS a validator must NOT appear in
-    /// the error message or the rendered HTTP response — `validator` echoes the
-    /// rejected value in its params, and by this point the field holds the
-    /// resolved secret. The field PATH must still be reported.
-    #[test]
-    fn runtime_validation_error_does_not_leak_resolved_secret() {
-        use crate::config_store::{ConfigStore, ConfigStoreError};
+    #[tokio::test]
+    async fn runtime_validates_resolved_secrets_without_disclosing_invalid_values() {
         use crate::response::IntoResponse as _;
 
         #[derive(Debug, Deserialize, Validate)]
@@ -4373,6 +3528,7 @@ mod tests {
             #[validate(length(min = 100_u64))]
             api_token: String,
         }
+
         impl AppConfigMeta for SecretLen {
             fn secret_fields() -> Vec<SecretField> {
                 vec![SecretField {
@@ -4382,48 +3538,61 @@ mod tests {
                 }]
             }
         }
-        struct BlobStore(String);
-        #[async_trait(?Send)]
-        impl ConfigStore for BlobStore {
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
-                Ok(Some(self.0.clone().into()))
+
+        let long_secret = "long-enough".repeat(10);
+        let blob = make_envelope(serde_json::json!({ "api_token": "short" }));
+        for (case, value, valid) in [
+            ("valid resolved value", long_secret.as_str(), true),
+            ("short resolved value", "short", false),
+            (
+                "sensitive resolved value",
+                "s3cr3t-DEADBEEF-do-not-leak",
+                false,
+            ),
+        ] {
+            let store =
+                InMemorySecretStore::new([("vault/short", bytes::Bytes::from(value.to_owned()))]);
+            let context = ctx_with_config_and_secrets(
+                FixedConfigRead::one(Ok(Some(blob.clone().into()))),
+                "key",
+                store,
+                "vault",
+            );
+            match AppConfig::<SecretLen>::from_request(&context).await {
+                Ok(AppConfig(config)) => {
+                    assert!(valid, "{case}: validator accepted a short secret");
+                    assert_eq!(config.api_token, value, "{case}: resolved value");
+                }
+                Err(error) => {
+                    assert!(!valid, "{case}: validator must see the resolved value");
+                    assert_eq!(
+                        error.store_extraction_reason(),
+                        Some(StoreExtractionReason::Validation),
+                        "{case}: reason"
+                    );
+                    let EdgeError::StoreExtraction { field_path, .. } = &error else {
+                        panic!("{case}: expected typed store error");
+                    };
+                    assert_eq!(field_path.as_deref(), Some("api_token"), "{case}: path");
+                    assert!(
+                        error.message().contains("api_token"),
+                        "{case}: names the field"
+                    );
+                    assert!(
+                        !error.message().contains(value),
+                        "{case}: error disclosed a secret"
+                    );
+                    let response = error.into_response().expect(case);
+                    let body =
+                        String::from_utf8_lossy(response.body().as_bytes().unwrap_or_default());
+                    assert!(!body.contains(value), "{case}: response disclosed a secret");
+                }
             }
-
-            ready_config_store_bounded_read!();
         }
-
-        // A distinctive resolved secret that fails the `length(min = 100)` rule.
-        const SECRET: &str = "s3cr3t-DEADBEEF-do-not-leak";
-        let blob = make_envelope(serde_json::json!({ "api_token": "mykey" }));
-        let secret_store = InMemorySecretStore::new([("vault/mykey", bytes::Bytes::from(SECRET))]);
-        let ctx = ctx_with_config_and_secrets(BlobStore(blob), "key", secret_store, "vault");
-        let err = block_on(AppConfig::<SecretLen>::from_request(&ctx))
-            .expect_err("short resolved secret must fail validator");
-
-        // The error message names the field but NOT the secret.
-        assert!(
-            err.message().contains("api_token"),
-            "names the field: {err:?}"
-        );
-        assert!(
-            !err.message().contains(SECRET),
-            "error message must not leak the resolved secret: {}",
-            err.message()
-        );
-        // And neither does the rendered response body.
-        let response = err.into_response().expect("response");
-        let body = String::from_utf8_lossy(response.body().as_bytes().unwrap_or_default());
-        assert!(
-            !body.contains(SECRET),
-            "rendered response must not leak the resolved secret: {body}"
-        );
     }
 
-    #[test]
-    fn state_extractor_resolves_registered_value() {
+    #[tokio::test]
+    async fn state_extractor_resolves_registered_value() {
         let mut request = request_builder()
             .method(Method::GET)
             .uri("/")
@@ -4432,17 +3601,37 @@ mod tests {
         request.extensions_mut().insert(Arc::new(AppStateFixture {
             name: "demo".to_owned(),
         }));
+        request.extensions_mut().insert(AppStateFixture {
+            name: "x".to_owned(),
+        });
         let ctx = RequestContext::new(request, PathParams::default());
 
-        let state =
-            block_on(State::<Arc<AppStateFixture>>::from_request(&ctx)).expect("state present");
+        let state = State::<Arc<AppStateFixture>>::from_request(&ctx)
+            .await
+            .expect("state present");
 
         // Deref: State<Arc<AppStateFixture>> -> Arc<AppStateFixture> -> AppStateFixture
         assert_eq!(state.name, "demo");
+        assert_eq!(state.into_inner().name, "demo");
+        let direct = State::<AppStateFixture>::from_request(&ctx)
+            .await
+            .expect("direct state");
+        assert_eq!(
+            *direct,
+            AppStateFixture {
+                name: "x".to_owned()
+            }
+        );
+        assert_eq!(
+            direct.into_inner(),
+            AppStateFixture {
+                name: "x".to_owned()
+            }
+        );
     }
 
-    #[test]
-    fn state_extractor_missing_registration_is_internal_error() {
+    #[tokio::test]
+    async fn state_extractor_missing_registration_is_internal_error() {
         let request = request_builder()
             .method(Method::GET)
             .uri("/")
@@ -4452,36 +3641,10 @@ mod tests {
 
         // `.err().expect(..)` (not `expect_err`) so we don't require
         // `State<T>: Debug` — extractors here mirror Json/Path and omit it.
-        let err = block_on(State::<Arc<AppStateFixture>>::from_request(&ctx))
+        let err = State::<Arc<AppStateFixture>>::from_request(&ctx)
+            .await
             .err()
             .expect("missing state must surface as an error, not a default");
         assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn state_extractor_deref_and_into_inner() {
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("/")
-            .body(Body::empty())
-            .expect("request");
-        request.extensions_mut().insert(AppStateFixture {
-            name: "x".to_owned(),
-        });
-        let ctx = RequestContext::new(request, PathParams::default());
-
-        let state = block_on(State::<AppStateFixture>::from_request(&ctx)).expect("state present");
-        assert_eq!(
-            *state,
-            AppStateFixture {
-                name: "x".to_owned()
-            }
-        ); // Deref
-        assert_eq!(
-            state.into_inner(),
-            AppStateFixture {
-                name: "x".to_owned()
-            }
-        );
     }
 }

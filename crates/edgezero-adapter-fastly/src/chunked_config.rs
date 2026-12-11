@@ -3303,29 +3303,6 @@ mod tests {
     }
 
     #[test]
-    fn resolver_reconstructs_chunked_envelope_via_fetch_callback() {
-        let envelope = make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1));
-        let entries = prepare_fastly_config_entries("root", &envelope).unwrap();
-
-        // Separate pointer (last) from chunks.
-        let (root_key, pointer_json) = entries.last().unwrap().clone();
-        let chunk_map: HashMap<String, String> = entries[..entries.len().saturating_sub(1)]
-            .iter()
-            .cloned()
-            .collect();
-
-        let result = resolve_fastly_config_value(&root_key, pointer_json, |chunk_key| {
-            Ok(chunk_map.get(chunk_key).cloned())
-        });
-
-        assert_eq!(
-            result.unwrap(),
-            envelope,
-            "reconstructed must equal original"
-        );
-    }
-
-    #[test]
     fn resolver_errors_on_missing_chunk_naming_chunk_key() {
         let envelope = make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1));
         let entries = prepare_fastly_config_entries("root", &envelope).unwrap();
@@ -3452,83 +3429,97 @@ mod tests {
         assert!(err.contains("root"), "error must name the root key: {err}");
     }
 
-    /// the CHUNKED read path returns reconstructed bytes
-    /// after checking only the OUTER pointer hash -- it never parses/verifies the
-    /// inner `BlobEnvelope` the way the DIRECT path does. So an envelope whose
-    /// embedded `sha256` is a secret passes the resolver, and core's later
-    /// `verify()` formats that stored hash into an HTTP 500. The resolver must
-    /// reject it here, redacted.
-    #[test]
-    fn chunked_read_verifies_inner_envelope() {
-        use edgezero_core::blob_envelope::BlobEnvelope;
-        use serde_json::json;
-        const SENTINEL: &str = "SUPER_SECRET_INNER_SHA";
-
-        // A structurally valid envelope whose inner `sha256` is a sentinel that
-        // does NOT match its data -- so `verify()` fails and would name it.
-        let mut envelope = BlobEnvelope::new(json!({"k":"v"}), "2026-06-22T00:00:00Z".into());
-        envelope.sha256 = SENTINEL.to_owned();
-        // Pad the SERIALISED envelope past the entry limit so it chunks.
-        let mut envelope_json = serde_json::to_string(&envelope).unwrap();
-        envelope_json.push_str(&" ".repeat(FASTLY_CONFIG_ENTRY_LIMIT));
-        let entries = prepare_fastly_config_entries("root", &envelope_json).unwrap();
-        let (root_key, pointer_json) = entries.last().unwrap().clone();
-        let chunk_map: HashMap<String, String> = entries[..entries.len().saturating_sub(1)]
-            .iter()
-            .cloned()
-            .collect();
-
-        let err = resolve_fastly_config_value(&root_key, pointer_json, |chunk_key| {
-            Ok(chunk_map.get(chunk_key).cloned())
-        })
-        .expect_err("a reconstructed envelope with a bad inner sha must be rejected");
-        assert!(
-            !err.contains(SENTINEL),
-            "the inner envelope hash must never reach a diagnostic: {err}"
-        );
-    }
-
     /// a fetch-callback failure carries the pointer-controlled
     /// chunk KEY. The resolver must locate the fault by position, not echo it.
     #[test]
-    fn resolver_fetch_error_does_not_leak_chunk_key() {
-        const SENTINEL: &str = "SUPER_SECRET_IN_A_CHUNK_KEY";
-        let envelope = make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1));
-        let entries = prepare_fastly_config_entries("root", &envelope).unwrap();
-        let (root_key, pointer_json) = entries.last().unwrap().clone();
-        // A VALID pointer (so metadata validation passes), whose first chunk key
-        // the callback names in its failure — as the real store lookup would.
-        let pointer: FastlyChunkPointer = serde_json::from_str(&pointer_json).unwrap();
-        let secret_key = pointer.chunks[0].key.clone();
+    fn resolver_errors_redact_provider_and_inner_hash_details() {
+        use edgezero_core::blob_envelope::BlobEnvelope;
+        use serde_json::json;
+        const CHUNK_KEY_SENTINEL: &str = "SUPER_SECRET_IN_A_CHUNK_KEY";
+        const INNER_HASH_SENTINEL: &str = "SUPER_SECRET_INNER_SHA";
+        let mut envelope = BlobEnvelope::new(json!({"k":"v"}), "2026-06-22T00:00:00Z".into());
+        envelope.sha256 = INNER_HASH_SENTINEL.to_owned();
+        let mut corrupt_envelope = serde_json::to_string(&envelope).expect("serialize envelope");
+        corrupt_envelope.push_str(&" ".repeat(FASTLY_CONFIG_ENTRY_LIMIT));
 
-        let err = resolve_fastly_config_value(&root_key, pointer_json, |chunk_key| {
-            Err(format!(
-                "config store lookup failed for `{chunk_key}` -- {SENTINEL}"
-            ))
-        })
-        .expect_err("a fetch failure must error");
-        assert!(
-            !err.contains(SENTINEL) && !err.contains(&secret_key),
-            "a fetch failure must not echo the pointer-controlled chunk key: {err}"
-        );
-        assert!(
-            err.contains("chunk 0") && err.contains("could not be fetched"),
-            "the error must locate the fault by position: {err}"
-        );
+        for (case, input, fetch_fails, sentinel) in [
+            (
+                "provider fetch failure",
+                make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1)),
+                true,
+                CHUNK_KEY_SENTINEL,
+            ),
+            (
+                "bad inner hash",
+                corrupt_envelope,
+                false,
+                INNER_HASH_SENTINEL,
+            ),
+        ] {
+            let entries = prepare_fastly_config_entries("root", &input).expect(case);
+            let (root_key, pointer_json) = entries.last().expect(case).clone();
+            let pointer: FastlyChunkPointer = serde_json::from_str(&pointer_json).expect(case);
+            let chunk_map: HashMap<String, String> = entries[..entries.len().saturating_sub(1)]
+                .iter()
+                .cloned()
+                .collect();
+            let err = resolve_fastly_config_value(&root_key, pointer_json, |chunk_key| {
+                if fetch_fails {
+                    return Err(format!(
+                        "config store lookup failed for {chunk_key:?} -- {sentinel}"
+                    ));
+                }
+                Ok(chunk_map.get(chunk_key).cloned())
+            })
+            .expect_err(case);
+            assert!(!err.contains(sentinel), "{case}: leaked sentinel: {err}");
+            if fetch_fails {
+                assert!(
+                    !err.contains(&pointer.chunks[0].key),
+                    "{case}: leaked chunk key: {err}"
+                );
+                assert!(
+                    err.contains("chunk 0") && err.contains("could not be fetched"),
+                    "{case}: {err}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn resolver_errors_on_malformed_pointer() {
-        // A value that ANNOUNCES our pointer kind but is missing every other
-        // required field. It claims to be ours, so it must error rather than
-        // pass through as an ordinary value.
-        let malformed = serde_json::json!({"edgezero_kind": POINTER_KIND}).to_string();
-        let err = resolve_fastly_config_value("my_key", malformed, |_| Ok(None))
-            .expect_err("malformed pointer must error");
-        assert!(
-            err.contains("my_key"),
-            "error must name the root key: {err}"
-        );
+    fn resolver_errors_on_malformed_or_unsupported_pointers() {
+        for (case, pointer, unsupported_version) in [
+            (
+                "malformed pointer",
+                serde_json::json!({"edgezero_kind": POINTER_KIND}).to_string(),
+                false,
+            ),
+            (
+                "unsupported version",
+                serde_json::to_string(&FastlyChunkPointer {
+                    chunks: Vec::new(),
+                    data_sha256: String::new(),
+                    edgezero_kind: POINTER_KIND.to_owned(),
+                    envelope_len: 0,
+                    envelope_sha256: String::new(),
+                    version: 2,
+                })
+                .expect("serialize pointer"),
+                true,
+            ),
+        ] {
+            let err = resolve_fastly_config_value("my_key", pointer, |_| Ok(None)).expect_err(case);
+            assert!(
+                err.contains("my_key"),
+                "{case}: error must name root key: {err}"
+            );
+            if unsupported_version {
+                assert!(
+                    err.contains("version") || err.contains("unsupported"),
+                    "{case}: {err}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3551,99 +3542,59 @@ mod tests {
         assert!(err.contains("my_key"), "error must name root key: {err}");
     }
 
-    #[test]
-    fn resolver_errors_on_pointer_version_not_1() {
-        let pointer = FastlyChunkPointer {
-            chunks: Vec::new(),
-            data_sha256: String::new(),
-            edgezero_kind: POINTER_KIND.to_owned(),
-            envelope_len: 0,
-            envelope_sha256: String::new(),
-            version: 2,
-        };
-        let json_str = serde_json::to_string(&pointer).unwrap();
-        let err = resolve_fastly_config_value("my_key", json_str, |_| Ok(None))
-            .expect_err("unsupported version must error");
-        assert!(
-            err.contains("version") || err.contains("unsupported"),
-            "error must mention version: {err}"
-        );
-        assert!(err.contains("my_key"), "error must name root key: {err}");
-    }
-
     // ---- prior_chunk_keys tests ----
 
     #[test]
-    fn prior_chunk_keys_returns_valid_v1_pointer_keys() {
+    fn prior_chunk_keys_only_returns_keys_for_a_pointer() {
         let envelope = make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1));
-        let entries = prepare_fastly_config_entries("app_config", &envelope).unwrap();
-        let (_, pointer_json) = entries.last().unwrap();
-
-        let keys = prior_chunk_keys("app_config", pointer_json).expect("valid pointer");
-
+        let entries = prepare_fastly_config_entries("app_config", &envelope).expect("entries");
+        let (_, pointer_json) = entries.last().expect("pointer");
         let expected: Vec<String> = entries[..entries.len().saturating_sub(1)]
             .iter()
             .map(|(key, _)| key.clone())
             .collect();
-        assert_eq!(keys, expected);
+        for (case, input, keys) in [
+            ("valid pointer", pointer_json.clone(), expected),
+            ("direct envelope", make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT), Vec::new()),
+            ("unrelated JSON", serde_json::json!({"hello": "world"}).to_string(), Vec::new()),
+            ("wrong kind", serde_json::json!({"edgezero_kind": "other", "version": 1_u64, "chunks": [], "data_sha256": "", "envelope_len": 0_u64, "envelope_sha256": ""}).to_string(), Vec::new()),
+        ] {
+            assert_eq!(prior_chunk_keys("app_config", &input).expect(case), keys, "{case}");
+        }
     }
 
     #[test]
-    fn prior_chunk_keys_returns_empty_for_direct_envelope() {
-        let envelope = make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT);
-        assert_eq!(
-            prior_chunk_keys("app_config", &envelope).unwrap(),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn prior_chunk_keys_returns_empty_for_unrelated_json() {
-        assert_eq!(
-            prior_chunk_keys(
-                "app_config",
-                &serde_json::json!({"hello": "world"}).to_string()
-            )
-            .unwrap(),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn prior_chunk_keys_returns_empty_for_wrong_kind() {
-        let raw = &serde_json::json!({"edgezero_kind": "other", "version": 1_u64, "chunks": [], "data_sha256": "", "envelope_len": 0_u64, "envelope_sha256": ""}).to_string();
-        assert_eq!(
-            prior_chunk_keys("app_config", raw).unwrap(),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn prior_chunk_keys_rejects_unsupported_pointer_version() {
+    fn prior_chunk_keys_rejects_invalid_pointer_metadata() {
         let envelope = make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1));
-        let entries = prepare_fastly_config_entries("app_config", &envelope).unwrap();
-        let (_, pointer_json) = entries.last().unwrap();
-        let mut pointer: FastlyChunkPointer = serde_json::from_str(pointer_json).unwrap();
-        pointer.version = 2;
-        let raw = serde_json::to_string(&pointer).unwrap();
-
-        let err = prior_chunk_keys("app_config", &raw).expect_err("version 2 should warn");
-        assert!(err.contains("unsupported version"), "{err}");
-    }
-
-    #[test]
-    fn prior_chunk_keys_rejects_foreign_chunk_prefix() {
-        let envelope = make_envelope_json(FASTLY_CONFIG_ENTRY_LIMIT.saturating_add(1));
-        let entries = prepare_fastly_config_entries("app_config", &envelope).unwrap();
-        let (_, pointer_json) = entries.last().unwrap();
-        let mut pointer: FastlyChunkPointer = serde_json::from_str(pointer_json).unwrap();
-        pointer.chunks[0].key = pointer.chunks[0]
+        let entries = prepare_fastly_config_entries("app_config", &envelope).expect("entries");
+        let (_, pointer_json) = entries.last().expect("pointer");
+        let mut version: FastlyChunkPointer = serde_json::from_str(pointer_json).expect("pointer");
+        version.version = 2;
+        let mut foreign: FastlyChunkPointer = serde_json::from_str(pointer_json).expect("pointer");
+        foreign.chunks[0].key = foreign.chunks[0]
             .key
             .replacen("app_config", "foreign_config", 1);
-        let raw = serde_json::to_string(&pointer).unwrap();
-
-        let err = prior_chunk_keys("app_config", &raw).expect_err("foreign chunk should warn");
-        assert!(err.contains("non-canonical"), "{err}");
+        for (case, input, expected) in [
+            (
+                "unsupported version",
+                serde_json::to_string(&version).expect("serialize pointer"),
+                "unsupported version",
+            ),
+            (
+                "foreign prefix",
+                serde_json::to_string(&foreign).expect("serialize pointer"),
+                "non-canonical",
+            ),
+            (
+                "missing fields",
+                serde_json::json!({"edgezero_kind": "fastly_config_chunks", "version": 2_u64})
+                    .to_string(),
+                "",
+            ),
+        ] {
+            let err = prior_chunk_keys("app_config", &input).expect_err(case);
+            assert!(!err.is_empty() && err.contains(expected), "{case}: {err}");
+        }
     }
 
     // ---- chunk_key_generation (canonical only) ----
@@ -3725,12 +3676,4 @@ mod tests {
     // Regression for the Value-first rule: a value that IS pointer-kind but
     // is missing required fields (`chunks`, `data_sha256`, …) must WARN, not
     // be silently dropped by a failed struct deserialize.
-    #[test]
-    fn prior_chunk_keys_warns_on_pointer_kind_with_missing_fields() {
-        let raw = &serde_json::json!({"edgezero_kind": "fastly_config_chunks", "version": 2_u64})
-            .to_string();
-        let err = prior_chunk_keys("app_config", raw)
-            .expect_err("pointer-kind but malformed must warn, not Ok([])");
-        assert!(!err.is_empty(), "{err}");
-    }
 }

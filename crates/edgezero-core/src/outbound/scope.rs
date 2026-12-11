@@ -839,7 +839,6 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use futures::executor::block_on;
     use futures_util::future::{pending, poll_fn};
     use futures_util::task::{ArcWake, waker};
 
@@ -1118,8 +1117,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn closing_owner_releases_unpolled_owned_future() {
+    #[tokio::test]
+    async fn closing_owner_releases_unpolled_owned_future() {
         let owner = OutboundScopeOwner::callback();
         let scope = owner.with(capture);
         let releases = Rc::new(Cell::new(0_usize));
@@ -1136,10 +1135,7 @@ mod tests {
             1,
             "close must not wait for polling or handle drop"
         );
-        assert!(matches!(
-            block_on(retained),
-            Err(EdgeError::Internal { .. })
-        ));
+        assert!(matches!(retained.await, Err(EdgeError::Internal { .. })));
         assert_eq!(releases.get(), 1);
     }
 
@@ -1818,8 +1814,8 @@ mod tests {
         assert!(retained.is_revoked());
     }
 
-    #[test]
-    fn dropping_unhanded_response_closes_precreated_unpolled_body_work() {
+    #[tokio::test]
+    async fn dropping_unhanded_response_closes_precreated_unpolled_body_work() {
         let owner = OutboundScopeOwner::response_body();
         let scope = owner.scope();
         let releases = Rc::new(Cell::new(0_usize));
@@ -1839,10 +1835,7 @@ mod tests {
         drop(response);
         assert_eq!(releases.get(), 1);
         assert!(matches!(scope.check(), Err(EdgeError::Internal { .. })));
-        assert!(matches!(
-            block_on(retained),
-            Err(EdgeError::Internal { .. })
-        ));
+        assert!(matches!(retained.await, Err(EdgeError::Internal { .. })));
     }
 
     #[test]

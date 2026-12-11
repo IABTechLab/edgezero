@@ -104,8 +104,8 @@ pub(super) async fn probe(ctx: RequestContext) -> Result<Response, EdgeError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn upload_shapes_are_bounded_and_use_streamed_response_heads() {
+    #[tokio::test]
+    async fn upload_shapes_are_bounded_and_use_streamed_response_heads() {
         for mode in ["buffered", "streamed"] {
             for len in [7_usize, 8, 9] {
                 let request = upload_request(
@@ -120,8 +120,7 @@ mod tests {
                     edgezero_core::ResponseMode::Streamed
                 ));
                 assert_eq!(request.body.is_stream(), mode == "streamed");
-                let bytes =
-                    futures::executor::block_on(request.body.into_bytes_bounded(16)).unwrap();
+                let bytes = request.body.into_bytes_bounded(16).await.unwrap();
                 assert_eq!(bytes.as_ref(), vec![b'x'; len]);
             }
         }

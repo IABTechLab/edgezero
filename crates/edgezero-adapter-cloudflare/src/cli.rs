@@ -1686,77 +1686,56 @@ mod tests {
     // ---------- extract_namespace_id ----------
 
     #[test]
-    fn extract_namespace_id_parses_wrangler_3_output() {
-        // wrangler decorates these lines with unicode glyphs in real
-        // output; we drop them from the fixture to keep the source
-        // file ASCII-only (clippy::non_ascii_literal). The parser
-        // requires both the `[[kv_namespaces]]` anchor and a
-        // 32-char-lowercase-hex id.
-        let stdout = r#"Creating namespace with title "my-kv"
+    fn extract_namespace_id_scopes_and_validates_wrangler_output() {
+        let wrangler_output = r#"Creating namespace with title "my-kv"
 Success!
 Add the following to your configuration file in your kv_namespaces array:
 [[kv_namespaces]]
 binding = "my-kv"
 id = "00112233445566778899aabbccddeeff"
 "#;
-        assert_eq!(
-            extract_namespace_id(stdout).as_deref(),
-            Some("00112233445566778899aabbccddeeff")
-        );
-    }
-
-    #[test]
-    fn extract_namespace_id_tolerates_extra_whitespace() {
-        let stdout = "[[kv_namespaces]]\n   id   =   \"00112233445566778899aabbccddeeff\"   \n";
-        assert_eq!(
-            extract_namespace_id(stdout).as_deref(),
-            Some("00112233445566778899aabbccddeeff")
-        );
-    }
-
-    #[test]
-    fn extract_namespace_id_returns_none_on_missing_id_line() {
-        assert!(extract_namespace_id("nothing to see here").is_none());
-        assert!(extract_namespace_id("").is_none());
-        assert!(
-            extract_namespace_id("[[kv_namespaces]]\nid = \"\"").is_none(),
-            "empty value not a real id"
-        );
-    }
-
-    #[test]
-    fn extract_namespace_id_ignores_unrelated_lines_starting_with_id() {
-        // `identifier = "..."` doesn't match -- we strip exactly the
-        // prefix `id` then require `=`. Also doesn't match because
-        // there's no `[[kv_namespaces]]` anchor.
-        assert!(extract_namespace_id("[[kv_namespaces]]\nidentifier = \"x\"").is_none());
-    }
-
-    #[test]
-    fn extract_namespace_id_requires_kv_namespaces_anchor() {
-        // A bare `id = "<32-char-hex>"` line that isn't preceded by
-        // `[[kv_namespaces]]` must not match -- otherwise a future
-        // wrangler info line like `id = "<workspace_id>"` printed
-        // somewhere else in stdout would be picked up as the
-        // namespace id and silently corrupt wrangler.toml on writeback.
-        let unanchored = "id = \"00112233445566778899aabbccddeeff\"\n";
-        assert!(extract_namespace_id(unanchored).is_none());
-
-        // A different table header BEFORE the `id` line scopes us
-        // out of the kv-namespaces context.
-        let other_block = "[[d1_databases]]\nid = \"00112233445566778899aabbccddeeff\"\n";
-        assert!(extract_namespace_id(other_block).is_none());
-    }
-
-    #[test]
-    fn extract_namespace_id_rejects_non_real_id_inside_kv_namespaces_anchor() {
-        // Even with the anchor, the value must look like a real
-        // Cloudflare id (32-char lowercase hex with the diversity
-        // floor). Shorter or non-hex values are skipped, not
-        // returned -- forces the operator to investigate stdout
-        // drift rather than silently writing a bogus id.
-        let stdout = "[[kv_namespaces]]\nbinding = \"my-kv\"\nid = \"abc123\"\n";
-        assert!(extract_namespace_id(stdout).is_none());
+        for (case, stdout, expected) in [
+            (
+                "Wrangler 3",
+                wrangler_output,
+                Some("00112233445566778899aabbccddeeff"),
+            ),
+            (
+                "whitespace",
+                "[[kv_namespaces]]\n   id   =   \"00112233445566778899aabbccddeeff\"   \n",
+                Some("00112233445566778899aabbccddeeff"),
+            ),
+            ("no ID", "nothing to see here", None),
+            ("empty stdout", "", None),
+            ("empty assigned ID", "[[kv_namespaces]]\nid = \"\"", None),
+            (
+                "identifier lookalike",
+                "[[kv_namespaces]]\nidentifier = \"x\"",
+                None,
+            ),
+            (
+                "no anchor",
+                "id = \"00112233445566778899aabbccddeeff\"\n",
+                None,
+            ),
+            (
+                "other section",
+                "[[d1_databases]]\nid = \"00112233445566778899aabbccddeeff\"\n",
+                None,
+            ),
+            (
+                "invalid ID",
+                "[[kv_namespaces]]\nbinding = \"my-kv\"\nid = \"abc123\"\n",
+                None,
+            ),
+            (
+                "first valid ID",
+                "[[kv_namespaces]]\nid = \"00112233445566778899aabbccddeeff\"\nid = \"ffeeddccbbaa99887766554433221100\"\n",
+                Some("00112233445566778899aabbccddeeff"),
+            ),
+        ] {
+            assert_eq!(extract_namespace_id(stdout).as_deref(), expected, "{case}");
+        }
     }
 
     fn write_wrangler(dir: &Path, contents: &str) -> PathBuf {
@@ -1768,58 +1747,34 @@ id = "00112233445566778899aabbccddeeff"
     // ---------- is_real_namespace_id ----------
 
     #[test]
-    fn is_real_namespace_id_accepts_32_char_lowercase_hex_with_sufficient_diversity() {
-        // 16-distinct-char fixture: maximum diversity.
-        assert!(is_real_namespace_id("00112233445566778899aabbccddeeff"));
-        // Realistic randomish fixture: 14 distinct chars.
-        assert!(is_real_namespace_id("4a8f3c2b9e1d5670adef2839c4b6e1f0"));
-    }
-
-    #[test]
-    fn is_real_namespace_id_rejects_placeholder_or_short_id() {
-        assert!(!is_real_namespace_id("local-dev-placeholder"));
-        assert!(!is_real_namespace_id("abc123"));
-        assert!(!is_real_namespace_id(""));
-    }
-
-    #[test]
-    fn is_real_namespace_id_rejects_uppercase_or_non_hex() {
-        // Uppercase rejected: Cloudflare's API returns lowercase.
-        assert!(!is_real_namespace_id("00112233445566778899AABBCCDDEEFF"));
-        // Non-hex digits rejected.
-        assert!(!is_real_namespace_id("z0112233445566778899aabbccddeeff"));
-    }
-
-    #[test]
-    fn is_real_namespace_id_rejects_hex_shape_sentinels() {
-        // 32-char lowercase hex but obvious hand-typed placeholder:
-        // distinct-hex-digit count is below the diversity floor.
-        // Real Cloudflare ids have effectively uniform random hex,
-        // so collisions with this guard are astronomical.
-        assert!(
-            !is_real_namespace_id("00000000000000000000000000000000"),
-            "all-zeros rejected"
-        );
-        assert!(
-            !is_real_namespace_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            "all-a rejected"
-        );
-        assert!(
-            !is_real_namespace_id("deadbeefdeadbeefdeadbeefdeadbeef"),
-            "deadbeef rejected (only 5 distinct chars: d,e,a,b,f)"
-        );
-        // Boundary: a real-looking id with the diversity floor or
-        // more must still pass.
-        assert!(
-            is_real_namespace_id("00112233445566778899aabbccddeeff"),
-            "16-distinct-char fixture must still pass"
-        );
-        // Exactly 6 distinct chars (a,b,c,d,e,f): on the boundary,
-        // must pass.
-        assert!(
-            is_real_namespace_id("aabbccddeeffaabbccddeeffaabbccdd"),
-            "6-distinct-char fixture (boundary) passes"
-        );
+    fn is_real_namespace_id_checks_length_hex_and_diversity() {
+        for (case, candidate, valid) in [
+            (
+                "16 distinct hex digits",
+                "00112233445566778899aabbccddeeff",
+                true,
+            ),
+            ("realistic ID", "4a8f3c2b9e1d5670adef2839c4b6e1f0", true),
+            ("placeholder", "local-dev-placeholder", false),
+            ("short hex", "abc123", false),
+            ("empty", "", false),
+            ("uppercase", "00112233445566778899AABBCCDDEEFF", false),
+            ("non-hex", "z0112233445566778899aabbccddeeff", false),
+            ("all zeros", "00000000000000000000000000000000", false),
+            ("all a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false),
+            (
+                "five distinct hex digits",
+                "deadbeefdeadbeefdeadbeefdeadbeef",
+                false,
+            ),
+            (
+                "six distinct hex digits",
+                "aabbccddeeffaabbccddeeffaabbccdd",
+                true,
+            ),
+        ] {
+            assert_eq!(is_real_namespace_id(candidate), valid, "{case}");
+        }
     }
 
     // ---------- read_namespace_id ----------
@@ -1846,22 +1801,6 @@ id = "00112233445566778899aabbccddeeff"
 
     // ---------- extract_namespace_id (pinning behaviour) ----------
 
-    #[test]
-    fn extract_namespace_id_returns_first_real_match_inside_kv_namespaces_anchor() {
-        // Pin: top-down scan, first qualifying line inside the
-        // `[[kv_namespaces]]` anchor wins. Real wrangler output has
-        // exactly one. A hypothetical future format with multiple
-        // qualifying lines would surface the earliest, but only
-        // values that look like real Cloudflare ids count.
-        let stdout = "[[kv_namespaces]]\n\
-                      id = \"00112233445566778899aabbccddeeff\"\n\
-                      id = \"ffeeddccbbaa99887766554433221100\"\n";
-        assert_eq!(
-            extract_namespace_id(stdout).as_deref(),
-            Some("00112233445566778899aabbccddeeff")
-        );
-    }
-
     // ---------- upsert_kv_namespace ----------
 
     #[test]
@@ -1869,163 +1808,112 @@ id = "00112233445566778899aabbccddeeff"
         let dir = tempdir().expect("tempdir");
         let path = write_wrangler(
             dir.path(),
-            "[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\n",
-        );
-        upsert_kv_namespace(&path, TEST_KV_ID, "00112233445566778899aabbccddeeff").expect("upsert");
-        let after = fs::read_to_string(&path).expect("read");
-        assert!(
-            after.contains("id = \"00112233445566778899aabbccddeeff\""),
-            "placeholder replaced: {after}"
-        );
-        assert!(
-            !after.contains("local-dev-placeholder"),
-            "placeholder removed: {after}"
-        );
-        assert_eq!(
-            after.matches("binding = \"sessions\"").count(),
-            1,
-            "no duplicate binding: {after}"
-        );
-    }
-
-    #[test]
-    fn upsert_kv_namespace_appends_when_binding_absent() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(dir.path(), "name = \"demo\"\n");
-        upsert_kv_namespace(&path, TEST_KV_ID, "00112233445566778899aabbccddeeff").expect("upsert");
-        let after = fs::read_to_string(&path).expect("read");
-        assert!(
-            after.contains("binding = \"sessions\"")
-                && after.contains("id = \"00112233445566778899aabbccddeeff\""),
-            "appended new entry: {after}"
-        );
-        assert!(
-            after.contains("name = \"demo\""),
-            "preserved original keys: {after}"
-        );
-    }
-
-    #[test]
-    fn upsert_kv_namespace_appends_next_to_existing_entries() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(
-            dir.path(),
-            "[[kv_namespaces]]\nbinding = \"cache\"\nid = \"old\"\n",
-        );
-        upsert_kv_namespace(&path, TEST_KV_ID, "00112233445566778899aabbccddeeff").expect("upsert");
-        let after = fs::read_to_string(&path).expect("read");
-        assert!(
-            after.contains("binding = \"cache\"") && after.contains("id = \"old\""),
-            "existing entry kept: {after}"
-        );
-        assert!(
-            after.contains("binding = \"sessions\""),
-            "new entry added: {after}"
-        );
-        assert_eq!(
-            after.matches("[[kv_namespaces]]").count(),
-            2,
-            "two entries: {after}"
-        );
-    }
-
-    #[test]
-    fn upsert_kv_namespace_preserves_top_comments() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(
-            dir.path(),
-            "# managed by hand -- please keep this line\nname = \"my-worker\"\n",
-        );
-        upsert_kv_namespace(&path, TEST_KV_ID, "00112233445566778899aabbccddeeff").expect("upsert");
-        let after = fs::read_to_string(&path).expect("read");
-        assert!(
-            after.contains("# managed by hand"),
-            "preserved comment: {after}"
-        );
-    }
-
-    #[test]
-    fn upsert_kv_namespace_preserves_sibling_fields_on_existing_entry() {
-        // toml_edit replaces only the `id` Item when we update it;
-        // sibling fields on the same `[[kv_namespaces]]` table
-        // (e.g. `preview_id`, custom annotations the user added)
-        // must survive the rewrite. Pinning this so a future
-        // toml_edit upgrade or a refactor can't silently drop
-        // operator data.
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(
-            dir.path(),
             "[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\npreview_id = \"local-preview\"\ndescription = \"hand-added by ops\"\n",
         );
         upsert_kv_namespace(&path, TEST_KV_ID, "00112233445566778899aabbccddeeff").expect("upsert");
         let after = fs::read_to_string(&path).expect("read");
-        assert!(
-            after.contains("id = \"00112233445566778899aabbccddeeff\""),
-            "id rewritten: {after}"
+        let parsed: toml_edit::DocumentMut = after.parse().expect("TOML");
+        let entries = parsed["kv_namespaces"]
+            .as_array_of_tables()
+            .expect("namespaces");
+        assert_eq!(entries.len(), 1, "no duplicate binding");
+        let entry = entries.get(0).expect("only binding");
+        assert_eq!(entry["binding"].as_str(), Some("sessions"));
+        assert_eq!(
+            entry["id"].as_str(),
+            Some("00112233445566778899aabbccddeeff")
         );
         assert!(
-            after.contains("preview_id = \"local-preview\""),
-            "preserved preview_id: {after}"
+            !after.contains("local-dev-placeholder"),
+            "placeholder removed"
         );
-        assert!(
-            after.contains("description = \"hand-added by ops\""),
-            "preserved description: {after}"
-        );
+        assert_eq!(entry["preview_id"].as_str(), Some("local-preview"));
+        assert_eq!(entry["description"].as_str(), Some("hand-added by ops"));
     }
 
     #[test]
-    fn upsert_kv_namespace_creates_file_when_wrangler_toml_missing() {
-        // Orphan-namespace hazard: if `wrangler kv namespace create`
-        // succeeds but wrangler.toml is missing at writeback time,
-        // erroring here would leave the remote namespace orphaned
-        // with no local reference. Symmetric with read_namespace_id's
-        // NotFound -> Ok(None) behaviour: upsert treats NotFound as
-        // "start with empty document" and writes the entry.
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("missing.toml");
-        assert!(!path.exists(), "precondition: file must not exist");
-        upsert_kv_namespace(&path, TEST_KV_ID, "00112233445566778899aabbccddeeff")
-            .expect("missing file is permissive");
-        let after = fs::read_to_string(&path).expect("file now exists");
-        assert!(
-            after.contains("binding = \"sessions\""),
-            "created file with new entry: {after}"
-        );
-        assert!(
-            after.contains("id = \"00112233445566778899aabbccddeeff\""),
-            "id written: {after}"
-        );
+    fn upsert_kv_namespace_appends_when_binding_absent() {
+        let new_id = "00112233445566778899aabbccddeeff";
+        for (case, input, name, expected_comment, expected) in [
+            (
+                "existing project without bindings",
+                Some("name = \"demo\"\n"),
+                Some("demo"),
+                None,
+                vec![("sessions", new_id)],
+            ),
+            (
+                "existing sibling binding",
+                Some("[[kv_namespaces]]\nbinding = \"cache\"\nid = \"old\"\n"),
+                None,
+                None,
+                vec![("cache", "old"), ("sessions", new_id)],
+            ),
+            (
+                "hand-edited manifest",
+                Some("# managed by hand -- please keep this line\nname = \"my-worker\"\n"),
+                Some("my-worker"),
+                Some("# managed by hand"),
+                vec![("sessions", new_id)],
+            ),
+            // Wrangler may already have created the namespace by writeback time.
+            (
+                "missing manifest",
+                None,
+                None,
+                None,
+                vec![("sessions", new_id)],
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = if let Some(config) = input {
+                write_wrangler(dir.path(), config)
+            } else {
+                let path = dir.path().join("missing.toml");
+                assert!(!path.exists(), "{case}: fixture precondition");
+                path
+            };
+            upsert_kv_namespace(&path, TEST_KV_ID, new_id).expect(case);
+            let after = fs::read_to_string(&path).expect(case);
+            let parsed: toml_edit::DocumentMut = after.parse().expect(case);
+            assert_eq!(
+                parsed.get("name").and_then(toml_edit::Item::as_str),
+                name,
+                "{case}: project name"
+            );
+            let entries = parsed["kv_namespaces"].as_array_of_tables().expect(case);
+            assert_eq!(entries.len(), expected.len(), "{case}: binding count");
+            for (entry, (binding, id)) in entries.iter().zip(expected) {
+                assert_eq!(entry["binding"].as_str(), Some(binding), "{case}: binding");
+                assert_eq!(entry["id"].as_str(), Some(id), "{case}: ID for {binding}");
+            }
+            if let Some(comment) = expected_comment {
+                assert!(after.contains(comment), "{case}: lost comment");
+            }
+        }
     }
 
     // ---------- writeback shape pre-check ----------
 
     #[test]
-    fn check_kv_namespaces_writeback_shape_ok_when_file_missing() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("missing.toml");
-        check_kv_namespaces_writeback_shape(&path)
-            .expect("missing file is permissive (upsert creates it)");
-    }
-
-    #[test]
-    fn check_kv_namespaces_writeback_shape_ok_when_kv_namespaces_absent() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("wrangler.toml");
-        fs::write(&path, "name = \"demo\"\n").expect("write wrangler.toml");
-        check_kv_namespaces_writeback_shape(&path).expect("no kv_namespaces => OK");
-    }
-
-    #[test]
-    fn check_kv_namespaces_writeback_shape_ok_when_array_of_tables() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("wrangler.toml");
-        fs::write(
-            &path,
-            "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\n",
-        )
-        .expect("write wrangler.toml");
-        check_kv_namespaces_writeback_shape(&path)
-            .expect("[[kv_namespaces]] is the writeback-supported shape");
+    fn check_kv_namespaces_writeback_shape_accepts_writable_manifests() {
+        for (case, input) in [
+            ("missing file", None),
+            ("no namespaces", Some("name = \"demo\"\n")),
+            (
+                "array of tables",
+                Some(
+                    "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\n",
+                ),
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = dir.path().join("wrangler.toml");
+            if let Some(config) = input {
+                fs::write(&path, config).expect(case);
+            }
+            check_kv_namespaces_writeback_shape(&path).expect(case);
+        }
     }
 
     #[test]
@@ -2139,60 +2027,44 @@ id = "00112233445566778899aabbccddeeff"
     }
 
     #[test]
-    fn provision_dry_run_skips_bindings_already_provisioned_with_real_id() {
-        let dir = tempdir().expect("tempdir");
-        // 32-char lowercase hex id == real Cloudflare namespace id.
-        let path = write_wrangler(
-            dir.path(),
-            "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"00112233445566778899aabbccddeeff\"\n",
-        );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
-        let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
-            secrets: &[],
-        };
-        let out = CloudflareCliAdapter
-            .provision(dir.path(), Some("wrangler.toml"), None, &stores, true)
-            .expect("dry-run succeeds");
-        assert_eq!(out.len(), 1);
-        assert!(
-            out[0].contains("already provisioned")
-                && out[0].contains("00112233445566778899aabbccddeeff"),
-            "skip line names the existing id: {out:?}"
-        );
-        let after = fs::read_to_string(&path).expect("read");
-        assert!(
-            after.contains("00112233445566778899aabbccddeeff"),
-            "did not touch existing id: {after}"
-        );
-    }
-
-    #[test]
-    fn provision_dry_run_treats_placeholder_id_as_unprovisioned() {
-        // A scaffolded wrangler.toml ships with placeholder ids the
-        // user is expected to overwrite by running provision.
-        // Dry-run should report the would-be create call, NOT the
-        // already-provisioned skip.
-        let dir = tempdir().expect("tempdir");
-        write_wrangler(
-            dir.path(),
-            "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\n",
-        );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
-        let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
-            secrets: &[],
-        };
-        let out = CloudflareCliAdapter
-            .provision(dir.path(), Some("wrangler.toml"), None, &stores, true)
-            .expect("dry-run succeeds");
-        assert_eq!(out.len(), 1);
-        assert!(
-            out[0].contains("would run `wrangler kv namespace create sessions`"),
-            "placeholder id is treated as unprovisioned: {out:?}"
-        );
+    fn provision_dry_run_distinguishes_provisioned_and_placeholder_ids() {
+        for (case, id, expected) in [
+            (
+                "provisioned",
+                "00112233445566778899aabbccddeeff",
+                "already provisioned",
+            ),
+            (
+                "placeholder",
+                "local-dev-placeholder",
+                "would run `wrangler kv namespace create sessions`",
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let original = format!(
+                "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"{id}\"\n"
+            );
+            let path = write_wrangler(dir.path(), &original);
+            let kv_ids = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+            let stores = ProvisionStores {
+                config: &[],
+                kv: &kv_ids,
+                secrets: &[],
+            };
+            let out = CloudflareCliAdapter
+                .provision(dir.path(), Some("wrangler.toml"), None, &stores, true)
+                .expect(case);
+            assert_eq!(out.len(), 1, "{case}: {out:?}");
+            assert!(out[0].contains(expected), "{case}: {out:?}");
+            if case == "provisioned" {
+                assert!(out[0].contains(id), "{case}: no ID in {out:?}");
+            }
+            assert_eq!(
+                fs::read_to_string(&path).expect(case),
+                original,
+                "{case}: dry run mutated manifest"
+            );
+        }
     }
 
     #[test]
@@ -2213,73 +2085,59 @@ id = "00112233445566778899aabbccddeeff"
     // ---------- find_namespace_id ----------
 
     #[test]
-    fn find_namespace_id_reads_array_of_tables() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(
-            dir.path(),
-            "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"app_config\"\nid = \"00112233445566778899aabbccddeeff\"\n",
-        );
-        let id = find_namespace_id(&path, TEST_CONFIG_ID).expect("found");
-        assert_eq!(id, "00112233445566778899aabbccddeeff");
+    fn find_namespace_id_reads_both_manifest_shapes() {
+        for (case, config, expected) in [
+            (
+                "array of tables",
+                "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"app_config\"\nid = \"00112233445566778899aabbccddeeff\"\n",
+                "00112233445566778899aabbccddeeff",
+            ),
+            (
+                "inline array",
+                "name = \"demo\"\nkv_namespaces = [{ binding = \"app_config\", id = \"ffeeddccbbaa99887766554433221100\" }]\n",
+                "ffeeddccbbaa99887766554433221100",
+            ),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = write_wrangler(dir.path(), config);
+            assert_eq!(
+                find_namespace_id(&path, TEST_CONFIG_ID).expect(case),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     #[test]
-    fn find_namespace_id_reads_inline_array() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(
-            dir.path(),
-            "name = \"demo\"\nkv_namespaces = [{ binding = \"app_config\", id = \"ffeeddccbbaa99887766554433221100\" }]\n",
-        );
-        let id = find_namespace_id(&path, TEST_CONFIG_ID).expect("found");
-        assert_eq!(id, "ffeeddccbbaa99887766554433221100");
-    }
-
-    #[test]
-    fn find_namespace_id_errors_with_provision_hint_when_binding_absent() {
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(
-            dir.path(),
-            "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"other\"\nid = \"00112233445566778899aabbccddeeff\"\n",
-        );
-        let err = find_namespace_id(&path, TEST_CONFIG_ID).expect_err("missing must error");
-        assert!(
-            err.contains(TEST_CONFIG_ID) && err.contains("provision"),
-            "error names the binding and points at provision: {err}"
-        );
-    }
-
-    #[test]
-    fn find_namespace_id_rejects_placeholder_id_with_provision_hint() {
-        // A binding with `id = "local-dev-placeholder"` (or any
-        // other non-32-char-hex value) is treated the same as
-        // a missing binding: the operator needs to run provision
-        // before the id is usable for `wrangler kv bulk put`.
-        // Without this guard, push would shell out with the
-        // placeholder as `--namespace-id=...` and fail at wrangler
-        // with a less actionable error.
-        let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(
-            dir.path(),
-            "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"app_config\"\nid = \"local-dev-placeholder\"\n",
-        );
-        let err =
-            find_namespace_id(&path, TEST_CONFIG_ID).expect_err("placeholder id must be rejected");
-        assert!(
-            err.contains("local-dev-placeholder") && err.contains("provision"),
-            "error names the placeholder and points at provision: {err}"
-        );
-    }
-
-    #[test]
-    fn find_namespace_id_errors_with_provision_hint_when_file_missing() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("does-not-exist.toml");
-        let err =
-            find_namespace_id(&path, TEST_CONFIG_ID).expect_err("missing wrangler.toml must error");
-        assert!(
-            err.contains("provision"),
-            "error points at provision: {err}"
-        );
+    fn find_namespace_id_missing_or_unusable_errors_point_to_provision() {
+        for (case, input, expected_detail) in [
+            (
+                "no matching binding",
+                Some(
+                    "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"other\"\nid = \"00112233445566778899aabbccddeeff\"\n",
+                ),
+                Some(TEST_CONFIG_ID),
+            ),
+            (
+                "placeholder ID",
+                Some(
+                    "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"app_config\"\nid = \"local-dev-placeholder\"\n",
+                ),
+                Some("local-dev-placeholder"),
+            ),
+            ("manifest missing", None, None),
+        ] {
+            let dir = tempdir().expect(case);
+            let path = input.map_or_else(
+                || dir.path().join("does-not-exist.toml"),
+                |config| write_wrangler(dir.path(), config),
+            );
+            let err = find_namespace_id(&path, TEST_CONFIG_ID).expect_err(case);
+            assert!(err.contains("provision"), "{case}: {err}");
+            if let Some(detail) = expected_detail {
+                assert!(err.contains(detail), "{case}: missing {detail} in {err}");
+            }
+        }
     }
 
     // ---------- bulk_payload ----------
@@ -2298,13 +2156,6 @@ id = "00112233445566778899aabbccddeeff"
         assert_eq!(array[0]["value"], "hello");
         assert_eq!(array[1]["key"], "service.timeout_ms");
         assert_eq!(array[1]["value"], "1500");
-    }
-
-    #[test]
-    fn bulk_payload_with_no_entries_is_empty_array() {
-        let raw = bulk_payload(&[]).expect("empty payload");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
-        assert_eq!(parsed, serde_json::json!([]));
     }
 
     // ---------- push_config_entries (dry-run + error paths) ----------

@@ -848,7 +848,6 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use futures::executor::block_on;
 
     use super::*;
     use crate::key_value_store::KvPage;
@@ -1067,28 +1066,30 @@ mod tests {
 
     // Runs an update that always plans a replacement and returns the generations
     // each attempt planned against.
-    fn update(
+    async fn update(
         store: &Arc<Scripted>,
         attempts: u8,
     ) -> (RecordUpdate<&'static str>, Vec<Option<RecordGeneration>>) {
         let records = handle(store);
         let mut planned = Vec::new();
-        let result = block_on(records.update(
-            "group/key",
-            NonZeroU8::new(attempts).unwrap(),
-            |current: Option<&Record>| {
-                planned.push(current.map(|record| record.generation));
-                Ok(replacement(current))
-            },
-        ));
+        let result = records
+            .update(
+                "group/key",
+                NonZeroU8::new(attempts).unwrap(),
+                |current: Option<&Record>| {
+                    planned.push(current.map(|record| record.generation));
+                    Ok(replacement(current))
+                },
+            )
+            .await;
         (result, planned)
     }
 
-    #[test]
-    fn update_writes_against_the_generation_read() {
+    #[tokio::test]
+    async fn update_writes_against_the_generation_read() {
         let store = Scripted::new([Ok(Some(record(1)))], [Ok(RecordWriteOutcome::Written)]);
 
-        let (result, planned) = update(&store, 2);
+        let (result, planned) = update(&store, 2).await;
 
         assert_eq!(
             result.result.unwrap(),
@@ -1104,11 +1105,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_adds_when_the_lookup_misses() {
+    #[tokio::test]
+    async fn update_adds_when_the_lookup_misses() {
         let store = Scripted::new([Ok(None)], [Ok(RecordWriteOutcome::Written)]);
 
-        let (result, planned) = update(&store, 2);
+        let (result, planned) = update(&store, 2).await;
 
         assert_eq!(result.result.unwrap(), RecordUpdateOutcome::Written);
         assert_eq!(planned, [None], "should plan against the missing record");
@@ -1119,8 +1120,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_replans_against_a_fresh_read_after_a_conflict() {
+    #[tokio::test]
+    async fn update_replans_against_a_fresh_read_after_a_conflict() {
         let store = Scripted::new(
             [Ok(Some(record(1))), Ok(Some(record(2)))],
             [
@@ -1129,7 +1130,7 @@ mod tests {
             ],
         );
 
-        let (result, planned) = update(&store, 2);
+        let (result, planned) = update(&store, 2).await;
 
         assert_eq!(
             result.result.unwrap(),
@@ -1153,154 +1154,122 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_gives_up_when_every_attempt_conflicts() {
-        let store = Scripted::new(
-            [Ok(Some(record(1))), Ok(Some(record(2)))],
-            [
-                Ok(RecordWriteOutcome::PreconditionFailed),
-                Ok(RecordWriteOutcome::PreconditionFailed),
-            ],
-        );
+    #[tokio::test]
+    async fn update_gives_up_when_every_attempt_conflicts() {
+        use std::iter::repeat_with;
 
-        let (result, _planned) = update(&store, 2);
-
-        assert_eq!(
-            result.result.unwrap(),
-            RecordUpdateOutcome::Conflict,
-            "should give up after the attempt bound"
-        );
-        assert_eq!(result.conflicts, 2, "should count both lost CAS writes");
-        assert_eq!(store.modes().len(), 2, "should write at most twice");
+        for attempts in [1_u8, 2_u8] {
+            let writes = usize::from(attempts);
+            let store = Scripted::new(
+                (1..=u64::from(attempts)).map(|generation| Ok(Some(record(generation)))),
+                repeat_with(|| Ok(RecordWriteOutcome::PreconditionFailed)).take(writes),
+            );
+            let (result, planned) = update(&store, attempts).await;
+            assert_eq!(
+                result.result.unwrap(),
+                RecordUpdateOutcome::Conflict,
+                "{attempts} attempts: final outcome"
+            );
+            assert_eq!(
+                result.conflicts, attempts,
+                "{attempts} attempts: conflict count"
+            );
+            assert_eq!(planned.len(), writes, "{attempts} attempts: plans");
+            assert_eq!(store.modes().len(), writes, "{attempts} attempts: writes");
+        }
     }
 
-    #[test]
-    fn update_with_one_attempt_does_not_reread() {
-        let store = Scripted::new(
-            [Ok(Some(record(1)))],
-            [Ok(RecordWriteOutcome::PreconditionFailed)],
-        );
-
-        let (result, planned) = update(&store, 1);
-
-        assert_eq!(result.result.unwrap(), RecordUpdateOutcome::Conflict);
-        assert_eq!(result.conflicts, 1);
-        assert_eq!(planned.len(), 1, "should read and plan once");
+    #[tokio::test]
+    async fn update_returns_the_planner_reason_before_and_after_conflict() {
+        for (case, conflict) in [("initial plan declines", false), ("replan declines", true)] {
+            let reads = if conflict {
+                vec![Ok(Some(record(1))), Ok(Some(record(2)))]
+            } else {
+                vec![Ok(Some(record(1)))]
+            };
+            let writes = if conflict {
+                vec![Ok(RecordWriteOutcome::PreconditionFailed)]
+            } else {
+                vec![]
+            };
+            let store = Scripted::new(reads, writes);
+            let records = handle(&store);
+            let result = records
+                .update(
+                    "group/key",
+                    NonZeroU8::new(2).unwrap(),
+                    |current: Option<&Record>| {
+                        if conflict
+                            && current.is_some_and(|record| {
+                                record.generation == RecordGeneration::from_u64(1)
+                            })
+                        {
+                            Ok(replacement(current))
+                        } else {
+                            Err("withdrawn")
+                        }
+                    },
+                )
+                .await;
+            assert_eq!(
+                result.result.unwrap(),
+                RecordUpdateOutcome::Skipped("withdrawn"),
+                "{case}: reason"
+            );
+            assert_eq!(
+                result.conflicts,
+                u8::from(conflict),
+                "{case}: conflict count"
+            );
+            let expected = if conflict { vec![if_match(1)] } else { vec![] };
+            assert_eq!(store.modes(), expected, "{case}: no writes after skip");
+        }
     }
 
-    #[test]
-    fn update_returns_the_planner_reason_without_writing() {
-        let store = Scripted::new([Ok(Some(record(1)))], []);
-        let records = handle(&store);
-
-        let result = block_on(records.update(
-            "group/key",
-            NonZeroU8::MIN,
-            |_current: Option<&Record>| Err("withdrawn"),
-        ));
-
-        assert_eq!(
-            result.result.unwrap(),
-            RecordUpdateOutcome::Skipped("withdrawn"),
-            "should return the planner reason"
-        );
-        assert_eq!(result.conflicts, 0);
-        assert!(
-            store.modes().is_empty(),
-            "should not write a skipped record"
-        );
+    #[tokio::test]
+    async fn update_stops_when_a_conflict_reread_does_not_admit_a_new_plan() {
+        for (case, before, reread, mode) in [
+            (
+                "same rejected generation",
+                Some(record(1)),
+                Ok(Some(record(1))),
+                if_match(1),
+            ),
+            ("miss after CAS", Some(record(1)), Ok(None), if_match(1)),
+            ("miss after Add", None, Ok(None), RecordWriteMode::Add),
+            (
+                "failed reread",
+                Some(record(1)),
+                Err(KvError::Unavailable),
+                if_match(1),
+            ),
+        ] {
+            let failed_read = reread.is_err();
+            let store = Scripted::new(
+                [Ok(before), reread],
+                [Ok(RecordWriteOutcome::PreconditionFailed)],
+            );
+            let (result, planned) = update(&store, 2).await;
+            if failed_read {
+                assert!(
+                    matches!(result.result, Err(KvError::Unavailable)),
+                    "{case}: error"
+                );
+            } else {
+                assert_eq!(
+                    result.result.unwrap(),
+                    RecordUpdateOutcome::StaleRead,
+                    "{case}: outcome"
+                );
+            }
+            assert_eq!(result.conflicts, 1, "{case}: conflict count");
+            assert_eq!(planned.len(), 1, "{case}: one plan");
+            assert_eq!(store.modes(), [mode], "{case}: did not write again");
+        }
     }
 
-    #[test]
-    fn update_returns_the_planner_reason_when_the_replan_declines() {
-        let store = Scripted::new(
-            [Ok(Some(record(1))), Ok(Some(record(2)))],
-            [Ok(RecordWriteOutcome::PreconditionFailed)],
-        );
-        let records = handle(&store);
-
-        let result = block_on(records.update(
-            "group/key",
-            NonZeroU8::new(2).unwrap(),
-            |current: Option<&Record>| {
-                if current.is_some_and(|record| record.generation == RecordGeneration::from_u64(1))
-                {
-                    Ok(replacement(current))
-                } else {
-                    Err("withdrawn")
-                }
-            },
-        ));
-
-        assert_eq!(
-            result.result.unwrap(),
-            RecordUpdateOutcome::Skipped("withdrawn"),
-            "should return the reason the re-plan gave"
-        );
-        assert_eq!(result.conflicts, 1, "should keep the conflict count");
-        assert_eq!(
-            store.modes(),
-            [if_match(1)],
-            "should not write after the re-plan declines"
-        );
-    }
-
-    #[test]
-    fn update_stops_when_the_reread_returns_the_rejected_generation() {
-        let store = Scripted::new(
-            [Ok(Some(record(1))), Ok(Some(record(1)))],
-            [Ok(RecordWriteOutcome::PreconditionFailed)],
-        );
-
-        let (result, planned) = update(&store, 2);
-
-        assert_eq!(
-            result.result.unwrap(),
-            RecordUpdateOutcome::StaleRead,
-            "should treat the rejected generation as stale"
-        );
-        assert_eq!(result.conflicts, 1);
-        assert_eq!(planned.len(), 1, "should not plan against a stale read");
-        assert_eq!(store.modes().len(), 1, "should not write again");
-    }
-
-    #[test]
-    fn update_stops_when_the_reread_misses_after_a_lost_cas() {
-        let store = Scripted::new(
-            [Ok(Some(record(1))), Ok(None)],
-            [Ok(RecordWriteOutcome::PreconditionFailed)],
-        );
-
-        let (result, _planned) = update(&store, 2);
-
-        assert_eq!(
-            result.result.unwrap(),
-            RecordUpdateOutcome::StaleRead,
-            "should treat a miss after a lost CAS as stale"
-        );
-        assert_eq!(result.conflicts, 1);
-        assert_eq!(store.modes().len(), 1, "should not Add after a lost CAS");
-    }
-
-    #[test]
-    fn update_stops_when_the_reread_misses_after_a_lost_add() {
-        let store = Scripted::new(
-            [Ok(None), Ok(None)],
-            [Ok(RecordWriteOutcome::PreconditionFailed)],
-        );
-
-        let (result, _planned) = update(&store, 2);
-
-        assert_eq!(
-            result.result.unwrap(),
-            RecordUpdateOutcome::StaleRead,
-            "should treat a miss after a lost Add as stale"
-        );
-        assert_eq!(store.modes(), [RecordWriteMode::Add]);
-    }
-
-    #[test]
-    fn update_replans_with_cas_after_a_lost_add_finds_the_winner() {
+    #[tokio::test]
+    async fn update_replans_with_cas_after_a_lost_add_finds_the_winner() {
         let store = Scripted::new(
             [Ok(None), Ok(Some(record(7)))],
             [
@@ -1309,7 +1278,7 @@ mod tests {
             ],
         );
 
-        let (result, planned) = update(&store, 2);
+        let (result, planned) = update(&store, 2).await;
 
         assert_eq!(
             result.result.unwrap(),
@@ -1337,58 +1306,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_keeps_the_conflict_count_when_the_reread_fails() {
-        let store = Scripted::new(
-            [Ok(Some(record(1))), Err(KvError::Unavailable)],
-            [Ok(RecordWriteOutcome::PreconditionFailed)],
-        );
-
-        let (result, _planned) = update(&store, 2);
-
-        assert!(
-            matches!(result.result, Err(KvError::Unavailable)),
-            "should return the read error"
-        );
-        assert_eq!(result.conflicts, 1, "should keep the conflict count");
+    #[tokio::test]
+    async fn update_does_not_retry_provider_errors_or_uncertain_mutations() {
+        for (case, error, uncertain) in [
+            ("unavailable", KvError::Unavailable, false),
+            ("uncertain mutation", KvError::MutationUncertain, true),
+        ] {
+            let store = Scripted::new([Ok(Some(record(1)))], [Err(error)]);
+            let (result, _planned) = update(&store, 2).await;
+            assert!(
+                matches!(
+                    (uncertain, result.result),
+                    (false, Err(KvError::Unavailable)) | (true, Err(KvError::MutationUncertain))
+                ),
+                "{case}: propagated error",
+            );
+            assert_eq!(result.conflicts, 0, "{case}: conflict count");
+            assert_eq!(store.modes().len(), 1, "{case}: no replay");
+        }
     }
 
-    #[test]
-    fn update_does_not_retry_a_store_error() {
-        let store = Scripted::new([Ok(Some(record(1)))], [Err(KvError::Unavailable)]);
-
-        let (result, _planned) = update(&store, 2);
-
-        assert!(
-            matches!(result.result, Err(KvError::Unavailable)),
-            "should return the write error"
-        );
-        assert_eq!(result.conflicts, 0);
-        assert_eq!(store.modes().len(), 1, "should write once");
-    }
-
-    #[test]
-    fn update_does_not_replay_an_uncertain_mutation() {
-        let store = Scripted::new([Ok(Some(record(1)))], [Err(KvError::MutationUncertain)]);
-
-        let (result, _planned) = update(&store, 2);
-
-        assert!(
-            matches!(result.result, Err(KvError::MutationUncertain)),
-            "should return the uncertain mutation"
-        );
-        assert_eq!(store.modes().len(), 1, "should not replay the write");
-    }
-
-    #[test]
-    fn update_reports_unsupported_record_operations() {
+    #[tokio::test]
+    async fn update_reports_unsupported_record_operations() {
         let records = RecordHandle::new(Arc::new(BindingOnly)).unwrap();
 
-        let result = block_on(records.update(
-            "group/key",
-            NonZeroU8::MIN,
-            |_current: Option<&Record>| Ok::<_, ()>(replacement(None)),
-        ));
+        let result = records
+            .update("group/key", NonZeroU8::MIN, |_current: Option<&Record>| {
+                Ok::<_, ()>(replacement(None))
+            })
+            .await;
 
         assert!(
             matches!(result.result, Err(KvError::Unsupported { .. })),

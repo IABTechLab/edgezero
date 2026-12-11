@@ -418,6 +418,7 @@ mod tests {
         OutboundBatchTermination, OutboundCollectedSlot, OutboundScope, OutboundScopeKind,
         OutboundScopeOwner,
     };
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::StreamExt as _;
     use futures_util::stream::{LocalBoxStream, Stream, iter, pending as pending_stream, poll_fn};

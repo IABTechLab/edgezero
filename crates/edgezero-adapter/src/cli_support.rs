@@ -266,58 +266,42 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn workspace_root_defaults_to_dir_when_no_cargo_toml() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let child = root.join("nested");
-        fs::create_dir_all(&child).unwrap();
-
-        assert_eq!(find_workspace_root(&child), child);
-    }
-
-    #[test]
-    fn workspace_root_finds_nearest_manifest() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let child = root.join("nested");
-        fs::create_dir_all(&child).unwrap();
-        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
-
-        assert_eq!(find_workspace_root(&child), root);
-    }
-
-    #[test]
-    fn workspace_root_stops_at_workspace_table() {
+    fn workspace_root_selects_the_nearest_manifest_or_input() {
         let dir = tempdir().unwrap();
         let outer = dir.path();
-
-        // Outer repo root with a Cargo.toml
+        let inner = outer.join("examples/app-demo");
+        let crate_dir = inner.join("crates/my-adapter");
+        fs::create_dir_all(&crate_dir).unwrap();
+        assert_eq!(
+            find_workspace_root(&crate_dir),
+            crate_dir,
+            "no Cargo manifest"
+        );
         fs::write(
             outer.join("Cargo.toml"),
             "[workspace]\nmembers = [\"examples/*\"]",
         )
         .unwrap();
-
-        // Inner workspace (e.g. examples/app-demo)
-        let inner = outer.join("examples/app-demo");
-        fs::create_dir_all(&inner).unwrap();
+        assert_eq!(
+            find_workspace_root(&crate_dir),
+            outer,
+            "one ancestor manifest"
+        );
         fs::write(
             inner.join("Cargo.toml"),
             "[workspace]\nmembers = [\"crates/*\"]",
         )
         .unwrap();
-
-        // Crate inside the inner workspace
-        let crate_dir = inner.join("crates/my-adapter");
-        fs::create_dir_all(&crate_dir).unwrap();
         fs::write(
             crate_dir.join("Cargo.toml"),
             "[package]\nname = \"my-adapter\"",
         )
         .unwrap();
-
-        // Should resolve to the inner workspace, not the outer repo root.
-        assert_eq!(find_workspace_root(&crate_dir), inner);
+        assert_eq!(
+            find_workspace_root(&crate_dir),
+            inner,
+            "innermost workspace, not the package or outer workspace"
+        );
     }
 
     #[test]
@@ -331,18 +315,20 @@ mod tests {
     fn read_package_prefers_package_table() {
         let dir = tempdir().unwrap();
         let manifest = dir.path().join("Cargo.toml");
-        fs::write(&manifest, "[package]\nname = \"demo\"\n").unwrap();
-        let name = read_package_name(&manifest).unwrap();
-        assert_eq!(name, "demo");
-    }
-
-    #[test]
-    fn read_package_falls_back_to_name() {
-        let dir = tempdir().unwrap();
-        let manifest = dir.path().join("Cargo.toml");
-        fs::write(&manifest, "name = \"demo\"").unwrap();
-        let name = read_package_name(&manifest).unwrap();
-        assert_eq!(name, "demo");
+        for (case, contents) in [
+            (
+                "package wins",
+                "name = \"wrong\"\n[package]\nname = \"demo\"\n",
+            ),
+            ("legacy root", "name = \"demo\"\n"),
+        ] {
+            fs::write(&manifest, contents).expect(case);
+            assert_eq!(
+                read_package_name(&manifest).expect(case),
+                "demo",
+                "{case}: name"
+            );
+        }
     }
 
     #[test]
@@ -359,140 +345,102 @@ mod tests {
     }
 
     #[test]
-    fn run_native_cli_missing_program_surfaces_install_hint() {
-        let err = run_native_cli("edgezero-no-such-program-xyz", &[], "install the thing")
-            .expect_err("missing program must error");
-        assert!(err.contains("install the thing"), "got: {err}");
+    fn run_native_cli_distinguishes_missing_commands_and_failed_exit() {
+        for (command, hint, expected) in [
+            (
+                "edgezero-no-such-program-xyz",
+                "install the thing",
+                "install the thing",
+            ),
+            ("false", "hint", "exited with status"),
+        ] {
+            let error = run_native_cli(command, &[], hint).expect_err(command);
+            assert!(error.contains(expected), "{command}: {error}");
+        }
     }
 
     #[test]
-    fn run_native_cli_nonzero_exit_is_error() {
-        // `false` exits non-zero on every supported CI host (unix/macOS).
-        let err = run_native_cli("false", &[], "hint").expect_err("non-zero exit must error");
-        // Pin the exit-status branch specifically — `!is_empty()` would
-        // also pass for the wrong (not-found / spawn) branch.
-        assert!(
-            err.contains("exited with status"),
-            "expected the exit-status branch, got: {err}"
-        );
-    }
-
-    #[test]
-    fn spin_selected_component_outbound_hosts_are_canonical_and_order_independent() {
+    fn spin_outbound_host_contract_cases() {
         let dir = tempdir().expect("temp dir");
         let manifest_path = dir.path().join("edgezero.toml");
         let spin_path = dir.path().join("spin.toml");
-        fs::write(
-            &manifest_path,
-            "[capabilities.outbound]\nhosts = [\"*\", \"api.example.com\"]\n",
-        )
-        .expect("write app manifest");
-        fs::write(
-            &spin_path,
-            "[component.app]\nallowed_outbound_hosts = [\"https://api.example.com\", \"https://*:*\", \"http://*:*\"]\n",
-        )
-        .expect("write Spin manifest");
-        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
+        let selected = "[component.first]\nallowed_outbound_hosts = [\"https://*:*\"]\n[component.second]\nallowed_outbound_hosts = [\"https://api.example.com\"]\n";
+        for (case, app, spin, component, diagnostics) in [
+            (
+                "canonical order",
+                "[capabilities.outbound]\nhosts = [\"*\", \"api.example.com\"]\n",
+                "[component.app]\nallowed_outbound_hosts = [\"https://api.example.com\", \"https://*:*\", \"http://*:*\"]\n",
+                None,
+                &[][..],
+            ),
+            (
+                "selected component drift",
+                "",
+                selected,
+                Some("second"),
+                &[
+                    "component `second`",
+                    "https://*:*",
+                    "https://api.example.com",
+                ][..],
+            ),
+            (
+                "default HTTPS only",
+                "",
+                "[component.app]\nallowed_outbound_hosts = [\"https://*:*\"]\n",
+                None,
+                &[][..],
+            ),
+            (
+                "malformed port range",
+                "",
+                "[component.app]\nallowed_outbound_hosts = [\"https://*:1..5\"]\n",
+                None,
+                &["invalid [component.app]"][..],
+            ),
+            (
+                "non-HTTP only drifts",
+                "",
+                "[component.app]\nallowed_outbound_hosts = [\"ftp://example.com\"]\n",
+                None,
+                &["Spin outbound host drift"][..],
+            ),
+            (
+                "non-HTTP ignored alongside HTTPS",
+                "",
+                "[component.app]\nallowed_outbound_hosts = [\"https://*:*\", \"redis://cache:6379\", \"postgres://db.internal:5432\", \"mysql://db.internal\", \"mqtt://broker:1883\"]\n",
+                None,
+                &[][..],
+            ),
+            (
+                "ambiguous selection",
+                "",
+                "[component.first]\nallowed_outbound_hosts = [\"https://*:*\"]\n[component.second]\nallowed_outbound_hosts = [\"https://*:*\"]\n",
+                None,
+                &["2 components"][..],
+            ),
+        ] {
+            fs::write(&manifest_path, app).expect(case);
+            fs::write(&spin_path, spin).expect(case);
+            let loader = ManifestLoader::from_path(&manifest_path).expect(case);
+            let result = validate_spin_outbound_host_contract(
+                loader.manifest(),
+                &manifest_path,
+                &spin_path,
+                component,
+            );
+            if diagnostics.is_empty() {
+                result.expect(case);
+            } else {
+                let error = result.expect_err(case);
+                for diagnostic in diagnostics {
+                    assert!(error.contains(diagnostic), "{case}: {error}");
+                }
+            }
+        }
 
-        validate_spin_outbound_host_contract(loader.manifest(), &manifest_path, &spin_path, None)
-            .expect("canonical host sets match");
-    }
-
-    #[test]
-    fn spin_selected_component_outbound_host_drift_fails_closed() {
-        let dir = tempdir().expect("temp dir");
-        let manifest_path = dir.path().join("edgezero.toml");
-        let spin_path = dir.path().join("spin.toml");
-        fs::write(&manifest_path, "").expect("write app manifest");
-        fs::write(
-            &spin_path,
-            "[component.first]\nallowed_outbound_hosts = [\"https://*:*\"]\n[component.second]\nallowed_outbound_hosts = [\"https://api.example.com\"]\n",
-        )
-        .expect("write Spin manifest");
-        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
-
-        let error = validate_spin_outbound_host_contract(
-            loader.manifest(),
-            &manifest_path,
-            &spin_path,
-            Some("second"),
-        )
-        .expect_err("selected component drift");
-
-        assert!(error.contains("component `second`"), "{error}");
-        assert!(error.contains("https://*:*"), "{error}");
-        assert!(error.contains("https://api.example.com"), "{error}");
-    }
-
-    #[test]
-    fn spin_selected_component_applies_default_and_rejects_malformed_platform_hosts() {
-        let dir = tempdir().expect("temp dir");
-        let manifest_path = dir.path().join("edgezero.toml");
-        let spin_path = dir.path().join("spin.toml");
-        fs::write(&manifest_path, "").expect("write app manifest");
-        fs::write(
-            &spin_path,
-            "[component.app]\nallowed_outbound_hosts = [\"https://*:*\"]\n",
-        )
-        .expect("write Spin manifest");
-        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
-        validate_spin_outbound_host_contract(loader.manifest(), &manifest_path, &spin_path, None)
-            .expect("absent app hosts retain the HTTPS-only default");
-
-        fs::write(
-            &spin_path,
-            "[component.app]\nallowed_outbound_hosts = [\"https://*:1..5\"]\n",
-        )
-        .expect("replace Spin manifest");
-        let error = validate_spin_outbound_host_contract(
-            loader.manifest(),
-            &manifest_path,
-            &spin_path,
-            None,
-        )
-        .expect_err("malformed platform host");
-        assert!(error.contains("invalid [component.app]"), "{error}");
-
-        // Outbound HTTP never consults a non-HTTP entry, so the HTTPS default is still missing.
-        fs::write(
-            &spin_path,
-            "[component.app]\nallowed_outbound_hosts = [\"ftp://example.com\"]\n",
-        )
-        .expect("replace Spin manifest");
-        let drift = validate_spin_outbound_host_contract(
-            loader.manifest(),
-            &manifest_path,
-            &spin_path,
-            None,
-        )
-        .expect_err("HTTPS default missing");
-        assert!(drift.contains("Spin outbound host drift"), "{drift}");
-    }
-
-    #[test]
-    fn spin_selected_component_ignores_non_http_outbound_entries() {
-        let dir = tempdir().expect("temp dir");
-        let manifest_path = dir.path().join("edgezero.toml");
-        let spin_path = dir.path().join("spin.toml");
-        fs::write(&manifest_path, "").expect("write app manifest");
-        fs::write(
-            &spin_path,
-            "[component.app]\nallowed_outbound_hosts = [\"https://*:*\", \"redis://cache:6379\", \"postgres://db.internal:5432\", \"mysql://db.internal\", \"mqtt://broker:1883\"]\n",
-        )
-        .expect("write Spin manifest");
-        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
-
-        validate_spin_outbound_host_contract(loader.manifest(), &manifest_path, &spin_path, None)
-            .expect("outbound HTTP never consults non-HTTP entries");
-    }
-
-    #[test]
-    fn spin_selected_component_names_unverifiable_outbound_entries() {
-        let dir = tempdir().expect("temp dir");
-        let manifest_path = dir.path().join("edgezero.toml");
-        let spin_path = dir.path().join("spin.toml");
-        fs::write(&manifest_path, "").expect("write app manifest");
-        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
+        fs::write(&manifest_path, "").expect("write default app manifest");
+        let loader = ManifestLoader::from_path(&manifest_path).expect("load default app manifest");
         for entry in [
             "*://example.com",
             "{{ scheme }}://example.com",
@@ -503,40 +451,16 @@ mod tests {
                 &spin_path,
                 format!("[component.app]\nallowed_outbound_hosts = [\"https://*:*\", {entry:?}]\n"),
             )
-            .expect("write Spin manifest");
+            .expect(entry);
             let error = validate_spin_outbound_host_contract(
                 loader.manifest(),
                 &manifest_path,
                 &spin_path,
                 None,
             )
-            .expect_err("unverifiable entry must fail closed");
-            assert!(error.contains(&format!("{entry:?}")), "{error}");
-            assert!(error.contains("EdgeZero cannot verify"), "{error}");
+            .expect_err(entry);
+            assert!(error.contains(&format!("{entry:?}")), "{entry}: {error}");
+            assert!(error.contains("EdgeZero cannot verify"), "{entry}: {error}");
         }
-    }
-
-    #[test]
-    fn spin_selected_component_requires_unambiguous_component() {
-        let dir = tempdir().expect("temp dir");
-        let manifest_path = dir.path().join("edgezero.toml");
-        let spin_path = dir.path().join("spin.toml");
-        fs::write(&manifest_path, "").expect("write app manifest");
-        fs::write(
-            &spin_path,
-            "[component.first]\nallowed_outbound_hosts = [\"https://*:*\"]\n[component.second]\nallowed_outbound_hosts = [\"https://*:*\"]\n",
-        )
-        .expect("write Spin manifest");
-        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
-
-        let error = validate_spin_outbound_host_contract(
-            loader.manifest(),
-            &manifest_path,
-            &spin_path,
-            None,
-        )
-        .expect_err("ambiguous component");
-
-        assert!(error.contains("2 components"), "{error}");
     }
 }

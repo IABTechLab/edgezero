@@ -884,36 +884,28 @@ mod tests {
             }
         }
 
-        #[test]
-        fn manifest_and_routes_route_injects_both() {
-            // Combined `#[action(manifest, routes)]` → both payloads injected.
-            let seen = run_probe(
-                RouterService::builder()
-                    .with_manifest_json(serde_json::json!({"app": {"name": "t"}}).to_string()),
-                IntrospectionNeeds {
-                    manifest: true,
-                    routes: true,
-                },
-            );
-            assert_eq!(seen, (true, true));
+        #[tokio::test]
+        async fn route_injection_follows_exactly_its_declared_needs() {
+            for (case, baked, manifest, routes) in [
+                ("combined", true, true, true),
+                ("manifest only", true, true, false),
+                ("neither", true, false, false),
+                ("routes only", false, false, true),
+            ] {
+                let initial = RouterService::builder();
+                let builder = if baked {
+                    initial
+                        .with_manifest_json(serde_json::json!({"app": {"name": "t"}}).to_string())
+                } else {
+                    initial
+                };
+                let seen = run_probe(builder, IntrospectionNeeds { manifest, routes }).await;
+                assert_eq!(seen, (manifest, routes), "{case}: observed injections");
+            }
         }
 
-        #[test]
-        fn manifest_route_injects_only_manifest() {
-            // Manifest available AND requested → ManifestJson present, RouteTable absent.
-            let seen = run_probe(
-                RouterService::builder()
-                    .with_manifest_json(serde_json::json!({"app": {"name": "t"}}).to_string()),
-                IntrospectionNeeds {
-                    manifest: true,
-                    routes: false,
-                },
-            );
-            assert_eq!(seen, (true, false));
-        }
-
-        #[test]
-        fn middleware_sees_injected_manifest() {
+        #[tokio::test]
+        async fn middleware_sees_injected_manifest() {
             // Injection happens before the middleware chain, so a middleware on a
             // manifest-flagged route sees the payload.
             struct Probe(Arc<Mutex<Option<bool>>>);
@@ -949,36 +941,11 @@ mod tests {
                 .uri("/")
                 .body(Body::empty())
                 .unwrap();
-            block_on(router.oneshot(request)).unwrap();
+            router.oneshot(request).await.unwrap();
             assert_eq!(*saw.lock().unwrap(), Some(true));
         }
 
-        #[test]
-        fn plain_route_injects_neither() {
-            // Manifest IS baked but the route requested nothing → neither injected.
-            let seen = run_probe(
-                RouterService::builder()
-                    .with_manifest_json(serde_json::json!({"app": {"name": "t"}}).to_string()),
-                IntrospectionNeeds::default(),
-            );
-            assert_eq!(seen, (false, false));
-        }
-
-        #[test]
-        fn routes_route_injects_only_routes() {
-            // Only `routes` requested → RouteTable present (from the always-available
-            // route index), ManifestJson absent (not requested; none baked either).
-            let seen = run_probe(
-                RouterService::builder(),
-                IntrospectionNeeds {
-                    manifest: false,
-                    routes: true,
-                },
-            );
-            assert_eq!(seen, (false, true));
-        }
-
-        fn run_probe(builder: RouterBuilder, needs: IntrospectionNeeds) -> (bool, bool) {
+        async fn run_probe(builder: RouterBuilder, needs: IntrospectionNeeds) -> (bool, bool) {
             let seen = Arc::new(Mutex::new(None));
             let router = builder
                 .get(
@@ -994,7 +961,7 @@ mod tests {
                 .uri("/")
                 .body(Body::empty())
                 .unwrap();
-            block_on(router.oneshot(request)).unwrap();
+            router.oneshot(request).await.unwrap();
             let observed = *seen.lock().unwrap();
             observed.expect("handler ran")
         }
@@ -1083,8 +1050,8 @@ mod tests {
         admitted
     }
 
-    #[test]
-    fn dispatch_resolved_preserves_metadata_and_grant() {
+    #[tokio::test]
+    async fn dispatch_resolved_preserves_metadata_and_grant() {
         async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
             let metadata = ctx.route_metadata().expect("route metadata");
             let grant = ctx.take_ingress_grant().expect("ingress grant");
@@ -1129,7 +1096,9 @@ mod tests {
         };
         drop(completion);
         assert_eq!(admitted.request_start(), start);
-        let response = block_on(router.dispatch_resolved(resolved, request, admitted))
+        let response = router
+            .dispatch_resolved(resolved, request, admitted)
+            .await
             .expect("resolved response");
         assert_eq!(
             response.body().as_bytes().expect("buffered"),
@@ -1137,49 +1106,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dispatch_resolved_rejects_foreign_router_token() {
+    #[tokio::test]
+    async fn dispatch_resolved_rejects_foreign_or_mutated_tokens() {
         let router = RouterService::builder()
             .get("/users/{id}", ok_handler)
             .build();
-        let resolved = router.resolve(&Method::GET, "/users/42");
-        let admitted = admitted_for(&resolved, Method::GET, "/users/42");
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/users/42")
-            .body(Body::empty())
-            .expect("request");
         let foreign = RouterService::builder().build();
-        assert!(matches!(
-            block_on(foreign.dispatch_resolved(resolved, request, admitted)),
-            Err(EdgeError::Internal { .. })
-        ));
-    }
-
-    #[test]
-    fn dispatch_resolved_rejects_mutated_request_path() {
-        let router = RouterService::builder()
-            .get("/users/{id}", ok_handler)
-            .build();
-        let resolved = router.resolve(&Method::GET, "/users/42");
-        let admitted = admitted_for(&resolved, Method::GET, "/users/42");
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/users/43")
-            .body(Body::empty())
-            .expect("request");
-        assert!(matches!(
-            block_on(router.dispatch_resolved(resolved, request, admitted)),
-            Err(EdgeError::Internal { .. })
-        ));
+        for (case, dispatcher, path) in [
+            ("foreign router", &foreign, "/users/42"),
+            ("mutated request path", &router, "/users/43"),
+        ] {
+            let resolved = router.resolve(&Method::GET, "/users/42");
+            let admitted = admitted_for(&resolved, Method::GET, "/users/42");
+            let request = request_builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .expect(case);
+            let result = dispatcher
+                .dispatch_resolved(resolved, request, admitted)
+                .await;
+            assert!(
+                matches!(result, Err(EdgeError::Internal { .. })),
+                "{case}: dispatch error"
+            );
+        }
     }
 
     async fn ok_handler(_ctx: RequestContext) -> Result<Response, EdgeError> {
         response_with_body(StatusCode::OK, Body::empty())
     }
 
-    #[test]
-    fn builder_accepts_middleware_and_middleware_arc() {
+    #[tokio::test]
+    async fn builder_accepts_middleware_and_middleware_arc() {
         struct RecordingMiddleware {
             log: Arc<Mutex<Vec<&'static str>>>,
             name: &'static str,
@@ -1221,15 +1180,15 @@ mod tests {
             .uri("/test")
             .body(Body::empty())
             .expect("request");
-        let response = block_on(service.clone().call(request)).expect("response");
+        let response = service.clone().call(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
 
         let entries = log.lock().unwrap().clone();
         assert_eq!(entries, vec!["first", "second"]);
     }
 
-    #[test]
-    fn builder_supports_put_and_delete_routes() {
+    #[tokio::test]
+    async fn builder_supports_put_and_delete_routes() {
         let service = RouterService::builder()
             .put("/items", ok_handler)
             .delete("/items", ok_handler)
@@ -1240,7 +1199,7 @@ mod tests {
             .uri("/items")
             .body(Body::empty())
             .expect("request");
-        let put_response = block_on(service.clone().call(put_request)).expect("response");
+        let put_response = service.clone().call(put_request).await.expect("response");
         assert_eq!(put_response.status(), StatusCode::OK);
 
         let delete_request = request_builder()
@@ -1248,7 +1207,11 @@ mod tests {
             .uri("/items")
             .body(Body::empty())
             .expect("request");
-        let delete_response = block_on(service.clone().call(delete_request)).expect("response");
+        let delete_response = service
+            .clone()
+            .call(delete_request)
+            .await
+            .expect("response");
         assert_eq!(delete_response.status(), StatusCode::OK);
     }
 
@@ -1261,8 +1224,8 @@ mod tests {
             .build();
     }
 
-    #[test]
-    fn handler_returns_bad_request_for_invalid_path_params() {
+    #[tokio::test]
+    async fn handler_returns_bad_request_for_invalid_path_params() {
         #[derive(Deserialize)]
         struct Params {
             id: String,
@@ -1283,7 +1246,7 @@ mod tests {
             .uri("/items/42")
             .body(Body::empty())
             .expect("request");
-        let ok_response = block_on(service.clone().call(ok_request)).expect("response");
+        let ok_response = service.clone().call(ok_request).await.expect("response");
         assert_eq!(ok_response.status(), StatusCode::OK);
         assert_eq!(
             ok_response.body().as_bytes().expect("buffered"),
@@ -1296,82 +1259,77 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let error = block_on(service.clone().call(request)).expect_err("error");
+        let error = service.clone().call(request).await.expect_err("error");
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
     }
 
-    #[test]
-    fn oneshot_returns_error_response() {
-        let service = RouterService::builder().build();
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/missing")
-            .body(Body::empty())
-            .expect("request");
-
-        let response = block_on(service.oneshot(request)).expect("response");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn oneshot_returns_success_response() {
+    #[tokio::test]
+    async fn oneshot_returns_success_and_maps_errors_to_responses() {
         let service = RouterService::builder().get("/ok", ok_handler).build();
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/ok")
-            .body(Body::empty())
-            .expect("request");
-
-        let response = block_on(service.oneshot(request)).expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
+        for (path, status) in [("/ok", StatusCode::OK), ("/missing", StatusCode::NOT_FOUND)] {
+            let request = request_builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .expect(path);
+            let response = service.oneshot(request).await.expect(path);
+            assert_eq!(response.status(), status, "{path}: response status");
+        }
     }
 
-    #[test]
-    fn returns_method_not_allowed() {
-        let service = RouterService::builder().post("/submit", ok_handler).build();
+    #[tokio::test]
+    async fn call_distinguishes_wrong_method_from_missing_route() {
+        use crate::response::IntoResponse as _;
 
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/submit")
-            .body(Body::empty())
-            .expect("request");
-
-        let error = block_on(service.clone().call(request)).expect_err("error");
-        assert_eq!(error.status(), StatusCode::METHOD_NOT_ALLOWED);
-    }
-
-    #[test]
-    fn returns_method_not_allowed_with_multiple_methods() {
-        let service = RouterService::builder()
-            .get("/submit", ok_handler)
+        let mut service = RouterService::builder()
             .post("/submit", ok_handler)
+            .get("/multi", ok_handler)
+            .post("/multi", ok_handler)
             .build();
-
-        let request = request_builder()
-            .method(Method::PUT)
-            .uri("/submit")
-            .body(Body::empty())
-            .expect("request");
-
-        let error = block_on(service.clone().call(request)).expect_err("error");
-        assert_eq!(error.status(), StatusCode::METHOD_NOT_ALLOWED);
+        for (case, method, path, expected, allow) in [
+            (
+                "one method",
+                Method::GET,
+                "/submit",
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some("POST"),
+            ),
+            (
+                "two methods",
+                Method::PUT,
+                "/multi",
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some("GET, POST"),
+            ),
+            (
+                "no route",
+                Method::GET,
+                "/missing",
+                StatusCode::NOT_FOUND,
+                None,
+            ),
+        ] {
+            let request = request_builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .expect(case);
+            let error = service.call(request).await.expect_err(case);
+            assert_eq!(error.status(), expected, "{case}: error status");
+            let response = error.into_response().expect(case);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("allow")
+                    .and_then(|header| header.to_str().ok()),
+                allow,
+                "{case}: Allow"
+            );
+        }
     }
 
-    #[test]
-    fn returns_not_found() {
-        let service = RouterService::builder().get("/known", ok_handler).build();
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/missing")
-            .body(Body::empty())
-            .expect("request");
-
-        let error = block_on(service.clone().call(request)).expect_err("error");
-        assert_eq!(error.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn route_entry_clone_copies_handler() {
+    #[tokio::test]
+    async fn route_entry_clone_copies_handler() {
         let entry = RouteEntry {
             handler: ok_handler.into_handler(),
             introspection_needs: IntrospectionNeeds::default(),
@@ -1385,12 +1343,12 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let ctx = RequestContext::new(request, PathParams::default());
-        let response = block_on(cloned.handler.call(ctx)).expect("response");
+        let response = cloned.handler.call(ctx).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    #[test]
-    fn route_matches_path_params() {
+    #[tokio::test]
+    async fn route_matches_path_params() {
         #[derive(Deserialize)]
         struct Params {
             id: String,
@@ -1409,7 +1367,7 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let response = block_on(service.clone().call(request)).expect("response");
+        let response = service.clone().call(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.body().as_bytes().expect("buffered"),
@@ -1426,8 +1384,8 @@ mod tests {
         assert!(matches!(ready, Poll::Ready(Ok(()))));
     }
 
-    #[test]
-    fn routed_declared_caps_reject_without_reading_and_allow_a_larger_retry() {
+    #[tokio::test]
+    async fn routed_declared_caps_reject_without_reading_and_allow_a_larger_retry() {
         use crate::context::BodyKind;
         use bytes::Bytes;
         use futures_util::stream;
@@ -1467,9 +1425,9 @@ mod tests {
             let response = if admitted_request {
                 let resolved = router.resolve(&Method::POST, "/retry");
                 let ingress = admitted_for(&resolved, Method::POST, "/retry");
-                block_on(router.dispatch_resolved(resolved, request, ingress))
+                router.dispatch_resolved(resolved, request, ingress).await
             } else {
-                block_on(router.call(request))
+                router.call(request).await
             }
             .expect("routed retry");
             assert_eq!(
@@ -1480,8 +1438,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn routed_expired_deadline_wins_over_declared_overflow_without_polling() {
+    #[tokio::test]
+    async fn routed_expired_deadline_wins_over_declared_overflow_without_polling() {
         use crate::context::BodyKind;
         use crate::{AdmissionDecision, IngressGrant, MonotonicClock, ResponseEgressCompletion};
         use bytes::Bytes;
@@ -1550,8 +1508,10 @@ mod tests {
             panic!("expected admission");
         };
         *now.lock().unwrap() = start + Duration::from_millis(1);
-        let response =
-            block_on(router.dispatch_resolved(resolved, request, ingress)).expect("routed handler");
+        let response = router
+            .dispatch_resolved(resolved, request, ingress)
+            .await
+            .expect("routed handler");
         assert_eq!(
             response.body().as_bytes().unwrap(),
             b"deadline checked by routed handler"
@@ -1560,8 +1520,8 @@ mod tests {
         drop(completion);
     }
 
-    #[test]
-    fn continued_hook_cannot_swallow_a_routed_read_deadline() {
+    #[tokio::test]
+    async fn continued_hook_cannot_swallow_a_routed_read_deadline() {
         use crate::{AdmissionDecision, IngressGrant, MonotonicClock, ResponseEgressCompletion};
         use bytes::Bytes;
         use futures_util::stream;
@@ -1627,15 +1587,17 @@ mod tests {
             panic!("expected admission");
         };
         *now.lock().unwrap() = start + Duration::from_millis(1);
-        let error = block_on(router.dispatch_resolved(resolved, request, ingress))
+        let error = router
+            .dispatch_resolved(resolved, request, ingress)
+            .await
             .expect_err("the hook cannot bypass the admitted read deadline");
         assert_eq!(error.status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(handled.load(Ordering::SeqCst), 0);
         drop(completion);
     }
 
-    #[test]
-    fn streams_body_through_router() {
+    #[tokio::test]
+    async fn streams_body_through_router() {
         use bytes::Bytes;
         use futures_util::StreamExt as _;
         use futures_util::stream;
@@ -1657,73 +1619,79 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let response = block_on(service.clone().call(request)).expect("response");
+        let response = service.clone().call(request).await.expect("response");
         let mut stream = response.into_body().into_stream().expect("stream body");
-        let collected = block_on(async {
+        let collected = {
             let mut acc = Vec::new();
             while let Some(result) = stream.next().await {
                 let chunk = result.expect("chunk");
                 acc.extend_from_slice(&chunk);
             }
             acc
-        });
+        };
         assert_eq!(collected, b"chunk-one\nchunk-two\n");
     }
 
-    #[test]
-    fn with_state_exposes_value_to_handler() {
+    #[tokio::test]
+    async fn with_state_exposes_each_type_and_uses_its_latest_value() {
         use crate::extractor::{FromRequest as _, State};
 
         #[derive(Clone)]
         struct Counter(u32);
-
-        async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
-            let State(counter) = State::<Counter>::from_request(&ctx).await?;
-            Ok(format!("count={}", counter.0))
-        }
-
-        let service = RouterService::builder()
-            .with_state(Counter(9))
-            .get("/count", handler)
-            .build();
-
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/count")
-            .body(Body::empty())
-            .expect("request");
-
-        let response = block_on(service.oneshot(request)).expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.body().as_bytes().expect("buffered"), b"count=9");
-    }
-
-    #[test]
-    fn with_state_last_write_wins_for_same_type() {
-        use crate::extractor::{FromRequest as _, State};
-
         #[derive(Clone)]
-        struct Counter(u32);
+        struct Label(&'static str);
 
-        async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
-            let State(counter) = State::<Counter>::from_request(&ctx).await?;
-            Ok(format!("count={}", counter.0))
+        async fn counter(ctx: RequestContext) -> Result<String, EdgeError> {
+            let State(count) = State::<Counter>::from_request(&ctx).await?;
+            Ok(format!("count={}", count.0))
+        }
+        async fn both(ctx: RequestContext) -> Result<String, EdgeError> {
+            let State(count) = State::<Counter>::from_request(&ctx).await?;
+            let State(label) = State::<Label>::from_request(&ctx).await?;
+            Ok(format!("{}-{}", count.0, label.0))
         }
 
-        let service = RouterService::builder()
-            .with_state(Counter(1))
-            .with_state(Counter(2))
-            .get("/c", handler)
-            .build();
-
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/c")
-            .body(Body::empty())
-            .expect("request");
-
-        let response = block_on(service.oneshot(request)).expect("response");
-        assert_eq!(response.body().as_bytes().expect("buffered"), b"count=2");
+        let base = || {
+            RouterService::builder()
+                .get("/count", counter)
+                .get("/both", both)
+        };
+        for (case, router, path, expected) in [
+            (
+                "one value",
+                base().with_state(Counter(9)).build(),
+                "/count",
+                "count=9",
+            ),
+            (
+                "last value wins",
+                base().with_state(Counter(1)).with_state(Counter(2)).build(),
+                "/count",
+                "count=2",
+            ),
+            (
+                "distinct types",
+                base()
+                    .with_state(Counter(7))
+                    .with_state(Label("hi"))
+                    .build(),
+                "/both",
+                "7-hi",
+            ),
+        ] {
+            let request = request_builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .expect(case);
+            let response = router.oneshot(request).await.expect(case);
+            assert_eq!(response.status(), StatusCode::OK, "{case}: status");
+            assert_eq!(
+                response.body().as_bytes(),
+                Some(expected.as_bytes()),
+                "{case}: extracted state"
+            );
+        }
     }
 
     #[test]
@@ -1914,37 +1882,6 @@ mod tests {
         assert_eq!(resp1.body().as_bytes().expect("buffered"), b"shared");
         assert_eq!(resp2.body().as_bytes().expect("buffered"), b"shared");
     }
-
-    #[test]
-    fn with_state_supports_multiple_distinct_types() {
-        use crate::extractor::{FromRequest as _, State};
-
-        #[derive(Clone)]
-        struct First(u32);
-        #[derive(Clone)]
-        struct Second(&'static str);
-
-        async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
-            let State(first) = State::<First>::from_request(&ctx).await?;
-            let State(second) = State::<Second>::from_request(&ctx).await?;
-            Ok(format!("{}-{}", first.0, second.0))
-        }
-
-        let service = RouterService::builder()
-            .with_state(First(7))
-            .with_state(Second("hi"))
-            .get("/both", handler)
-            .build();
-
-        let request = request_builder()
-            .method(Method::GET)
-            .uri("/both")
-            .body(Body::empty())
-            .expect("request");
-
-        let response = block_on(service.oneshot(request)).expect("response");
-        assert_eq!(response.body().as_bytes().expect("buffered"), b"7-hi");
-    }
 }
 
 #[cfg(test)]
@@ -2050,8 +1987,8 @@ mod pre_dispatch_tests {
             "must not dispatch"
         }
 
-        #[test]
-        fn continued_hook_head_rechecks_original_limits_and_framing() {
+        #[tokio::test]
+        async fn continued_hook_head_rechecks_original_limits_and_framing() {
             for (mutation, expected) in [
                 (PolicyMutation::Framing, StatusCode::BAD_REQUEST),
                 (
@@ -2073,16 +2010,15 @@ mod pre_dispatch_tests {
                         .with_max_request_target_bytes(8)
                         .expect("target"),
                 );
-                let response = complete(envelope(dispatch(
-                    &app,
-                    input(Method::GET, "/after", Body::empty()),
-                )));
+                let response = complete(envelope(
+                    dispatch(&app, input(Method::GET, "/after", Body::empty())).await,
+                ));
                 assert_eq!(response.status(), expected);
             }
         }
 
-        #[test]
-        fn continued_hook_cannot_swallow_fixed_fallback_outcomes() {
+        #[tokio::test]
+        async fn continued_hook_cannot_swallow_fixed_fallback_outcomes() {
             let mut app = App::new(
                 RouterService::builder()
                     .pre_dispatch_hook(PolicyMutationHook(PolicyMutation::SwallowBody))
@@ -2117,7 +2053,7 @@ mod pre_dispatch_tests {
                 ),
             ] {
                 let body = Body::from_stream(stream::iter([chunk]));
-                let envelope = envelope(dispatch(&app, input(Method::GET, "/missing", body)));
+                let envelope = envelope(dispatch(&app, input(Method::GET, "/missing", body)).await);
                 assert_eq!(
                     envelope.failure_classification(),
                     Some(ResponseEgressFailureClassification::fallback(kind))
@@ -2139,8 +2075,8 @@ mod pre_dispatch_tests {
             prepared.into_response()
         }
 
-        #[test]
-        fn continuation_preserves_the_admitted_route_and_rejects_routing_mutations() {
+        #[tokio::test]
+        async fn continuation_preserves_the_admitted_route_and_rejects_routing_mutations() {
             for mutation in [None, Some(false), Some(true)] {
                 let calls = Arc::new(AtomicUsize::new(0));
                 let clones = Arc::new(AtomicUsize::new(0));
@@ -2166,8 +2102,9 @@ mod pre_dispatch_tests {
                 } else {
                     (Method::GET, "/before")
                 };
-                let response =
-                    complete(envelope(dispatch(&app, input(method, path, Body::empty()))));
+                let response = complete(envelope(
+                    dispatch(&app, input(method, path, Body::empty())).await,
+                ));
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 if mutation.is_none() {
                     assert_eq!(response.status(), StatusCode::OK);
@@ -2182,13 +2119,14 @@ mod pre_dispatch_tests {
             }
         }
 
-        fn dispatch(app: &App, request: Request) -> IngressDispatchOutcome {
-            block_on(app.dispatch_ingress(
+        async fn dispatch(app: &App, request: Request) -> IngressDispatchOutcome {
+            app.dispatch_ingress(
                 request,
                 app.monotonic_now(),
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("canonical ingress")
         }
 
@@ -2199,8 +2137,8 @@ mod pre_dispatch_tests {
             *envelope
         }
 
-        #[test]
-        fn refusal_and_abort_precede_hooks_without_reading_the_request_body() {
+        #[tokio::test]
+        async fn refusal_and_abort_precede_hooks_without_reading_the_request_body() {
             for abort in [false, true] {
                 let calls = Arc::new(AtomicUsize::new(0));
                 let polls = Arc::new(AtomicUsize::new(0));
@@ -2230,7 +2168,8 @@ mod pre_dispatch_tests {
                 let outcome = dispatch(
                     &app,
                     input(Method::POST, "/after", unread_body(&polls, &drops)),
-                );
+                )
+                .await;
                 if abort {
                     assert!(matches!(outcome, IngressDispatchOutcome::Aborted));
                 } else {
@@ -2245,8 +2184,8 @@ mod pre_dispatch_tests {
             }
         }
 
-        #[test]
-        fn terminal_hook_and_error_release_ingress_but_retain_completion_through_attempt() {
+        #[tokio::test]
+        async fn terminal_hook_and_error_release_ingress_but_retain_completion_through_attempt() {
             for fail in [false, true] {
                 let calls = Arc::new(AtomicUsize::new(0));
                 let polls = Arc::new(AtomicUsize::new(0));
@@ -2291,7 +2230,7 @@ mod pre_dispatch_tests {
                 else {
                     panic!("expected admitted request");
                 };
-                let mut envelope = block_on(app.dispatch_admitted(prepared, request));
+                let mut envelope = app.dispatch_admitted(prepared, request).await;
                 assert_eq!(
                     envelope.response_mut().status(),
                     if fail {
@@ -2325,8 +2264,8 @@ mod pre_dispatch_tests {
             }
         }
 
-        #[test]
-        fn terminal_hook_runs_once_before_matched_missing_method_and_fallback_dispatch() {
+        #[tokio::test]
+        async fn terminal_hook_runs_once_before_matched_missing_method_and_fallback_dispatch() {
             for (method, path, fallback) in [
                 (Method::POST, "/after", false),
                 (Method::GET, "/after", false),
@@ -2383,10 +2322,9 @@ mod pre_dispatch_tests {
                         }
                     }
                 });
-                let response = complete(envelope(dispatch(
-                    &app,
-                    input(method, path, unread_body(&polls, &drops)),
-                )));
+                let response = complete(envelope(
+                    dispatch(&app, input(method, path, unread_body(&polls, &drops))).await,
+                ));
                 assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
                 assert_eq!(response.headers()["allow"], "POST");
                 assert_eq!(response.headers()["www-authenticate"], "Basic");
@@ -2418,7 +2356,6 @@ mod pre_dispatch_tests {
 
     use async_trait::async_trait;
     use bytes::Bytes;
-    use futures::executor::block_on;
     use futures::future::ready;
     use futures::stream;
     use tower_service::Service as _;
@@ -2594,8 +2531,8 @@ mod pre_dispatch_tests {
             .expect("should build hook input")
     }
 
-    #[test]
-    fn pre_dispatch_continuation_uses_mutated_request() {
+    #[tokio::test]
+    async fn pre_dispatch_continuation_uses_mutated_request() {
         let clones = Arc::new(AtomicUsize::new(0));
         let router = RouterService::builder()
             .with_state(CountedState {
@@ -2604,14 +2541,16 @@ mod pre_dispatch_tests {
             .pre_dispatch_hook(ContinueHook)
             .post("/after", after_handler)
             .build();
-        let response = block_on(router.oneshot(input(Method::POST, "/after", Body::empty())))
+        let response = router
+            .oneshot(input(Method::POST, "/after", Body::empty()))
+            .await
             .expect("should dispatch continuing request");
         assert_eq!(response.body().as_bytes(), Some(b"continued".as_slice()));
         assert_eq!(clones.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn pre_dispatch_rejects_continued_method_or_path_changes() {
+    #[tokio::test]
+    async fn pre_dispatch_rejects_continued_method_or_path_changes() {
         for method in [false, true] {
             let clones = Arc::new(AtomicUsize::new(0));
             let middleware_calls = Arc::new(AtomicUsize::new(0));
@@ -2629,19 +2568,20 @@ mod pre_dispatch_tests {
                 .post("/before", unreachable_handler)
                 .get("/after", unreachable_handler)
                 .build();
-            let error = block_on(
-                router
-                    .clone()
-                    .call(input(Method::GET, "/before", Body::empty())),
-            )
-            .expect_err("routing mutation must fail before lookup");
+            let error = router
+                .clone()
+                .call(input(Method::GET, "/before", Body::empty()))
+                .await
+                .expect_err("routing mutation must fail before lookup");
             assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert!(
                 error
                     .to_string()
                     .contains("pre-dispatch hook changed the request method or path")
             );
-            let response = block_on(router.oneshot(input(Method::GET, "/before", Body::empty())))
+            let response = router
+                .oneshot(input(Method::GET, "/before", Body::empty()))
+                .await
                 .expect("oneshot renders routing mutation error");
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(clones.load(Ordering::SeqCst), 0);
@@ -2649,8 +2589,8 @@ mod pre_dispatch_tests {
         }
     }
 
-    #[test]
-    fn pre_dispatch_terminal_response_allows_method_or_path_changes() {
+    #[tokio::test]
+    async fn pre_dispatch_terminal_response_allows_method_or_path_changes() {
         for method in [false, true] {
             let router = RouterService::builder()
                 .pre_dispatch_hook(RoutingMutationHook {
@@ -2658,22 +2598,22 @@ mod pre_dispatch_tests {
                     terminal: true,
                 })
                 .build();
-            let response = block_on(router.clone().call(input(
-                Method::GET,
-                "/before",
-                Body::empty(),
-            )))
-            .expect("terminal response precedes mutation guard");
+            let response = router
+                .clone()
+                .call(input(Method::GET, "/before", Body::empty()))
+                .await
+                .expect("terminal response precedes mutation guard");
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
-            let oneshot_response =
-                block_on(router.oneshot(input(Method::GET, "/before", Body::empty())))
-                    .expect("terminal response through oneshot");
+            let oneshot_response = router
+                .oneshot(input(Method::GET, "/before", Body::empty()))
+                .await
+                .expect("terminal response through oneshot");
             assert_eq!(oneshot_response.status(), StatusCode::NO_CONTENT);
         }
     }
 
-    #[test]
-    fn pre_dispatch_errors_stop_routing_in_both_service_apis() {
+    #[tokio::test]
+    async fn pre_dispatch_errors_stop_routing_in_both_service_apis() {
         let clones = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let router = RouterService::builder()
@@ -2686,22 +2626,23 @@ mod pre_dispatch_tests {
             }))
             .post("/after", after_handler)
             .build();
-        let error = block_on(
-            router
-                .clone()
-                .call(input(Method::POST, "/after", Body::empty())),
-        )
-        .expect_err("should propagate hook error from Service");
+        let error = router
+            .clone()
+            .call(input(Method::POST, "/after", Body::empty()))
+            .await
+            .expect_err("should propagate hook error from Service");
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-        let response = block_on(router.oneshot(input(Method::POST, "/after", Body::empty())))
+        let response = router
+            .oneshot(input(Method::POST, "/after", Body::empty()))
+            .await
             .expect("should render hook error from oneshot");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(clones.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn pre_dispatch_hook_is_shared_across_router_clones() {
+    #[tokio::test]
+    async fn pre_dispatch_hook_is_shared_across_router_clones() {
         let calls = Arc::new(AtomicUsize::new(0));
         let router = RouterService::builder()
             .pre_dispatch_hook_arc(Arc::new(TerminalHook {
@@ -2710,22 +2651,25 @@ mod pre_dispatch_tests {
             }))
             .build();
         for service in [router.clone(), router] {
-            let response = block_on(service.oneshot(input(Method::GET, "/missing", Body::empty())))
+            let response = service
+                .oneshot(input(Method::GET, "/missing", Body::empty()))
+                .await
                 .expect("should reuse shared hook");
             assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn pre_dispatch_inspects_empty_stream_without_send_bound() {
+    #[tokio::test]
+    async fn pre_dispatch_inspects_empty_stream_without_send_bound() {
         let router = RouterService::builder()
             .pre_dispatch_hook_arc(Arc::new(InspectHook))
             .build();
         let chunks = stream::iter([Ok::<Bytes, EdgeError>(Bytes::new()), Ok(Bytes::new())]);
-        let response =
-            block_on(router.oneshot(input(Method::POST, "/unknown", Body::from_stream(chunks))))
-                .expect("should inspect clean streamed EOF");
+        let response = router
+            .oneshot(input(Method::POST, "/unknown", Body::from_stream(chunks)))
+            .await
+            .expect("should inspect clean streamed EOF");
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 
@@ -2737,27 +2681,29 @@ mod pre_dispatch_tests {
             .pre_dispatch_hook(ContinueHook);
     }
 
-    #[test]
-    fn pre_dispatch_rejects_nonempty_or_failed_streams() {
+    #[tokio::test]
+    async fn pre_dispatch_rejects_nonempty_or_failed_streams() {
         let router = RouterService::builder()
             .pre_dispatch_hook_arc(Arc::new(InspectHook))
             .build();
         let chunks = stream::iter([Ok::<Bytes, EdgeError>(Bytes::from_static(b"x"))]);
-        let response =
-            block_on(router.oneshot(input(Method::POST, "/unknown", Body::from_stream(chunks))))
-                .expect("should render nonempty body rejection");
+        let response = router
+            .oneshot(input(Method::POST, "/unknown", Body::from_stream(chunks)))
+            .await
+            .expect("should render nonempty body rejection");
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let failure = stream::iter([Err::<Bytes, EdgeError>(EdgeError::internal(
             IoError::other("fixture failure"),
         ))]);
-        let failure_response =
-            block_on(router.oneshot(input(Method::POST, "/unknown", Body::from_stream(failure))))
-                .expect("should render stream failure");
+        let failure_response = router
+            .oneshot(input(Method::POST, "/unknown", Body::from_stream(failure)))
+            .await
+            .expect("should render stream failure");
         assert_eq!(failure_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    #[test]
-    fn pre_dispatch_terminal_response_precedes_method_path_and_lifecycle() {
+    #[tokio::test]
+    async fn pre_dispatch_terminal_response_precedes_method_path_and_lifecycle() {
         let calls = Arc::new(AtomicUsize::new(0));
         let clones = Arc::new(AtomicUsize::new(0));
         let middleware_calls = Arc::new(AtomicUsize::new(0));
@@ -2784,7 +2730,9 @@ mod pre_dispatch_tests {
             ),
             (Method::GET, "/missing"),
         ] {
-            let response = block_on(router.oneshot(input(method, path, Body::empty())))
+            let response = router
+                .oneshot(input(method, path, Body::empty()))
+                .await
                 .expect("should intercept before method/path lookup");
             assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
             assert_eq!(response.headers()["allow"], "POST");

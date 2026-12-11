@@ -1073,9 +1073,8 @@ mod tests {
         item
     }
 
-    fn next_item(batch: &mut OutboundBatch) -> OutboundBatchItem {
-        let OutboundBatchNext::Item(item) = block_on(batch.next()).expect("valid observation")
-        else {
+    async fn next_item(batch: &mut OutboundBatch) -> OutboundBatchItem {
+        let OutboundBatchNext::Item(item) = batch.next().await.expect("valid observation") else {
             panic!("expected next item");
         };
         item
@@ -1146,7 +1145,7 @@ mod tests {
         }
     }
 
-    fn assert_merged_receipts(
+    async fn assert_merged_receipts(
         slots: Vec<OutboundCollectedSlot>,
         completed: bool,
         releases: &[Rc<Cell<usize>>],
@@ -1163,20 +1162,19 @@ mod tests {
             let OutboundCollectedSlot::Resolved(result) = slot else {
                 panic!("merged collection owns each delivered result");
             };
-            let body = block_on(
-                result
-                    .outcome
-                    .expect("original response")
-                    .into_bytes_bounded(1),
-            )
-            .expect("original body");
+            let body = result
+                .outcome
+                .expect("original response")
+                .into_bytes_bounded(1)
+                .await
+                .expect("original body");
             assert_eq!(body.as_ref(), &[*b"ABC".get(index).expect("slot byte")]);
             assert_eq!(counter.get(), 1, "one original body owner released");
         }
     }
 
-    #[test]
-    fn mixed_batch_collection_preserves_delivery_state() {
+    #[tokio::test]
+    async fn mixed_batch_collection_preserves_delivery_state() {
         for cutoff in [false, true] {
             let fixture = Fixture::new();
             fixture.advance(101);
@@ -1190,8 +1188,8 @@ mod tests {
             }
             let mut batch = fixture.batch(if cutoff { 4 } else { 3 }, events);
             assert_eq!(checked_item(&mut batch).index(), 1);
-            assert_eq!(next_item(&mut batch).index(), 2);
-            let result = block_on(batch.collect()).expect("mixed collection");
+            assert_eq!(next_item(&mut batch).await.index(), 2);
+            let result = batch.collect().await.expect("mixed collection");
             assert_resolved(result.slots().first().expect("slot zero"), 30);
             assert!(matches!(
                 result.slots().get(1),
@@ -1254,8 +1252,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn earlier_connect_timeout_survives_late_collection() {
+    #[tokio::test]
+    async fn earlier_connect_timeout_survives_late_collection() {
         let fixture = Fixture::new();
         fixture.advance(200);
         let mut context = fixture.context(1);
@@ -1272,7 +1270,7 @@ mod tests {
             }]),
             OutboundExchangeOwner::new(|| {}),
         );
-        let item = next_item(&mut batch);
+        let item = next_item(&mut batch).await;
         assert!(matches!(
             &item.result().outcome,
             Err(EdgeError::GatewayTimeout { cause: BudgetSource::ConnectTimeout, message, .. })
@@ -1280,13 +1278,13 @@ mod tests {
         ));
         assert_eq!(item.result().elapsed, Duration::from_millis(10));
         assert!(matches!(
-            block_on(batch.next()).expect("completed"),
+            batch.next().await.expect("completed"),
             OutboundBatchNext::Finished(OutboundBatchTermination::Completed)
         ));
     }
 
-    #[test]
-    fn own_deadline_exception_uses_retained_metadata_not_collection_time() {
+    #[tokio::test]
+    async fn own_deadline_exception_uses_retained_metadata_not_collection_time() {
         for cause in [
             BudgetSource::PerCallTimeout,
             BudgetSource::RequestDeadline,
@@ -1310,7 +1308,7 @@ mod tests {
                 ]),
                 OutboundExchangeOwner::new(|| {}),
             );
-            let result = block_on(batch.collect()).expect("own deadline exception");
+            let result = batch.collect().await.expect("own deadline exception");
             let Some(OutboundCollectedSlot::Resolved(timeout)) = result.slots().first() else {
                 panic!("own deadline must be delivered");
             };
@@ -1373,8 +1371,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn preflight_errors_without_selected_budget_survive_cutoff_unchanged() {
+    #[tokio::test]
+    async fn preflight_errors_without_selected_budget_survive_cutoff_unchanged() {
         let fixture = Fixture::new();
         fixture.advance(150);
         let mut context = fixture.context(2);
@@ -1384,8 +1382,10 @@ mod tests {
             fixture.at(120),
             Err(EdgeError::bad_request("unsupported option before budget")),
         )];
-        let result =
-            block_on(OutboundBatch::cutoff(context).collect()).expect("late preflight retained");
+        let result = OutboundBatch::cutoff(context)
+            .collect()
+            .await
+            .expect("late preflight retained");
         let Some(OutboundCollectedSlot::Resolved(preflight)) = result.slots().first() else {
             panic!("preflight must remain deliverable");
         };
@@ -1400,8 +1400,8 @@ mod tests {
         assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
     }
 
-    #[test]
-    fn budgetless_batch_cutoff_preflight_stays_unresolved_at_entry() {
+    #[tokio::test]
+    async fn budgetless_batch_cutoff_preflight_stays_unresolved_at_entry() {
         for from_driver in [false, true] {
             let fixture = Fixture::new();
             let context = OutboundBatchContext::new(
@@ -1435,7 +1435,7 @@ mod tests {
             } else {
                 OutboundBatch::cutoff(context)
             };
-            let result = block_on(batch.collect()).expect("expired observation cutoff");
+            let result = batch.collect().await.expect("expired observation cutoff");
             assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
             assert!(matches!(
                 result.slots().first(),
@@ -1452,8 +1452,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn future_terminal_observations_preserve_partials_and_poison() {
+    #[tokio::test]
+    async fn future_terminal_observations_preserve_partials_and_poison() {
         for own_deadline in [false, true] {
             for collect in [false, true] {
                 let fixture = Fixture::new();
@@ -1472,7 +1472,7 @@ mod tests {
                     }),
                 );
                 if collect {
-                    let failure = block_on(batch.collect()).expect_err("future observation");
+                    let failure = batch.collect().await.expect_err("future observation");
                     assert!(matches!(failure.error(), EdgeError::Internal { .. }));
                     assert_eq!(
                         failure.error().message(),
@@ -1517,8 +1517,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn future_preflight_observations_preserve_earlier_partials() {
+    #[tokio::test]
+    async fn future_preflight_observations_preserve_earlier_partials() {
         let fixture = Fixture::new();
         let mut context = fixture.context(2);
         context.budgets = vec![None, None];
@@ -1534,8 +1534,10 @@ mod tests {
                 Err(EdgeError::bad_request("future preflight")),
             ),
         ];
-        let failure =
-            block_on(OutboundBatch::cutoff(context).collect()).expect_err("future preflight");
+        let failure = OutboundBatch::cutoff(context)
+            .collect()
+            .await
+            .expect_err("future preflight");
         assert!(matches!(failure.error(), EdgeError::Internal { .. }));
         assert_eq!(
             failure.error().message(),
@@ -1554,8 +1556,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn cutoff_requires_expiry_and_every_earlier_own_deadline_observation() {
+    #[tokio::test]
+    async fn cutoff_requires_expiry_and_every_earlier_own_deadline_observation() {
         for omit_timeout in [false, true] {
             let fixture = Fixture::new();
             let mut context = fixture.context(1);
@@ -1568,7 +1570,7 @@ mod tests {
                 stream::iter([OutboundBatchDriverEvent::Cutoff]),
                 OutboundExchangeOwner::new(|| {}),
             );
-            let failure = block_on(batch.collect()).expect_err("invalid cutoff");
+            let failure = batch.collect().await.expect_err("invalid cutoff");
             let expected = if omit_timeout {
                 "omitted an earlier own-deadline"
             } else {
@@ -1582,8 +1584,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_scheduled_work_preserves_preflight_and_rejects_premature_cutoff() {
+    #[tokio::test]
+    async fn no_scheduled_work_preserves_preflight_and_rejects_premature_cutoff() {
         let fixture = Fixture::new();
         let mut context = fixture.context(2);
         context.preflight = vec![(
@@ -1592,7 +1594,10 @@ mod tests {
             Err(EdgeError::bad_request("exact preflight")),
         )];
         fixture.advance(100);
-        let result = block_on(OutboundBatch::cutoff(context).collect()).expect("expired cutoff");
+        let result = OutboundBatch::cutoff(context)
+            .collect()
+            .await
+            .expect("expired cutoff");
         let Some(OutboundCollectedSlot::Resolved(preflight)) = result.slots().first() else {
             panic!("preflight retained");
         };
@@ -1601,14 +1606,18 @@ mod tests {
         );
         assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
         assert_eq!(
-            block_on(OutboundBatch::cutoff(fixture.context(0)).collect())
+            OutboundBatch::cutoff(fixture.context(0))
+                .collect()
+                .await
                 .expect("empty")
                 .termination(),
             OutboundBatchTermination::Completed
         );
 
         let early_fixture = Fixture::new();
-        let failure = block_on(OutboundBatch::cutoff(early_fixture.context(1)).collect())
+        let failure = OutboundBatch::cutoff(early_fixture.context(1))
+            .collect()
+            .await
             .expect_err("premature");
         assert!(
             failure
@@ -1623,7 +1632,9 @@ mod tests {
             Err(EdgeError::bad_request("resolved preflight")),
         )];
         assert_eq!(
-            block_on(OutboundBatch::cutoff(resolved_context).collect())
+            OutboundBatch::cutoff(resolved_context)
+                .collect()
+                .await
                 .expect("all preflight resolved")
                 .termination(),
             OutboundBatchTermination::Completed
@@ -1675,8 +1686,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn late_observation_requires_explicit_cutoff_instead_of_eof() {
+    #[tokio::test]
+    async fn late_observation_requires_explicit_cutoff_instead_of_eof() {
         for observed in [100, 110] {
             for explicit_cutoff in [false, true] {
                 let fixture = Fixture::new();
@@ -1685,7 +1696,7 @@ mod tests {
                 if explicit_cutoff {
                     events.push(OutboundBatchDriverEvent::Cutoff);
                 }
-                let outcome = block_on(fixture.batch(2, events).collect());
+                let outcome = fixture.batch(2, events).collect().await;
                 let slots = if explicit_cutoff {
                     let result = outcome.expect("explicit cutoff");
                     assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
@@ -1709,8 +1720,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn malformed_driver_and_trailing_events_preserve_partials_and_poison() {
+    #[tokio::test]
+    async fn malformed_driver_and_trailing_events_preserve_partials_and_poison() {
         let fixture = Fixture::new();
         fixture.advance(100);
         for (count, trailing, diagnostic) in [
@@ -1749,7 +1760,10 @@ mod tests {
                     .contains("polled after an invariant failure")
             );
         }
-        let failure = block_on(fixture.batch(2, vec![fixture.event(1, 10)]).collect())
+        let failure = fixture
+            .batch(2, vec![fixture.event(1, 10)])
+            .collect()
+            .await
             .expect_err("premature EOF");
         assert!(matches!(
             failure.slots().first(),
@@ -1761,7 +1775,11 @@ mod tests {
             OutboundBatchDriverEvent::Cutoff,
             OutboundBatchDriverEvent::Failed(EdgeError::bad_gateway("empty failed")),
         ] {
-            block_on(fixture.batch(0, vec![event]).collect()).expect_err("malformed empty driver");
+            fixture
+                .batch(0, vec![event])
+                .collect()
+                .await
+                .expect_err("malformed empty driver");
         }
     }
 
@@ -1827,7 +1845,7 @@ mod tests {
         assert!(batch.next().now_or_never().is_none());
         assert_eq!(releases.get(), 0);
         fixture.advance(10);
-        assert_eq!(next_item(&mut batch).index(), 0);
+        assert_eq!(block_on(next_item(&mut batch)).index(), 0);
         assert_eq!(releases.get(), 0, "last slot is not clean EOF");
         assert!(matches!(
             batch.check().expect("EOF"),
@@ -1873,14 +1891,14 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn batch_accumulator_rejects_foreign_or_missing_items() {
+    #[tokio::test]
+    async fn batch_accumulator_rejects_foreign_or_missing_items() {
         let fixture = Fixture::new();
         fixture.advance(20);
         let mut batch = fixture.batch(2, vec![fixture.event(0, 10), fixture.event(1, 20)]);
         let accumulator = batch.accumulator();
         let receipt = checked_item(&mut batch);
-        let collection = block_on(batch.collect()).expect("collection");
+        let collection = batch.collect().await.expect("collection");
         let rejection = accumulator
             .merge_success(collection)
             .expect_err("missing receipt");
@@ -1914,23 +1932,26 @@ mod tests {
         assert_resolved(result.slots().get(1).expect("collected result"), 20);
     }
 
-    #[test]
-    fn batch_collections_preserve_identity_until_consumed() {
+    #[tokio::test]
+    async fn batch_collections_preserve_identity_until_consumed() {
         for terminal in [
             Ok(OutboundBatchTermination::Completed),
             Ok(OutboundBatchTermination::Cutoff),
             Err(()),
         ] {
             for mixed in [false, true] {
-                assert_three_slot_collection(terminal, mixed);
+                assert_three_slot_collection(terminal, mixed).await;
             }
         }
         for failure in [false, true] {
-            assert_four_slot_collection(failure);
+            assert_four_slot_collection(failure).await;
         }
     }
 
-    fn assert_three_slot_collection(terminal: Result<OutboundBatchTermination, ()>, mixed: bool) {
+    async fn assert_three_slot_collection(
+        terminal: Result<OutboundBatchTermination, ()>,
+        mixed: bool,
+    ) {
         let fixture = Fixture::new();
         fixture.advance(101);
         let releases: [Rc<Cell<usize>>; 3] = array::from_fn(|_| Rc::new(Cell::new(0)));
@@ -1972,7 +1993,7 @@ mod tests {
                 .as_ref()
                 .expect("inspect without consuming");
             accumulator.insert(receipt).expect("intact checked receipt");
-            let next_receipt = next_item(&mut batch);
+            let next_receipt = next_item(&mut batch).await;
             assert_eq!(next_receipt.index(), 1);
             accumulator
                 .insert(next_receipt)
@@ -1983,7 +2004,7 @@ mod tests {
             );
         }
         gate.set(true);
-        let collection = block_on(batch.collect());
+        let collection = batch.collect().await;
         assert!(terminal_seen.get());
         let collected = match &collection {
             Ok(result) => {
@@ -2026,10 +2047,11 @@ mod tests {
             merged,
             terminal == Ok(OutboundBatchTermination::Completed),
             &releases,
-        );
+        )
+        .await;
     }
 
-    fn assert_four_slot_collection(failure: bool) {
+    async fn assert_four_slot_collection(failure: bool) {
         let fixture = Fixture::new();
         fixture.advance(101);
         let mut events = vec![
@@ -2056,11 +2078,11 @@ mod tests {
         accumulator
             .insert(receipt)
             .expect("intact inspected receipt");
-        let next_receipt = next_item(&mut batch);
+        let next_receipt = next_item(&mut batch).await;
         assert_eq!(next_receipt.index(), 1);
         accumulator.insert(next_receipt).expect("next receipt");
         if failure {
-            let result = block_on(batch.collect()).expect_err("driver failure");
+            let result = batch.collect().await.expect_err("driver failure");
             assert!(
                 result
                     .error()
@@ -2080,7 +2102,7 @@ mod tests {
                 Some(OutboundCollectedSlot::Unresolved)
             ));
         } else {
-            let result = block_on(batch.collect()).expect("cutoff");
+            let result = batch.collect().await.expect("cutoff");
             assert_eq!(result.slots().len(), 4);
             assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
             let (slots, termination) = accumulator
@@ -2098,8 +2120,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn batch_recovery_returns_exact_nonclone_inputs() {
+    #[tokio::test]
+    async fn batch_recovery_returns_exact_nonclone_inputs() {
         let fixture = Fixture::new();
         fixture.advance(10);
         let body_releases = Rc::new(Cell::new(0_usize));
@@ -2134,7 +2156,7 @@ mod tests {
         let (_, recovered_item) = rejected.into_parts();
         assert_eq!(body_releases.get(), 0);
 
-        let failure = block_on(batch.collect()).expect_err("precise driver error");
+        let failure = batch.collect().await.expect_err("precise driver error");
         let rejected_merge = accumulator
             .merge_failure(failure)
             .expect_err("missing receipt");
@@ -2170,8 +2192,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn accumulator_rejects_duplicate_index_count_and_conflict_before_mutation() {
+    #[tokio::test]
+    async fn accumulator_rejects_duplicate_index_count_and_conflict_before_mutation() {
         let fixture = Fixture::new();
         fixture.advance(10);
         let mut batch = fixture.batch(1, vec![fixture.event(0, 10)]);
@@ -2207,7 +2229,7 @@ mod tests {
                 .message(),
             "duplicate"
         );
-        let mut collection = block_on(batch.collect()).expect("collection");
+        let mut collection = batch.collect().await.expect("collection");
         collection.slots = vec![OutboundCollectedSlot::Resolved(OutboundSlotResult::new(
             Duration::ZERO,
             Err(EdgeError::bad_request("conflicting result")),
@@ -2256,13 +2278,12 @@ mod tests {
             .flatten()
             .expect("original receipt");
         assert_eq!(original.elapsed, Duration::from_millis(10));
-        let body = block_on(
-            original
-                .outcome
-                .expect("original response")
-                .into_bytes_bounded(64),
-        )
-        .expect("original body");
+        let body = original
+            .outcome
+            .expect("original response")
+            .into_bytes_bounded(64)
+            .await
+            .expect("original body");
         assert_eq!(body.as_ref(), b"original response");
     }
 

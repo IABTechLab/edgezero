@@ -2267,18 +2267,22 @@ mod tests {
     /// requires an explicit `--older-than`. The check runs before any manifest
     /// or store access, so it is testable in isolation.
     #[test]
-    fn config_gc_yes_requires_explicit_older_than() {
-        let args = ConfigGcArgs {
-            adapter: "fastly".to_owned(),
-            yes: true,
-            older_than: None,
-            ..ConfigGcArgs::default()
-        };
-        let err = run_config_gc(&args).expect_err("--yes without --older-than must be rejected");
-        assert!(
-            err.contains("requires an explicit"),
-            "must explain the requirement: {err}"
-        );
+    fn config_gc_yes_requires_explicit_nonzero_age() {
+        for (older_than, expected) in [
+            (None, "requires an explicit"),
+            (Some("0"), "resolves to 0 seconds"),
+            (Some("0s"), "resolves to 0 seconds"),
+            (Some("0d"), "resolves to 0 seconds"),
+        ] {
+            let args = ConfigGcArgs {
+                adapter: "fastly".to_owned(),
+                yes: true,
+                older_than: older_than.map(str::to_owned),
+                ..ConfigGcArgs::default()
+            };
+            let err = run_config_gc(&args).expect_err("destructive GC needs a nonzero age");
+            assert!(err.contains(expected), "older_than={older_than:?}: {err}");
+        }
     }
 
     /// The PUBLIC runner rejects `dry_run` + `yes` together, not only clap: a
@@ -2313,28 +2317,6 @@ mod tests {
             assert!(
                 err.contains("mutually exclusive"),
                 "conflict must win over the threshold for older_than={older_than:?}: {err}"
-            );
-        }
-    }
-
-    /// `--older-than 0 --yes` parses, but asserts NOTHING --
-    /// it makes every orphan eligible, including one superseded a second ago whose
-    /// pointer POPs still serve. A destructive run must reject it (a dry-run may
-    /// still preview at zero — see `config_gc_dry_run_allows_missing_older_than`).
-    #[test]
-    fn config_gc_yes_rejects_zero_older_than() {
-        for raw in ["0", "0s", "0d"] {
-            let args = ConfigGcArgs {
-                adapter: "fastly".to_owned(),
-                yes: true,
-                older_than: Some(raw.to_owned()),
-                ..ConfigGcArgs::default()
-            };
-            let err = run_config_gc(&args)
-                .expect_err("a zero window on a destructive run must be rejected");
-            assert!(
-                err.contains("resolves to 0 seconds"),
-                "`--older-than {raw}` must be rejected as a no-op assertion, got: {err}"
             );
         }
     }
@@ -3416,84 +3398,14 @@ serve = "echo"
     }
 
     #[test]
-    fn typed_errors_on_unknown_field() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "default"
-extra_unknown = "rejected"
+    fn typed_validation_error_cases() {
+        struct Case {
+            label: &'static str,
+            manifest: &'static str,
+            app_config: String,
+            matches_error: fn(&str) -> bool,
+        }
 
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("unknown field must error");
-        assert!(
-            err.contains("extra_unknown") || err.to_lowercase().contains("unknown"),
-            "error mentions the unknown field: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_on_validator_rule_failure() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "default"
-
-[service]
-timeout_ms = 50
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("validator rule must error");
-        assert!(
-            err.to_lowercase().contains("validation"),
-            "error mentions validation: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_on_empty_secret_field() {
-        let app_config = r#"
-api_token = ""
-greeting = "hi"
-vault = "default"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("empty secret must error");
-        assert!(
-            err.contains("api_token") && err.contains("non-empty"),
-            "error names the empty secret field: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_when_store_ref_value_not_in_ids() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "missing-id"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("store_ref miss must error");
-        assert!(
-            err.contains("vault") && err.contains("missing-id"),
-            "error names both the field and the bad value: {err}"
-        );
-    }
-
-    #[test]
-    fn typed_errors_when_secret_in_default_lacks_stores_secrets() {
         let manifest_without_secrets = r#"
 [app]
 name = "demo-app"
@@ -3505,13 +3417,51 @@ build = "echo"
 deploy = "echo"
 serve = "echo"
 "#;
-        let (_dir, manifest, _) = setup_project(manifest_without_secrets, FIXTURE_APP_CONFIG);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("missing [stores.secrets] must error");
-        assert!(
-            err.contains("[stores.secrets]"),
-            "error names the missing manifest section: {err}"
-        );
+        for case in [
+            Case {
+                label: "unknown field",
+                manifest: VALID_MANIFEST,
+                app_config: format!("extra_unknown = \"rejected\"\n{FIXTURE_APP_CONFIG}"),
+                matches_error: |err| {
+                    err.contains("extra_unknown") || err.to_lowercase().contains("unknown")
+                },
+            },
+            Case {
+                label: "validator rule failure",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("timeout_ms = 1500", "timeout_ms = 50"),
+                matches_error: |err| err.to_lowercase().contains("validation"),
+            },
+            Case {
+                label: "empty secret field",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("demo_api_token", ""),
+                matches_error: |err| err.contains("api_token") && err.contains("non-empty"),
+            },
+            Case {
+                label: "store ref not in ids",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG
+                    .replace("vault = \"default\"", "vault = \"missing-id\""),
+                matches_error: |err| err.contains("vault") && err.contains("missing-id"),
+            },
+            Case {
+                label: "default secret lacks [stores.secrets]",
+                manifest: manifest_without_secrets,
+                app_config: FIXTURE_APP_CONFIG.to_owned(),
+                matches_error: |err| err.contains("[stores.secrets]"),
+            },
+        ] {
+            let (_dir, manifest, _) = setup_project(case.manifest, &case.app_config);
+            let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
+                .expect_err(&format!("{}: typed validation must fail", case.label));
+            // Report the case, not the error text: validation errors can carry secret values.
+            assert!(
+                (case.matches_error)(&err),
+                "{}: unexpected typed validation error",
+                case.label
+            );
+        }
     }
 
     /// Typed validate uses `validate_excluding_secrets`,

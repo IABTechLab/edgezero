@@ -208,16 +208,17 @@ pub(crate) mod tests {
             "t1ad151600_8daaf6152771_e5627efa2ab1",
         ] {
             let parsed = Ja4Fingerprint::parse(value).expect("should accept JA4");
-            assert_eq!(parsed.as_str(), value);
+            assert_eq!(parsed.as_str(), value, "{value}: round trip");
+            if value == FOXIO_EXAMPLE {
+                assert_eq!(parsed.summary(), "t13d1516h2", "{value}: summary");
+                assert_eq!(parsed.cipher_hash(), "8daaf6152771", "{value}: cipher hash");
+                assert_eq!(
+                    parsed.extension_hash(),
+                    "e5627efa2ab1",
+                    "{value}: extension hash"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn ja4_section_accessors() {
-        let parsed = Ja4Fingerprint::parse(FOXIO_EXAMPLE).expect("should accept JA4");
-        assert_eq!(parsed.summary(), "t13d1516h2");
-        assert_eq!(parsed.cipher_hash(), "8daaf6152771");
-        assert_eq!(parsed.extension_hash(), "e5627efa2ab1");
     }
 
     #[test]

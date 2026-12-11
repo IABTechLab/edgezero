@@ -974,23 +974,33 @@ mod argument_tests {
     use super::Args;
 
     #[test]
-    fn fidelity_and_ci_require_their_supported_explicit_adapters() {
-        for adapter in ["fastly", "cloudflare", "spin", "axum", "all"] {
-            for suite in ["ingress-fidelity", "ci"] {
+    fn suite_selection_requires_supported_adapters() {
+        let adapters = ["fastly", "cloudflare", "spin", "axum", "all"];
+        for (suite, supported, explicit) in [
+            ("ingress-fidelity", [true, true, true, false, true], true),
+            ("ci", [true, true, true, true, false], true),
+            ("client-identity", [true, false, false, false, false], false),
+            ("record-contract", [true, false, false, false, false], false),
+            (
+                "outbound-client-progress",
+                [true, false, false, false, false],
+                false,
+            ),
+            (
+                "outbound-readiness",
+                [true, false, false, false, false],
+                false,
+            ),
+        ] {
+            for (adapter, accepted) in adapters.into_iter().zip(supported) {
                 let result =
                     Args::parse_from(["--adapter", adapter, "--suite", suite].map(str::to_owned));
-                assert_eq!(
-                    result.is_ok(),
-                    if suite == "ci" {
-                        adapter != "all"
-                    } else {
-                        adapter != "axum"
-                    }
-                );
+                assert_eq!(result.is_ok(), accepted, "{suite}/{adapter}");
             }
-        }
-        for suite in ["ingress-fidelity", "ci"] {
-            assert!(Args::parse_from(["--suite", suite].map(str::to_owned)).is_err());
+            if explicit {
+                let result = Args::parse_from(["--suite", suite].map(str::to_owned));
+                assert!(result.is_err(), "{suite}: missing explicit adapter");
+            }
         }
     }
 
@@ -1067,46 +1077,6 @@ mod argument_tests {
             assert_eq!(result.is_ok(), adapter != "all", "{adapter}");
         }
         assert!(Args::parse_from(["--suite", "outbound-wire"].map(str::to_owned)).is_err());
-    }
-
-    #[test]
-    fn client_identity_suite_selects_only_fastly() {
-        for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
-            let result = Args::parse_from(
-                ["--adapter", adapter, "--suite", "client-identity"].map(str::to_owned),
-            );
-            assert_eq!(result.is_ok(), adapter == "fastly", "{adapter}");
-        }
-    }
-
-    #[test]
-    fn record_contract_suite_selects_only_fastly() {
-        for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
-            let result = Args::parse_from(
-                ["--adapter", adapter, "--suite", "record-contract"].map(str::to_owned),
-            );
-            assert_eq!(result.is_ok(), adapter == "fastly", "{adapter}");
-        }
-    }
-
-    #[test]
-    fn client_progress_suite_is_explicit_and_fastly_only() {
-        for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
-            let result = Args::parse_from(
-                ["--adapter", adapter, "--suite", "outbound-client-progress"].map(str::to_owned),
-            );
-            assert_eq!(result.is_ok(), adapter == "fastly", "{adapter}");
-        }
-    }
-
-    #[test]
-    fn full_readiness_suite_remains_explicit_and_fastly_only() {
-        for adapter in ["fastly", "axum", "cloudflare", "spin", "all"] {
-            let result = Args::parse_from(
-                ["--adapter", adapter, "--suite", "outbound-readiness"].map(str::to_owned),
-            );
-            assert_eq!(result.is_ok(), adapter == "fastly", "{adapter}");
-        }
     }
 }
 
@@ -1942,7 +1912,10 @@ esac
             .unwrap();
         let mut cleanup = GroupCleanup(Some(cargo_id));
         let port = fixture.descendant_port();
-        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+            "{adapter}/{suite}: fixture is listening"
+        );
         signal_target(
             SignalTarget::Pid(controller.0.id()),
             Some(Signal::SIGTERM),
@@ -1978,47 +1951,38 @@ esac
         cleanup.finish().unwrap();
         assert!(
             completed,
-            "{adapter}: direct cancellation did not stop Cargo"
+            "{adapter}/{suite}: direct cancellation did not stop Cargo"
         );
         outcome.unwrap();
         assert_eq!(
             child,
             SignalOutcome::Absent,
-            "{adapter}: Cargo was not reaped"
+            "{adapter}/{suite}: Cargo was not reaped"
         );
         assert!(
             descendant_closed,
-            "{adapter}: Cargo descendant retained its socket"
+            "{adapter}/{suite}: Cargo descendant retained its socket"
         );
         let events = fs::read_to_string(output.join("events.jsonl")).unwrap();
         let run: serde_json::Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
-        assert_eq!(run["fixture_build_id"], TEST_BUILD_ID);
+        assert_eq!(
+            run["fixture_build_id"], TEST_BUILD_ID,
+            "{adapter}/{suite}: build identity"
+        );
     }
 
     #[test]
-    fn progress_build_cancellation_reaps_cargo_and_descendants() {
-        assert_cargo_cancellation("axum", "outbound-progress");
-    }
-
-    #[test]
-    fn record_contract_build_cancellation_reaps_cargo_and_descendants() {
-        assert_cargo_cancellation("fastly", "record-contract");
-    }
-
-    #[test]
-    fn client_identity_build_cancellation_reaps_cargo_and_descendants() {
-        assert_cargo_cancellation("fastly", "client-identity");
-    }
-
-    #[test]
-    fn progress_metadata_cancellation_reaps_cargo_and_descendants() {
-        assert_cargo_cancellation("cloudflare", "outbound-progress");
-    }
-
-    #[test]
-    fn axum_fixture_build_cancellation_reaps_cargo_and_descendants() {
-        for suite in ["smoke", "benchmark", "assembly"] {
-            assert_cargo_cancellation("axum", suite);
+    fn fixture_build_cancellation_reaps_cargo_and_descendants() {
+        for (adapter, suite) in [
+            ("axum", "outbound-progress"),
+            ("fastly", "record-contract"),
+            ("fastly", "client-identity"),
+            ("cloudflare", "outbound-progress"),
+            ("axum", "smoke"),
+            ("axum", "benchmark"),
+            ("axum", "assembly"),
+        ] {
+            assert_cargo_cancellation(adapter, suite);
         }
     }
 

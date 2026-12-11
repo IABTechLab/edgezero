@@ -21,7 +21,6 @@ mod tests {
         Record, RecordBinding, RecordGeneration, RecordKeyLayout, RecordLayout, RecordPage,
         RecordPartition, RecordWrite, RecordWriteMode, RecordWriteOutcome,
     };
-    use futures::executor::block_on;
 
     struct Groups(u32);
 
@@ -239,8 +238,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ordinary_only_acquisition_and_defaults_are_unsupported_without_io() {
+    #[tokio::test]
+    async fn ordinary_only_acquisition_and_defaults_are_unsupported_without_io() {
         let store: Arc<dyn KvStore> = Arc::new(Ordinary);
         assert!(matches!(
             KvHandle::new(Arc::clone(&store)).require_records(),
@@ -250,30 +249,29 @@ mod tests {
             .unwrap()
             .resolve("a/k")
             .unwrap();
-        block_on(async {
-            assert!(matches!(
-                store.record_lookup("a/k", &partition).await,
-                Err(KvError::Unsupported { .. })
-            ));
-            assert!(matches!(
-                store
-                    .record_insert("a/k", &partition, write(None, RecordWriteMode::Add))
-                    .await,
-                Err(KvError::Unsupported { .. })
-            ));
-            assert!(matches!(
-                store.record_exists_strong("a/k", &partition).await,
-                Err(KvError::Unsupported { .. })
-            ));
-            assert!(matches!(
-                store.record_delete("a/k", &partition).await,
-                Err(KvError::Unsupported { .. })
-            ));
-            assert!(matches!(
-                store.record_list_partition(&partition, None, 1).await,
-                Err(KvError::Unsupported { .. })
-            ));
-        });
+
+        assert!(matches!(
+            store.record_lookup("a/k", &partition).await,
+            Err(KvError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            store
+                .record_insert("a/k", &partition, write(None, RecordWriteMode::Add))
+                .await,
+            Err(KvError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            store.record_exists_strong("a/k", &partition).await,
+            Err(KvError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            store.record_delete("a/k", &partition).await,
+            Err(KvError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            store.record_list_partition(&partition, None, 1).await,
+            Err(KvError::Unsupported { .. })
+        ));
     }
 
     #[test]
@@ -326,125 +324,118 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn input_validation_precedes_io_and_metadata_counts_utf8_bytes() {
+    #[tokio::test]
+    async fn input_validation_precedes_io_and_metadata_counts_utf8_bytes() {
         let (store, kv) = Scripted::new().handle();
         let records = kv.require_records().unwrap();
-        block_on(async {
-            assert!(
-                records
-                    .insert("ungrouped", write(None, RecordWriteMode::Add))
-                    .await
-                    .is_err()
-            );
-            assert!(
-                records
-                    .insert(
-                        "a/k",
-                        write(Some("\u{3b1}\u{3b1}\u{3b1}"), RecordWriteMode::Add)
-                    )
-                    .await
-                    .is_err()
-            );
-            let mut invalid_ttl = write(None, RecordWriteMode::Add);
-            invalid_ttl.ttl = Some(Duration::from_secs(1));
-            assert!(records.insert("a/k", invalid_ttl).await.is_err());
-            assert!(
-                records
-                    .list_partition(&records.partition("a/").unwrap(), None, 0)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(store.calls.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                records
-                    .insert("a/k", write(Some("\u{3b1}\u{3b1}"), RecordWriteMode::Add))
-                    .await
-                    .unwrap(),
-                RecordWriteOutcome::Written
-            );
-        });
+        assert!(
+            records
+                .insert("ungrouped", write(None, RecordWriteMode::Add))
+                .await
+                .is_err()
+        );
+        assert!(
+            records
+                .insert(
+                    "a/k",
+                    write(Some("\u{3b1}\u{3b1}\u{3b1}"), RecordWriteMode::Add)
+                )
+                .await
+                .is_err()
+        );
+        let mut invalid_ttl = write(None, RecordWriteMode::Add);
+        invalid_ttl.ttl = Some(Duration::from_secs(1));
+        assert!(records.insert("a/k", invalid_ttl).await.is_err());
+        assert!(
+            records
+                .list_partition(&records.partition("a/").unwrap(), None, 0)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            records
+                .insert("a/k", write(Some("\u{3b1}\u{3b1}"), RecordWriteMode::Add))
+                .await
+                .unwrap(),
+            RecordWriteOutcome::Written
+        );
         assert_eq!(
             store.writes.lock().unwrap().as_slice(),
             &[Some("\u{3b1}\u{3b1}".to_owned())]
         );
     }
 
-    #[test]
-    fn empty_metadata_normalizes_and_lookup_keeps_binary_body_and_generation() {
+    #[tokio::test]
+    async fn empty_metadata_normalizes_and_lookup_keeps_binary_body_and_generation() {
         let (store, kv) = Scripted::new().handle();
         let records = kv.require_records().unwrap();
-        block_on(async {
-            records
-                .insert("a/k", write(Some(""), RecordWriteMode::Overwrite))
-                .await
-                .unwrap();
-            records
-                .insert("a/k", write(None, RecordWriteMode::Overwrite))
-                .await
-                .unwrap();
-            let record = records.lookup("a/k").await.unwrap().unwrap();
-            assert_eq!(record.body.as_ref(), b"\x00\xff");
-            assert_eq!(record.metadata, None);
-            assert_eq!(record.generation.as_u64(), u64::MAX);
-            assert!(records.exists_strong("a/k").await.unwrap());
-        });
+        records
+            .insert("a/k", write(Some(""), RecordWriteMode::Overwrite))
+            .await
+            .unwrap();
+        records
+            .insert("a/k", write(None, RecordWriteMode::Overwrite))
+            .await
+            .unwrap();
+        let record = records.lookup("a/k").await.unwrap().unwrap();
+        assert_eq!(record.body.as_ref(), b"\x00\xff");
+        assert_eq!(record.metadata, None);
+        assert_eq!(record.generation.as_u64(), u64::MAX);
+        assert!(records.exists_strong("a/k").await.unwrap());
         assert_eq!(store.writes.lock().unwrap().as_slice(), &[None, None]);
     }
 
-    #[test]
-    fn definitive_preconditions_are_not_unconditional_failures_or_uncertainty() {
+    #[tokio::test]
+    async fn definitive_preconditions_are_not_unconditional_failures_or_uncertainty() {
         let mut provider = Scripted::new();
         provider.outcome = RecordWriteOutcome::PreconditionFailed;
         let (_, kv) = provider.handle();
         let records = kv.require_records().unwrap();
-        block_on(async {
-            for mode in [
-                RecordWriteMode::Add,
-                RecordWriteMode::IfGenerationMatch(RecordGeneration::from_u64(5)),
-            ] {
-                assert_eq!(
-                    records.insert("a/k", write(None, mode)).await.unwrap(),
-                    RecordWriteOutcome::PreconditionFailed
-                );
-            }
-            assert!(matches!(
-                records
-                    .insert("a/k", write(None, RecordWriteMode::Overwrite))
-                    .await,
-                Err(KvError::Internal(_))
-            ));
-        });
+
+        for mode in [
+            RecordWriteMode::Add,
+            RecordWriteMode::IfGenerationMatch(RecordGeneration::from_u64(5)),
+        ] {
+            assert_eq!(
+                records.insert("a/k", write(None, mode)).await.unwrap(),
+                RecordWriteOutcome::PreconditionFailed
+            );
+        }
+        assert!(matches!(
+            records
+                .insert("a/k", write(None, RecordWriteMode::Overwrite))
+                .await,
+            Err(KvError::Internal(_))
+        ));
     }
 
-    #[test]
-    fn ambiguous_insert_and_delete_are_never_replayed() {
+    #[tokio::test]
+    async fn ambiguous_insert_and_delete_are_never_replayed() {
         let mut provider = Scripted::new();
         provider.uncertain = true;
         let (store, kv) = provider.handle();
         let records = kv.require_records().unwrap();
-        block_on(async {
-            assert!(matches!(
-                records
-                    .insert("a/k", write(None, RecordWriteMode::Add))
-                    .await,
-                Err(KvError::MutationUncertain)
-            ));
-            assert_eq!(store.calls.load(Ordering::SeqCst), 1);
-            assert!(matches!(
-                records.delete("a/k").await,
-                Err(KvError::MutationUncertain)
-            ));
-            assert_eq!(store.calls.load(Ordering::SeqCst), 2);
-        });
+        assert!(matches!(
+            records
+                .insert("a/k", write(None, RecordWriteMode::Add))
+                .await,
+            Err(KvError::MutationUncertain)
+        ));
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            records.delete("a/k").await,
+            Err(KvError::MutationUncertain)
+        ));
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             KvError::MutationUncertain.to_string(),
             "kv mutation may have committed"
         );
     }
 
-    #[test]
-    fn empty_page_continues_and_provider_receives_only_native_cursor() {
+    #[tokio::test]
+    async fn empty_page_continues_and_provider_receives_only_native_cursor() {
         let provider = Scripted::new();
         provider.pages.lock().unwrap().extend([
             RecordPage {
@@ -459,25 +450,23 @@ mod tests {
         let (store, kv) = provider.handle();
         let records = kv.require_records().unwrap();
         let partition = records.partition("a/").unwrap();
-        block_on(async {
-            let first = records.list_partition(&partition, None, 1).await.unwrap();
-            assert!(first.keys.is_empty());
-            assert!(first.cursor.is_some());
-            let second = records
-                .list_partition(&partition, first.cursor.as_deref(), 1)
-                .await
-                .unwrap();
-            assert_eq!(second.keys, ["a/one"]);
-            assert!(second.cursor.is_none());
-        });
+        let first = records.list_partition(&partition, None, 1).await.unwrap();
+        assert!(first.keys.is_empty());
+        assert!(first.cursor.is_some());
+        let second = records
+            .list_partition(&partition, first.cursor.as_deref(), 1)
+            .await
+            .unwrap();
+        assert_eq!(second.keys, ["a/one"]);
+        assert!(second.cursor.is_none());
         assert_eq!(
             store.cursors.lock().unwrap().as_slice(),
             &[None, Some("native-next".to_owned())]
         );
     }
 
-    #[test]
-    fn foreign_cursor_scope_layout_partition_and_operation_are_rejected_before_io() {
+    #[tokio::test]
+    async fn foreign_cursor_scope_layout_partition_and_operation_are_rejected_before_io() {
         let provider = Scripted::new();
         provider.pages.lock().unwrap().push_back(RecordPage {
             keys: vec![],
@@ -486,59 +475,57 @@ mod tests {
         let (store, kv) = provider.handle();
         let records = kv.require_records().unwrap();
         let partition = records.partition("a/").unwrap();
-        block_on(async {
-            let cursor = records
-                .list_partition(&partition, None, 1)
+        let cursor = records
+            .list_partition(&partition, None, 1)
+            .await
+            .unwrap()
+            .cursor
+            .unwrap();
+        for (field, value) in [
+            ("scope", serde_json::json!("another-scope")),
+            ("format", serde_json::json!("another-format")),
+            ("layout_id", serde_json::json!("another-layout")),
+            ("layout_version", serde_json::json!(2_u32)),
+            ("partition", serde_json::json!("b/")),
+            ("operation", serde_json::json!("scan")),
+            ("cursor", serde_json::json!("")),
+        ] {
+            let mut foreign: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+            foreign[field] = value;
+            assert!(matches!(
+                records
+                    .list_partition(&partition, Some(&foreign.to_string()), 1)
+                    .await,
+                Err(KvError::Validation(_))
+            ));
+        }
+        assert!(
+            records
+                .list_partition(&partition, Some("not a cursor"), 1)
                 .await
-                .unwrap()
-                .cursor
-                .unwrap();
-            for (field, value) in [
-                ("scope", serde_json::json!("another-scope")),
-                ("format", serde_json::json!("another-format")),
-                ("layout_id", serde_json::json!("another-layout")),
-                ("layout_version", serde_json::json!(2_u32)),
-                ("partition", serde_json::json!("b/")),
-                ("operation", serde_json::json!("scan")),
-                ("cursor", serde_json::json!("")),
-            ] {
-                let mut foreign: serde_json::Value = serde_json::from_str(&cursor).unwrap();
-                foreign[field] = value;
-                assert!(matches!(
-                    records
-                        .list_partition(&partition, Some(&foreign.to_string()), 1)
-                        .await,
-                    Err(KvError::Validation(_))
-                ));
-            }
-            assert!(
-                records
-                    .list_partition(&partition, Some("not a cursor"), 1)
-                    .await
-                    .is_err()
-            );
-            assert!(
-                records
-                    .list_partition(&partition, Some(r#"{"cursor":"x","prefix":"a/"}"#), 1)
-                    .await
-                    .is_err()
-            );
-            let foreign_partition = RecordLayout::new(Groups(2))
-                .unwrap()
-                .partition("a/")
-                .unwrap();
-            assert!(
-                records
-                    .list_partition(&foreign_partition, None, 1)
-                    .await
-                    .is_err()
-            );
-        });
+                .is_err()
+        );
+        assert!(
+            records
+                .list_partition(&partition, Some(r#"{"cursor":"x","prefix":"a/"}"#), 1)
+                .await
+                .is_err()
+        );
+        let foreign_partition = RecordLayout::new(Groups(2))
+            .unwrap()
+            .partition("a/")
+            .unwrap();
+        assert!(
+            records
+                .list_partition(&foreign_partition, None, 1)
+                .await
+                .is_err()
+        );
         assert_eq!(store.calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn partition_cursor_carries_only_a_scope_digest_and_rejects_other_scopes() {
+    #[tokio::test]
+    async fn partition_cursor_carries_only_a_scope_digest_and_rejects_other_scopes() {
         let provider = Scripted::new();
         provider.pages.lock().unwrap().push_back(RecordPage {
             keys: vec![],
@@ -547,7 +534,9 @@ mod tests {
         let (_, kv) = provider.handle();
         let records = kv.require_records().unwrap();
         let partition = records.partition("a/").unwrap();
-        let cursor = block_on(records.list_partition(&partition, None, 1))
+        let cursor = records
+            .list_partition(&partition, None, 1)
+            .await
             .unwrap()
             .cursor
             .unwrap();
@@ -559,14 +548,16 @@ mod tests {
         let (foreign_store, foreign_kv) = foreign.handle();
         let foreign_records = foreign_kv.require_records().unwrap();
         assert!(matches!(
-            block_on(foreign_records.list_partition(&partition, Some(&cursor), 1)),
+            foreign_records
+                .list_partition(&partition, Some(&cursor), 1)
+                .await,
             Err(KvError::Validation(_))
         ));
         assert_eq!(foreign_store.calls.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn invalid_provider_pages_and_nonadvancing_continuation_are_errors() {
+    #[tokio::test]
+    async fn invalid_provider_pages_and_nonadvancing_continuation_are_errors() {
         for keys in [
             vec!["b/foreign".to_owned()],
             vec!["a/one".to_owned(), "a/two".to_owned()],
@@ -580,14 +571,13 @@ mod tests {
                 .push_back(RecordPage { keys, cursor: None });
             let (_, kv) = provider.handle();
             let records = kv.require_records().unwrap();
-            block_on(async {
-                assert!(matches!(
-                    records
-                        .list_partition(&records.partition("a/").unwrap(), None, 1)
-                        .await,
-                    Err(KvError::Internal(_))
-                ));
-            });
+
+            assert!(matches!(
+                records
+                    .list_partition(&records.partition("a/").unwrap(), None, 1)
+                    .await,
+                Err(KvError::Internal(_))
+            ));
         }
         let provider = Scripted::new();
         provider.pages.lock().unwrap().extend([
@@ -603,14 +593,13 @@ mod tests {
         let (_, kv) = provider.handle();
         let records = kv.require_records().unwrap();
         let partition = records.partition("a/").unwrap();
-        block_on(async {
-            let first = records.list_partition(&partition, None, 1).await.unwrap();
-            assert!(matches!(
-                records
-                    .list_partition(&partition, first.cursor.as_deref(), 1)
-                    .await,
-                Err(KvError::Internal(_))
-            ));
-        });
+
+        let first = records.list_partition(&partition, None, 1).await.unwrap();
+        assert!(matches!(
+            records
+                .list_partition(&partition, first.cursor.as_deref(), 1)
+                .await,
+            Err(KvError::Internal(_))
+        ));
     }
 }

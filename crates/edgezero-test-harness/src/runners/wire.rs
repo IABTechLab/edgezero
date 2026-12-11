@@ -1436,32 +1436,33 @@ mod tests {
     }
 
     #[test]
-    fn persisted_spin_wire_requires_the_encoding_cohort() {
-        let mut records = spin_artifact();
-        records.retain(|record| {
-            !record["event"]
-                .as_str()
-                .is_some_and(|event| event.starts_with("outbound-encoding-"))
-        });
-        assert!(
-            validate_spin_artifact(&records).is_err(),
-            "missing encoding evidence cannot pass parent validation"
-        );
-    }
-
-    #[test]
-    fn persisted_spin_wire_requires_the_trailer_cohort() {
-        let mut records = spin_artifact();
-        records.retain(|record| {
-            !matches!(
-                record["event"].as_str(),
-                Some("spin-native-trailers" | "spin-trailer-limit" | "spin-trailer-inventory")
-            )
-        });
-        assert!(
-            validate_spin_artifact(&records).is_err(),
-            "missing trailer evidence cannot pass parent validation"
-        );
+    fn persisted_spin_wire_requires_encoding_and_trailer_cohorts() {
+        let valid = spin_artifact();
+        for cohort in ["encoding", "trailers"] {
+            let records: Vec<_> = valid
+                .iter()
+                .filter(|record| {
+                    let event = record["event"].as_str();
+                    if cohort == "encoding" {
+                        !event.is_some_and(|name| name.starts_with("outbound-encoding-"))
+                    } else {
+                        !matches!(
+                            event,
+                            Some(
+                                "spin-native-trailers"
+                                    | "spin-trailer-limit"
+                                    | "spin-trailer-inventory"
+                            )
+                        )
+                    }
+                })
+                .cloned()
+                .collect();
+            assert!(
+                validate_spin_artifact(&records).is_err(),
+                "{cohort}: missing evidence cannot pass parent validation"
+            );
+        }
     }
 
     #[test]
@@ -1507,11 +1508,11 @@ mod tests {
     }
 
     #[test]
-    fn persisted_spin_redirect_rejects_foreign_reports() {
+    fn persisted_spin_redirect_rejects_foreign_reports_receipts_and_metadata() {
         let valid = spin_artifact();
         let mut foreign = valid.clone();
         foreign[1]["report"] = valid[3]["report"].clone();
-        assert!(validate_spin_artifact(&foreign).is_err());
+        assert!(validate_spin_artifact(&foreign).is_err(), "swapped report");
         for (index, pointer, value) in [
             (
                 1,
@@ -1527,25 +1528,6 @@ mod tests {
             ),
             (55, "/report/redirects", json!(0)),
             (57, "/report/streamed", json!(false)),
-        ] {
-            let mut changed = valid.clone();
-            *changed[index].pointer_mut(pointer).unwrap() = value;
-            assert!(
-                validate_spin_artifact(&changed).is_err(),
-                "{index}: {pointer}"
-            );
-        }
-        let mut changed = valid;
-        for index in [0, 1] {
-            changed[index]["report"]["outcome"]["bytes"] = json!(b"foreign".as_slice());
-        }
-        assert!(validate_spin_artifact(&changed).is_err());
-    }
-
-    #[test]
-    fn persisted_spin_redirect_rejects_foreign_receipts_and_metadata() {
-        let valid = spin_artifact();
-        for (index, pointer, value) in [
             (0, "/origin_requests/0", json!("not a receipt")),
             (0, "/origin_requests/0/0", json!(0)),
             (0, "/origin_requests/0/0", json!(4003)),
@@ -1562,12 +1544,18 @@ mod tests {
             (0, "/qualification", json!(true)),
         ] {
             let mut changed = valid.clone();
+            let case = format!("{index}: {pointer} -> {value}");
             *changed[index].pointer_mut(pointer).unwrap() = value;
-            assert!(
-                validate_spin_artifact(&changed).is_err(),
-                "{index}: {pointer}"
-            );
+            assert!(validate_spin_artifact(&changed).is_err(), "{case}");
         }
+        let mut changed = valid;
+        for index in [0, 1] {
+            changed[index]["report"]["outcome"]["bytes"] = json!(b"foreign".as_slice());
+        }
+        assert!(
+            validate_spin_artifact(&changed).is_err(),
+            "foreign outcome bytes"
+        );
     }
 
     #[test]

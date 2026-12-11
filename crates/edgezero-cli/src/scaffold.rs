@@ -286,29 +286,19 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_crate_name_lowercases_mixed_case() {
-        // Regression: uppercase letters were mangled to `-`, producing the
-        // invalid package name `-y-pp` for `MyApp`.
-        assert_eq!(sanitize_crate_name("MyApp"), "myapp");
-        assert_eq!(sanitize_crate_name("My App"), "my-app");
-    }
-
-    #[test]
-    fn sanitize_crate_name_keeps_valid_separators() {
-        assert_eq!(sanitize_crate_name("my-edge-app"), "my-edge-app");
-        assert_eq!(sanitize_crate_name("my_app"), "my_app");
-    }
-
-    #[test]
-    fn sanitize_crate_name_trims_and_collapses_separators() {
-        assert_eq!(sanitize_crate_name("  spaced  "), "spaced");
-        assert_eq!(sanitize_crate_name("a@@@b"), "a-b");
-        assert_eq!(sanitize_crate_name("-leading-"), "leading");
-    }
-
-    #[test]
-    fn sanitize_crate_name_handles_digit_leading_and_empty() {
-        assert_eq!(sanitize_crate_name("123app"), "_123app");
-        assert_eq!(sanitize_crate_name("!!!"), "edgezero-app");
+    fn sanitize_crate_name_maps_to_valid_project_names() {
+        for (input, expected) in [
+            ("MyApp", "myapp"),
+            ("My App", "my-app"),
+            ("my-edge-app", "my-edge-app"),
+            ("my_app", "my_app"),
+            ("  spaced  ", "spaced"),
+            ("a@@@b", "a-b"),
+            ("-leading-", "leading"),
+            ("123app", "_123app"),
+            ("!!!", "edgezero-app"),
+        ] {
+            assert_eq!(sanitize_crate_name(input), expected, "{input:?}");
+        }
     }
 }

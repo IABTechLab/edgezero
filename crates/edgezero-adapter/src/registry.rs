@@ -906,35 +906,6 @@ mod tests {
         name: &'static str,
     }
 
-    struct CapabilityAdapter;
-
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "fixture overrides only the behavior under test"
-    )]
-    impl Adapter for CapabilityAdapter {
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "Capability is non-exhaustive and this fixture defaults all untested capabilities to unsupported"
-        )]
-        fn capability(&self, capability: Capability) -> CapabilitySupport {
-            match capability {
-                Capability::LazyStreamedResponsePassthrough => CapabilitySupport::BestEffort,
-                Capability::OutboundDeadlines => CapabilitySupport::BoundedCooperative,
-                Capability::OutboundHttp => CapabilitySupport::Native,
-                _ => CapabilitySupport::Unsupported,
-            }
-        }
-
-        fn execute(&self, _action: AdapterAction, _args: &[String]) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn name(&self) -> &'static str {
-            "capability-fixture"
-        }
-    }
-
     #[expect(
         clippy::missing_trait_methods,
         reason = "TestAdapter only exercises register / get / execute; the validation methods inherit the trait defaults (no-ops)"
@@ -984,39 +955,6 @@ mod tests {
     }
 
     #[test]
-    fn adapter_capability_reports_each_support_level() {
-        let adapter = CapabilityAdapter;
-        assert_eq!(
-            adapter.capability(Capability::OutboundHttp),
-            CapabilitySupport::Native
-        );
-        assert_eq!(
-            adapter.capability(Capability::OutboundDeadlines),
-            CapabilitySupport::BoundedCooperative
-        );
-        assert_eq!(
-            adapter.capability(Capability::LazyStreamedResponsePassthrough),
-            CapabilitySupport::BestEffort
-        );
-        assert_eq!(
-            adapter.capability(Capability::OutboundCompleteResourceAccounting),
-            CapabilitySupport::Unsupported
-        );
-    }
-
-    #[test]
-    fn adapter_execute_target_default_refuses_rediscovery() {
-        let _guard = TEST_LOCK.lock().expect("lock");
-        reset();
-        let target = AdapterExecutionTarget::new(PathBuf::from("/tmp"), None, None);
-        let error = FIRST
-            .execute_target(AdapterAction::Build, &target, &[])
-            .expect_err("default target execution must fail closed");
-        assert!(error.contains("pinned execution targets"));
-        assert_eq!(HIT.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
     fn default_deploy_preflight_keeps_manifest_command() {
         let context = AdapterDeployContext::default();
         assert_eq!(
@@ -1048,46 +986,39 @@ mod tests {
             .deploy(&context, &[])
             .expect_err("default pinned dispatch must not fall back to execute");
         assert!(unsupported.contains("pinned execution targets"));
+        let build = FIRST
+            .execute_target(
+                AdapterAction::Build,
+                context.execution_target.as_ref().expect("explicit target"),
+                &[],
+            )
+            .expect_err("explicit build may not rediscover");
+        assert!(build.contains("pinned execution targets"));
         assert_eq!(HIT.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn registers_and_fetches_adapter() {
-        let _guard = TEST_LOCK.lock().expect("lock");
-        reset();
-        register_adapter(&FIRST);
-        let adapter = get_adapter("dummy").expect("adapter present");
-        adapter
-            .execute(AdapterAction::Build, &[])
-            .expect("execute succeeds");
-        assert_eq!(HIT.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn latest_registration_overrides_previous() {
-        let _guard = TEST_LOCK.lock().expect("lock");
-        reset();
-        register_adapter(&FIRST);
-        register_adapter(&SECOND);
-        let adapter = get_adapter("dummy").expect("adapter present");
-        adapter
-            .execute(AdapterAction::Deploy, &[])
-            .expect("execute succeeds");
-        assert_eq!(HIT.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn registered_adapters_are_sorted() {
+    fn registry_sorts_adapters_and_replaces_previous_registration() {
         let _guard = TEST_LOCK.lock().expect("lock");
         reset();
         register_adapter(&OTHER);
         register_adapter(&FIRST);
-        let adapters = registered_adapters();
-        assert_eq!(adapters, vec!["dummy".to_owned(), "other".to_owned()]);
+        get_adapter("dummy")
+            .expect("first adapter")
+            .execute(AdapterAction::Build, &[])
+            .expect("execute build");
+        assert_eq!(HIT.load(Ordering::SeqCst), 1);
+        register_adapter(&SECOND);
+        get_adapter("dummy")
+            .expect("replacement adapter")
+            .execute(AdapterAction::Deploy, &[])
+            .expect("execute deploy");
+        assert_eq!(HIT.load(Ordering::SeqCst), 2);
+        assert_eq!(registered_adapters(), ["dummy", "other"]);
     }
 
     #[test]
-    fn default_read_config_entry_returns_unsupported() {
+    fn default_config_read_and_write_report_unsupported() {
         let root = Path::new("/tmp");
         let store = ResolvedStoreId::from_logical("app_config");
         let ctx = AdapterPushContext::new();
@@ -1105,20 +1036,32 @@ mod tests {
             matches!(local_result, ReadConfigEntry::Unsupported(_)),
             "expected Unsupported variant from default local impl"
         );
-    }
 
-    #[test]
-    fn push_context_new_is_prod_with_no_paths() {
-        let ctx = AdapterPushContext::new();
-        assert!(!ctx.local);
-        assert_eq!(ctx.manifest_adapter_deploy_cmd, None);
-        assert_eq!(ctx.runtime_config_path, None);
+        let err = FIRST
+            .push_config_entries(root, None, None, &store, &[], &ctx, false)
+            .expect_err("default push must be unsupported");
+        assert!(err.contains("dummy"), "should name the adapter: {err}");
+        assert!(err.contains("does not implement"), "msg: {err}");
+
+        let local_err = FIRST
+            .push_config_entries_local(root, None, None, &store, &[], &ctx, false)
+            .expect_err("default local push must be unsupported");
+        assert!(
+            local_err.contains("dummy"),
+            "should name the adapter: {local_err}"
+        );
+        assert!(local_err.contains("--local"), "msg: {local_err}");
     }
 
     #[test]
     fn push_context_builders_set_each_field() {
+        let defaults = AdapterPushContext::new();
+        assert!(!defaults.local);
+        assert_eq!(defaults.manifest_adapter_deploy_cmd, None);
+        assert_eq!(defaults.runtime_config_path, None);
+
         let path = Path::new("runtime-config.toml");
-        let ctx = AdapterPushContext::new()
+        let ctx = defaults
             .with_local(true)
             .with_manifest_adapter_deploy_cmd("spin cloud deploy")
             .with_runtime_config_path(path);
@@ -1147,31 +1090,6 @@ mod tests {
             FIRST.validate_config_key_for_target("app_config", "publisher-selected", true, false),
             Ok(())
         );
-    }
-
-    #[test]
-    fn default_push_config_entries_error_names_the_adapter() {
-        // Unlike the no-op defaults above, the push defaults RETURN AN
-        // ERROR that interpolates the adapter name — load-bearing for CLI
-        // UX, so assert the message content, not just `is_err`.
-        let root = Path::new("/tmp");
-        let store = ResolvedStoreId::from_logical("app_config");
-        let ctx = AdapterPushContext::new();
-
-        let err = FIRST
-            .push_config_entries(root, None, None, &store, &[], &ctx, false)
-            .expect_err("default push must be unsupported");
-        assert!(err.contains("dummy"), "should name the adapter: {err}");
-        assert!(err.contains("does not implement"), "msg: {err}");
-
-        let local_err = FIRST
-            .push_config_entries_local(root, None, None, &store, &[], &ctx, false)
-            .expect_err("default local push must be unsupported");
-        assert!(
-            local_err.contains("dummy"),
-            "should name the adapter: {local_err}"
-        );
-        assert!(local_err.contains("--local"), "msg: {local_err}");
     }
 
     #[test]

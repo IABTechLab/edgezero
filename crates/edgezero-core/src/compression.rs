@@ -786,126 +786,85 @@ mod tests {
         assert!(audited_payload_bytes <= FLATE_DECODER_FIXED_CHARGE_BYTES);
     }
 
-    #[test]
-    fn decode_gzip_stream_yields_plain_bytes() {
-        let stream = source(vec![Ok(Bytes::from(gzip(b"hello gzip")))]);
-        let decoded = block_on(async {
-            decode_gzip_stream(stream, FLATE_DECODER_FIXED_CHARGE_BYTES)
+    fn decode_fixture(reason: BadGatewayDecodeReason, encoded: Bytes) -> BodyStream {
+        let input = source(vec![Ok(encoded)]);
+        match reason {
+            BadGatewayDecodeReason::Gzip => {
+                decode_gzip_stream(input, FLATE_DECODER_FIXED_CHARGE_BYTES)
+            }
+            BadGatewayDecodeReason::Deflate => {
+                decode_deflate_stream(input, FLATE_DECODER_FIXED_CHARGE_BYTES)
+            }
+            BadGatewayDecodeReason::Brotli => decode_brotli_stream(input, 24, 1_u64 << 25),
+            BadGatewayDecodeReason::Json => panic!("JSON is not a content coding"),
+        }
+    }
+
+    #[tokio::test]
+    async fn decoding_supported_content_codings_yields_exact_bytes() {
+        use BadGatewayDecodeReason::{Brotli, Deflate, Gzip};
+        for (codec, encoded, plain) in [
+            (Gzip, gzip(b"hello gzip"), b"hello gzip".as_slice()),
+            (Deflate, zlib(b"hello deflate"), b"hello deflate".as_slice()),
+            (Brotli, brotli(b"hello brotli"), b"hello brotli".as_slice()),
+        ] {
+            let decoded = decode_fixture(codec, encoded.into())
                 .try_collect::<Vec<Bytes>>()
                 .await
-                .map(|chunks| chunks.concat())
-        })
-        .unwrap();
-
-        assert_eq!(decoded, b"hello gzip");
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            assert_eq!(decoded.concat(), plain, "{codec:?}: decoded content");
+        }
     }
 
-    #[test]
-    fn decode_deflate_stream_yields_plain_bytes_from_zlib_framing() {
-        let stream = source(vec![Ok(Bytes::from(zlib(b"hello deflate")))]);
-        let decoded = block_on(async {
-            decode_deflate_stream(stream, FLATE_DECODER_FIXED_CHARGE_BYTES)
+    #[tokio::test]
+    async fn decoding_invalid_streams_reports_the_coding() {
+        use BadGatewayDecodeReason::{Brotli, Deflate, Gzip};
+        for (case, codec, encoded) in [
+            (
+                "gzip garbage",
+                Gzip,
+                Bytes::from_static(b"this is definitely not a gzip member"),
+            ),
+            (
+                "deflate garbage",
+                Deflate,
+                Bytes::from_static(b"this is not a zlib-wrapped deflate stream"),
+            ),
+            (
+                "raw RFC1951 is not zlib",
+                Deflate,
+                Bytes::from(raw_deflate(b"raw deflate")),
+            ),
+            (
+                "invalid Brotli prefix",
+                Brotli,
+                Bytes::from(vec![0xFF_u8; 64]),
+            ),
+        ] {
+            let error = decode_fixture(codec, encoded)
                 .try_collect::<Vec<Bytes>>()
                 .await
-                .map(|chunks| chunks.concat())
-        })
-        .unwrap();
-
-        assert_eq!(decoded, b"hello deflate");
+                .expect_err(case);
+            assert!(
+                matches!(
+                    error,
+                    EdgeError::BadGateway { reason: BadGatewayReason::Decode(actual), .. } if actual == codec
+                ),
+                "{case}: {error}"
+            );
+        }
     }
 
-    #[test]
-    fn decode_deflate_stream_rejects_raw_rfc1951_framing() {
-        let stream = source(vec![Ok(Bytes::from(raw_deflate(b"raw deflate")))]);
-        let result = block_on(
-            decode_deflate_stream(stream, FLATE_DECODER_FIXED_CHARGE_BYTES)
-                .try_collect::<Vec<Bytes>>(),
-        );
-
-        assert!(matches!(
-            result,
-            Err(EdgeError::BadGateway {
-                reason: BadGatewayReason::Decode(BadGatewayDecodeReason::Deflate),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn decode_brotli_stream_yields_plain_bytes() {
-        let stream = source(vec![Ok(Bytes::from(brotli(b"hello brotli")))]);
-        let decoded = block_on(async {
-            decode_brotli_stream(stream, 24, 1_u64 << 25)
-                .try_collect::<Vec<Bytes>>()
-                .await
-                .map(|chunks| chunks.concat())
-        })
-        .unwrap();
-
-        assert_eq!(decoded, b"hello brotli");
-    }
-
-    #[test]
-    fn decode_gzip_stream_surfaces_error_on_invalid_input() {
-        let garbage = Bytes::from_static(b"this is definitely not a gzip member");
-        let stream = source(vec![Ok(garbage)]);
-        let result = block_on(async {
-            decode_gzip_stream(stream, FLATE_DECODER_FIXED_CHARGE_BYTES)
-                .try_collect::<Vec<Bytes>>()
-                .await
-        });
-        assert!(matches!(
-            result,
-            Err(EdgeError::BadGateway {
-                reason: BadGatewayReason::Decode(BadGatewayDecodeReason::Gzip),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn decode_deflate_stream_surfaces_error_on_invalid_input() {
-        let garbage = Bytes::from_static(b"this is not a zlib-wrapped deflate stream");
-        let result = block_on(
-            decode_deflate_stream(source(vec![Ok(garbage)]), FLATE_DECODER_FIXED_CHARGE_BYTES)
-                .try_collect::<Vec<Bytes>>(),
-        );
-        assert!(matches!(
-            result,
-            Err(EdgeError::BadGateway {
-                reason: BadGatewayReason::Decode(BadGatewayDecodeReason::Deflate),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn decode_brotli_stream_surfaces_error_on_invalid_input() {
-        // A high-bit-set lead byte is not a valid brotli stream prefix.
-        let garbage = Bytes::from(vec![0xFF_u8; 64]);
-        let stream = source(vec![Ok(garbage)]);
-        let result = block_on(async {
-            decode_brotli_stream(stream, 24, 1_u64 << 25)
-                .try_collect::<Vec<Bytes>>()
-                .await
-        });
-        assert!(matches!(
-            result,
-            Err(EdgeError::BadGateway {
-                reason: BadGatewayReason::Decode(BadGatewayDecodeReason::Brotli),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn terminal_stream_error_releases_source_before_yield() {
+    #[tokio::test]
+    async fn terminal_stream_error_releases_source_before_yield() {
         let gzip_drops = Rc::new(Cell::new(0_usize));
         let mut gzip_stream = decode_gzip_stream(
             tracked_source(Ok(Bytes::from_static(b"not a gzip stream")), &gzip_drops),
             FLATE_DECODER_FIXED_CHARGE_BYTES,
         );
-        block_on(gzip_stream.next())
+        gzip_stream
+            .next()
+            .await
             .expect("gzip result")
             .expect_err("gzip decode error");
         assert_eq!(gzip_drops.get(), 1_usize);
@@ -918,7 +877,9 @@ mod tests {
             ),
             FLATE_DECODER_FIXED_CHARGE_BYTES,
         );
-        block_on(deflate_stream.next())
+        deflate_stream
+            .next()
+            .await
             .expect("deflate result")
             .expect_err("deflate decode error");
         assert_eq!(deflate_drops.get(), 1_usize);
@@ -929,57 +890,57 @@ mod tests {
             24,
             1_u64 << 25,
         );
-        block_on(brotli_stream.next())
+        brotli_stream
+            .next()
+            .await
             .expect("brotli result")
             .expect_err("brotli prefix error");
         assert_eq!(brotli_drops.get(), 1_usize);
     }
 
-    #[test]
-    fn decoder_carrier_restores_exact_edge_error() {
+    #[tokio::test]
+    async fn decoder_carrier_restores_exact_edge_error() {
         let expected = BudgetSource::RequestDeadline;
         let stream = source(vec![
             Ok(Bytes::from_static(&[0x1f, 0x8b])),
             Err(EdgeError::gateway_timeout_caused("late", expected)),
         ]);
-        let result = block_on(
-            decode_gzip_stream(stream, FLATE_DECODER_FIXED_CHARGE_BYTES).try_collect::<Vec<_>>(),
-        );
+        let result = decode_gzip_stream(stream, FLATE_DECODER_FIXED_CHARGE_BYTES)
+            .try_collect::<Vec<_>>()
+            .await;
         assert!(matches!(
             result,
             Err(EdgeError::GatewayTimeout { cause, .. }) if cause == expected
         ));
     }
 
-    #[test]
-    fn decode_gzip_drains_every_member_to_native_eof() {
+    #[tokio::test]
+    async fn decode_gzip_drains_every_member_to_native_eof() {
         let mut encoded = gzip(b"one");
         encoded.extend(gzip(b"two"));
-        let decoded = block_on(
-            decode_gzip_stream(
-                source(vec![Ok(Bytes::from(encoded))]),
-                FLATE_DECODER_FIXED_CHARGE_BYTES,
-            )
-            .try_collect::<Vec<_>>(),
+        let decoded = decode_gzip_stream(
+            source(vec![Ok(Bytes::from(encoded))]),
+            FLATE_DECODER_FIXED_CHARGE_BYTES,
         )
+        .try_collect::<Vec<_>>()
+        .await
         .unwrap()
         .concat();
         assert_eq!(decoded, b"onetwo");
 
         let encoded_member = gzip(b"one");
-        let result = block_on(
-            decode_gzip_stream(
-                source(vec![
-                    Ok(Bytes::from(encoded_member)),
-                    Err(EdgeError::bad_gateway_with_reason(
-                        "late transport failure",
-                        BadGatewayReason::Transport,
-                    )),
-                ]),
-                FLATE_DECODER_FIXED_CHARGE_BYTES,
-            )
-            .try_collect::<Vec<_>>(),
-        );
+        let result = decode_gzip_stream(
+            source(vec![
+                Ok(Bytes::from(encoded_member)),
+                Err(EdgeError::bad_gateway_with_reason(
+                    "late transport failure",
+                    BadGatewayReason::Transport,
+                )),
+            ]),
+            FLATE_DECODER_FIXED_CHARGE_BYTES,
+        )
+        .try_collect::<Vec<_>>()
+        .await;
         assert!(matches!(
             result,
             Err(EdgeError::BadGateway {
@@ -989,17 +950,16 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn decode_deflate_requires_native_eof_and_preserves_late_source_errors() {
+    #[tokio::test]
+    async fn decode_deflate_requires_native_eof_and_preserves_late_source_errors() {
         let mut with_trailing = zlib(b"one");
         with_trailing.extend_from_slice(b"trailing");
-        let trailing_result = block_on(
-            decode_deflate_stream(
-                source(vec![Ok(Bytes::from(with_trailing))]),
-                FLATE_DECODER_FIXED_CHARGE_BYTES,
-            )
-            .try_collect::<Vec<_>>(),
-        );
+        let trailing_result = decode_deflate_stream(
+            source(vec![Ok(Bytes::from(with_trailing))]),
+            FLATE_DECODER_FIXED_CHARGE_BYTES,
+        )
+        .try_collect::<Vec<_>>()
+        .await;
         assert!(matches!(
             trailing_result,
             Err(EdgeError::BadGateway {
@@ -1008,19 +968,18 @@ mod tests {
             })
         ));
 
-        let late_error_result = block_on(
-            decode_deflate_stream(
-                source(vec![
-                    Ok(Bytes::from(zlib(b"one"))),
-                    Err(EdgeError::bad_gateway_with_reason(
-                        "late transport failure",
-                        BadGatewayReason::Transport,
-                    )),
-                ]),
-                FLATE_DECODER_FIXED_CHARGE_BYTES,
-            )
-            .try_collect::<Vec<_>>(),
-        );
+        let late_error_result = decode_deflate_stream(
+            source(vec![
+                Ok(Bytes::from(zlib(b"one"))),
+                Err(EdgeError::bad_gateway_with_reason(
+                    "late transport failure",
+                    BadGatewayReason::Transport,
+                )),
+            ]),
+            FLATE_DECODER_FIXED_CHARGE_BYTES,
+        )
+        .try_collect::<Vec<_>>()
+        .await;
         assert!(matches!(
             late_error_result,
             Err(EdgeError::BadGateway {
@@ -1030,18 +989,17 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn decode_deflate_rejects_a_second_zlib_stream() {
+    #[tokio::test]
+    async fn decode_deflate_rejects_a_second_zlib_stream() {
         let mut encoded = zlib(b"one");
         encoded.extend(zlib(b"two"));
 
-        let result = block_on(
-            decode_deflate_stream(
-                source(vec![Ok(Bytes::from(encoded))]),
-                FLATE_DECODER_FIXED_CHARGE_BYTES,
-            )
-            .try_collect::<Vec<_>>(),
-        );
+        let result = decode_deflate_stream(
+            source(vec![Ok(Bytes::from(encoded))]),
+            FLATE_DECODER_FIXED_CHARGE_BYTES,
+        )
+        .try_collect::<Vec<_>>()
+        .await;
 
         assert!(matches!(
             result,
@@ -1072,8 +1030,8 @@ mod tests {
         assert!(decoded.next().now_or_never().is_none());
     }
 
-    #[test]
-    fn flate_memory_limit_rejects_before_source_poll() {
+    #[tokio::test]
+    async fn flate_memory_limit_rejects_before_source_poll() {
         let gzip_polls = Rc::new(Cell::new(0_usize));
         let observed_gzip_polls = Rc::clone(&gzip_polls);
         let gzip_source = poll_fn(move |_context| {
@@ -1081,13 +1039,12 @@ mod tests {
             Poll::Ready(None)
         })
         .boxed_local();
-        let gzip_error = block_on(
-            decode_gzip_stream(
-                gzip_source,
-                FLATE_DECODER_FIXED_CHARGE_BYTES.saturating_sub(1),
-            )
-            .try_collect::<Vec<_>>(),
-        );
+        let gzip_error = decode_gzip_stream(
+            gzip_source,
+            FLATE_DECODER_FIXED_CHARGE_BYTES.saturating_sub(1),
+        )
+        .try_collect::<Vec<_>>()
+        .await;
         assert!(matches!(
             gzip_error,
             Err(EdgeError::ResponseTooLarge {
@@ -1104,13 +1061,12 @@ mod tests {
             Poll::Ready(None)
         })
         .boxed_local();
-        let deflate_error = block_on(
-            decode_deflate_stream(
-                deflate_source,
-                FLATE_DECODER_FIXED_CHARGE_BYTES.saturating_sub(1),
-            )
-            .try_collect::<Vec<_>>(),
-        );
+        let deflate_error = decode_deflate_stream(
+            deflate_source,
+            FLATE_DECODER_FIXED_CHARGE_BYTES.saturating_sub(1),
+        )
+        .try_collect::<Vec<_>>()
+        .await;
         assert!(matches!(
             deflate_error,
             Err(EdgeError::ResponseTooLarge {
@@ -1121,14 +1077,13 @@ mod tests {
         assert_eq!(deflate_polls.get(), 0_usize);
     }
 
-    #[test]
-    fn decode_brotli_rejects_trailing_data() {
+    #[tokio::test]
+    async fn decode_brotli_rejects_trailing_data() {
         let mut encoded = brotli(b"one");
         encoded.extend_from_slice(b"trailing");
-        let result = block_on(
-            decode_brotli_stream(source(vec![Ok(Bytes::from(encoded))]), 24, 1_u64 << 25)
-                .try_collect::<Vec<_>>(),
-        );
+        let result = decode_brotli_stream(source(vec![Ok(Bytes::from(encoded))]), 24, 1_u64 << 25)
+            .try_collect::<Vec<_>>()
+            .await;
         assert!(matches!(
             result,
             Err(EdgeError::BadGateway {
@@ -1178,12 +1133,12 @@ mod tests {
         parse_brotli_prefix(&[0x11, 31]).unwrap_err();
     }
 
-    #[test]
-    fn brotli_window_rejects_before_decoder_allocation() {
-        let window_error = block_on(
+    #[tokio::test]
+    async fn brotli_window_rejects_before_decoder_allocation() {
+        let window_error =
             decode_brotli_stream(source(vec![Ok(Bytes::from_static(&[0x0f]))]), 23, u64::MAX)
-                .try_collect::<Vec<_>>(),
-        );
+                .try_collect::<Vec<_>>()
+                .await;
         assert!(matches!(
             window_error,
             Err(EdgeError::ResponseTooLarge {
@@ -1192,14 +1147,13 @@ mod tests {
             })
         ));
 
-        let memory_error = block_on(
-            decode_brotli_stream(
-                source(vec![Ok(Bytes::from_static(&[0x0f]))]),
-                24,
-                brotli_decoder_memory_charge(24).unwrap() - 1,
-            )
-            .try_collect::<Vec<_>>(),
-        );
+        let memory_error = decode_brotli_stream(
+            source(vec![Ok(Bytes::from_static(&[0x0f]))]),
+            24,
+            brotli_decoder_memory_charge(24).unwrap() - 1,
+        )
+        .try_collect::<Vec<_>>()
+        .await;
         assert!(matches!(
             memory_error,
             Err(EdgeError::ResponseTooLarge {

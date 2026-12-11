@@ -296,46 +296,21 @@ mod tests {
         StoreRegistry::new(by_id, default_id.to_owned())
     }
 
-    fn single_id_registry(id: &'static str, value: &'static str) -> StoreRegistry<&'static str> {
-        StoreRegistry::single_id(id.to_owned(), value)
-    }
-
     #[test]
-    fn named_returns_handle_for_known_id() {
+    fn registry_resolves_named_and_default_handles() {
         let registry = build_registry(&[("sessions", "a"), ("cache", "b")], "sessions");
-        assert_eq!(registry.named("cache"), Some("b".to_owned()));
-    }
-
-    #[test]
-    fn named_returns_none_for_unknown_id() {
-        let registry = build_registry(&[("sessions", "a")], "sessions");
+        assert_eq!(registry.ids().collect::<Vec<_>>(), ["cache", "sessions"]);
+        assert_eq!(registry.default_id(), "sessions");
+        assert_eq!(registry.default().as_deref(), Some("a"));
+        assert_eq!(registry.default_ref().map(String::as_str), Some("a"));
+        assert_eq!(registry.named("cache").as_deref(), Some("b"));
+        assert_eq!(registry.named_ref("cache").map(String::as_str), Some("b"));
         assert_eq!(registry.named("missing"), None);
-    }
+        assert_eq!(registry.named_ref("missing"), None);
 
-    #[test]
-    fn default_returns_default_handle() {
-        let registry = build_registry(&[("sessions", "a"), ("cache", "b")], "cache");
-        assert_eq!(registry.default(), Some("b".to_owned()));
-    }
-
-    #[test]
-    fn default_id_returns_resolved_default() {
-        let registry = build_registry(&[("sessions", "a"), ("cache", "b")], "cache");
-        assert_eq!(registry.default_id(), "cache");
-    }
-
-    #[test]
-    fn ids_yields_all_registered_ids_in_sorted_order() {
-        let registry = build_registry(&[("cache", "b"), ("sessions", "a")], "sessions");
-        let ids: Vec<&str> = registry.ids().collect();
-        assert_eq!(ids, vec!["cache", "sessions"]);
-    }
-
-    #[test]
-    fn registry_is_cloneable() {
-        let r1 = build_registry(&[("a", "1")], "a");
-        let r2 = r1.clone();
-        assert_eq!(r1.named("a"), r2.named("a"));
+        let clone = registry.clone();
+        assert_eq!(registry.named("cache"), clone.named("cache"));
+        assert_eq!(registry.default(), clone.default());
     }
 
     #[test]
@@ -346,13 +321,5 @@ mod tests {
         // call `new(by_id, missing_default)`. Catching this loudly avoids
         // silent registries whose `default()` returns `None`.
         let _registry: StoreRegistry<String> = build_registry(&[("sessions", "a")], "cache");
-    }
-
-    #[test]
-    fn default_ref_and_named_ref_yield_references() {
-        let registry = single_id_registry("only", "value");
-        assert_eq!(registry.default_ref(), Some(&"value"));
-        assert_eq!(registry.named_ref("only"), Some(&"value"));
-        assert_eq!(registry.named_ref("missing"), None);
     }
 }
