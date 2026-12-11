@@ -32,8 +32,8 @@
   local runtime patch is rebased as `patches/viceroy/0.23.0-body-readiness.patch`: upstream now
   keeps readiness errors and skips empty frames, so the body repair only makes readiness yield
   after an empty frame from a live source. The timeout-readback and conditional KV insert repairs
-  carry over unchanged, and CI's repair guard also requires the compressed-source timer test,
-  which fails on stock 0.23.0.
+  carry over unchanged, and CI's repair guard also requires both timer tests, plain and
+  compressed, which fail on stock 0.23.0.
 - The pinned response-decoder stack moves to `async-compression 0.4.54`,
   `compression-codecs 0.4.49`, `compression-core 0.4.34`, `brotli 9.1.5`,
   `brotli-decompressor 6.4.2`, `alloc-no-stdlib 3.0.0`, `alloc-stdlib 0.3.0`, `flate2 1.1.11`,

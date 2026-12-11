@@ -100,8 +100,8 @@ Require all 158 library tests, including the eleven readiness tests, the timeout
 boundary test, the conditional-insert race and the absent-key generation test, with zero
 failures. CI additionally checks that the named readiness, timeout and conditional-insert guards
 actually executed; an empty selection cannot pass. Its named readiness guards include the
-compressed-source timer test, which fails against stock 0.23.0's `poll_data`, so a run without
-the body repair cannot pass. These counts are not hosted cases.
+plain and compressed-source timer tests, which fail against stock 0.23.0's `poll_data`, so a run
+without the body repair cannot pass. These counts are not hosted cases.
 The development profile has no debug symbols/incremental state; record actual compiler,
 profile, source, lockfile, patch and binary hashes rather than inferring identity from version text.
 

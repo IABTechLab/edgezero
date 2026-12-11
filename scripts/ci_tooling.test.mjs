@@ -655,7 +655,7 @@ if (args[0] === "install") {
   fs.mkdirSync(path.join(root, "bin"), { recursive: true });
   fs.writeFileSync(path.join(root, "bin/viceroy"), "#!/usr/bin/env bash\\necho 'viceroy " + (env.INSTALLED_VERSION || "0.23.0") + "'\\n", { mode: 0o755 });
 } else if (args[0] === "test") {
-  const names = ["body::tests::readiness_preserves_bytes_without_polling_the_source_again", "body::tests::readiness_preserves_between_bytes_timeout_without_repolling_source", "body::tests::readiness_decoder_no_output_yields_to_the_selection_timer", "config::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow", "object_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner", "object_store::tests::test_kv_store_generation_match_requires_live_item"];
+  const names = ["body::tests::readiness_preserves_bytes_without_polling_the_source_again", "body::tests::readiness_preserves_between_bytes_timeout_without_repolling_source", "body::tests::readiness_empty_frames_yield_to_the_selection_timer", "body::tests::readiness_decoder_no_output_yields_to_the_selection_timer", "config::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow", "object_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner", "object_store::tests::test_kv_store_generation_match_requires_live_item"];
   if (!env.ZERO_TESTS) {
     for (const name of names) console.log(name + (args.includes("--list") ? ": test" : ""));
     if (!args.includes("--list") && !env.MISSING_PASS) {
