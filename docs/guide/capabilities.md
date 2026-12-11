@@ -738,6 +738,10 @@ Each `OutboundRequest` owns independent limits:
 | `max_decoder_bytes`          | Pinned policy charge for Brotli/gzip/deflate decoder state                                                  | 32 MiB                   |
 | `max_chunk_bytes`            | Maximum emitted item size after decoding or passthrough                                                     | Unset                    |
 
+`max_brotli_window_bits` accepts 10 to 30, but the pinned Brotli decoder is strict (RFC 7932).
+A stream whose window exceeds 24 bits never decodes: within the limit it fails as
+`Decode(Brotli)`, so values from 25 to 30 decode nothing that 24 does not.
+
 Request upload overflow is `EdgeError::PayloadTooLarge` with typed `OutboundUpload` origin;
 inbound reader overflow carries `Inbound` instead. Buffered uploads over their cap reject
 before provider dispatch on every adapter. Axum and Cloudflare prebuffer streamed uploads
