@@ -590,7 +590,7 @@ function fixture(t) {
   }
   writeFileSync(
     join(workspace, ".tool-versions"),
-    "rust 1.98.1\nviceroy 0.23.0\n",
+    "rust 1.100.1\nviceroy 0.23.0\n",
   );
   copyFileSync(
     join(root, "scripts/run_test_nonzero.sh"),
@@ -624,7 +624,7 @@ function fixture(t) {
   );
   writeFileSync(
     join(bin, "rustc"),
-    '#!/usr/bin/env bash\nif [[ -n "${FAIL_RUSTC:-}" ]]; then exit 39; fi\nprintf "%s\\n" "${FAKE_RUSTC:-rustc 1.98.1 fixture}"\n',
+    '#!/usr/bin/env bash\nif [[ -n "${FAIL_RUSTC:-}" ]]; then exit 39; fi\nprintf "%s\\n" "${FAKE_RUSTC:-rustc 1.100.1 fixture}"\n',
     { mode: 0o755 },
   );
   writeFileSync(
@@ -649,7 +649,7 @@ const fs = require("node:fs"), path = require("node:path");
 const args = process.argv.slice(2), env = process.env;
 fs.appendFileSync(env.CARGO_LOG, JSON.stringify({ args, home: env.CARGO_HOME, target: env.CARGO_TARGET_DIR }) + "\\n");
 if (env.FAIL_COMMAND === args[0] && (!env.FAIL_FILTER || args.includes(env.FAIL_FILTER))) process.exit(37);
-if (args[0] === "--version") { console.log("cargo 1.98.1 fixture"); process.exit(0); }
+if (args[0] === "--version") { console.log("cargo 1.100.1 fixture"); process.exit(0); }
 if (args[0] === "install") {
   const root = args[args.indexOf("--root") + 1];
   fs.mkdirSync(path.join(root, "bin"), { recursive: true });
@@ -851,7 +851,7 @@ test("repair miss and hit both execute guarded regressions and build without cha
         call.cwd,
         join(realpathSync(f.temp), "viceroy-readiness-source"),
       );
-      assert.equal(call.toolchain, "1.98.1");
+      assert.equal(call.toolchain, "1.100.1");
     }
     const log = f.calls();
     assert.ok(
