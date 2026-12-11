@@ -31,8 +31,10 @@ const _: fn(PartialBuffer<&[u8]>) = consume_pinned_compression_core;
 /// 13,610,932-byte allocation-payload subtotal for the boxed decoder state,
 /// Huffman storage, context maps, bridge buffer, and the ring buffer's
 /// regrowth copy in the pinned decoder graph. The 16 MiB accounting
-/// reservation leaves conservative headroom for wrapper objects and allocator
-/// overhead that are not claimed as exact heap bounds. The final ring
+/// reservation leaves 3,166,284 bytes (about 3.0 MiB) of headroom for wrapper
+/// objects and allocator overhead that are not claimed as exact heap bounds.
+/// That margin is thin: a decoder upgrade that grows the Huffman growth copy
+/// or the ring slack can exceed the charge. The final ring
 /// allocation is charged separately as `2^WBITS`; dependency upgrades must
 /// repeat the audit before changing either pin or charge.
 #[expect(
