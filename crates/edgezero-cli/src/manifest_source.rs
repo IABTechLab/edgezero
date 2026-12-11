@@ -137,7 +137,7 @@ fn canonical_directory(path: &Path, label: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn canonical_regular_file(path: &Path, label: &str) -> Result<PathBuf, String> {
+pub(crate) fn canonical_regular_file(path: &Path, label: &str) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(path)
         .map_err(|error| format!("failed to resolve {label} {}: {error}", path.display()))?;
     if !canonical.is_file() {
@@ -364,54 +364,8 @@ pub(crate) fn resolve_runtime_from(
     }
     let canonical_invocation_dir = canonical_directory(invocation_dir, "invocation directory")?;
     let contract_path = resolve_contract_path(&canonical_invocation_dir, explicit)?;
-    let contract = contract_path.map(load_resolved_manifest).transpose()?;
-
-    if let Some(resolved_manifest) = contract {
-        let manifest = resolved_manifest.loader.manifest();
-        let (canonical_adapter, config) = manifest.adapter_entry(adapter).ok_or_else(|| {
-            format!(
-                "adapter `{adapter}` is not configured in {}",
-                resolved_manifest.path.display()
-            )
-        })?;
-        let app_root = canonical_directory(
-            manifest
-                .root()
-                .ok_or_else(|| "resolved manifest has no application root".to_owned())?,
-            "application root",
-        )?;
-        let adapter_name = canonical_adapter.to_ascii_lowercase();
-        let component = config.adapter.component.clone();
-        let target = if let Some(command) = command_for(manifest, &adapter_name, action) {
-            let platform_manifest = if adapter_name == "spin" {
-                platform_manifest_from_contract(manifest, &adapter_name, &app_root)?
-            } else {
-                None
-            };
-            ResolvedAdapterTarget::Shell(ResolvedShellTarget {
-                bind_host: config.adapter.host.clone(),
-                bind_port: config.adapter.port,
-                command,
-                component,
-                environment: manifest.environment_for(&adapter_name),
-                platform_manifest,
-                root: app_root,
-            })
-        } else {
-            let platform_manifest =
-                platform_manifest_from_contract(manifest, &adapter_name, &app_root)?;
-            ResolvedAdapterTarget::Registered(AdapterExecutionTarget::new(
-                app_root,
-                component,
-                platform_manifest,
-            ))
-        };
-        return Ok(ResolvedRuntime {
-            action,
-            adapter: adapter_name,
-            contract: Some(resolved_manifest),
-            target,
-        });
+    if let Some(path) = contract_path {
+        return runtime_from_contract(adapter, action, load_resolved_manifest(path)?);
     }
 
     let platform_manifest = discover_platform_manifest(adapter, &canonical_invocation_dir)?;
@@ -429,6 +383,69 @@ pub(crate) fn resolve_runtime_from(
             None,
             platform_manifest,
         )),
+    })
+}
+
+/// Resolve deployment for an explicit application manifest that the caller has
+/// already canonicalized and loaded, so the caller owns load-error presentation.
+#[cfg(feature = "edgezero-adapter-fastly")]
+pub(crate) fn resolve_deploy_runtime_from_loaded(
+    adapter: &str,
+    path: PathBuf,
+    loader: ManifestLoader,
+) -> Result<ResolvedRuntime, String> {
+    runtime_from_contract(adapter, Action::Deploy, ResolvedManifest { loader, path })
+}
+
+fn runtime_from_contract(
+    adapter: &str,
+    action: Action,
+    resolved_manifest: ResolvedManifest,
+) -> Result<ResolvedRuntime, String> {
+    let manifest = resolved_manifest.loader.manifest();
+    let (canonical_adapter, config) = manifest.adapter_entry(adapter).ok_or_else(|| {
+        format!(
+            "adapter `{adapter}` is not configured in {}",
+            resolved_manifest.path.display()
+        )
+    })?;
+    let app_root = canonical_directory(
+        manifest
+            .root()
+            .ok_or_else(|| "resolved manifest has no application root".to_owned())?,
+        "application root",
+    )?;
+    let adapter_name = canonical_adapter.to_ascii_lowercase();
+    let component = config.adapter.component.clone();
+    let target = if let Some(command) = command_for(manifest, &adapter_name, action) {
+        let platform_manifest = if adapter_name == "spin" {
+            platform_manifest_from_contract(manifest, &adapter_name, &app_root)?
+        } else {
+            None
+        };
+        ResolvedAdapterTarget::Shell(ResolvedShellTarget {
+            bind_host: config.adapter.host.clone(),
+            bind_port: config.adapter.port,
+            command,
+            component,
+            environment: manifest.environment_for(&adapter_name),
+            platform_manifest,
+            root: app_root,
+        })
+    } else {
+        let platform_manifest =
+            platform_manifest_from_contract(manifest, &adapter_name, &app_root)?;
+        ResolvedAdapterTarget::Registered(AdapterExecutionTarget::new(
+            app_root,
+            component,
+            platform_manifest,
+        ))
+    };
+    Ok(ResolvedRuntime {
+        action,
+        adapter: adapter_name,
+        contract: Some(resolved_manifest),
+        target,
     })
 }
 

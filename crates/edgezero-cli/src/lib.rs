@@ -29,6 +29,9 @@ mod config;
 mod demo_server;
 #[cfg(feature = "cli")]
 mod diff;
+/// Shared Fastly resource resolution and secure secret writes.
+#[cfg(all(feature = "cli", feature = "edgezero-adapter-fastly"))]
+pub mod fastly_secrets;
 #[cfg(feature = "cli")]
 mod generator;
 #[cfg(feature = "cli")]
@@ -50,9 +53,11 @@ pub mod args;
 pub use auth::run_auth;
 #[cfg(feature = "cli")]
 pub use config::{
-    DiffExit, run_config_diff_typed, run_config_gc, run_config_push, run_config_push_typed,
-    run_config_validate, run_config_validate_typed,
+    DiffExit, effective_manifest_environment, run_config_diff_typed, run_config_gc,
+    run_config_push, run_config_push_typed, run_config_validate, run_config_validate_typed,
 };
+#[cfg(all(feature = "cli", feature = "edgezero-adapter-spin"))]
+pub use edgezero_adapter_spin::cli::resolve_spin_component;
 #[cfg(feature = "cli")]
 pub use provision::run_provision;
 
@@ -190,6 +195,34 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
         adapter::Action::Deploy
     };
     let runtime = manifest_source::resolve_runtime(&args.adapter, action)?;
+    let (base_context, adapter_manifest_path_error) = deploy_context_from_runtime(&runtime);
+    let application_release_root = resolve_application_release_root(
+        args.application_release.as_deref(),
+        base_context.application_manifest_path.as_deref(),
+    )?;
+    let context = AdapterDeployContext {
+        application_release_root,
+        service_id: args.service_id.clone(),
+        staging: args.staging,
+        ..base_context
+    };
+
+    adapter::deploy_runtime(
+        &runtime,
+        &context,
+        adapter_manifest_path_error.as_deref(),
+        &args.adapter_args,
+    )
+}
+
+/// Deployment-selected target, paths and public store/default metadata.
+/// Shell-target adapter path failures stay deferred so deploy ownership can
+/// decide whether that path is needed. Secret helpers require the path and
+/// return the error.
+#[cfg(feature = "cli")]
+fn deploy_context_from_runtime(
+    runtime: &manifest_source::ResolvedRuntime,
+) -> (AdapterDeployContext, Option<String>) {
     let manifest_stores = runtime.manifest().map(|manifest| &manifest.stores);
     let declared_ids = |declaration: Option<&StoreDeclaration>| {
         declaration
@@ -216,11 +249,6 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
             }
         }
     };
-    let application_manifest_path = runtime.manifest_path().map(Path::to_path_buf);
-    let application_release_root = resolve_application_release_root(
-        args.application_release.as_deref(),
-        application_manifest_path.as_deref(),
-    )?;
     let target = match runtime.target() {
         manifest_source::ResolvedAdapterTarget::Registered(target) => target.clone(),
         manifest_source::ResolvedAdapterTarget::Shell(shell) => AdapterExecutionTarget::new(
@@ -232,22 +260,16 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
     let defaults = runtime.manifest().map_or_else(Vec::new, |manifest| {
         adapter::resolve_environment_defaults(&manifest.environment_for(runtime.adapter_name()))
     });
-    let context = AdapterDeployContext {
-        adapter_manifest_path,
-        application_manifest_path,
-        application_release_root,
-        execution_target: Some(target.with_environment_defaults(defaults)),
-        service_id: args.service_id.clone(),
-        stores,
-        staging: args.staging,
-        variable_defaults,
-    };
-
-    adapter::deploy_runtime(
-        &runtime,
-        &context,
-        adapter_manifest_path_error.as_deref(),
-        &args.adapter_args,
+    (
+        AdapterDeployContext {
+            adapter_manifest_path,
+            application_manifest_path: runtime.manifest_path().map(Path::to_path_buf),
+            execution_target: Some(target.with_environment_defaults(defaults)),
+            stores,
+            variable_defaults,
+            ..Default::default()
+        },
+        adapter_manifest_path_error,
     )
 }
 
