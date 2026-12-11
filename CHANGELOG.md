@@ -52,8 +52,12 @@
   formulas still hold, but http 1.6 now heap-allocates one node per header map for the
   duplicate list and adaptive hash state. `parser_header_map_allocation_bytes()` therefore
   charges `size_of::<RandomState>()` plus eight machine words more, which is 80 bytes on 64-bit
-  hosts. Hyper 1.13 rejects bare-LF line endings in chunked trailers. Its client also drops
-  `Content-Length` from responses that carry `Transfer-Encoding`.
+  hosts. Hyper 1.13 rejects bare-LF line endings in chunked trailers.
+- **Behavior change:** Axum outbound no longer rejects an upstream response that carries both
+  `Transfer-Encoding` and `Content-Length`. Hyper 1.13's client drops `Content-Length` when
+  `Transfer-Encoding` is present (RFC 9112 §6.3), so core's ambiguous-framing check (502 with
+  reason `Protocol`) never sees both fields on Axum, and the body decodes by its transfer coding.
+  The check still applies to any transport that passes both fields through.
 - **Behavior change:** with http 1.6, `HeaderValue::from_str` and `TryFrom<&str | String>`
   reject non-ASCII characters. Build opaque (obs-text) field values with
   `HeaderValue::from_bytes` instead. Every adapter builds received field values from bytes, so
