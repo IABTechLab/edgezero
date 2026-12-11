@@ -454,6 +454,11 @@ The connection supervisor enforces the absolute response-write deadline, but fra
 not proof of socket or client receipt; response-egress capabilities therefore remain BestEffort.
 See [Capabilities](/guide/capabilities).
 
+An upstream response that carries both `Transfer-Encoding` and `Content-Length` is accepted, and
+its body decodes by the transfer coding. Hyper's client drops `Content-Length` when
+`Transfer-Encoding` is present (RFC 9112 §6.3), so core's ambiguous-framing check, a 502 with
+reason `Protocol`, never sees both fields on Axum. Earlier releases rejected such responses.
+
 For streamed responses with `Content-Length`, Axum retains only the final chunk until source EOF
 validates, because Hyper stops polling once the declared length is satisfied. A bad tail is not
 sent, and a pending tail remains subject to the write deadline. A declared zero-length stream is
