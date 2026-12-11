@@ -37,12 +37,21 @@ impl Drop for NumericTimeoutGuard {
 
 /// A Workers context that retains each accepted promise for deterministic draining.
 pub(crate) fn recording_context() -> (worker::Context, Array) {
-    let tasks = Array::new();
-    let context = Function::new_with_args(
-        "tasks",
-        "return { waitUntil(promise) { tasks.push(promise); } };",
+    context_with("return { waitUntil(promise) { tasks.push(promise); } };")
+}
+
+/// A Workers context whose `waitUntil` retains each promise and then throws, as a host that
+/// refuses to extend the invocation.
+pub(crate) fn rejecting_context() -> (worker::Context, Array) {
+    context_with(
+        "return { waitUntil(promise) { tasks.push(promise); throw new Error('waitUntil rejected'); } };",
     )
-    .call1(&JsValue::UNDEFINED, &tasks)
-    .expect("recording Workers context");
+}
+
+fn context_with(body: &str) -> (worker::Context, Array) {
+    let tasks = Array::new();
+    let context = Function::new_with_args("tasks", body)
+        .call1(&JsValue::UNDEFINED, &tasks)
+        .expect("test Workers context");
     (worker::Context::new(context.unchecked_into()), tasks)
 }

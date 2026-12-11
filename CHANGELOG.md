@@ -69,7 +69,9 @@
   Wrangler 4.84 or older the Worker fails to load; releases before 4.159 bundle a workerd without
   the `tracing.withActiveSpan` that keeps handler work in the request's Workers Observability
   span. The adapter schedules after-response and response-delivery tasks through the raw
-  `waitUntil`, so unlike `worker::Context::wait_until` they do not re-enter that span.
+  `waitUntil`, so unlike `worker::Context::wait_until` they do not re-enter that span. When the
+  host rejects a registration, where `worker::Context::wait_until` panics, after-response
+  scheduling returns an error and response delivery fails before handoff, without polling the task.
   Scaffolded projects and app-demo move `compatibility_date` from `2023-05-01` to `2026-12-07`,
   the date of the workerd that Wrangler 4.172.1 bundles, and drop `enable_request_signal`,
   `enable_weak_ref` and `cache_option_enabled`, which that date enables by default. New scaffolds

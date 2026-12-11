@@ -2,7 +2,7 @@
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 mod platform {
-    use super::{AssertUnwindSafe, Future, Gate, LocalBoxFuture, ReleaseGuard, run_bounded};
+    use super::{AssertUnwindSafe, Gate, LocalBoxFuture, ReleaseGuard, oneshot, run_bounded};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -21,6 +21,15 @@ mod platform {
         gate: Arc<Gate>,
     }
 
+    /// A `waitUntil` registration the host accepted, waiting for the task it keeps alive.
+    pub(crate) struct WaitUntilSlot(oneshot::Sender<LocalBoxFuture<'static, ()>>);
+
+    impl WaitUntilSlot {
+        pub(crate) fn start(self, task: LocalBoxFuture<'static, ()>) {
+            let _unreceived = self.0.send(task);
+        }
+    }
+
     impl AfterResponseScheduler for Scheduler {
         fn schedule(
             &self,
@@ -29,8 +38,14 @@ mod platform {
         ) -> Result<(), EdgeError> {
             self.gate.check_current()?;
             let released = self.gate.register()?;
+            let slot = reserve_wait_until(&self.context).map_err(|error| {
+                log::warn!("Workers waitUntil rejected an after-response task: {error:?}");
+                EdgeError::internal(anyhow::anyhow!(
+                    "Workers waitUntil rejected the after-response task"
+                ))
+            })?;
             let clock = self.gate.clock.clone();
-            wait_until(&self.context, async move {
+            slot.start(Box::pin(async move {
                 let Ok(released_at) = released.await else {
                     return;
                 };
@@ -41,7 +56,7 @@ mod platform {
                     return;
                 }
                 run_bounded(task, budget, released_at, native_time(clock)).await;
-            });
+            }));
             Ok(())
         }
     }
@@ -58,7 +73,8 @@ mod platform {
         (handle, release)
     }
 
-    /// Extends the invocation until `task` completes, through the raw `waitUntil`.
+    /// Registers a promise through the raw `waitUntil` that runs the task later passed to
+    /// [`WaitUntilSlot::start`].
     ///
     /// `worker::Context::wait_until` re-enters the caller's Workers Observability span on every
     /// poll, which imports `tracing` from `cloudflare:workers`. That module exists only in
@@ -66,22 +82,25 @@ mod platform {
     /// headless Chrome) from loading. Tasks scheduled here are polled under whatever span the
     /// executor's microtask carries.
     ///
-    /// `future_to_promise` spawns `task` before `waitUntil` runs, so a rejected registration
-    /// cannot unschedule it; it is logged instead.
-    pub(crate) fn wait_until(context: &Context, task: impl Future<Output = ()> + 'static) {
+    /// `future_to_promise` spawns its future before `waitUntil` runs, so the promise holds only
+    /// the receiving end. When the host rejects the registration, the slot is dropped, the
+    /// promise settles, and no task reaches the executor.
+    pub(crate) fn reserve_wait_until(context: &Context) -> Result<WaitUntilSlot, JsValue> {
+        let (sender, receiver) = oneshot::channel::<LocalBoxFuture<'static, ()>>();
         let promise = future_to_promise(AssertUnwindSafe(async move {
-            task.await;
+            if let Ok(task) = receiver.await {
+                task.await;
+            }
             Ok(JsValue::UNDEFINED)
         }));
         let raw: &JsContext = context.as_ref();
-        if let Err(error) = raw.wait_until(&promise) {
-            log::warn!("Workers waitUntil rejected a background task: {error:?}");
-        }
+        raw.wait_until(&promise)?;
+        Ok(WaitUntilSlot(sender))
     }
 }
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub(crate) use platform::{arm, wait_until};
+pub(crate) use platform::{WaitUntilSlot, arm, reserve_wait_until};
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -236,7 +255,7 @@ mod tests {
     #[cfg(all(test, feature = "cloudflare", target_arch = "wasm32"))]
     mod guest_tests {
         use super::super::arm;
-        use crate::test_runtime::{NumericTimeoutGuard, recording_context};
+        use crate::test_runtime::{NumericTimeoutGuard, recording_context, rejecting_context};
         use edgezero_core::time::{MonotonicClock, MonotonicInstant};
         use std::cell::Cell;
         use std::rc::Rc;
@@ -410,6 +429,42 @@ mod tests {
                 valid_polled.get(),
                 "a sibling with remaining time must still run"
             );
+        }
+
+        #[wasm_bindgen_test]
+        async fn rejected_wait_until_fails_scheduling_and_drops_task_unpolled() {
+            struct DropProbe(Rc<Cell<bool>>);
+            impl Drop for DropProbe {
+                fn drop(&mut self) {
+                    self.0.set(true);
+                }
+            }
+            let _timers = NumericTimeoutGuard::install();
+            let (context, tasks) = rejecting_context();
+            let (handle, release) = arm(Arc::new(context), MonotonicClock::default());
+            let dropped = Rc::new(Cell::new(false));
+            let probe = DropProbe(Rc::clone(&dropped));
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
+            let result = release
+                .identity()
+                .run(async {
+                    handle.schedule(Duration::from_secs(1), async move {
+                        let _probe = probe;
+                        observed.set(true);
+                    })
+                })
+                .await;
+            assert!(
+                result.is_err(),
+                "a rejected registration must not report the task as scheduled"
+            );
+            assert!(dropped.get(), "the rejected task must release its captures");
+            drop(release);
+            JsFuture::from(Promise::all(&tasks))
+                .await
+                .expect("the rejected registration's promise settles");
+            assert!(!polled.get(), "the rejected task must never be polled");
         }
 
         #[wasm_bindgen_test]

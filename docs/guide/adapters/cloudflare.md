@@ -573,7 +573,8 @@ a task first polled after expiry is cancelled without polling its user future.
 Construct outbound requests inside the task so they use its fresh callback scope.
 Registration requires the matching active request dispatch and closes at release.
 A handle retained from another request is rejected even while its original response
-is still streaming; late and recursive registrations also fail.
+is still streaming; late and recursive registrations also fail. If Workers rejects the
+`waitUntil` registration, the call returns an error and the task is dropped unpolled.
 
 Workers shares up to 30 seconds after response completion or disconnect across all
 `waitUntil` work, independently of these task budgets. CPU/memory limits and platform

@@ -7,6 +7,10 @@
 
 #[cfg(all(test, feature = "cloudflare", target_arch = "wasm32"))]
 #[path = "../src/test_runtime.rs"]
+#[expect(
+    dead_code,
+    reason = "the contract tests do not use the rejecting context the crate's own tests share"
+)]
 mod test_runtime;
 
 // Compile-time check: CloudflareSecretStore implements SecretStore.
