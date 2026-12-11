@@ -612,7 +612,9 @@ fn build_base_data(
 ///
 /// `asdf install` reads this file to pin per-tool versions. Every
 /// generated project gets `rust` pinned (it's a Rust workspace).
-/// Per-adapter pins are added only for adapters registered in this CLI build:
+/// Per-adapter pins are added only for adapters registered in this CLI build,
+/// meaning compiled into it: `edgezero new` has no per-project adapter selection,
+/// and `has_axum` reads the same `adapter_ids`:
 ///
 /// - `cloudflare` → `nodejs` (wrangler is a Node binary).
 /// - `fastly` → `fastly` (the Fastly CLI we shell out to for

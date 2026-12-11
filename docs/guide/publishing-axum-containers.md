@@ -43,12 +43,16 @@ They are not runnable children in the runtime index.
 
 ## Reproduce the framework preparation locally
 
-Use a new output directory and a checkout you intend to test:
+Use a new output directory and a checkout you intend to test. These commands use
+`SCAN_POLICY=report-only`, like framework packaging CI: they produce packaging
+evidence and retain the scan reports, but they do not approve a release. Without
+it, the helper defaults to the strict release policy, which also blocks on the
+fixture's inherited Rust advisories.
 
 ```sh
 npm ci --prefix scripts --ignore-scripts
 ./scripts/prepare_generated_axum_container.sh /tmp/axum-context
-./scripts/test_axum_container_handoff.sh build \
+SCAN_POLICY=report-only ./scripts/test_axum_container_handoff.sh build \
   /tmp/axum-context/container-probe /tmp/axum-amd64 \
   linux/amd64 "$(git rev-parse HEAD)" local
 ```
@@ -79,10 +83,12 @@ The publisher never executes this script or an application binary.
 
 A successful bundle contains `image.tar`, `receipt.json`, `inputs.json`,
 `scan.json`, `scanner.json`, `sbom.json`, `provenance.json` and
-`rust-advisories.json`. Import verifies a transferred bundle without rebuilding or running it:
+`rust-advisories.json`. Import verifies a transferred bundle without rebuilding or
+running it. Use the same report-only policy for packaging evidence; strict import
+is the release check:
 
 ```sh
-./scripts/test_axum_container_handoff.sh import \
+SCAN_POLICY=report-only ./scripts/test_axum_container_handoff.sh import \
   /path/to/transferred-bundle /tmp/axum-import \
   linux/amd64 "$(git rev-parse HEAD)" local
 ```
@@ -273,7 +279,10 @@ cannot bypass the strict gate.
 This gate applies to the complete prepared lockfile, including dependencies that
 may not be reachable in the final application. It does not certify reachability
 or independent analysis of every statically linked Rust dependency. Applications
-must fix blocked dependencies before releasing with this recipe. The OS
+must fix blocked dependencies before releasing with this recipe. When the
+blocked package is constrained by EdgeZero's own dependency requirements, the
+application cannot select a fixed version in its lockfile; it needs an EdgeZero
+release that admits one. The OS
 High/Critical exception file does not waive Rust findings, and the sample has no
 automatic Rust advisory exception path. Any adapted advisory waiver policy needs
 separate owner review.

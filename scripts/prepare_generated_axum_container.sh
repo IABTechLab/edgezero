@@ -21,7 +21,10 @@ node "$ROOT/scripts/axum_container_helpers.mjs" stage-sources "$ROOT" "$APP"
   cd "$APP"
   cp vendor/edgezero/Cargo.lock Cargo.lock
   cargo metadata --format-version 1 > /dev/null
-  # Check the reconciled fixture state, not byte-for-byte seed preservation.
+  # The unlocked call above may reconcile the seeded lock, so this --locked call
+  # only confirms the reconciled state. record-inputs is the real check: it
+  # rejects registry name/version/source tuples absent from the seed and records
+  # both seed and prepared lock hashes.
   cargo metadata --locked --format-version 1 > "$PARENT/metadata.json"
 )
 node "$ROOT/scripts/axum_container_helpers.mjs" record-inputs "$APP" "$PARENT/metadata.json"
