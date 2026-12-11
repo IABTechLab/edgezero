@@ -437,6 +437,50 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn approved_config_diagnostics_stay_private_after_conversion() {
+        use edgezero_core::config_diagnostics::contract_fixture::{self, CANARY, EXPLANATION};
+        #[edgezero_core::action]
+        async fn refused() -> Result<Response, EdgeError> {
+            Err(contract_fixture::extraction_error()
+                .await
+                .expect("extraction failure"))
+        }
+        struct TestApp;
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "test uses default application metadata"
+        )]
+        impl Hooks for TestApp {
+            fn routes() -> Result<RouterService, EdgeError> {
+                Ok(RouterService::builder().get("/config", refused).build())
+            }
+        }
+        let error = contract_fixture::extraction_error()
+            .await
+            .expect("extraction failure");
+        assert_eq!(error.validation_diagnostics().len(), 1);
+        assert!(error.operator_message().contains(EXPLANATION));
+        let app = App::build::<TestApp>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
+            .expect("application");
+        let (env, ctx, _promises, _timers) = recording_context();
+        let req = cf_request(CfMethod::Get, "/config", None);
+        let mut response = CloudflareService::new(&app)
+            .dispatch(req, env, ctx)
+            .await
+            .expect("worker response");
+        assert_eq!(response.status_code(), 503);
+        assert_eq!(
+            response.headers().get("retry-after").expect("header"),
+            Some("60".to_owned())
+        );
+        let body = response.text().await.expect("body");
+        assert!(body.contains("config_out_of_date"));
+        for hidden in [CANARY, EXPLANATION, "implementation_unavailable"] {
+            assert!(!body.contains(hidden));
+        }
+    }
+
+    #[wasm_bindgen_test]
     async fn after_response_runs_through_service_and_prebuilt_dispatch() {
         static COMPLETED: AtomicUsize = AtomicUsize::new(0);
         #[edgezero_core::action]

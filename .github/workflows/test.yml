@@ -197,6 +197,12 @@ jobs:
           cargo check --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-cloudflare --features qualification --target wasm32-unknown-unknown
           cargo check --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-spin --features qualification --target wasm32-wasip2
 
+      # Workspace tests enable test-utils through adapter dev-dependencies.
+      # Keep the compiled-implementation refusal control in a separate invocation.
+      - name: Test app-config refusal without compiled implementation
+        if: matrix.suite == 'workspace'
+        run: cargo test -p edgezero-core --lib runtime_approved_diagnostic_tracks_compiled_availability
+
       - name: Run workspace tests
         if: matrix.suite == 'workspace'
         run: cargo test --workspace --all-targets

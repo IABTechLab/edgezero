@@ -5,6 +5,7 @@ use serde_path_to_error::Error as SerdePathError;
 use thiserror::Error;
 
 use crate::body::Body;
+use crate::config_diagnostics::{ValidationDiagnostic, ValidationReport};
 use crate::config_store::ConfigStoreError;
 use crate::error_detail::ProviderFailureDetail;
 use crate::http::{
@@ -174,6 +175,12 @@ pub enum EdgeError {
     /// `"config_out_of_date"`, carries `Retry-After: 60`.
     #[error("config out of date: {message}")]
     ConfigOutOfDate { message: String, field_path: String },
+    /// Typed app-config refusal with explicitly approved operator diagnostics.
+    /// Public rendering is identical to the generic
+    /// [`StoreExtractionReason::Validation`] failure; details are available
+    /// through `validation_diagnostics`, `operator_message`, and safe `Debug`.
+    #[error("{}", report.public_message())]
+    ConfigValidation { report: ValidationReport },
     /// A wall-clock deadline or per-request timeout fired. HTTP 504.
     #[error("{message}")]
     GatewayTimeout {
@@ -316,6 +323,7 @@ impl EdgeError {
             Self::BadGateway { .. }
             | Self::BadRequest { .. }
             | Self::ConfigOutOfDate { .. }
+            | Self::ConfigValidation { .. }
             | Self::GatewayTimeout { .. }
             | Self::Internal { .. }
             | Self::MethodNotAllowed { .. }
@@ -346,6 +354,24 @@ impl EdgeError {
         Self::ConfigOutOfDate {
             message: message.into(),
             field_path: field_path.into(),
+        }
+    }
+
+    /// Build a fail-closed app-config error from a sanitized report.
+    /// Without approved diagnostics this is the generic
+    /// [`StoreExtractionReason::Validation`] failure.
+    #[must_use]
+    #[inline]
+    pub fn config_validation(report: ValidationReport) -> Self {
+        if report.diagnostics().is_empty() {
+            let field_path = report.field_path().to_owned();
+            Self::store_extraction(
+                StoreExtractionReason::Validation,
+                report.public_message(),
+                Some(field_path),
+            )
+        } else {
+            Self::ConfigValidation { report }
         }
     }
 
@@ -404,6 +430,7 @@ impl EdgeError {
             EdgeError::BadGateway { .. }
             | EdgeError::BadRequest { .. }
             | EdgeError::ConfigOutOfDate { .. }
+            | EdgeError::ConfigValidation { .. }
             | EdgeError::GatewayTimeout { .. }
             | EdgeError::NotFound { .. }
             | EdgeError::NotImplemented { .. }
@@ -464,6 +491,7 @@ impl EdgeError {
             | EdgeError::BadGateway { .. }
             | EdgeError::BadRequest { .. }
             | EdgeError::ConfigOutOfDate { .. }
+            | EdgeError::ConfigValidation { .. }
             | EdgeError::GatewayTimeout { .. }
             | EdgeError::Internal { .. }
             | EdgeError::MethodNotAllowed { .. }
@@ -508,6 +536,14 @@ impl EdgeError {
         Ok(response)
     }
 
+    /// Whether this error reports an out-of-date or rejected typed app configuration.
+    /// Covers both generic failures and failures with approved operator diagnostics.
+    #[must_use]
+    #[inline]
+    pub fn is_config_out_of_date(&self) -> bool {
+        self.kind() == "config_out_of_date"
+    }
+
     /// Returns the stable public category without provider or application diagnostics.
     #[must_use]
     #[inline]
@@ -516,6 +552,7 @@ impl EdgeError {
             EdgeError::BadGateway { .. } => "bad_gateway",
             EdgeError::BadRequest { .. } => "bad_request",
             EdgeError::ConfigOutOfDate { .. } => "config_out_of_date",
+            EdgeError::ConfigValidation { .. } => StoreExtractionReason::Validation.wire_kind(),
             EdgeError::GatewayTimeout { .. } => "gateway_timeout",
             EdgeError::Internal { .. } => "internal",
             EdgeError::MethodNotAllowed { .. } => "method_not_allowed",
@@ -549,6 +586,7 @@ impl EdgeError {
             | EdgeError::Validation { message }
             | EdgeError::NotImplemented { message }
             | EdgeError::ServiceUnavailable { message } => message.clone(),
+            EdgeError::ConfigValidation { report } => report.public_message(),
             EdgeError::NotFound { path } => format!("no route matched path: {path}"),
             EdgeError::MethodNotAllowed { method, allowed } => {
                 format!(
@@ -594,6 +632,32 @@ impl EdgeError {
         }
     }
 
+    /// Safe operator view, including approved config diagnostics when present.
+    #[must_use]
+    #[inline]
+    pub fn operator_message(&self) -> String {
+        match self {
+            Self::ConfigValidation { report } => report.operator_message(),
+            Self::BadGateway { .. }
+            | Self::BadRequest { .. }
+            | Self::ClientIdentity { .. }
+            | Self::ConfigOutOfDate { .. }
+            | Self::GatewayTimeout { .. }
+            | Self::Internal { .. }
+            | Self::MethodNotAllowed { .. }
+            | Self::NotFound { .. }
+            | Self::NotImplemented { .. }
+            | Self::PayloadTooLarge { .. }
+            | Self::RequestHeaderFieldsTooLarge { .. }
+            | Self::RequestTimeout { .. }
+            | Self::ResponseTooLarge { .. }
+            | Self::ServiceUnavailable { .. }
+            | Self::StoreExtraction { .. }
+            | Self::UriTooLong { .. }
+            | Self::Validation { .. } => self.message(),
+        }
+    }
+
     /// Constructs a request-byte overflow without cap-specific or provider diagnostics.
     #[must_use]
     #[inline]
@@ -619,6 +683,7 @@ impl EdgeError {
                 provider_detail, ..
             } => provider_detail.as_ref(),
             Self::ConfigOutOfDate { .. }
+            | Self::ConfigValidation { .. }
             | Self::MethodNotAllowed { .. }
             | Self::NotFound { .. }
             | Self::NotImplemented { .. }
@@ -742,6 +807,7 @@ impl EdgeError {
             EdgeError::NotImplemented { .. } => StatusCode::NOT_IMPLEMENTED,
             EdgeError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             EdgeError::StoreExtraction { reason, .. } => reason.wire_status(),
+            EdgeError::ConfigValidation { .. } => StoreExtractionReason::Validation.wire_status(),
             EdgeError::ClientIdentity { reason, .. } => reason.wire_status(),
             EdgeError::UriTooLong { .. } => StatusCode::URI_TOO_LONG,
             EdgeError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -790,6 +856,7 @@ impl EdgeError {
     pub fn store_extraction_reason(&self) -> Option<StoreExtractionReason> {
         match self {
             Self::StoreExtraction { reason, .. } => Some(*reason),
+            Self::ConfigValidation { .. } => Some(StoreExtractionReason::Validation),
             Self::BadGateway { .. }
             | Self::BadRequest { .. }
             | Self::ClientIdentity { .. }
@@ -829,6 +896,32 @@ impl EdgeError {
         }
     }
 
+    /// Approved diagnostics for operator use. Empty for generic errors.
+    #[must_use]
+    #[inline]
+    pub fn validation_diagnostics(&self) -> &[ValidationDiagnostic] {
+        match self {
+            Self::ConfigValidation { report } => report.diagnostics(),
+            Self::BadGateway { .. }
+            | Self::BadRequest { .. }
+            | Self::ClientIdentity { .. }
+            | Self::ConfigOutOfDate { .. }
+            | Self::GatewayTimeout { .. }
+            | Self::Internal { .. }
+            | Self::MethodNotAllowed { .. }
+            | Self::NotFound { .. }
+            | Self::NotImplemented { .. }
+            | Self::PayloadTooLarge { .. }
+            | Self::RequestHeaderFieldsTooLarge { .. }
+            | Self::RequestTimeout { .. }
+            | Self::ResponseTooLarge { .. }
+            | Self::ServiceUnavailable { .. }
+            | Self::StoreExtraction { .. }
+            | Self::UriTooLong { .. }
+            | Self::Validation { .. } => &[],
+        }
+    }
+
     fn wire_message(&self) -> String {
         match self {
             EdgeError::BadGateway { .. } => "bad gateway".to_owned(),
@@ -846,6 +939,7 @@ impl EdgeError {
             .to_owned(),
             EdgeError::BadRequest { .. }
             | EdgeError::ConfigOutOfDate { .. }
+            | EdgeError::ConfigValidation { .. }
             | EdgeError::MethodNotAllowed { .. }
             | EdgeError::NotFound { .. }
             | EdgeError::NotImplemented { .. }
@@ -1454,6 +1548,40 @@ mod tests {
     }
 
     #[test]
+    fn config_out_of_date_classifies_generic_and_approved_failures() {
+        use crate::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[ValidationPathSegment::Field("implementation")],
+            code: "implementation_unavailable",
+            explanation: "Rebuild both CLI and guest with the required feature.",
+        }];
+        let mut errors = validator::ValidationErrors::new();
+        errors.add(
+            "implementation",
+            validator::ValidationError::new(RULES[0].code),
+        );
+        let report = ValidationReport::from_errors(&errors, RULES);
+        assert_eq!(report.diagnostics().len(), 1);
+        assert!(EdgeError::config_validation(report).is_config_out_of_date());
+        assert!(
+            EdgeError::config_validation(ValidationReport::from_errors(&errors, &[]))
+                .is_config_out_of_date()
+        );
+        assert!(EdgeError::config_out_of_date("mismatch", "field").is_config_out_of_date());
+        for error in [
+            EdgeError::bad_request("bad"),
+            EdgeError::internal(anyhow::anyhow!("internal")),
+            EdgeError::method_not_allowed(&Method::GET, &[Method::POST]),
+            EdgeError::not_found("/"),
+            EdgeError::not_implemented("missing"),
+            EdgeError::service_unavailable("down"),
+            EdgeError::validation("invalid"),
+        ] {
+            assert!(!error.is_config_out_of_date(), "{error:?}");
+        }
+    }
+
+    #[test]
     fn config_out_of_date_constructor_round_trips() {
         let err = EdgeError::config_out_of_date("missing field", "feature.new_checkout");
         match err {
@@ -1479,6 +1607,7 @@ mod tests {
             | EdgeError::StoreExtraction { .. }
             | EdgeError::UriTooLong { .. }
             | EdgeError::PayloadTooLarge { .. }
+            | EdgeError::ConfigValidation { .. }
             | EdgeError::Validation { .. } => panic!("expected ConfigOutOfDate"),
         }
     }

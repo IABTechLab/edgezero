@@ -13,6 +13,7 @@ use crate::after_response::{AfterResponseHandle, schedule_with};
 use crate::app::FrameworkErrorDetail;
 use crate::body::{Body, BodyStream, BodyTransfer, BufferedJsonPolicy};
 use crate::client_info::ClientInfo;
+use crate::config_diagnostics::ValidationReport;
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::{
     BadGatewayReason, BudgetSource, EdgeError, RequestBodyOverflowOrigin, ResponseLimitReason,
@@ -187,6 +188,7 @@ enum StoredError {
     BadRequest(String, Option<ProviderFailureDetail>),
     ClientIdentity(String, ClientIdentityError),
     ConfigOutOfDate(String, String),
+    ConfigValidation(ValidationReport),
     GatewayTimeout(String, BudgetSource, Option<ProviderFailureDetail>),
     Internal(String, Option<ProviderFailureDetail>),
     MethodNotAllowed(Method, Vec<Method>),
@@ -222,6 +224,7 @@ impl StoredError {
                 message,
                 field_path,
             } => Self::ConfigOutOfDate(message.clone(), field_path.clone()),
+            EdgeError::ConfigValidation { report } => Self::ConfigValidation(report.clone()),
             EdgeError::GatewayTimeout {
                 message,
                 cause,
@@ -273,6 +276,9 @@ impl StoredError {
             Self::ConfigOutOfDate(message, field_path) => {
                 EdgeError::config_out_of_date(message.clone(), field_path.clone())
             }
+            Self::ConfigValidation(report) => EdgeError::ConfigValidation {
+                report: report.clone(),
+            },
             Self::GatewayTimeout(message, cause, detail) => match detail {
                 Some(evidence) => {
                     EdgeError::gateway_timeout_with_detail(message.clone(), *cause, *evidence)

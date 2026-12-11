@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Safe app-config validation diagnostics (#496)
+
+- **Breaking:** Typed app-config validator failures no longer publish the violating field.
+  The response stays HTTP 503 with kind `config_out_of_date` and `Retry-After: 60`, but the
+  message is always `app config failed validation` and `field_path` is omitted. Validator
+  keys can come from configuration data, such as map keys, so they are redacted.
+  Deserialization and missing-secret failures keep their field paths.
+- Applications can declare static approved diagnostics with
+  `#[app_config(diagnostics = RULES)]`. A failure matching an approved path and code returns
+  `EdgeError::ConfigValidation`, which renders publicly like the generic failure.
+  `validation_diagnostics()` and `operator_message()` expose the approved explanation to
+  operators, and `RequestLogger` and the CLI include it. Validator messages and parameters
+  are never retained.
+- `store_extraction_reason()` returns `Some(StoreExtractionReason::Validation)` for both
+  generic and approved validation failures. `is_config_out_of_date()` matches every failure
+  with the `config_out_of_date` kind.
+
+See [safe operator validation diagnostics](docs/guide/configuration.md#safe-operator-validation-diagnostics).
+
 ### Axum diagnostics and proxy trust
 
 - **Breaking:** Managed Axum hosting now removes raw `Forwarded` and every `X-Forwarded-*`

@@ -22,6 +22,7 @@ pub mod body;
 pub mod canonical_form;
 pub mod client_info;
 pub mod compression;
+pub mod config_diagnostics;
 pub mod config_store;
 pub mod context;
 pub mod env_config;

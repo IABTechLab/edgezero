@@ -271,6 +271,38 @@ mod tests {
         req
     }
 
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn approved_config_diagnostics_stay_private_after_conversion() {
+        use edgezero_core::config_diagnostics::contract_fixture::{self, CANARY, EXPLANATION};
+
+        #[edgezero_core::action]
+        async fn refused() -> Result<Response, EdgeError> {
+            Err(contract_fixture::extraction_error()
+                .await
+                .expect("extraction failure"))
+        }
+
+        let error = block_on(contract_fixture::extraction_error()).expect("extraction failure");
+        assert_eq!(error.validation_diagnostics().len(), 1);
+        assert!(error.operator_message().contains(EXPLANATION));
+        let app = App::new(RouterService::builder().get("/config", refused).build());
+        let req = fastly_request(FastlyMethod::GET, "/config", None);
+        let response = complete_envelope(
+            FastlyService::new(&app)
+                .capture_egress_for_test(req)
+                .expect("egress envelope"),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "60");
+        let bytes = block_on(response.into_body().into_bytes_bounded(4096)).expect("body");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("config_out_of_date"));
+        for hidden in [CANARY, EXPLANATION, "implementation_unavailable"] {
+            assert!(!body.contains(hidden));
+        }
+    }
+
     #[test]
     fn into_core_request_preserves_method_uri_headers_body_and_context() {
         let req = fastly_request(FastlyMethod::POST, "/mirror?foo=bar", Some(b"payload"));

@@ -472,6 +472,44 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn approved_config_diagnostics_stay_private_after_conversion() {
+        use edgezero_adapter_spin::outbound::test_support::dispatch_ingress_with;
+        use edgezero_core::config_diagnostics::contract_fixture::{self, CANARY, EXPLANATION};
+        use edgezero_core::http::{Method, Uri};
+        use std::io::Error as IoError;
+
+        #[edgezero_core::action]
+        async fn refused() -> Result<Response, EdgeError> {
+            Err(contract_fixture::extraction_error()
+                .await
+                .expect("extraction failure"))
+        }
+
+        let error = block_on(contract_fixture::extraction_error()).expect("extraction failure");
+        assert_eq!(error.validation_diagnostics().len(), 1);
+        assert!(error.operator_message().contains(EXPLANATION));
+        let app = App::new(RouterService::builder().get("/config", refused).build());
+        let mut envelope = block_on(dispatch_ingress_with(
+            &app,
+            Method::GET,
+            Uri::from_static("/config"),
+            || Ok(stream::empty::<Result<Bytes, IoError>>()),
+            Ok,
+        ))
+        .expect("response");
+        let response = envelope.response_mut();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "60");
+        let body = String::from_utf8_lossy(response.body().as_bytes().expect("buffered body"))
+            .into_owned();
+        assert!(body.contains("config_out_of_date"));
+        for hidden in [CANARY, EXPLANATION, "implementation_unavailable"] {
+            assert!(!body.contains(hidden));
+        }
+    }
+
     #[test]
     fn router_dispatches_get_and_returns_response() {
         let app = build_test_app();
