@@ -87,8 +87,8 @@ settings, and request records.
 - Declare a TLS client identity with `[capabilities.outbound.client-identities.<name>]`. Names are
   1 to 64 characters of `[a-z0-9-]` and cannot start or end with `-`. The optional `config-store`
   and `secret-store` fields default to the declared store defaults. The new
-  `outbound-client-identity` capability is `Native` on Fastly and `Unsupported` on Cloudflare,
-  Spin and Axum. Select an identity per request with
+  `outbound-client-identity` capability is `Native` on Fastly, `BestEffort` on Cloudflare, and
+  `Unsupported` on Spin and Axum. Select an identity per request with
   `OutboundRequest::client_identity(ClientIdentityName)`. Redirect hops keep the identity and are
   checked again, and identity responses bypass the provider's response cache. See
   [Client Certificates (mTLS)](docs/guide/proxying.md#client-certificates-mtls).
@@ -99,8 +99,11 @@ settings, and request records.
 - `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
-- Only Fastly presents identities; Cloudflare, Spin and Axum reject them as `Unsupported`. On
-  Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
+- Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
+  variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
+  registered as router state rejects identities as `Unsupported`. See
+  [Cloudflare client certificates](docs/guide/adapters/cloudflare.md#client-certificates).
+- On Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
   `<name>.private-key` in its Secret Store. `edgezero build`, `serve` and `deploy` reject an
   identity whose stores cannot be resolved, through the new `Adapter::validate_client_identities`
   hook, which the CLI capability gate calls for the selected adapter. Rotate by writing the key

@@ -223,9 +223,10 @@ wrangler deploy --cwd crates/my-app-adapter-cloudflare
 
 ## Fetch API
 
-`CloudflareOutboundClient` uses the Workers global `fetch` API and is injected into core request
-extensions. Workers needs no backend registration, but application manifests still declare
-outbound hosts so the same portable contract validates on every target.
+`CloudflareOutboundClient` uses the Workers global `fetch` API for requests without a client
+identity and is injected into core request extensions. Workers needs no backend registration,
+but application manifests still declare outbound hosts so the same portable contract validates
+on every target.
 
 The adapter requests raw encoded upstream bytes with manual fetch encoding, disables automatic
 redirect following, and owns an abort signal for the absolute request deadline. When an encoded
@@ -245,6 +246,57 @@ with `Context::wait_until`. It awaits writer backpressure and races the request 
 absolute write deadline. Writer acceptance and close are host-handoff observations; deployed
 disconnect and network-completion timing remain unproved, so response-egress capabilities are
 BestEffort.
+
+## Client Certificates
+
+Declare the identity in `edgezero.toml` and select it on an outbound request as shown in
+[Client Certificates (mTLS)](/guide/proxying#client-certificates-mtls). In each Wrangler
+environment, provision one mTLS binding and one text variable per identity. Uppercase the
+identity name and replace each hyphen with an underscore to form the suffix for both names.
+
+For an identity named `prebid-server`, upload its certificate and private key:
+
+```bash
+wrangler mtls-certificate upload --cert cert.pem --key key.pem --name prebid-server
+```
+
+Use the returned certificate ID in the Worker's `wrangler.toml`:
+
+```toml
+[[mtls_certificates]]
+binding = "EDGEZERO_MTLS_CERT_PREBID_SERVER"
+certificate_id = "<uploaded certificate ID>"
+
+[vars]
+EDGEZERO_MTLS_HOSTS_PREBID_SERVER = """
+https://pbs.example.com
+https://pbs-backup.example.com:8443
+"""
+```
+
+Configure the certificate name specifically under `[[mtls_certificates]]`. Service and asset
+bindings also expose `fetch`, so the Worker cannot detect a different fetcher bound to that name.
+
+List one exact HTTPS origin per line. Each origin must be permitted by the application's
+`[capabilities.outbound].hosts`. The adapter checks the destination on the initial request
+and on every redirect hop before using the bound fetcher. Identity requests bypass the
+response cache. A missing binding or hosts variable fails the request before fetch.
+To rotate certificates, upload the replacement and redeploy with its new certificate ID.
+
+Only the request's `HttpClient`, from `RequestContext::http_client()`, holds the Worker bindings.
+An `HttpClient` registered as router state in `configure` replaces that client for every
+handler, and `configure` has no Worker `Env`, so identity requests through it fail with
+`Unsupported { adapter: "cloudflare" }` (500) before fetch. Requests without an identity are
+unaffected. Do not register an `HttpClient` as router state in an application that presents
+identities on Cloudflare.
+
+Cloudflare reports `BestEffort` for this capability. To verify certificate presentation, use
+a [remote mTLS binding](https://developers.cloudflare.com/workers/local-development/bindings-per-env/)
+or `wrangler dev --remote` and an origin that requires a client certificate. Check which
+certificate the origin receives for each selected identity and that the origin rejects an
+ordinary request. Local binding tests cannot verify the TLS handshake.
+Cloudflare returns HTTP 520 when the destination is a Cloudflare-proxied zone. See the
+[Workers mTLS binding documentation](https://developers.cloudflare.com/workers/runtime-apis/bindings/mtls/).
 
 ## Logging
 

@@ -332,9 +332,12 @@ fn detached_error_envelope(
 /// and [`EdgeError::internal`] if the body cannot be read or the core
 /// request cannot be built.
 #[inline]
-#[expect(
-    clippy::unused_async,
-    reason = "the public converter retains its established async API while request bodies remain lazy"
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::unused_async,
+        reason = "the public converter retains its established async API while request bodies remain lazy"
+    )
 )]
 pub async fn into_core_request(
     req: CfRequest,
@@ -400,13 +403,14 @@ fn into_core_request_head(
     let mut request = builder.body(Body::empty()).map_err(EdgeError::internal)?;
 
     request.extensions_mut().insert(ingress);
+    request.extensions_mut().insert(HttpClient::with_client(
+        CloudflareOutboundClient::with_time(native_time(outbound_clock)).with_env(env.clone()),
+    ));
     CloudflareRequestContext::insert(&mut request, env, ctx);
-    request
-        .extensions_mut()
-        .insert(outbound_client(outbound_clock));
     Ok(request)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn outbound_client(clock: MonotonicClock) -> HttpClient {
     HttpClient::with_client(CloudflareOutboundClient::with_time(native_time(clock)))
 }

@@ -253,8 +253,11 @@ A rendered refusal carries only fixed text for its status (`internal server erro
 `service unavailable` or `bad gateway`) in the response body. The identity name, origin and reason
 stay in `Display`, logs and `client_identity_error()`.
 
-Only Fastly presents identities today; Cloudflare, Spin and Axum reject them with `Unsupported`.
-See [Fastly client certificates](/guide/adapters/fastly#client-certificates) for its binding.
+Fastly and Cloudflare select identities per request, so two identities can target the same host.
+Requests without an identity use the ordinary transport and present no client certificate. Spin
+and Axum reject identity requests with `Unsupported`. For setup, see
+[Fastly client certificates](/guide/adapters/fastly#client-certificates) and
+[Cloudflare client certificates](/guide/adapters/cloudflare#client-certificates).
 
 ## Following Redirects
 
