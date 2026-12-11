@@ -44,11 +44,7 @@ mod tests {
 
     impl AppTimings {
         fn from_context(ctx: &RequestContext) -> Option<Self> {
-            ctx.request()
-                .extensions()
-                .get::<Handle>()
-                .cloned()
-                .map(Self)
+            ctx.extensions().get::<Handle>().cloned().map(Self)
         }
 
         fn record(&self, phase: Phase, duration: Duration) -> Result<(), TimingError> {

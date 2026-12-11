@@ -115,16 +115,10 @@ impl<const N: usize, D> RequestTimingMiddleware<N, D> {
 impl<const N: usize, D: Default + Send + 'static> Middleware for RequestTimingMiddleware<N, D> {
     #[inline]
     async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-        if ctx
-            .request()
-            .extensions()
-            .get::<RequestTimings<N, D>>()
-            .is_none()
-            && !self.excluded_paths.contains(&ctx.request().uri().path())
+        if ctx.extensions().get::<RequestTimings<N, D>>().is_none()
+            && !self.excluded_paths.contains(&ctx.uri().path())
         {
-            ctx.request_mut()
-                .extensions_mut()
-                .insert(RequestTimings::<N, D>::new());
+            ctx.extensions_mut().insert(RequestTimings::<N, D>::new());
         }
         next.run(ctx).await
     }
@@ -136,8 +130,8 @@ pub struct RequestLogger;
 impl Middleware for RequestLogger {
     #[inline]
     async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-        let method = ctx.request().method().clone();
-        let path = ctx.request().uri().path().to_owned();
+        let method = ctx.method().clone();
+        let path = ctx.uri().path().to_owned();
         let start = Instant::now();
 
         match next.run(ctx).await {
@@ -200,7 +194,7 @@ mod request_timing_tests {
     #[async_trait(?Send)]
     impl Middleware for BeforeAttachment {
         async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-            assert!(ctx.request().extensions().get::<Timings>().is_none());
+            assert!(ctx.extensions().get::<Timings>().is_none());
             next.run(ctx).await
         }
     }
@@ -213,7 +207,7 @@ mod request_timing_tests {
     #[async_trait(?Send)]
     impl Middleware for Capture {
         async fn handle(&self, ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-            let timings = ctx.request().extensions().get::<Timings>().unwrap().clone();
+            let timings = ctx.extensions().get::<Timings>().unwrap().clone();
             self.handles.lock().unwrap().push(timings);
             if self.short_circuit {
                 response_with_body(StatusCode::UNAUTHORIZED, Body::text("stopped"))
@@ -225,7 +219,7 @@ mod request_timing_tests {
 
     #[crate::action]
     async fn presence(ctx: RequestContext) -> Result<Response, EdgeError> {
-        let installed = ctx.request().extensions().get::<Timings>();
+        let installed = ctx.extensions().get::<Timings>();
         if let Some(timings) = installed {
             timings.record(0, Duration::from_millis(3)).unwrap();
         }

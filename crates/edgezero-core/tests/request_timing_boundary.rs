@@ -7,6 +7,7 @@ mod tests {
     use edgezero_core::error::EdgeError;
     use edgezero_core::http::{Method, Request, Response, StatusCode, request_builder};
     use edgezero_core::middleware::{Middleware, Next, RequestTimingMiddleware};
+    use edgezero_core::pre_dispatch::PreDispatchRequest;
     use edgezero_core::request_timing::RequestTimings;
     use edgezero_core::response::response_with_body;
     use edgezero_core::router::{PreDispatchHook, RouterService};
@@ -25,7 +26,10 @@ mod tests {
 
     #[async_trait(?Send)]
     impl PreDispatchHook for TimingHook {
-        async fn handle(&self, request: &mut Request) -> Result<Option<Response>, EdgeError> {
+        async fn handle(
+            &self,
+            request: &mut PreDispatchRequest,
+        ) -> Result<Option<Response>, EdgeError> {
             let existing = request.extensions().get::<Handle>().cloned();
             let timings = existing.unwrap_or_else(Handle::new);
             request.extensions_mut().insert(timings.clone());
@@ -49,9 +53,9 @@ mod tests {
             mut ctx: RequestContext,
             next: Next<'_>,
         ) -> Result<Response, EdgeError> {
-            let existing = ctx.request().extensions().get::<Handle>().cloned();
+            let existing = ctx.extensions().get::<Handle>().cloned();
             let timings = existing.unwrap_or_else(Handle::new);
-            ctx.request_mut().extensions_mut().insert(timings.clone());
+            ctx.extensions_mut().insert(timings.clone());
             let result = next.run(ctx).await;
             let _ = timings.mark_headers_ready();
             result
@@ -60,7 +64,7 @@ mod tests {
 
     #[edgezero_core::action]
     async fn success(ctx: RequestContext) -> Result<Response, EdgeError> {
-        let timings = ctx.request().extensions().get::<Handle>().unwrap().clone();
+        let timings = ctx.extensions().get::<Handle>().unwrap().clone();
         timings.record(0, Duration::from_millis(3)).unwrap();
         let mut response = response_with_body(StatusCode::OK, Body::empty())?;
         // Test-only observation: the attachment middleware does not propagate handles.

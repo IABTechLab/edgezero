@@ -22,9 +22,9 @@ impl Middleware for RequestLogger {
         ctx: RequestContext,
         next: Next<'_>,
     ) -> Result<Response, EdgeError> {
-        let method = ctx.request().method().clone();
-        let path = ctx.request().uri().path().to_string();
-        let start = web_time::Instant::now();
+        let method = ctx.method().clone();
+        let path = ctx.uri().path().to_string();
+        let start = edgezero_core::MonotonicInstant::now();
 
         let response = next.run(ctx).await?;
 
@@ -42,7 +42,8 @@ impl Middleware for RequestLogger {
 }
 ```
 
-Add `web-time = "1"` to your crate's dependencies for this portable clock.
+`MonotonicInstant` is portable across adapters; `std::time::Instant::now()`
+panics on `wasm32-unknown-unknown`.
 
 ## Registering Middleware
 
@@ -62,7 +63,8 @@ middleware = [
 
 Middleware runs in registration order after a route matches, before its handler;
 unmatched 404/405 requests bypass the middleware chain.
-Use a pre-dispatch hook for work that must happen before route lookup.
+Use a pre-dispatch hook for work before handler or 404/405 fallback execution.
+Canonical admission has already resolved the route before that hook.
 
 ### Programmatically
 
@@ -109,7 +111,7 @@ impl Middleware for AuthMiddleware {
         next: Next<'_>,
     ) -> Result<Response, EdgeError> {
         // Check authorization header
-        let auth_header = ctx.request().headers().get("authorization");
+        let auth_header = ctx.headers().get("authorization");
 
         match auth_header {
             Some(value) if self.verify_token(value) => {
@@ -144,7 +146,6 @@ impl Middleware for CorsMiddleware {
         next: Next<'_>,
     ) -> Result<Response, EdgeError> {
         let origin = ctx
-            .request()
             .headers()
             .get("origin")
             .and_then(|v| v.to_str().ok())
@@ -213,7 +214,7 @@ struct AppTimings(Handle);
 
 impl AppTimings {
     fn from_context(ctx: &RequestContext) -> Option<Self> {
-        ctx.request().extensions().get::<Handle>().cloned().map(Self)
+        ctx.extensions().get::<Handle>().cloned().map(Self)
     }
 
     fn record(&self, phase: Phase, duration: Duration) -> Result<(), TimingError> {
@@ -312,15 +313,16 @@ downstream results and also works without the hook:
 ```rust
 use async_trait::async_trait;
 use edgezero_core::error::EdgeError;
-use edgezero_core::http::{Request, Response};
+use edgezero_core::http::Response;
 use edgezero_core::middleware::{Middleware, Next};
+use edgezero_core::pre_dispatch::PreDispatchRequest;
 use edgezero_core::router::PreDispatchHook;
 
 struct TimingHook;
 
 #[async_trait(?Send)]
 impl PreDispatchHook for TimingHook {
-    async fn handle(&self, request: &mut Request) -> Result<Option<Response>, EdgeError> {
+    async fn handle(&self, request: &mut PreDispatchRequest) -> Result<Option<Response>, EdgeError> {
         let existing = request.extensions().get::<Handle>().cloned();
         let timings = existing.unwrap_or_else(Handle::new);
         request.extensions_mut().insert(timings);
@@ -333,9 +335,9 @@ struct TimingBoundary;
 #[async_trait(?Send)]
 impl Middleware for TimingBoundary {
     async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-        let existing = ctx.request().extensions().get::<Handle>().cloned();
+        let existing = ctx.extensions().get::<Handle>().cloned();
         let timings = existing.unwrap_or_else(Handle::new);
-        ctx.request_mut().extensions_mut().insert(timings.clone());
+        ctx.extensions_mut().insert(timings.clone());
         let result = next.run(ctx).await;
         let _ = timings.mark_headers_ready();
         result
@@ -417,16 +419,19 @@ EdgeZero provides these middleware out of the box:
 If you already hold an `Arc<dyn Middleware>` (`BoxMiddleware`), register it with
 `.middleware_arc(...)` instead of `.middleware(...)`.
 
-## Work before route lookup
+## Work before dispatch
 
 Ordinary middleware runs after route selection and router-owned extension setup.
 For method-independent interception before 404/405, use the
 [pre-dispatch hook](./routing#intercepting-before-dispatch). A terminal hook
 response or error bypasses ordinary middleware and handlers. A continuing hook
 passes header, extension, body and query changes into the existing middleware
-chain; changing the method or path returns an internal error before route lookup.
+chain. Canonical adapter admission resolves the route before the hook; changing
+the method or path returns an internal error rather than selecting a new route.
+Only direct router calls perform lookup after the hook. Hook responses still
+pass through canonical response egress when dispatched by an adapter.
 
 ## Next Steps
 
 - Learn about [Streaming](/guide/streaming) for progressive responses
-- Explore [Proxying](/guide/proxying) for upstream forwarding
+- Explore [Outbound HTTP](/guide/proxying) for upstream requests

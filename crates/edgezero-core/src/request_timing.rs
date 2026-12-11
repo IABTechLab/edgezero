@@ -344,11 +344,7 @@ mod tests {
 
         #[crate::action]
         async fn timed(ctx: RequestContext) -> Result<Response, EdgeError> {
-            let handle = ctx
-                .request()
-                .extensions()
-                .get::<RequestTimings<1>>()
-                .unwrap();
+            let handle = ctx.extensions().get::<RequestTimings<1>>().unwrap();
             assert!(handle.elapsed() >= Duration::from_secs(10));
             handle.record(0, Duration::from_millis(3)).unwrap();
             handle.mark_headers_ready().unwrap();

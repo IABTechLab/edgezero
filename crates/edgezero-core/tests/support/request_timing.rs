@@ -18,7 +18,7 @@ type Handle = RequestTimings<1, Option<Duration>>;
 
 #[edgezero_core::action]
 async fn timed(ctx: RequestContext) -> Result<Response, EdgeError> {
-    let handle = ctx.request().extensions().get::<Handle>().unwrap();
+    let handle = ctx.extensions().get::<Handle>().unwrap();
     let span = handle.span(0).unwrap();
     handle
         .update_data(|data, elapsed| *data = Some(elapsed))
