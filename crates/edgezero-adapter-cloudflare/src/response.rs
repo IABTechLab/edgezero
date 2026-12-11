@@ -106,6 +106,7 @@ enum StartOutcome<PlatformResponse> {
 trait CloudflareEgressCommitter {
     type Io: CloudflareEgressIo + 'static;
     type Response;
+    type Slot;
 
     fn prepare(
         &mut self,
@@ -115,7 +116,10 @@ trait CloudflareEgressCommitter {
         transmits_body: bool,
     ) -> Result<(Self::Response, Self::Io), DeliveryError>;
 
-    fn spawn(&mut self, task: LocalBoxFuture<'static, ()>);
+    /// Asks the host to keep the invocation alive for one body pump, before the response commits.
+    fn reserve(&mut self) -> Result<Self::Slot, DeliveryError>;
+
+    fn spawn(&mut self, slot: Self::Slot, task: LocalBoxFuture<'static, ()>);
 }
 
 #[async_trait::async_trait(?Send)]
@@ -352,6 +356,16 @@ where
             cause: error.delivery_error().outcome(),
         };
     }
+    let reserved = match transmits_body.then(|| committer.reserve()).transpose() {
+        Ok(reserved) => reserved,
+        Err(error) => {
+            abort(&mut io);
+            return StartOutcome::Precommit {
+                attempt: Box::new(attempt),
+                cause: error.outcome(),
+            };
+        }
+    };
     if !attempt.begin_writing() {
         abort(&mut io);
         return StartOutcome::Precommit {
@@ -359,10 +373,10 @@ where
             cause: ResponseEgressOutcome::ConversionError,
         };
     }
-    if !transmits_body {
+    let Some(slot) = reserved else {
         settle_success(kind, &mut attempt, clock.now());
         return StartOutcome::Started(platform_response);
-    }
+    };
     let task = AssertUnwindSafe(transmit_committed(body, policy, attempt, clock, kind, io))
         .catch_unwind()
         .map(|result| {
@@ -371,7 +385,7 @@ where
             }
         })
         .boxed_local();
-    committer.spawn(task);
+    committer.spawn(slot, task);
     StartOutcome::Started(platform_response)
 }
 
@@ -466,7 +480,7 @@ mod platform {
     use worker::worker_sys::FixedLengthStream;
     use worker::{AbortSignal, Context, Delay, EncodeBody, Response as CfResponse};
 
-    use crate::after_response::ReleaseGuard;
+    use crate::after_response::{ReleaseGuard, WaitUntilSlot, reserve_wait_until};
     use crate::outbound::{copy_header_values, native_time};
 
     const fn public_message(error: DeliveryError) -> &'static str {
@@ -505,6 +519,7 @@ mod platform {
     impl CloudflareEgressCommitter for WorkersCommitter {
         type Io = WorkersEgressIo;
         type Response = CfResponse;
+        type Slot = WaitUntilSlot;
 
         fn prepare(
             &mut self,
@@ -565,10 +580,17 @@ mod platform {
             ))
         }
 
-        fn spawn(&mut self, task: LocalBoxFuture<'static, ()>) {
+        fn reserve(&mut self) -> Result<WaitUntilSlot, DeliveryError> {
+            reserve_wait_until(&self.0.context).map_err(|error| {
+                log::warn!("Workers waitUntil rejected the response body pump: {error:?}");
+                DeliveryError::Transport
+            })
+        }
+
+        fn spawn(&mut self, slot: WaitUntilSlot, task: LocalBoxFuture<'static, ()>) {
             let release = self.0.release.take();
             let identity = release.as_ref().map(ReleaseGuard::identity);
-            self.0.context.wait_until(async move {
+            slot.start(Box::pin(async move {
                 let retained = async move {
                     let _release = release;
                     task.await;
@@ -578,7 +600,7 @@ mod platform {
                 } else {
                     retained.await;
                 }
-            });
+            }));
         }
     }
 
@@ -609,10 +631,6 @@ mod platform {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for WorkersEgressIo {
         fn drop(&mut self) {
             self.abort();
@@ -724,10 +742,6 @@ mod platform {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for AbortWait {
         fn drop(&mut self) {
             let waiting = self.waker.borrow_mut().take();
@@ -1053,7 +1067,7 @@ mod platform {
     #[cfg(test)]
     mod race_tests {
         use crate::after_response;
-        use crate::test_runtime::recording_context;
+        use crate::test_runtime::{recording_context, rejecting_context};
         use futures::executor::block_on;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -1196,6 +1210,54 @@ mod platform {
             assert!(ran.get());
         }
 
+        #[wasm_bindgen_test]
+        async fn rejected_body_pump_registration_fails_before_handoff() {
+            let _timers = NumericTimeoutGuard::install();
+            let controller = web_sys::AbortController::new().expect("controller");
+            let (context, tasks) = rejecting_context();
+            let mut committer = WorkersCommitter(CloudflareEgressRuntime::new(
+                controller.signal(),
+                Arc::new(context),
+            ));
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
+            let body = Body::from_stream(stream::once(async move {
+                observed.set(true);
+                Ok::<_, EdgeError>(Bytes::from_static(b"application"))
+            }));
+            let fixture = status_fixture(Response::new(body), &Method::GET);
+            let StartOutcome::Precommit { attempt, cause } = start_prepared(
+                fixture.prepared,
+                fixture.policy,
+                fixture.attempt,
+                fixture.clock.clone(),
+                EgressKind::Application,
+                &mut committer,
+            ) else {
+                panic!("a body pump the host rejected must not be handed off");
+            };
+            assert_eq!(cause, ResponseEgressOutcome::TransportError);
+            assert_eq!(
+                start_fallback(
+                    &Method::GET,
+                    cause,
+                    *attempt,
+                    &fixture.clock,
+                    &mut committer
+                )
+                .expect_err("a transport failure has no fallback response"),
+                DeliveryError::Transport
+            );
+            JsFuture::from(Promise::all(&tasks))
+                .await
+                .expect("the rejected registration's promise settles");
+            assert!(!polled.get(), "the body source must never be polled");
+            for reports in [fixture.completed.reports(), fixture.observed.reports()] {
+                assert_eq!(reports.len(), 1, "{reports:?}");
+                assert_eq!(reports[0].outcome, ResponseEgressOutcome::TransportError);
+            }
+        }
+
         fn sdk_io(signal: web_sys::AbortSignal) -> (WorkersEgressIo, wasm_streams::ReadableStream) {
             let (mut committer, _) = sdk_committer(signal);
             let (response, io) = committer
@@ -1251,8 +1313,16 @@ mod platform {
                     assert_eq!(cause, ResponseEgressOutcome::ConversionError);
                     assert_eq!(polls.get(), 0);
                     assert!(retained.upgrade().is_none());
-                    assert!(fixture.completed.reports().is_empty());
-                    assert!(fixture.observed.reports().is_empty());
+                    assert!(
+                        fixture.completed.reports().is_empty(),
+                        "{:?}",
+                        fixture.completed.reports()
+                    );
+                    assert!(
+                        fixture.observed.reports().is_empty(),
+                        "{:?}",
+                        fixture.observed.reports()
+                    );
                     start_fallback(method, cause, *attempt, &fixture.clock, &mut committer)
                         .expect("status conversion fallback")
                 }
@@ -1365,7 +1435,6 @@ mod platform {
 
         struct DropCounter(Rc<Cell<usize>>);
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for DropCounter {
             fn drop(&mut self) {
                 self.0.set(self.0.get().checked_add(1).expect("drop count"));
@@ -1452,7 +1521,11 @@ mod platform {
             entered_pending
                 .await
                 .expect("source actually returned Pending");
-            assert!(fixture.observed.reports().is_empty());
+            assert!(
+                fixture.observed.reports().is_empty(),
+                "{:?}",
+                fixture.observed.reports()
+            );
             assert_eq!(source_drops.get(), 0);
             assert_eq!(owner_drops.get(), 0);
             assert!(!controller.signal().aborted());
@@ -2532,6 +2605,7 @@ mod tests {
         close_error: Option<IoFailureKind>,
         preflight_error: Option<IoFailureKind>,
         prepare_error: Option<DeliveryError>,
+        reserve_error: Option<DeliveryError>,
         state: Rc<RefCell<MockState>>,
         writes: VecDeque<MockWrite>,
     }
@@ -2544,6 +2618,7 @@ mod tests {
                     close_error: None,
                     preflight_error: None,
                     prepare_error: None,
+                    reserve_error: None,
                     state: Rc::clone(&state),
                     writes: VecDeque::new(),
                 },
@@ -2555,6 +2630,7 @@ mod tests {
     impl CloudflareEgressCommitter for MockCommitter {
         type Io = MockIo;
         type Response = MockResponse;
+        type Slot = ();
 
         fn prepare(
             &mut self,
@@ -2582,7 +2658,11 @@ mod tests {
             ))
         }
 
-        fn spawn(&mut self, task: LocalBoxFuture<'static, ()>) {
+        fn reserve(&mut self) -> Result<(), DeliveryError> {
+            self.reserve_error.take().map_or(Ok(()), Err)
+        }
+
+        fn spawn(&mut self, (): (), task: LocalBoxFuture<'static, ()>) {
             block_on(task);
         }
     }
@@ -2894,7 +2974,11 @@ mod tests {
         };
         assert!(!response.transmits_body);
         assert!(!polled.get());
-        assert!(state.borrow().writes.is_empty());
+        assert!(
+            state.borrow().writes.is_empty(),
+            "{:?}",
+            state.borrow().writes
+        );
         assert_eq!(observer.reports()[0].bytes_written, 0);
     }
 
@@ -3053,6 +3137,38 @@ mod tests {
             reports[0].fallback_disposition,
             Some(ResponseEgressFallbackDisposition::Completed)
         );
+    }
+
+    #[test]
+    fn rejected_body_pump_registration_fails_before_commit() {
+        let now = MonotonicInstant::now();
+        let deadline = now.checked_add(Duration::from_secs(10)).expect("deadline");
+        let clock = MonotonicClock::new(move || now);
+        let observer = RecordingObserver::default();
+        let (mut committer, state) = MockCommitter::new();
+        committer.reserve_error = Some(DeliveryError::Transport);
+        let StartOutcome::Precommit { attempt, cause } = start_prepared(
+            prepared(&Method::GET, Body::from(Bytes::from_static(b"application"))),
+            policy(deadline),
+            attempt(&observer, now),
+            clock.clone(),
+            EgressKind::Application,
+            &mut committer,
+        ) else {
+            panic!("a body pump the host rejected must not be handed off");
+        };
+        assert_eq!(cause, ResponseEgressOutcome::TransportError);
+        assert_eq!(state.borrow().aborts, 1);
+        assert_eq!(
+            start_fallback(&Method::GET, cause, *attempt, &clock, &mut committer)
+                .expect_err("a transport failure has no fallback response"),
+            DeliveryError::Transport
+        );
+        assert!(state.borrow().writes.is_empty(), "no byte may be written");
+        let reports = observer.reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, ResponseEgressOutcome::TransportError);
+        assert_eq!(reports[0].bytes_written, 0);
     }
 
     #[test]

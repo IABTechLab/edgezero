@@ -7,6 +7,10 @@
 
 #[cfg(all(test, feature = "cloudflare", target_arch = "wasm32"))]
 #[path = "../src/test_runtime.rs"]
+#[expect(
+    dead_code,
+    reason = "the contract tests do not use the rejecting context the crate's own tests share"
+)]
 mod test_runtime;
 
 // Compile-time check: CloudflareSecretStore implements SecretStore.
@@ -246,7 +250,7 @@ mod tests {
             } else {
                 let mut response = result.expect("detached response");
                 assert_eq!(response.status_code(), 400);
-                assert!(!response.bytes().await.expect("error body").is_empty());
+                assert_ne!(response.bytes().await.expect("error body"), b"");
                 let notification = terminal_receiver.next();
                 let timeout = worker::Delay::from(Duration::from_secs(1));
                 pin_mut!(notification, timeout);
@@ -498,7 +502,6 @@ mod tests {
             started_early: AtomicUsize,
         }
         struct DropProbe(Arc<State>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for DropProbe {
             fn drop(&mut self) {
                 self.0.cancelled.fetch_add(1, Ordering::SeqCst);
@@ -587,7 +590,6 @@ mod tests {
     #[wasm_bindgen_test]
     async fn after_response_owns_fresh_outbound_scope_and_aborts_timed_out_fetch() {
         struct FetchProbe(JsValue);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for FetchProbe {
             fn drop(&mut self) {
                 let restore = Reflect::get(&self.0, &JsValue::from_str("restore"))
@@ -1748,10 +1750,6 @@ mod tests {
 
         struct DropSignal(Arc<AtomicUsize>);
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);

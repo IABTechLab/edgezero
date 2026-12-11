@@ -1131,8 +1131,16 @@ mod tests {
     fn default_validation_and_kind_methods_are_noops() {
         // `FIRST` overrides only `execute` + `name`, so every other
         // method here exercises the trait's default impl.
-        assert!(FIRST.merged_id_kinds().is_empty());
-        assert!(FIRST.single_store_kinds().is_empty());
+        assert!(
+            FIRST.merged_id_kinds().is_empty(),
+            "{:?}",
+            FIRST.merged_id_kinds()
+        );
+        assert!(
+            FIRST.single_store_kinds().is_empty(),
+            "{:?}",
+            FIRST.single_store_kinds()
+        );
         assert_eq!(
             FIRST.validate_adapter_manifest(Path::new("/tmp"), None, None),
             Ok(())
@@ -1177,7 +1185,11 @@ mod tests {
     #[test]
     fn execution_target_retains_ordered_defaults_without_changing_paths() {
         let empty = AdapterExecutionTarget::new(PathBuf::from("/tmp"), None, None);
-        assert!(empty.environment_defaults().is_empty());
+        assert!(
+            empty.environment_defaults().is_empty(),
+            "{:?}",
+            empty.environment_defaults()
+        );
         let defaults = vec![
             ("key".to_owned(), "first".to_owned()),
             ("KEY".to_owned(), "last".to_owned()),

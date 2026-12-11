@@ -50,7 +50,6 @@ impl fmt::Debug for OutboundTask {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for OutboundTask {
     #[inline]
     fn drop(&mut self) {
@@ -103,7 +102,6 @@ mod tests {
         static WAKE_ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for ReentrantWake {
         fn drop(&mut self) {
             let action = DROP_ACTION
@@ -132,7 +130,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Release {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));

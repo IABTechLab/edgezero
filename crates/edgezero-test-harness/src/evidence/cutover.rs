@@ -80,7 +80,7 @@ pub(super) fn assembly_contract() -> Result<()> {
 }
 
 fn hash(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes.as_ref()))
+    crate::lower_hex(&Sha256::digest(bytes.as_ref()))
 }
 
 fn text(value: &Value) -> &str {

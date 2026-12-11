@@ -396,10 +396,6 @@ mod tests {
 
     struct DropSignal(Rc<Cell<usize>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropSignal {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -416,7 +412,10 @@ mod tests {
             ("\u{a0}x-private", false),
         ] {
             let mut headers = HeaderMap::new();
-            headers.insert("connection", HeaderValue::from_str(value).unwrap());
+            headers.insert(
+                "connection",
+                HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            );
             headers.insert("x-private", HeaderValue::from_static("removed"));
             assert_eq!(super::strip_connection_fields(&mut headers).is_ok(), valid);
             if valid && value.contains("x-private") {
@@ -925,10 +924,6 @@ mod tests {
     fn head_suppression_releases_stream_without_polling_and_preserves_length() {
         struct DropSignal(Rc<Cell<usize>>);
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.set(self.0.get() + 1);

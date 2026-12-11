@@ -40,7 +40,6 @@ struct TimerDropCost {
     now: Arc<Mutex<MonotonicInstant>>,
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for TimerDropCost {
     fn drop(&mut self) {
         let cost = *self.cost.lock().expect("timer release cost");

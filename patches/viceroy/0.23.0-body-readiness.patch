@@ -1,97 +1,56 @@
 diff --git a/src/body.rs b/src/body.rs
-index 5f86628..465abab 100644
+index 3ffe256..38b1fb9 100644
 --- a/src/body.rs
 +++ b/src/body.rs
-@@ -42,6 +42,8 @@ pub enum Chunk {
-     Channel(mpsc::Receiver<StreamingBodyItem>),
-     /// A version of `HttpBody` that assumes that the interior data is gzip-compressed.
-     CompressedHttpBody(DecoderState, hyper::Body),
-+    /// An owned source error observed by readiness but not yet consumed by a reader.
-+    Error(error::Error),
- }
+@@ -450,7 +450,8 @@ impl Body {
+                 }
+             };
  
- impl Chunk {
-@@ -180,13 +182,21 @@ impl Body {
-         Ok(String::from_utf8(self.read_into_vec().await?).expect("Body was not UTF-8"))
-     }
- 
--    /// Block until the body has a chunk ready (or is known to be empty).
-+    /// Block until a nonempty chunk, an error, or end-of-stream is ready to read.
-     pub async fn await_ready(&mut self) {
--        // Attempt to read a chunk, blocking until one is available (or `None` signals end of stream)
--        if let Some(Ok(chunk)) = self.data().await {
--            // If we did get a chunk, put it back; subsequent read attempts will find this chunk without
--            // additional blocking.
--            self.chunks.push_front(chunk.into())
-+        loop {
-+            match self.data().await {
-+                Some(Ok(chunk)) if chunk.is_empty() => tokio::task::yield_now().await,
-+                Some(Ok(chunk)) => {
-+                    self.chunks.push_front(chunk.into());
-+                    return;
+-            if !body_poll.finished {
++            let finished = body_poll.finished;
++            if !finished {
+                 // put the body back, so we can poll it again next time
+                 self.chunks.push_front(chunk);
+             }
+@@ -459,7 +460,14 @@ impl Body {
+                 // (which may be the same chunk if it was re-pushed above)
+                 Poll::Ready(None) => continue,
+                 // skip empty frames
+-                Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() => continue,
++                Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() && finished => continue,
++                // Yield after an empty frame from a live source, so a source that only produces
++                // empty frames (or gzip input with no output yet) cannot monopolize the poll and
++                // starve selection deadlines or siblings.
++                Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() => {
++                    cx.waker().wake_by_ref();
++                    return Pin::new(self).check_timeout_on_pending(cx);
 +                }
-+                Some(Err(error)) => {
-+                    self.chunks.push_front(Chunk::Error(error));
-+                    return;
-+                }
-+                None => return,
-+            }
+                 result => return result,
+             }
          }
-     }
- 
-@@ -271,6 +281,7 @@ impl HttpBody for Body {
-     ) -> Poll<Option<Result<Self::Data, Self::Error>>> {
-         while let Some(mut chunk) = self.chunks.pop_front() {
-             match chunk {
-+                Chunk::Error(error) => return Poll::Ready(Some(Err(error))),
-                 Chunk::HttpBody(mut body) => {
-                     let body_mut = &mut body;
-                     pin_mut!(body_mut);
-@@ -374,9 +385,10 @@ impl HttpBody for Body {
-                                     // put the body back, so we can poll it again next time
-                                     self.chunks.push_front(chunk);
-                                     if resulting_bytes.is_empty() {
--                                        // If we got no bytes from this chunk, it might be just the gzip header
--                                        // we'll continue the loop to process more chunks
--                                        continue;
-+                                        // Readiness must yield so selection deadlines and siblings
-+                                        // progress even when the source only produces empty frames.
-+                                        cx.waker().wake_by_ref();
-+                                        return self.check_timeout_on_pending(cx);
-                                     } else {
-                                         return Poll::Ready(Some(Ok(resulting_bytes)));
-                                     }
-@@ -416,6 +428,7 @@ impl HttpBody for Body {
-                 // If this is a streaming body or a compressed chunk, immediately give up on the hint.
-                 Chunk::Channel(_) => return SizeHint::default(),
-                 Chunk::CompressedHttpBody(_, _) => return SizeHint::default(),
-+                Chunk::Error(_) => return SizeHint::default(),
-                 Chunk::HttpBody(body) => {
-                     // An `HttpBody` size hint will either be exact, or wide open. If the latter,
-                     // bail out with a wide-open range.
-@@ -442,6 +455,212 @@ mod tests {
- 
-     use crate::body::Chunk;
+@@ -580,6 +588,250 @@ mod tests {
+     };
+     use proptest::prelude::*;
  
 +    fn readiness_source(
 +        chunks: Vec<Result<Bytes, std::io::Error>>,
 +        pending: bool,
-+    ) -> (
-+        crate::body::Body,
-+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-+    ) {
++    ) -> (Body, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
 +        let mut chunks = std::collections::VecDeque::from(chunks);
 +        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 +        let observed = polls.clone();
 +        let stream = futures::stream::poll_fn(move |_| {
 +            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +            match chunks.pop_front() {
-+                Some(chunk) => std::task::Poll::Ready(Some(chunk)),
++                Some(chunk) => std::task::Poll::Ready(Some(chunk.map(http_body::Frame::data))),
 +                None if pending => std::task::Poll::Pending,
 +                None => std::task::Poll::Ready(None),
 +            }
 +        });
-+        (hyper::Body::wrap_stream(stream).into(), polls)
++        (
++            Body::http_body(http_body_util::StreamBody::new(stream)),
++            polls,
++        )
 +    }
 +
 +    #[tokio::test]
@@ -148,32 +107,39 @@ index 5f86628..465abab 100644
 +    #[tokio::test]
 +    async fn readiness_repeated_observation_retains_the_original_error() {
 +        use futures::FutureExt;
-+        use http_body::Body;
 +        use std::sync::atomic::Ordering;
++        // A typed source error, so the test can check identity without HyperError's wrapping.
 +        let identity = std::sync::Arc::new(std::io::Error::other("readiness sentinel"));
-+        let (mut body, polls) = readiness_source(
-+            vec![
-+                Ok(Bytes::new()),
-+                Err(std::io::Error::other(identity.clone())),
-+            ],
-+            false,
-+        );
++        let mut chunks = std::collections::VecDeque::from([
++            Ok(http_body::Frame::data(Bytes::new())),
++            Err(crate::Error::IoError(std::io::Error::other(
++                identity.clone(),
++            ))),
++        ]);
++        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let observed = polls.clone();
++        let stream = futures::stream::poll_fn(move |_| {
++            observed.fetch_add(1, Ordering::Relaxed);
++            std::task::Poll::Ready(chunks.pop_front())
++        });
++        let mut body = Body::from(super::Chunk::HttpBody(
++            http_body_util::StreamBody::new(stream).boxed(),
++        ));
 +        body.await_ready().await;
 +        let ready_polls = polls.load(Ordering::Relaxed);
 +        body.await_ready().await;
 +        body.await_ready().await;
-+        let Some(Some(Err(crate::Error::HyperError(error)))) = body.data().now_or_never() else {
++        let Some(Some(Err(crate::Error::IoError(error)))) = body.frame().now_or_never() else {
 +            panic!("readiness lost the typed source error");
 +        };
 +        assert!(
-+            std::error::Error::source(&error)
-+                .and_then(|error| error.downcast_ref::<std::io::Error>())
-+                .and_then(|error| error.get_ref())
++            error
++                .get_ref()
 +                .and_then(|error| error.downcast_ref::<std::sync::Arc<std::io::Error>>())
 +                .is_some_and(|error| std::sync::Arc::ptr_eq(error, &identity))
 +        );
 +        assert_eq!(polls.load(Ordering::Relaxed), ready_polls);
-+        assert!(body.data().await.is_none());
++        assert!(body.frame().await.is_none());
 +    }
 +
 +    #[tokio::test]
@@ -181,9 +147,9 @@ index 5f86628..465abab 100644
 +        use futures::FutureExt;
 +        let (sender, receiver) = tokio::sync::mpsc::channel(1);
 +        drop(sender);
-+        let mut source: crate::body::Body = receiver.into();
++        let mut source: Body = receiver.into();
 +        source.await_ready().await;
-+        let mut body = crate::body::Body::empty();
++        let mut body = Body::empty();
 +        body.append(source);
 +        assert_eq!(body.len(), None);
 +        let mut byte = [0; 1];
@@ -196,12 +162,14 @@ index 5f86628..465abab 100644
 +
 +    #[tokio::test]
 +    async fn readiness_cancellation_keeps_a_later_source_error() {
-+        use futures::FutureExt;
++        use futures::{FutureExt, StreamExt};
 +        let (sender, receiver) = futures::channel::mpsc::unbounded();
-+        let mut body: crate::body::Body = hyper::Body::wrap_stream(receiver).into();
++        let frames =
++            receiver.map(|item: Result<Bytes, std::io::Error>| item.map(http_body::Frame::data));
++        let mut body = Body::http_body(http_body_util::StreamBody::new(frames));
 +        assert!(body.await_ready().now_or_never().is_none());
 +        sender
-+            .unbounded_send(Err::<Bytes, _>(std::io::Error::other("later error")))
++            .unbounded_send(Err(std::io::Error::other("later error")))
 +            .unwrap();
 +        body.await_ready().await;
 +        let mut byte = [0; 1];
@@ -224,6 +192,32 @@ index 5f86628..465abab 100644
 +    }
 +
 +    #[tokio::test]
++    async fn readiness_empty_frames_yield_to_the_selection_timer() {
++        use futures::FutureExt;
++        use std::task::Poll;
++        let mut polls = 0;
++        let empty = futures::stream::poll_fn(move |_| {
++            polls += 1;
++            assert!(polls < 1024, "empty frames monopolized a readiness poll");
++            Poll::Ready(Some(Ok::<_, std::io::Error>(http_body::Frame::data(
++                Bytes::new(),
++            ))))
++        });
++        let mut body = Body::http_body(http_body_util::StreamBody::new(empty));
++        assert!(body.await_ready().now_or_never().is_none());
++        drop(body);
++        let empty = futures::stream::repeat_with(|| {
++            Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::new()))
++        });
++        let mut body = Body::http_body(http_body_util::StreamBody::new(empty));
++        assert!(
++            tokio::time::timeout(std::time::Duration::from_millis(5), body.await_ready())
++                .await
++                .is_err()
++        );
++    }
++
++    #[tokio::test]
 +    async fn readiness_decoder_no_output_yields_to_the_selection_timer() {
 +        use futures::FutureExt;
 +        use std::task::Poll;
@@ -234,15 +228,17 @@ index 5f86628..465abab 100644
 +                polls < 1024,
 +                "empty compressed frames monopolized a readiness poll"
 +            );
-+            Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::new())))
++            Poll::Ready(Some(Ok::<_, std::io::Error>(http_body::Frame::data(
++                Bytes::new(),
++            ))))
 +        });
-+        let mut body: crate::body::Body =
-+            Chunk::compressed_body(hyper::Body::wrap_stream(empty)).into();
++        let mut body = Body::compressed_body(http_body_util::StreamBody::new(empty));
 +        assert!(body.await_ready().now_or_never().is_none());
 +        drop(body);
-+        let empty = futures::stream::repeat_with(|| Ok::<_, std::io::Error>(Bytes::new()));
-+        let mut body: crate::body::Body =
-+            Chunk::compressed_body(hyper::Body::wrap_stream(empty)).into();
++        let empty = futures::stream::repeat_with(|| {
++            Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::new()))
++        });
++        let mut body = Body::compressed_body(http_body_util::StreamBody::new(empty));
 +        assert!(
 +            tokio::time::timeout(std::time::Duration::from_millis(5), body.await_ready())
 +                .await
@@ -253,8 +249,9 @@ index 5f86628..465abab 100644
 +    #[tokio::test]
 +    async fn readiness_preserves_decoder_error() {
 +        use futures::FutureExt;
-+        let mut body: crate::body::Body =
-+            Chunk::compressed_body(hyper::Body::from("invalid gzip")).into();
++        let mut body = Body::compressed_body(http_body_util::Full::new(Bytes::from_static(
++            b"invalid gzip",
++        )));
 +        body.await_ready().await;
 +        let mut byte = [0; 1];
 +        assert!(matches!(
@@ -283,10 +280,10 @@ index 5f86628..465abab 100644
      fn some_bytes() -> impl Strategy<Value = Bytes> {
          proptest::collection::vec(any::<u8>(), 0..16).prop_map(|v| v.into())
 diff --git a/src/component/backend.rs b/src/component/backend.rs
-index 1dcf45f..125bd9c 100644
+index a83ee07..95f5846 100644
 --- a/src/component/backend.rs
 +++ b/src/component/backend.rs
-@@ -130,6 +130,9 @@ pub(crate) async fn register_dynamic_backend(
+@@ -127,6 +127,9 @@ pub(crate) async fn register_dynamic_backend(
  
      let grpc = options.grpc;
  
@@ -296,7 +293,7 @@ index 1dcf45f..125bd9c 100644
      let first_byte_timeout = if options.first_byte_timeout != 0 {
          Some(Duration::from_millis(options.first_byte_timeout as u64))
      } else {
-@@ -155,6 +158,7 @@ pub(crate) async fn register_dynamic_backend(
+@@ -152,6 +155,7 @@ pub(crate) async fn register_dynamic_backend(
          cert_host,
          use_sni,
          grpc,
@@ -304,7 +301,7 @@ index 1dcf45f..125bd9c 100644
          first_byte_timeout,
          between_bytes_timeout,
          client_cert,
-@@ -251,36 +255,24 @@ pub(crate) fn get_connect_timeout_ms(
+@@ -248,36 +252,24 @@ pub(crate) fn get_connect_timeout_ms(
      sandbox: &mut Sandbox,
      backend: &str,
  ) -> Result<u32, types::Error> {
@@ -360,7 +357,7 @@ index 24d4fe1..d2fedb4 100644
          between_bytes_timeout,
          client_cert: None,
 diff --git a/src/config.rs b/src/config.rs
-index d9ae66b..42876ac 100644
+index 4ae6b2d..25a0201 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -39,6 +39,7 @@ pub use crate::acl::Acls;
@@ -372,7 +369,7 @@ index d9ae66b..42876ac 100644
  
  pub type Backends = HashMap<String, Arc<Backend>>;
 diff --git a/src/config/backends.rs b/src/config/backends.rs
-index e7b1b66..a69a4c3 100644
+index d8e4af8..604e8d8 100644
 --- a/src/config/backends.rs
 +++ b/src/config/backends.rs
 @@ -28,6 +28,7 @@ pub struct Backend {
@@ -672,10 +669,10 @@ index dc791ec..824df87 100644
  
      fn get_ssl_min_version(
 diff --git a/src/wiggle_abi/req_impl.rs b/src/wiggle_abi/req_impl.rs
-index 3b1635a..8b73d4f 100644
+index 97f4888..01da50c 100644
 --- a/src/wiggle_abi/req_impl.rs
 +++ b/src/wiggle_abi/req_impl.rs
-@@ -614,6 +614,12 @@ impl FastlyHttpReq for Sandbox {
+@@ -611,6 +611,12 @@ impl FastlyHttpReq for Sandbox {
  
          let grpc = backend_info_mask.contains(BackendConfigOptions::GRPC);
  
@@ -688,7 +685,7 @@ index 3b1635a..8b73d4f 100644
          let first_byte_timeout =
              if backend_info_mask.contains(BackendConfigOptions::FIRST_BYTE_TIMEOUT) {
                  Some(Duration::from_millis(config.first_byte_timeout_ms as u64))
-@@ -640,6 +646,7 @@ impl FastlyHttpReq for Sandbox {
+@@ -637,6 +643,7 @@ impl FastlyHttpReq for Sandbox {
              cert_host,
              use_sni,
              grpc,

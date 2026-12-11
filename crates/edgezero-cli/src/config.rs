@@ -47,6 +47,9 @@ use std::env;
 use std::io::{Error as IoError, IsTerminal as _, Write, stdin};
 use std::iter;
 use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
 use toml::Value;
 use toml::value::Table;
 use validator::Validate;
@@ -54,6 +57,10 @@ use validator::Validate;
 /// Hard-error message shown when a push would overwrite a NEWER envelope format.
 const FUTURE_FORMAT_PUSH_ERROR: &str = "the remote value uses an envelope version this CLI does not recognise (a newer format); \
      UPGRADE the CLI to push to this store rather than overwrite a newer format.";
+
+/// `generated_at` stamps: UTC with whole seconds and a trailing `Z`.
+const GENERATED_AT: &[BorrowedFormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
 
 /// A `Present` remote body, classified for the push/diff flow.
 enum PresentBody {
@@ -1527,7 +1534,9 @@ where
 /// a trailing `Z` (`2026-06-17T18:42:31Z`).
 /// `generated_at` is informational only — it is NOT part of the SHA.
 fn generated_at_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    OffsetDateTime::now_utc()
+        .format(GENERATED_AT)
+        .unwrap_or_default()
 }
 
 #[cfg(feature = "edgezero-adapter-axum")]
@@ -2224,6 +2233,17 @@ mod tests {
 
     use std::fs;
     use tempfile::TempDir;
+    use time::macros::datetime;
+
+    #[test]
+    fn generated_at_truncates_to_whole_utc_seconds() {
+        assert_eq!(
+            datetime!(2026-06-17 18:42:31.999_999_999 UTC)
+                .format(GENERATED_AT)
+                .unwrap(),
+            "2026-06-17T18:42:31Z"
+        );
+    }
 
     struct FixedConfigKeyAdapter;
 

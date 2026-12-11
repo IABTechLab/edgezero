@@ -152,7 +152,6 @@ impl Fixture {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
@@ -374,7 +373,11 @@ fn resolved_endpoint_and_table_account_bind_native_cursors() {
         runtime.block_on(second.page("", None, Some(&cursor), 1)),
         Err(KvError::Validation(_))
     ));
-    assert!(second_fixture.requests().is_empty());
+    assert!(
+        second_fixture.requests().is_empty(),
+        "{:?}",
+        second_fixture.requests()
+    );
     let mut account_description = record_table();
     account_description["Table"]["TableArn"] =
         json!("arn:aws:dynamodb:us-east-1:222222222222:table/fixture-kv");
@@ -385,7 +388,11 @@ fn resolved_endpoint_and_table_account_bind_native_cursors() {
         runtime.block_on(other_account.page("", None, Some(&cursor), 1)),
         Err(KvError::Validation(_))
     ));
-    assert!(first_fixture.requests().is_empty());
+    assert!(
+        first_fixture.requests().is_empty(),
+        "{:?}",
+        first_fixture.requests()
+    );
 }
 
 #[test]
@@ -934,7 +941,7 @@ fn query_and_scan_keep_empty_filtered_pages_and_native_foreign_positions() {
             .record_list_partition(&partition, None, 1)
             .await
             .unwrap();
-        assert!(query.keys.is_empty());
+        assert!(query.keys.is_empty(), "{:?}", query.keys);
         let query_cursor = query.cursor.unwrap();
         provider
             .page("a/", None, Some(&query_cursor), 1)
@@ -945,7 +952,7 @@ fn query_and_scan_keep_empty_filtered_pages_and_native_foreign_positions() {
             .await
             .unwrap();
         let scan = provider.page("", None, None, 1).await.unwrap();
-        assert!(scan.keys.is_empty());
+        assert!(scan.keys.is_empty(), "{:?}", scan.keys);
         let scan_cursor = scan.cursor.unwrap();
         provider
             .record_list_partition(&partition, Some(&scan_cursor), 1)
@@ -1031,7 +1038,7 @@ fn cursors_bind_scope_layout_operation_prefix_and_reject_nonadvancement() {
     provider
         .decode_cursor("scan", "a", &altered.to_string(), None)
         .unwrap_err();
-    assert!(fixture.requests().is_empty());
+    assert!(fixture.requests().is_empty(), "{:?}", fixture.requests());
 }
 
 #[test]
@@ -1085,7 +1092,7 @@ fn validation_precedes_allocation_and_metadata_counts_utf8_bytes() {
             .unwrap_err();
         provider.page("", None, None, 0).await.unwrap_err();
     });
-    assert!(fixture.requests().is_empty());
+    assert!(fixture.requests().is_empty(), "{:?}", fixture.requests());
 }
 
 #[test]

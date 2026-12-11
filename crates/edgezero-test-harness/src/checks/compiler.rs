@@ -1,6 +1,7 @@
 use crate::evidence::{Result, require};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -27,7 +28,7 @@ pub(super) fn fence(line: &str) -> Option<(char, usize, &str)> {
 pub(super) struct Artifact {
     pub(super) async_trait: Option<PathBuf>,
     pub(super) library: PathBuf,
-    pub(super) dependencies: PathBuf,
+    pub(super) dependencies: BTreeSet<PathBuf>,
     pub(super) edition: String,
 }
 
@@ -99,14 +100,24 @@ pub(super) fn core_artifact(output: &str, root: &Path) -> Result<Artifact> {
         "ambiguous async_trait compiler artifact",
     )?;
     let library = PathBuf::from(libraries[0]);
-    let directory = library
-        .parent()
-        .ok_or("Cargo artifact is missing its parent")?;
-    let dependencies = if directory.file_name().is_some_and(|name| name == "deps") {
-        directory.to_owned()
-    } else {
-        directory.join("deps")
-    };
+    // Cargo 1.100 builds each package in its own `build/<pkg>/<hash>/out`
+    // directory instead of one shared `deps/`, so search every directory the
+    // graph reported a library, metadata or proc-macro artifact in.
+    let dependencies = records
+        .iter()
+        .filter(|record| record["reason"] == "compiler-artifact")
+        .flat_map(|record| record["filenames"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(Path::new)
+        .filter(|path| {
+            path.extension().is_some_and(|extension| {
+                ["rlib", "rmeta", "so", "dylib", "dll"]
+                    .iter()
+                    .any(|kind| extension == *kind)
+            })
+        })
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect::<BTreeSet<_>>();
     Ok(Artifact {
         async_trait: macros.into_iter().next(),
         library,
@@ -202,9 +213,12 @@ pub(super) fn run_markdown(
             .arg(&artifact.edition)
             .arg("--extern")
             .arg(format!("edgezero_core={}", artifact.library.display()))
-            .arg("-L")
-            .arg(format!("dependency={}", artifact.dependencies.display()))
             .arg("--test-args=--color=never");
+        for directory in &artifact.dependencies {
+            command
+                .arg("-L")
+                .arg(format!("dependency={}", directory.display()));
+        }
         if let Some(path) = &artifact.async_trait {
             command
                 .arg("--extern")

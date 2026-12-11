@@ -609,7 +609,8 @@ fn custom_delivery_checks(
                 reply
             }
             Ok(reply) => {
-                // Viceroy execute.rs closes an unused sender with Response::default().
+                // Viceroy execute.rs closes an unused sender with Response::default(). Its hyper
+                // 1.x server adds `connection: close` because the request disabled keep-alive.
                 require(
                     reply["status"] == 200
                         && reply["body"] == ""
@@ -617,6 +618,7 @@ fn custom_delivery_checks(
                             fields.iter().all(|field| {
                                 field[0] == "date"
                                     || (field[0] == "content-length" && field[1] == "0")
+                                    || (field[0] == "connection" && field[1] == "close")
                             })
                         }),
                     "abort differs from Viceroy's empty default response",

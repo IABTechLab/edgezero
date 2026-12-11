@@ -723,14 +723,14 @@ mod tests {
     #[test]
     fn build_args_derives_default() {
         let args = BuildArgs::default();
-        assert!(args.adapter.is_empty());
-        assert!(args.adapter_args.is_empty());
+        assert_eq!(args.adapter, "");
+        assert!(args.adapter_args.is_empty(), "{:?}", args.adapter_args);
     }
 
     #[test]
     fn new_args_derives_default() {
         let args = NewArgs::default();
-        assert!(args.name.is_empty());
+        assert_eq!(args.name, "");
         assert!(args.dir.is_none());
     }
 
@@ -745,7 +745,7 @@ mod tests {
         // erred with a confusing "no such file" message.
         let args = ProvisionArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(!args.dry_run);
     }
 
@@ -757,7 +757,7 @@ mod tests {
         // this crate, and this test confirms Default values are sensible.
         let args = ConfigPushArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(args.app_config.is_none());
         assert!(args.store_bindings.is_none());
         assert!(!args.dry_run);
@@ -1084,7 +1084,7 @@ mod tests {
         };
         assert!(deploy.staging);
         assert_eq!(deploy.service_id.as_deref(), Some("SVC123"));
-        assert!(deploy.adapter_args.is_empty());
+        assert!(deploy.adapter_args.is_empty(), "{:?}", deploy.adapter_args);
     }
 
     #[test]
@@ -1357,7 +1357,7 @@ mod tests {
         let Command::Config(ConfigCmd::Push(stub)) = args.cmd else {
             panic!("expected Command::Config(ConfigCmd::Push)");
         };
-        assert!(stub.trailing.is_empty());
+        assert!(stub.trailing.is_empty(), "{:?}", stub.trailing);
     }
 
     /// Bundled binary: `config push` with flags is absorbed by the
@@ -1377,7 +1377,7 @@ mod tests {
             panic!("expected Command::Config(ConfigCmd::Push)");
         };
         // The catch-all absorbs unrecognised flags as trailing tokens.
-        assert!(!stub.trailing.is_empty());
+        assert!(!stub.trailing.is_empty(), "{:?}", stub.trailing);
     }
 
     /// Bundled binary: `config diff` parses to the `Diff` stub variant.
@@ -1418,7 +1418,7 @@ mod tests {
     fn config_diff_args_default_values() {
         let args = ConfigDiffArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(args.app_config.is_none());
         assert!(!args.exit_code);
         assert_eq!(args.format, DiffFormat::Unified);

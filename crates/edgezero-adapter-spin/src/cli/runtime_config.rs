@@ -156,9 +156,7 @@ mod tests {
         )
         .expect("write");
         let parsed = read(&path).expect("parse");
-        let KeyValueBackend::Spin {
-            path: Some(custom), ..
-        } = &parsed.key_value_stores["app_config"]
+        let KeyValueBackend::Spin { path: Some(custom) } = &parsed.key_value_stores["app_config"]
         else {
             panic!(
                 "expected Spin with custom path, got: {:?}",

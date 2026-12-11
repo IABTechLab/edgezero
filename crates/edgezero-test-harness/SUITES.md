@@ -267,8 +267,8 @@ readback rejects omissions, duplication, altered states/bytes/observations and a
 
 Axum, Fastly and Spin run it within their existing CI wire phase. Cloudflare's focused command
 is recorded in the inventory and requires the local workerd, Wrangler and matching guest build
-tools described below. Its modern fixture date uses default weak references; older scaffold
-dates retain explicit `enable_weak_ref`. No runtime pin or provider support claim changes.
+tools described below. Its modern fixture date uses default weak references; dates before
+2025-05-05 need explicit `enable_weak_ref`. No runtime pin or provider support claim changes.
 Cloudflare batch and redirect evidence share the same full wire command and artifact; the
 temporary batch-only selector is removed. The initial inspector-enabled full run aborted
 workerd on malformed gzip. A controlled inspector-only toggle reproduced that failure, while
@@ -788,7 +788,8 @@ watchdog. Finish/Drop wakes, closes and joins its workers, retaining errors and 
 Harness-forced cleanup is not SDK cancellation evidence. A stuck guest is contained by the
 12-second client timeout and runtime process-group cleanup, not counted as successful cancellation.
 
-Pinned Viceroy 0.21.0 loses source errors on the readiness path and fails validation. The suite
+Stock Viceroy 0.23.0 keeps readiness errors but lets empty compressed frames hold a readiness
+poll, so it fails validation. The suite
 is separate from normal smoke/unit gates. Even a complete primitive matrix exits 2: migrated
 production paths, exact-version review, backend policy and hosted qualification remain separate.
 Working-tree characterization is labelled as such, never as exact-commit release evidence.
@@ -1118,7 +1119,7 @@ Prepare a target JSON object using actual recorded identities:
   "revision": "<40-character committed source SHA>",
   "artifact": "<64-character compiled build-input SHA-256>",
   "binary_sha256": "<64-character deployed artifact SHA-256>",
-  "sdk": "worker 0.8.5",
+  "sdk": "worker 0.9.0",
   "runtime": { "unknown": "provider-unpublished" },
   "compatibility": {
     "date": "<actual deployed date>",
@@ -1248,11 +1249,11 @@ shared dependencies, and keep its Fastly SDK requirement aligned with the root.
 
 Select executables with `VICEROY_BIN`, `WORKER_BUILD_BIN`, `WRANGLER_BIN`, and
 `SPIN_BIN`. Install tools explicitly; the runner never deploys or installs them.
-The PR pins Fastly SDK 0.13.3, Viceroy 0.22.0, `worker` 0.8.5, and registry `spin-sdk` 8.0.0,
+The PR pins Fastly SDK 0.13.3, Viceroy 0.23.0, `worker` 0.9.0, and registry `spin-sdk` 8.0.0,
 using its
 `wasip3 0.10.0` / `wit-bindgen 0.63.0` re-export and `spawn_local`. See the
 [dependency audit](../../docs/audits/2026-10-27-spin-sdk-eager-progress.md).
-The repository pins Spin CLI 4.1.0. Use a worker-build
+The repository pins Spin CLI 4.3.1. Use a worker-build
 version compatible with the locked worker/wasm-bindgen graph rather than assuming
 an older builder remains compatible. The runner builds
 once with the selected `WORKER_BUILD_BIN`, then starts Wrangler with a snapshot
@@ -1405,7 +1406,7 @@ and long-lived memory behavior separately. The runner checks the Viceroy version
 `.tool-versions` and reports a mismatch as unverified.
 
 Building with `spin-sdk` 8.0.0 emits the SDK's `wasip3` WASI HTTP 0.3.2 interface. A
-successful build does not prove the selected Spin CLI 4.1.0 host can execute that
+successful build does not prove the selected Spin CLI 4.3.1 host can execute that
 component. Retained dispatch also depends on provider-specific runtime support;
 an unavailable host, interface mismatch, or missing HTTP/reuse evidence cannot
 count as a passing lifecycle assertion. Do not substitute older SDKs or response

@@ -66,8 +66,7 @@ mod tests {
             .args(["target", "list", "--installed"])
             .current_dir(project)
             .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default()
+            .map_or_default(|out| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// Run the generated `scaffold-probe-cli` with `args` in `project`.

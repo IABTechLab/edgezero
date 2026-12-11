@@ -915,7 +915,7 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, [0, 255, 1]);
         fixture.seed("state", key, b"").await;
-        assert!(
+        assert_eq!(
             client
                 .execute(
                     Method::GET,
@@ -928,8 +928,8 @@ mod tests {
                 .await
                 .unwrap()
                 .body
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            b""
         );
         assert_eq!(fixture.value("state", key).await.unwrap(), b"");
         let requests = fixture.requests().await;

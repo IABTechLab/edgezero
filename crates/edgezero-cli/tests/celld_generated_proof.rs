@@ -118,10 +118,6 @@ mod tests {
             }
         }
     }
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
@@ -245,10 +241,6 @@ mod tests {
         address: SocketAddr,
         log: PathBuf,
     }
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for App {
         fn drop(&mut self) {
             let _killed = self.child.kill();
@@ -643,10 +635,6 @@ store = "state"
     struct StoreProcess(Child);
 
     #[cfg(target_os = "linux")]
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for StoreProcess {
         fn drop(&mut self) {
             if matches!(self.0.try_wait(), Ok(None)) {

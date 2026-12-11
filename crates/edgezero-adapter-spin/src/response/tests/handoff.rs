@@ -45,7 +45,6 @@ struct ProgressResources {
 }
 
 struct ProgressResource(Arc<ProgressResources>);
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for ProgressResource {
     fn drop(&mut self) {
         self.0.released.fetch_add(1, Ordering::SeqCst);
@@ -385,7 +384,11 @@ fn attached_owner_survives_callback_return_and_eof_until_sdk_completion() {
     handoff.scope.check().expect("EOF is not SDK completion");
     handoff.assert_live();
     assert!(handoff.upload.upgrade().is_some());
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     state.borrow_mut().pending = None;
     block_on(task);
     handoff.assert_closed(ResponseEgressOutcome::HostHandoff);
@@ -493,7 +496,11 @@ fn head_suppression_keeps_attached_owner_until_sdk_terminal() {
     handoff.assert_live();
     assert!(handoff.upload.upgrade().is_some());
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     state.borrow_mut().pending = None;
     block_on(task);
     handoff.assert_closed(ResponseEgressOutcome::HostHandoff);
@@ -530,17 +537,29 @@ fn fallback_revokes_application_work_before_sdk_terminal_without_completing_egre
         .check()
         .expect("fallback must not close callback siblings");
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     drop(handoff.callback.take());
     let mut task = committer.tasks.pop_front().expect("fallback coordinator");
     assert!(task.as_mut().now_or_never().is_none());
     assert!(state.borrow().events.contains(&"finish"));
     assert_eq!(state.borrow().accepted, INTERNAL_FALLBACK_BODY);
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     assert!(task.as_mut().now_or_never().is_none());
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     state.borrow_mut().pending = None;
     block_on(task);
     assert_eq!(state.borrow().aborts, 0);

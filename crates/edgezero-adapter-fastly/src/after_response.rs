@@ -44,10 +44,7 @@ impl ArmedQueue {
     )]
     pub(crate) fn take(&self) -> Vec<Queued> {
         QUEUE.with(|queue| match queue.try_borrow_mut() {
-            Ok(mut queued) => queued
-                .take()
-                .map(|lifecycle| lifecycle.tasks)
-                .unwrap_or_default(),
+            Ok(mut queued) => queued.take().map_or_default(|lifecycle| lifecycle.tasks),
             Err(_borrowed) => {
                 log::warn!("after-response queue was busy; queued tasks were dropped");
                 Vec::new()
@@ -56,10 +53,6 @@ impl ArmedQueue {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for ArmedQueue {
     fn drop(&mut self) {
         let previous = self.previous.take();
@@ -187,7 +180,6 @@ mod tests {
         writes: Rc<Cell<bool>>,
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "pin_drop is unstable")]
     impl Drop for TaskProbe {
         fn drop(&mut self) {
             self.drops.set(self.drops.get().saturating_add(1));

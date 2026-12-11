@@ -2156,7 +2156,7 @@ env = "APP_TOKEN"
                 (&declared.optional, &declared.required)
             };
             assert_eq!(selected, &[capability]);
-            assert!(other.is_empty());
+            assert!(other.is_empty(), "{other:?}");
         }
     }
 
@@ -2183,7 +2183,7 @@ env = "APP_TOKEN"
                 (&declared.optional, &declared.required)
             };
             assert_eq!(selected, &[capability]);
-            assert!(other.is_empty());
+            assert!(other.is_empty(), "{other:?}");
         }
     }
 
@@ -2210,7 +2210,7 @@ env = "APP_TOKEN"
                 (&declared.optional, &declared.required)
             };
             assert_eq!(selected, &[capability]);
-            assert!(other.is_empty());
+            assert!(other.is_empty(), "{other:?}");
         }
     }
 
@@ -2293,7 +2293,11 @@ hosts = ["*", "HTTPS://Example.COM", "api.example.com:8443"]
             Capability::StreamedUploadDeadlines,
         ];
         assert_eq!(loader.manifest().capabilities.required, expected);
-        assert!(loader.manifest().capabilities.optional.is_empty());
+        assert!(
+            loader.manifest().capabilities.optional.is_empty(),
+            "{:?}",
+            loader.manifest().capabilities.optional
+        );
         assert_eq!(
             loader.manifest().capabilities.outbound.hosts.as_deref(),
             Some(
@@ -2927,7 +2931,7 @@ default = "app_config"
             let error = canonicalize_outbound_host(&entry).expect_err("rejected host");
             assert_eq!(error, expected, "entry: {entry}");
             assert_eq!(error.to_string(), message, "entry: {entry}");
-            assert!(!error.to_string().is_empty());
+            assert!(!error.to_string().is_empty(), "{:?}", error.to_string());
 
             let source = format!("[capabilities.outbound]\nhosts = [{entry:?}]\n");
             assert!(

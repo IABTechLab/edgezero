@@ -2,7 +2,7 @@
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 mod platform {
-    use super::{Gate, LocalBoxFuture, ReleaseGuard, run_bounded};
+    use super::{AssertUnwindSafe, Gate, LocalBoxFuture, ReleaseGuard, oneshot, run_bounded};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -10,12 +10,24 @@ mod platform {
     use edgezero_core::error::EdgeError;
     use edgezero_core::time::MonotonicClock;
     use worker::Context;
+    use worker::wasm_bindgen::JsValue;
+    use worker::wasm_bindgen_futures::future_to_promise;
+    use worker::worker_sys::Context as JsContext;
 
     use crate::outbound::{native_time, yield_to_host};
 
     struct Scheduler {
         context: Arc<Context>,
         gate: Arc<Gate>,
+    }
+
+    /// A `waitUntil` registration the host accepted, waiting for the task it keeps alive.
+    pub(crate) struct WaitUntilSlot(oneshot::Sender<LocalBoxFuture<'static, ()>>);
+
+    impl WaitUntilSlot {
+        pub(crate) fn start(self, task: LocalBoxFuture<'static, ()>) {
+            let _unreceived = self.0.send(task);
+        }
     }
 
     impl AfterResponseScheduler for Scheduler {
@@ -26,8 +38,14 @@ mod platform {
         ) -> Result<(), EdgeError> {
             self.gate.check_current()?;
             let released = self.gate.register()?;
+            let slot = reserve_wait_until(&self.context).map_err(|error| {
+                log::warn!("Workers waitUntil rejected an after-response task: {error:?}");
+                EdgeError::internal(anyhow::anyhow!(
+                    "Workers waitUntil rejected the after-response task"
+                ))
+            })?;
             let clock = self.gate.clock.clone();
-            self.context.wait_until(async move {
+            slot.start(Box::pin(async move {
                 let Ok(released_at) = released.await else {
                     return;
                 };
@@ -38,7 +56,7 @@ mod platform {
                     return;
                 }
                 run_bounded(task, budget, released_at, native_time(clock)).await;
-            });
+            }));
             Ok(())
         }
     }
@@ -54,10 +72,35 @@ mod platform {
         });
         (handle, release)
     }
+
+    /// Registers a promise through the raw `waitUntil` that runs the task later passed to
+    /// [`WaitUntilSlot::start`].
+    ///
+    /// `worker::Context::wait_until` re-enters the caller's Workers Observability span on every
+    /// poll, which imports `tracing` from `cloudflare:workers`. That module exists only in
+    /// workerd, so the import would keep the adapter's wasm-bindgen tests (run under Node and
+    /// headless Chrome) from loading. Tasks scheduled here are polled under whatever span the
+    /// executor's microtask carries.
+    ///
+    /// `future_to_promise` spawns its future before `waitUntil` runs, so the promise holds only
+    /// the receiving end. When the host rejects the registration, the slot is dropped, the
+    /// promise settles, and no task reaches the executor.
+    pub(crate) fn reserve_wait_until(context: &Context) -> Result<WaitUntilSlot, JsValue> {
+        let (sender, receiver) = oneshot::channel::<LocalBoxFuture<'static, ()>>();
+        let promise = future_to_promise(AssertUnwindSafe(async move {
+            if let Ok(task) = receiver.await {
+                task.await;
+            }
+            Ok(JsValue::UNDEFINED)
+        }));
+        let raw: &JsContext = context.as_ref();
+        raw.wait_until(&promise)?;
+        Ok(WaitUntilSlot(sender))
+    }
 }
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub(crate) use platform::arm;
+pub(crate) use platform::{WaitUntilSlot, arm, reserve_wait_until};
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -136,10 +179,6 @@ impl ReleaseGuard {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop is unstable and conflicts with drop"
-)]
 impl Drop for ReleaseGuard {
     fn drop(&mut self) {
         self.0.close_and_release();
@@ -168,7 +207,6 @@ impl DispatchIdentity {
 
 struct RestoreDispatchIdentity(Option<Weak<Gate>>);
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for RestoreDispatchIdentity {
     fn drop(&mut self) {
         ACTIVE_DISPATCH.with(|current| current.replace(self.0.take()));
@@ -217,7 +255,7 @@ mod tests {
     #[cfg(all(test, feature = "cloudflare", target_arch = "wasm32"))]
     mod guest_tests {
         use super::super::arm;
-        use crate::test_runtime::{NumericTimeoutGuard, recording_context};
+        use crate::test_runtime::{NumericTimeoutGuard, recording_context, rejecting_context};
         use edgezero_core::time::{MonotonicClock, MonotonicInstant};
         use std::cell::Cell;
         use std::rc::Rc;
@@ -276,7 +314,6 @@ mod tests {
         async fn failed_host_turn_drops_task_without_user_poll() {
             use worker::js_sys::Function;
             struct DropProbe(Rc<Cell<bool>>);
-            #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
             impl Drop for DropProbe {
                 fn drop(&mut self) {
                     self.0.set(true);
@@ -392,6 +429,42 @@ mod tests {
                 valid_polled.get(),
                 "a sibling with remaining time must still run"
             );
+        }
+
+        #[wasm_bindgen_test]
+        async fn rejected_wait_until_fails_scheduling_and_drops_task_unpolled() {
+            struct DropProbe(Rc<Cell<bool>>);
+            impl Drop for DropProbe {
+                fn drop(&mut self) {
+                    self.0.set(true);
+                }
+            }
+            let _timers = NumericTimeoutGuard::install();
+            let (context, tasks) = rejecting_context();
+            let (handle, release) = arm(Arc::new(context), MonotonicClock::default());
+            let dropped = Rc::new(Cell::new(false));
+            let probe = DropProbe(Rc::clone(&dropped));
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
+            let result = release
+                .identity()
+                .run(async {
+                    handle.schedule(Duration::from_secs(1), async move {
+                        let _probe = probe;
+                        observed.set(true);
+                    })
+                })
+                .await;
+            assert!(
+                result.is_err(),
+                "a rejected registration must not report the task as scheduled"
+            );
+            assert!(dropped.get(), "the rejected task must release its captures");
+            drop(release);
+            JsFuture::from(Promise::all(&tasks))
+                .await
+                .expect("the rejected registration's promise settles");
+            assert!(!polled.get(), "the rejected task must never be polled");
         }
 
         #[wasm_bindgen_test]
@@ -604,7 +677,6 @@ mod tests {
     #[test]
     fn timer_failure_drops_local_task_unpolled() {
         struct Probe(Rc<Cell<bool>>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Probe {
             fn drop(&mut self) {
                 self.0.set(true);

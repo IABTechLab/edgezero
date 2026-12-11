@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "${GITHUB_WORKSPACE:?}"
 version="$(awk '$1 == "viceroy" {print $2}' .tool-versions)"
-test "$version" = 0.22.0
+test "$version" = 0.23.0
 RUSTUP_TOOLCHAIN="$(awk '$1 == "rust" {print $2}' .tool-versions)"
 export RUSTUP_TOOLCHAIN
 export ASDF_RUST_VERSION="$RUSTUP_TOOLCHAIN"
@@ -82,7 +82,7 @@ case "${1:-}" in
     export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
     cargo fetch --locked --manifest-path "$source/Cargo.toml"
     # Never cache a passing result: discovery and execution run even on exact hits.
-    regressions=$'body::tests::readiness_preserves_bytes_without_polling_the_source_again\nbody::tests::readiness_preserves_between_bytes_timeout_without_repolling_source\nconfig::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow\nobject_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner\nobject_store::tests::test_kv_store_generation_match_requires_live_item'
+    regressions=$'body::tests::readiness_preserves_bytes_without_polling_the_source_again\nbody::tests::readiness_preserves_between_bytes_timeout_without_repolling_source\nbody::tests::readiness_empty_frames_yield_to_the_selection_timer\nbody::tests::readiness_decoder_no_output_yields_to_the_selection_timer\nconfig::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow\nobject_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner\nobject_store::tests::test_kv_store_generation_match_requires_live_item'
     bash scripts/run_test_nonzero.sh "$regressions" cargo test --offline --locked --manifest-path "$source/Cargo.toml" -p viceroy-lib --lib
     cargo build --offline --locked --manifest-path "$source/Cargo.toml" -p viceroy
     executable="$CARGO_TARGET_DIR/debug/viceroy"

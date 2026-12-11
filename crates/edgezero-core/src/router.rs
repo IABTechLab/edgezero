@@ -2035,10 +2035,6 @@ mod pre_dispatch_tests {
             }
         }
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropCount {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);

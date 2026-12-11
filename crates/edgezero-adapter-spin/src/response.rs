@@ -1115,10 +1115,6 @@ mod tests {
         Write,
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for MockIo {
         fn drop(&mut self) {
             let drops = self.0.borrow().drops;
@@ -1788,7 +1784,11 @@ mod tests {
         assert!(!fallback.transmits_body);
         committer.run_task();
 
-        assert!(state.borrow().accepted.is_empty());
+        assert!(
+            state.borrow().accepted.is_empty(),
+            "{:?}",
+            state.borrow().accepted
+        );
         let reports = observer.reports();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].outcome, ResponseEgressOutcome::DeadlineExceeded);
@@ -1855,10 +1855,6 @@ mod tests {
     #[test]
     fn suppressed_application_source_is_dropped_without_polling() {
         struct DropSignal(Rc<Cell<usize>>);
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.set(self.0.get() + 1);
@@ -1908,7 +1904,11 @@ mod tests {
 
         assert_eq!(polls.get(), 0);
         assert_eq!(drops.get(), 1);
-        assert!(state.borrow().accepted.is_empty());
+        assert!(
+            state.borrow().accepted.is_empty(),
+            "{:?}",
+            state.borrow().accepted
+        );
         assert_eq!(observer.reports()[0].bytes_written, 0);
     }
 }

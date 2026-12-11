@@ -202,7 +202,6 @@ struct Driving {
     previous_wait: Option<WaitFactory>,
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for Driving {
     fn drop(&mut self) {
         self.active.set(self.previous);
@@ -515,7 +514,6 @@ impl<T: Transport + 'static> Progress<T> {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl<T: Transport> Drop for TimerLease<T> {
     fn drop(&mut self) {
         let retired = self.progress.state.borrow_mut().timers.remove(&self.id);
@@ -592,7 +590,6 @@ impl<T: Transport + 'static> Lease<T> {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl<T: Transport> Drop for Lease<T> {
     fn drop(&mut self) {
         let retired = self
@@ -1156,7 +1153,6 @@ mod tests {
         released: Rc<Cell<usize>>,
         remaining: usize,
     }
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Handle {
         fn drop(&mut self) {
             self.released.set(self.released.get() + 1);
@@ -1214,7 +1210,6 @@ mod tests {
 
     struct ReentrantWake;
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for ReentrantWake {
         fn drop(&mut self) {
             run_waker_action();
@@ -1842,7 +1837,11 @@ mod tests {
         *now.lock().unwrap() = started + Duration::from_millis(150);
         assert_eq!(completed_at, completed);
         assert_eq!(released.get(), 64);
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
     }
 
     #[test]
@@ -1874,7 +1873,11 @@ mod tests {
         let receiver = callback
             .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started, 257));
         assert_eq!(dispatched.get(), 257, "eager launch reaches every slot");
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
         drop(receiver);
     }
 
@@ -1912,7 +1915,11 @@ mod tests {
             let mut receiver = callback
                 .with(|| schedule_batch(&callback.scope(), source, &progress, &time, started, 129));
             assert_eq!(dispatched.get(), 130, "setup must not stop at a ready item");
-            assert!(observed.borrow().waits.is_empty());
+            assert!(
+                observed.borrow().waits.is_empty(),
+                "{:?}",
+                observed.borrow().waits
+            );
             assert!(matches!(
                 receiver
                     .as_mut()
@@ -2037,7 +2044,11 @@ mod tests {
         );
         assert!(pending.is_ready(), "the original outcome remains cached");
         assert_eq!(observed.borrow().polls, [1]);
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
         assert_eq!(released.get(), 1);
         assert_eq!(
             block_on(pending.collect()).unwrap_err().message(),
@@ -2108,7 +2119,11 @@ mod tests {
                     OutboundBatchCheck::Pending
                 ));
             }
-            assert!(observed.borrow().waits.is_empty());
+            assert!(
+                observed.borrow().waits.is_empty(),
+                "{:?}",
+                observed.borrow().waits
+            );
             assert_eq!(released.get(), 2);
             drop(batch);
             assert_eq!(released.get(), 3, "pending sibling is released once");
@@ -2158,7 +2173,11 @@ mod tests {
                 length
             );
             assert_eq!(observed.borrow().reads.len(), reads);
-            assert!(observed.borrow().waits.is_empty());
+            assert!(
+                observed.borrow().waits.is_empty(),
+                "{:?}",
+                observed.borrow().waits
+            );
             assert_eq!(released.get(), 2);
         }
     }
@@ -2218,7 +2237,11 @@ mod tests {
             result.outcome.unwrap().body().as_bytes().unwrap().len(),
             length
         );
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
     }
 
     fn buffered_readiness_pipeline(
@@ -2309,7 +2332,11 @@ mod tests {
         };
         *now.lock().unwrap() = entered + Duration::from_millis(50);
         assert_eq!(completed_at, entered + Duration::from_millis(7));
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
         assert_eq!(released.get(), 1);
     }
 
@@ -2375,7 +2402,11 @@ mod tests {
             item.result().outcome,
             Err(EdgeError::BadGateway { .. })
         ));
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
         drop(batch);
         assert_eq!(released.get(), 2);
     }
@@ -2520,7 +2551,11 @@ mod tests {
                 Poll::Ready(Ok(Poll::Pending))
             ));
         }
-        assert!(observed.borrow().reads.is_empty());
+        assert!(
+            observed.borrow().reads.is_empty(),
+            "{:?}",
+            observed.borrow().reads
+        );
         observed.borrow_mut().blocked_body = None;
         observed.borrow_mut().spurious_heads = 1;
         observed.borrow_mut().advance_on_head = Some((2, entered + Duration::from_millis(150)));
@@ -2685,7 +2720,11 @@ mod tests {
             "retained error must win before polling decoded body again"
         );
         assert_eq!(observed.borrow().reads, [1]);
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
         drop(receivers);
         assert_eq!(released.get(), 2);
     }
@@ -2857,7 +2896,11 @@ mod tests {
             ));
         }
         assert_eq!(released.get(), durations.len());
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
     }
 
     #[test]
@@ -2887,7 +2930,11 @@ mod tests {
             pending.is_ready(),
             "already-ready buffered work finishes without waiting"
         );
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
         let deadline = budget(&now, 20, BudgetSource::Default).deadline;
         block_on(
             callback.run(
@@ -2944,7 +2991,11 @@ mod tests {
             0,
             "stream owns its transport after successful collection"
         );
-        assert!(observed.borrow().reads.is_empty());
+        assert!(
+            observed.borrow().reads.is_empty(),
+            "{:?}",
+            observed.borrow().reads
+        );
         assert_eq!(
             block_on(collected.into_bytes_bounded(42)).unwrap().len(),
             42
@@ -3067,7 +3118,11 @@ mod tests {
             let mut operation = Box::pin(progress.drive(source));
             let mut context = Context::from_waker(Waker::noop());
             assert!(operation.as_mut().poll(&mut context).is_pending());
-            assert!(observed.borrow().waits.is_empty());
+            assert!(
+                observed.borrow().waits.is_empty(),
+                "{:?}",
+                observed.borrow().waits
+            );
             assert_eq!(
                 progress
                     .state
@@ -3130,8 +3185,16 @@ mod tests {
                 .is_pending()
         );
         assert_eq!(child_observed.borrow().waits, [200]);
-        assert!(middle_observed.borrow().waits.is_empty());
-        assert!(parent_observed.borrow().waits.is_empty());
+        assert!(
+            middle_observed.borrow().waits.is_empty(),
+            "{:?}",
+            middle_observed.borrow().waits
+        );
+        assert!(
+            parent_observed.borrow().waits.is_empty(),
+            "{:?}",
+            parent_observed.borrow().waits
+        );
         assert_eq!(*now.lock().expect("clock"), selected.deadline.instant());
         drop(operation);
         assert!(matches!(
@@ -3183,7 +3246,11 @@ mod tests {
         assert!(parent.state.borrow().slots.is_empty());
         assert!(parent.state.borrow().timers.is_empty());
         assert_eq!(child_observed.borrow().waits, [200]);
-        assert!(parent_observed.borrow().waits.is_empty());
+        assert!(
+            parent_observed.borrow().waits.is_empty(),
+            "{:?}",
+            parent_observed.borrow().waits
+        );
         assert_eq!(*now.lock().expect("clock"), selected.deadline.instant());
         assert!(matches!(
             operation.as_mut().poll(&mut context),
@@ -3214,14 +3281,22 @@ mod tests {
         }));
         assert!(operation.as_mut().poll(&mut context).is_pending());
         assert_eq!(child_observed.borrow().polls, [101]);
-        assert!(parent_observed.borrow().waits.is_empty());
+        assert!(
+            parent_observed.borrow().waits.is_empty(),
+            "{:?}",
+            parent_observed.borrow().waits
+        );
         wake_count.0.store(0, Ordering::SeqCst);
         assert!(operation.as_mut().poll(&mut context).is_pending());
         assert!(
             wake_count.0.load(Ordering::SeqCst) > 0,
             "a ready child must wake its parent"
         );
-        assert!(parent_observed.borrow().waits.is_empty());
+        assert!(
+            parent_observed.borrow().waits.is_empty(),
+            "{:?}",
+            parent_observed.borrow().waits
+        );
         drop(operation);
         drop(parent_head);
         assert_eq!(released.get(), 2);
@@ -3284,7 +3359,11 @@ mod tests {
         let mut operation = Box::pin(parent.drive(child.drive(child_head.receive())));
         assert!(operation.as_mut().poll(&mut context).is_pending());
         assert_eq!(child_observed.borrow().waits, [50]);
-        assert!(parent_observed.borrow().waits.is_empty());
+        assert!(
+            parent_observed.borrow().waits.is_empty(),
+            "{:?}",
+            parent_observed.borrow().waits
+        );
         drop(operation);
         assert!(matches!(
             block_on(live.receive()),
@@ -3339,12 +3418,20 @@ mod tests {
                     child_observed.borrow().polls.is_empty(),
                     "expired ancestor must precede opaque host polling"
                 );
-                assert!(child_observed.borrow().waits.is_empty());
+                assert!(
+                    child_observed.borrow().waits.is_empty(),
+                    "{:?}",
+                    child_observed.borrow().waits
+                );
             } else {
                 assert_eq!(child_observed.borrow().polls, [0]);
                 assert_eq!(child_observed.borrow().waits, [1]);
             }
-            assert!(parent_observed.borrow().waits.is_empty());
+            assert!(
+                parent_observed.borrow().waits.is_empty(),
+                "{:?}",
+                parent_observed.borrow().waits
+            );
             assert_eq!(*now.lock().expect("clock"), selected.deadline.instant());
             drop(operation);
             assert!(matches!(
@@ -3419,7 +3506,11 @@ mod tests {
             drop(timer);
         }))
         .expect("ready operation");
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
         assert!(progress.state.borrow().timers.is_empty());
     }
 
@@ -3579,7 +3670,11 @@ mod tests {
         );
         let error = block_on(progress.drive(collect(source))).expect_err("invalid selection");
         assert!(matches!(error, EdgeError::Internal { .. }));
-        assert!(observed.borrow().reads.is_empty());
+        assert!(
+            observed.borrow().reads.is_empty(),
+            "{:?}",
+            observed.borrow().reads
+        );
         assert_eq!(released.get(), 1);
     }
 
@@ -3660,7 +3755,11 @@ mod tests {
             block_on(progress.drive(collect(source))),
             Err(EdgeError::Internal { .. })
         ));
-        assert!(observed.borrow().domains.is_empty());
+        assert!(
+            observed.borrow().domains.is_empty(),
+            "{:?}",
+            observed.borrow().domains
+        );
         assert_eq!(released.get(), 1);
     }
 
@@ -3738,7 +3837,11 @@ mod tests {
         );
         assert_eq!(observed.borrow().polls, [101, 101, 101]);
         assert_eq!(observed.borrow().domains, [vec![101], vec![101], vec![101]]);
-        assert!(observed.borrow().reads.is_empty());
+        assert!(
+            observed.borrow().reads.is_empty(),
+            "{:?}",
+            observed.borrow().reads
+        );
         assert_eq!(released.get(), 1);
     }
 
@@ -3769,9 +3872,21 @@ mod tests {
         drop(progress.head(handle(101, 0, false, &released), selected));
         drop(progress.body(handle(102, 10, false, &released), selected));
         assert_eq!(released.get(), 2);
-        assert!(observed.borrow().reads.is_empty());
-        assert!(observed.borrow().polls.is_empty());
-        assert!(observed.borrow().waits.is_empty());
+        assert!(
+            observed.borrow().reads.is_empty(),
+            "{:?}",
+            observed.borrow().reads
+        );
+        assert!(
+            observed.borrow().polls.is_empty(),
+            "{:?}",
+            observed.borrow().polls
+        );
+        assert!(
+            observed.borrow().waits.is_empty(),
+            "{:?}",
+            observed.borrow().waits
+        );
     }
 
     #[test]

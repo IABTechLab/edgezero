@@ -531,7 +531,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for TestTimer {
         fn drop(&mut self) {
             self.state

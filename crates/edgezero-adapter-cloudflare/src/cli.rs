@@ -1501,27 +1501,31 @@ mod tests {
             let document = source
                 .parse::<toml_edit::DocumentMut>()
                 .expect("Wrangler TOML");
-            let flags = document
+            // workerd reports a flag that the compatibility date already enables as redundant.
+            let flags: Vec<&str> = document
                 .get("compatibility_flags")
                 .and_then(toml_edit::Item::as_array)
-                .expect("explicit compatibility flags");
+                .map_or_else(Vec::new, |flags| {
+                    flags.iter().filter_map(toml_edit::Value::as_str).collect()
+                });
             let date = document
                 .get("compatibility_date")
                 .and_then(toml_edit::Item::as_str)
                 .expect("explicit compatibility date");
             assert_eq!(
-                flags
-                    .iter()
-                    .any(|value| value.as_str() == Some("enable_weak_ref")),
+                flags.contains(&"enable_weak_ref"),
                 date < "2025-05-05",
                 "weak references are enabled by default from 2025-05-05"
             );
             assert_eq!(
-                flags
-                    .iter()
-                    .any(|value| value.as_str() == Some("cache_option_enabled")),
+                flags.contains(&"cache_option_enabled"),
                 date < "2024-11-11",
                 "OutboundCachePolicy::Bypass sets the fetch cache option, enabled by default from 2024-11-11"
+            );
+            assert_eq!(
+                flags.contains(&"enable_request_signal"),
+                date < "2026-11-17",
+                "incoming-request cancellation is enabled by default from 2026-11-17"
             );
         }
     }

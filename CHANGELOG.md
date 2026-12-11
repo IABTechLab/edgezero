@@ -2,6 +2,91 @@
 
 ## Unreleased
 
+### Toolchain and dependency upgrades
+
+- The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
+  `rest_pattern_accessible_field` restriction lint is allowed workspace-wide; generated
+  projects that copy EdgeZero's strict lint table need the same allow.
+- Node.js moves to `26.15.0` (the active LTS line) for docs, wrangler and scaffolded Cloudflare
+  projects; the docs toolchain moves to the newest releases of its dev dependencies.
+- Fastly CLI moves to `17.3.0` in `.tool-versions`, scaffolded Fastly projects and the deploy
+  action's verified installer pin.
+- Spin CLI moves to `4.3.1` (verified tarball digest in CI) and Wasmtime, the wasm32-wasip2 test
+  runner, to `51.0.1`. Spin's local KV schema is byte-identical at 4.3.1, so `config push --adapter
+  spin --local` is unchanged.
+- **Behavior change:** on Spin, a request-completion failure whose code does not describe the
+  request body (Wasmtime 50 and later repeat the response future's error there) now waits for the
+  response future. Without a response head, the failure reports the response's error in the `Send`
+  phase instead of `RequestBodyUpload`. Body-size and trailer codes, and failures after a head
+  arrived, keep `RequestBodyUpload`.
+- Crates move to their latest releases: `reqwest 0.13.5` with `base64 0.23`, `rustls 0.23.48`,
+  `tokio-rustls 0.26.6`, `toml 1.2`, `walkdir 3` and `rusqlite 0.43`, whose bundled SQLite moves
+  from 3.53.2 to 3.54.1 for the Spin local config writer. The test harness moves to `nix 0.32`,
+  `sha2 0.11` and `syn 3`.
+- **Breaking:** the native AWS stores move to `aws-config 1.14.0`, the DynamoDB SDK `1.143.0`, the
+  Secrets Manager SDK `1.132.0`, `aws-smithy-runtime-api 1.22.3` and `aws-types 1.8.0`, and their
+  clients to behavior version `v2026_11_17`. Retries use Retry Behavior 2.1 (50 ms base backoff for
+  non-throttling errors; HTTP 5xx no longer poisons connections), and requests get a default
+  5-minute read timeout until response headers arrive. Applications that name an earlier
+  `BehaviorVersion` under `deny(warnings)` must move to `v2026_11_17` or allow `deprecated`.
+- **Breaking:** Axum's local KV store moves to `redb 5.0.1`. redb 5 encodes `Option<&str>`
+  differently, so a `.edgezero/kv-*.redb` file holding KV records written by an earlier release
+  fails to open, and startup fails with `file format upgrade required`; delete it to start empty.
+  Plain KV values still open.
+- Standalone Viceroy moves to `0.23.0` in `.tool-versions` and scaffolded Fastly projects. The
+  local runtime patch is rebased as `patches/viceroy/0.23.0-body-readiness.patch`: upstream now
+  keeps readiness errors and skips empty frames, so the body repair only makes readiness yield
+  after an empty frame from a live source. The timeout-readback and conditional KV insert repairs
+  carry over unchanged, and CI's repair guard also requires both timer tests, plain and
+  compressed, which fail on stock 0.23.0.
+- The pinned response-decoder stack moves to `async-compression 0.4.54`,
+  `compression-codecs 0.4.49`, `compression-core 0.4.34`, `brotli 9.1.5`,
+  `brotli-decompressor 6.4.2`, `alloc-no-stdlib 3.0.0`, `alloc-stdlib 0.3.0`, `flate2 1.1.11`,
+  `miniz_oxide 0.9.1`, `crc32fast 1.5.6` and `simd-adler32 0.3.10`. Both decoder memory audits were repeated. The
+  Brotli subtotal rises from 3,442,530 to 13,610,932 bytes, because the decoder now regrows its
+  ring buffer and keeps the previous ring live while copying. The 16 MiB
+  `BROTLI_DECODER_FIXED_CHARGE_BYTES` still covers it, and the flate subtotal and charge are
+  unchanged.
+- **Behavior change:** the pinned Brotli decoder is now strict (RFC 7932). An upstream `br`
+  response that uses the large-window extension (RFC 9841) fails as `bad_gateway` with reason
+  `Decode(Brotli)` even within `max_brotli_window_bits` and `max_decoder_bytes`; it used to
+  decode. Over-limit windows still fail first with `BrotliWindow` or `DecoderMemory`.
+- `http` moves to `1.6.0`, `hyper` to `1.13.1`, `bytes` to `1.12.2` and `serde_json` to
+  `1.0.157`; scaffolded projects pin `bytes = "=1.12.2"`. The Axum receive-scratch, header-map
+  and config-store JSON decoder allocation audits were repeated on Rust 1.100.1. Their
+  formulas still hold, but http 1.6 now heap-allocates one node per header map for the
+  duplicate list and adaptive hash state. `parser_header_map_allocation_bytes()` therefore
+  charges `size_of::<RandomState>()` plus eight machine words more, which is 80 bytes on 64-bit
+  hosts. Hyper 1.13 rejects bare-LF line endings in chunked trailers.
+- **Behavior change:** Axum outbound no longer rejects an upstream response that carries both
+  `Transfer-Encoding` and `Content-Length`. Hyper 1.13's client drops `Content-Length` when
+  `Transfer-Encoding` is present (RFC 9112 §6.3), so core's ambiguous-framing check (502 with
+  reason `Protocol`) never sees both fields on Axum, and the body decodes by its transfer coding.
+  The check still applies to any transport that passes both fields through.
+- **Behavior change:** with http 1.6, `HeaderValue::from_str` and `TryFrom<&str | String>`
+  reject non-ASCII characters. Build opaque (obs-text) field values with
+  `HeaderValue::from_bytes` instead. Every adapter builds received field values from bytes, so
+  wire values are unaffected.
+- **Breaking:** The Cloudflare adapter and scaffolded projects pin `worker = "=0.9.0"`, with
+  `wasm-streams` `0.7.1` and `wasm-bindgen` `0.2.130`. Cloudflare applications must build with
+  worker-build `0.9`, which rejects `worker` 0.8 (worker-build 0.8 rejects `worker` 0.9), and need
+  Wrangler `4.159` or newer. `worker` 0.9 imports `tracing` from `cloudflare:workers`, so under
+  Wrangler 4.84 or older the Worker fails to load; releases before 4.159 bundle a workerd without
+  the `tracing.withActiveSpan` that keeps handler work in the request's Workers Observability
+  span. The adapter schedules after-response and response-delivery tasks through the raw
+  `waitUntil`, so unlike `worker::Context::wait_until` they do not re-enter that span. When the
+  host rejects a registration, where `worker::Context::wait_until` panics, after-response
+  scheduling returns an error and response delivery fails before handoff, without polling the task.
+  Scaffolded projects and app-demo move `compatibility_date` from `2023-05-01` to `2026-12-07`,
+  the date of the workerd that Wrangler 4.172.1 bundles, and drop `enable_request_signal`,
+  `enable_weak_ref` and `cache_option_enabled`, which that date enables by default. New scaffolds
+  therefore need Wrangler 4.172.1 or newer, whose bundled workerd supports that date.
+  Applications that keep an older date keep the flags their date predates.
+- The Fastly adapter and the CLI replace `chrono`, unmaintained per RUSTSEC-2026-0543, with
+  `time` 0.3, which the Fastly SDK and `simple_logger` already use. Fastly log timestamps,
+  `config gc` age parsing and the `generated_at` field of config blobs keep their exact formats.
+  `chrono` now enters only through `worker` 0.9 in Cloudflare builds.
+
 ### Axum diagnostics and proxy trust
 
 - **Breaking:** Managed Axum hosting now removes raw `Forwarded` and every `X-Forwarded-*`

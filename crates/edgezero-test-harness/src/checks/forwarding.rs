@@ -169,11 +169,17 @@ mod tests {
         let mut records = records();
         let macro_record = serde_json::json!({"reason":"compiler-artifact", "target":{"name":"async_trait","kind":["proc-macro"]},"filenames":["/custom target/debug/deps/libasync_trait.dylib"]});
         records.push(macro_record.clone());
+        let artifact = core_artifact(&cargo_output(&records), &crate::repository_root()).unwrap();
         assert_eq!(
-            core_artifact(&cargo_output(&records), &crate::repository_root())
-                .unwrap()
-                .async_trait,
+            artifact.async_trait,
             Some("/custom target/debug/deps/libasync_trait.dylib".into())
+        );
+        assert!(
+            artifact
+                .dependencies
+                .contains(std::path::Path::new("/custom target/debug/deps")),
+            "{:?}",
+            artifact.dependencies
         );
         records.push(macro_record);
         assert!(core_artifact(&cargo_output(&records), &crate::repository_root()).is_err());
@@ -188,16 +194,27 @@ mod tests {
             Artifact {
                 async_trait: None,
                 library: "/custom target/debug/libedgezero_core.rlib".into(),
-                dependencies: "/custom target/debug/deps".into(),
+                dependencies: ["/custom target/debug".into()].into(),
                 edition: "2024".into(),
             }
         );
         records[0]["filenames"] = serde_json::json!(["/elsewhere/deps/libedgezero_core-123.rlib"]);
+        records.insert(
+            0,
+            serde_json::json!({"reason":"compiler-artifact",
+            "target":{"name":"futures_util","kind":["lib"]},
+            "filenames":["/elsewhere/build/futures-util/abc/out/libfutures_util-abc.rlib",
+                "/elsewhere/build/futures-util/abc/out/libfutures_util-abc.rmeta"]}),
+        );
         assert_eq!(
             core_artifact(&cargo_output(&records), &root)
                 .unwrap()
                 .dependencies,
-            std::path::Path::new("/elsewhere/deps")
+            [
+                "/elsewhere/build/futures-util/abc/out".into(),
+                "/elsewhere/deps".into()
+            ]
+            .into()
         );
     }
 

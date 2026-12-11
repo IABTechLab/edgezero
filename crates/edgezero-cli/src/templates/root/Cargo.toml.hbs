@@ -36,6 +36,9 @@ missing_docs_in_private_items = "allow"
 # `inline_modules` flags every `#[cfg(test)] mod tests { .. }` block. Colocated
 # tests are the mainstream Rust idiom (std, tokio, serde); keep them in place.
 inline_modules = "allow"
+# `rest_pattern_accessible_field` would replace every `{ .. }` pattern with one
+# `field: _` per skipped field, breaking matches whenever a field is added.
+rest_pattern_accessible_field = "allow"
 
 # Style / formatting -- match idiomatic Rust conventions.
 implicit_return = "allow"

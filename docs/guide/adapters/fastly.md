@@ -6,7 +6,7 @@ Deploy EdgeZero applications to Fastly's Compute@Edge platform using WebAssembly
 
 - [Fastly CLI](https://developer.fastly.com/learning/compute/#install-the-fastly-cli)
 - Rust `wasm32-wasip1` target: `rustup target add wasm32-wasip1`
-- [Viceroy](https://github.com/fastly/Viceroy) 0.22.0 for local execution and testing
+- [Viceroy](https://github.com/fastly/Viceroy) 0.23.0 for local execution and testing
 
 The adapter pins the Fastly SDK to 0.13.3. Older Viceroy releases may reject its
 host imports before application code executes; use the repository's pinned runtime.
@@ -617,7 +617,7 @@ A handle retained from an earlier request is rejected rather than queued into a 
 Run contract tests for the Fastly adapter:
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked
+cargo install viceroy --version 0.23.0 --locked
 export CARGO_TARGET_WASM32_WASIP1_RUNNER="viceroy run"
 
 # Run tests
@@ -628,8 +628,8 @@ This installs the stock reference runtime. The bounded-readiness, subsequent-rea
 backend timeout setter/getter readback legs instead
 require the explicitly selected, hash-verified [tracked Viceroy repair](https://github.com/IABTechLab/edgezero/blob/main/patches/viceroy/README.md).
 Select that binary through `CARGO_TARGET_WASM32_WASIP1_RUNNER` and the harness's `VICEROY_BIN`;
-do not cite stock 0.22.0 as bounded-read or timeout-readback evidence. The SDK readback assertions
-are intentional: the tracked repair implements those hostcalls, while stock 0.22.0 does not.
+do not cite stock 0.23.0 as bounded-read or timeout-readback evidence. The SDK readback assertions
+are intentional: the tracked repair implements those hostcalls, while stock 0.23.0 does not.
 The shared version string alone cannot identify the repaired binary. This local selection does not change installed
 runtime pins or establish hosted Fastly guarantees.
 
@@ -704,7 +704,7 @@ measured from `Serve` construction, including time before the first callback.
 `with_timeout` bounds only the idle wait for the next request; it does not bound
 handler or backend time. If your service is billed by memory × wall-clock time,
 idle waiting is billed too. Limits do not guarantee reuse; any request may start a
-fresh sandbox. The fixtures pin standalone Viceroy 0.22.0; any observed per-guest
+fresh sandbox. The fixtures pin standalone Viceroy 0.23.0; any observed per-guest
 request ceiling belongs to that runtime and run, not to the SDK request limit.
 `edgezero serve` runs `fastly compute serve`, whose bundled Viceroy can differ.
 Record the executable and observed reuse; recheck local ceilings when pins

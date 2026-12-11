@@ -98,10 +98,6 @@ mod tests {
             }
         }
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DynamoFixture {
             fn drop(&mut self) {
                 self.stop.store(true, Ordering::Relaxed);
@@ -385,10 +381,6 @@ mod tests {
             }
         }
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for GeneratedApp {
             fn drop(&mut self) {
                 if self.child.try_wait().ok().flatten().is_none() {

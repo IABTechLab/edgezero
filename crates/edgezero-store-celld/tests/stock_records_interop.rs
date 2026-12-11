@@ -49,10 +49,6 @@ mod tests {
         _directory: TempDir,
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable and conflicts with the required drop method"
-    )]
     impl Drop for LocalService {
         fn drop(&mut self) {
             #[cfg(unix)]
@@ -231,10 +227,6 @@ mod tests {
         mutations: Arc<AtomicUsize>,
         task: JoinHandle<()>,
     }
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable and conflicts with the required drop method"
-    )]
     impl Drop for LoseMutationReply {
         fn drop(&mut self) {
             self.task.abort();

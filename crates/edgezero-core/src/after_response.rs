@@ -98,7 +98,7 @@ impl AfterResponseHandle {
         }
         if self
             .accepted
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |accepted| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |accepted| {
                 (accepted < MAX_AFTER_RESPONSE_TASKS).then(|| accepted.saturating_add(1))
             })
             .is_err()
@@ -206,10 +206,6 @@ mod tests {
 
     struct DropProbe(Rc<Cell<bool>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.set(true);

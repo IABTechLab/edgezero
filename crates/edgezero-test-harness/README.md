@@ -33,8 +33,8 @@ Neither passing a local runtime suite nor green CI establishes hosted qualificat
 
 Fastly CI selects the tracked [Viceroy repair](../../patches/viceroy/README.md) explicitly
 through `VICEROY_BIN` and the WASIp1 Cargo runner. It requires the repair's actual SDK timeout
-setter/getter readback as well as bounded body readiness; stock Viceroy 0.21.0 has the same
-version text but lacks those hostcalls. Keep the SDK assertions and verify the selected binary,
+setter/getter readback as well as bounded body readiness; stock Viceroy 0.23.0 has the same
+version text, but its timeout getters report `NotAvailable`. Keep the SDK assertions and verify the selected binary,
 rather than substituting helper-setting readback or treating stock-runtime failure as a pass.
 
 Fastly's existing wire and lifetime commands execute the single-request qualification binary,
