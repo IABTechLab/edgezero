@@ -4212,7 +4212,13 @@ fn list_config_store_entries(store_id: &str) -> Result<Vec<ConfigStoreItem>, Str
 /// OLDER: a true age of 59.002s (created `...:42.998Z`) would compute as 60s and
 /// pass a 60s `--older-than` almost a full second early. Rounding creation UP
 /// keeps the computed age conservative -- a key never ages into deletion early.
+///
+/// The date and time must be separated by `T`, `t` or a space. `time` accepts any byte there,
+/// and a malformed listing stamp must stop GC planning rather than supply an age.
 fn parse_rfc3339_secs(raw: &str) -> Option<u64> {
+    if !matches!(raw.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+        return None;
+    }
     let stamp = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
     let secs = stamp.unix_timestamp();
     let rounded_up = if stamp.nanosecond() > 0 {
@@ -10335,6 +10341,20 @@ build = \"cargo build --release\"
         assert_eq!(parse_rfc3339_secs("2026-01-01T00:00:42.000Z"), Some(whole));
     }
 
+    #[test]
+    fn parse_rfc3339_secs_accepts_only_t_or_space_between_date_and_time() {
+        let whole = parse_rfc3339_secs("2026-01-01T00:00:42Z").expect("whole");
+        for separator in 0_u8..=0x7f {
+            let raw = format!("2026-01-01{}00:00:42Z", char::from(separator));
+            let expected = matches!(separator, b'T' | b't' | b' ').then_some(whole);
+            assert_eq!(
+                parse_rfc3339_secs(&raw),
+                expected,
+                "separator {separator:#04x}"
+            );
+        }
+    }
+
     // ---------- push_config_entries (dry-run + error paths) ----------
 
     #[test]
@@ -13912,32 +13932,36 @@ echo 'unexpected' >&2; exit 1
     #[test]
     fn gc_fails_closed_on_unreadable_timestamp() {
         let _lock = path_mutation_guard().lock().expect("guard");
-        let dir = tempdir().expect("tempdir");
-        let oplog = dir.path().join("ops.log");
 
         let live = gen_envelope("live");
         let dead = gen_envelope("dead");
         let mut listing = vec![listed_root(TEST_CONFIG_ID, &live, 3_600)];
         listing.extend(listed_generation(TEST_CONFIG_ID, &live, 3_600));
-        // An orphan whose timestamp is garbage.
-        let dead_chunks = chunk_keys_of(TEST_CONFIG_ID, &dead);
-        for key in dead_chunks {
-            listing.push((key, "not-a-timestamp".to_owned(), "X".to_owned()));
+        // An orphan whose timestamp is garbage, or an old stamp with a separator RFC 3339
+        // does not use, which would otherwise make the orphan old enough to delete.
+        let old_with_bad_separator = stamp_secs_ago(172_800).replacen('T', "_", 1);
+        for stamp in ["not-a-timestamp", old_with_bad_separator.as_str()] {
+            let dir = tempdir().expect("tempdir");
+            let oplog = dir.path().join("ops.log");
+            let mut with_orphans = listing.clone();
+            for key in chunk_keys_of(TEST_CONFIG_ID, &dead) {
+                with_orphans.push((key, stamp.to_owned(), "X".to_owned()));
+            }
+
+            let fake = fake_fastly_gc(TEST_CONFIG_ID, &[], &with_orphans, None, false, &oplog);
+            let _path = PathPrepend::new(fake.path());
+
+            let err = run_gc(dir.path(), 86_400, false).expect_err("must fail closed");
+            assert!(
+                err.contains("unreadable") && err.contains("nothing was deleted"),
+                "`{stamp}` must refuse to reclaim: {err}"
+            );
+            let log = fs::read_to_string(&oplog).unwrap_or_default();
+            assert!(
+                !log.lines().any(|line| line.starts_with("delete ")),
+                "nothing may be deleted when `{stamp}` is unreadable; log:\n{log}"
+            );
         }
-
-        let fake = fake_fastly_gc(TEST_CONFIG_ID, &[], &listing, None, false, &oplog);
-        let _path = PathPrepend::new(fake.path());
-
-        let err = run_gc(dir.path(), 86_400, false).expect_err("must fail closed");
-        assert!(
-            err.contains("unreadable") && err.contains("nothing was deleted"),
-            "must refuse to reclaim: {err}"
-        );
-        let log = fs::read_to_string(&oplog).unwrap_or_default();
-        assert!(
-            !log.lines().any(|line| line.starts_with("delete ")),
-            "nothing may be deleted when the state is unreadable; log:\n{log}"
-        );
     }
 
     /// A root whose pointer cannot be classified fails CLOSED — we cannot know
