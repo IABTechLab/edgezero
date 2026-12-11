@@ -5003,6 +5003,69 @@ mod record_preparation_tests {
     }
 
     #[test]
+    fn records_tables_of_another_type_are_unavailable_not_an_upgrade() {
+        type CurrentRow<'row> = (&'row [u8], Option<&'row str>, u64, Option<u128>);
+        const CURRENT_ROWS: redb::TableDefinition<&str, CurrentRow<'static>> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const OTHER_ROWS: redb::TableDefinition<&str, u64> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const STATE: redb::TableDefinition<&str, (u64, &str, u32)> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        const OTHER_STATE: redb::TableDefinition<&str, u64> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        for mismatched in ["rows", "state"] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options().with_data_dir(root.path()).unwrap();
+            let path = root.path().join(kv_store_file_name(
+                &options.env_config().store_name("kv", "first"),
+            ));
+            let db = redb::Database::create(&path).unwrap();
+            let write = db.begin_write().unwrap();
+            if mismatched == "rows" {
+                write
+                    .open_table(OTHER_ROWS)
+                    .unwrap()
+                    .insert("group/key", 1)
+                    .unwrap();
+                write
+                    .open_table(STATE)
+                    .unwrap()
+                    .insert("state", (1, "groups", 1))
+                    .unwrap();
+            } else {
+                write
+                    .open_table(CURRENT_ROWS)
+                    .unwrap()
+                    .insert("group/key", (b"value".as_slice(), Some("etag"), 1, None))
+                    .unwrap();
+                write
+                    .open_table(OTHER_STATE)
+                    .unwrap()
+                    .insert("state", 1)
+                    .unwrap();
+            }
+            write.commit().unwrap();
+            drop(db);
+            let plan =
+                NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                    .unwrap();
+            let Err(error) = block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                plan,
+                &requirements(),
+            )) else {
+                panic!("a {mismatched} table of another type must not open");
+            };
+            assert_eq!(
+                error.to_string(),
+                "startup KV: first: database unavailable",
+                "a {mismatched} table of another type is not a redb upgrade"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_record_id_fails_before_opening_local_files() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
