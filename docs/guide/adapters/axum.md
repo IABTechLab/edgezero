@@ -603,8 +603,9 @@ space, delete the file in `.edgezero/`; the data is lost. See [KV Storage](/guid
 for the portable API.
 
 The store uses redb 5. A file that holds [KV records](/guide/kv-records) written by an
-earlier EdgeZero release (redb 4) fails to open, so startup fails; delete it to start
-empty. Plain KV values in such a file still open.
+earlier EdgeZero release (redb 4) fails to open, and startup reports
+`file format upgrade required`; delete the file to start empty. Plain KV values in such a
+file still open.
 
 ## Native store providers
 

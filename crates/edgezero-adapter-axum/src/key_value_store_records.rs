@@ -51,11 +51,13 @@ pub(super) fn initialize(store: &PersistentKvStore) -> Result<(), KvError> {
     let rows_exist = match read.open_table(ROWS) {
         Ok(_) => true,
         Err(TableError::TableDoesNotExist(_)) => false,
+        Err(TableError::TableTypeMismatch(_)) => return Err(upgrade_required()),
         Err(_) => return Err(KvError::Unavailable),
     };
     let state_exists = match read.open_table(STATE) {
         Ok(_) => true,
         Err(TableError::TableDoesNotExist(_)) => false,
+        Err(TableError::TableTypeMismatch(_)) => return Err(upgrade_required()),
         Err(_) => return Err(KvError::Unavailable),
     };
     if rows_exist != state_exists {
@@ -99,6 +101,10 @@ pub(super) fn initialize(store: &PersistentKvStore) -> Result<(), KvError> {
 
 fn invalid(message: &str) -> KvError {
     KvError::Validation(message.to_owned())
+}
+
+fn upgrade_required() -> KvError {
+    KvError::Internal(super::RecordsUpgradeRequired.into())
 }
 
 fn validate_partition(

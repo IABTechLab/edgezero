@@ -91,6 +91,11 @@ pub(crate) enum KvOpenFailure {
     UpgradeRequired,
 }
 
+/// A records table that an earlier release wrote in the encoding redb 5 no longer opens.
+#[derive(Debug, thiserror::Error)]
+#[error("file format upgrade required")]
+pub(crate) struct RecordsUpgradeRequired;
+
 impl KvOpenFailure {
     pub(crate) fn category(&self) -> &'static str {
         match self {

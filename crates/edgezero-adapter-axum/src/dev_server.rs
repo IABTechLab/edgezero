@@ -68,7 +68,7 @@ use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
 use crate::geo::{self, NativeGeo};
 use crate::ingress_config::AxumIngressConfig;
 use crate::ja4::{Ja4Selection, TrustedJa4Header};
-use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
+use crate::key_value_store::{KvOpenFailure, PersistentKvStore, RecordsUpgradeRequired};
 use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeStoreSource};
 use crate::outbound::AxumOutboundClient;
 use crate::response::EgressConnection;
@@ -586,10 +586,13 @@ fn kv_handle_from_path_with_records(
     Ok(KvHandle::new(kv_store))
 }
 
-/// Keeps a record-bound open's unavailable storage distinct from its format checks.
+/// Keeps a record-bound open's unavailable storage and pre-redb-5 tables distinct from its
+/// format checks.
 fn record_open_failure(error: KvError) -> KvOpenFailure {
     if matches!(error, KvError::Unavailable) {
         KvOpenFailure::Unavailable
+    } else if matches!(&error, KvError::Internal(source) if source.is::<RecordsUpgradeRequired>()) {
+        KvOpenFailure::UpgradeRequired
     } else {
         KvOpenFailure::Initialize(error)
     }
@@ -4938,6 +4941,65 @@ mod record_preparation_tests {
             .require_records()
             .unwrap_err();
         block_on(assert_record_contract(&records, "group/"));
+    }
+
+    #[test]
+    fn records_written_before_redb_5_report_an_upgrade_and_keep_the_file() {
+        type LegacyRow<'row> = (
+            &'row [u8],
+            Option<redb::Legacy<&'row str>>,
+            u64,
+            Option<u128>,
+        );
+        const LEGACY_ROWS: redb::TableDefinition<&str, LegacyRow<'static>> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const STATE: redb::TableDefinition<&str, (u64, &str, u32)> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        let root = tempfile::tempdir().unwrap();
+        let options = options().with_data_dir(root.path()).unwrap();
+        let path = root.path().join(kv_store_file_name(
+            &options.env_config().store_name("kv", "first"),
+        ));
+        let legacy = redb::Database::create(&path).unwrap();
+        let write = legacy.begin_write().unwrap();
+        write
+            .open_table(LEGACY_ROWS)
+            .unwrap()
+            .insert("group/key", (b"value".as_slice(), Some("etag"), 1, None))
+            .unwrap();
+        write
+            .open_table(STATE)
+            .unwrap()
+            .insert("state", (1, "groups", 1))
+            .unwrap();
+        write.commit().unwrap();
+        drop(legacy);
+        let plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        let Err(error) = block_on(build_production_stores_with_records(
+            metadata(),
+            &options,
+            plan,
+            &requirements(),
+        )) else {
+            panic!("a records file from before redb 5 must not open");
+        };
+        assert_eq!(
+            error.to_string(),
+            "startup KV: first: file format upgrade required"
+        );
+        let reopened = redb::Database::create(&path).unwrap();
+        let read = redb::ReadableDatabase::begin_read(&reopened).unwrap();
+        let rows = read.open_table(LEGACY_ROWS).unwrap();
+        assert_eq!(
+            redb::ReadableTable::get(&rows, "group/key")
+                .unwrap()
+                .unwrap()
+                .value(),
+            (b"value".as_slice(), Some("etag"), 1, None),
+            "a failed open must not reset existing records"
+        );
     }
 
     #[test]

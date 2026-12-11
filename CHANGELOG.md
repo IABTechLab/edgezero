@@ -26,7 +26,8 @@
   `BehaviorVersion` under `deny(warnings)` must move to `v2026_11_17` or allow `deprecated`.
 - **Breaking:** Axum's local KV store moves to `redb 5.0.1`. redb 5 encodes `Option<&str>`
   differently, so a `.edgezero/kv-*.redb` file holding KV records written by an earlier release
-  fails to open (startup fails); delete it to start empty. Plain KV values still open.
+  fails to open, and startup fails with `file format upgrade required`; delete it to start empty.
+  Plain KV values still open.
 - Standalone Viceroy moves to `0.23.0` in `.tool-versions` and scaffolded Fastly projects. The
   local runtime patch is rebased as `patches/viceroy/0.23.0-body-readiness.patch`: upstream now
   keeps readiness errors and skips empty frames, so the body repair only makes readiness yield
