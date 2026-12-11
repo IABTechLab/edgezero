@@ -104,39 +104,42 @@ jobs:
       - name: Rust build-cache action tests
         run: .github/actions/setup-rust-build-cache/tests/run.sh
 
+  # Runs on every event: a skipped job here would also skip the restore jobs
+  # that need the seed, even when the seed itself runs.
   cache-smoke-scope:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       cache-changed: ${{ steps.paths.outputs.cache-changed }}
     steps:
       - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
           persist-credentials: false
 
       - name: Check cache-related paths
         id: paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          # Compare the tested PR merge commit to its first parent (the base).
-          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            .github/actions/setup-rust-build-cache/ \
-            .github/actions/build-app-cli/ \
-            .github/workflows/deploy-action.yml \
-            .tool-versions Cargo.toml Cargo.lock)
-          if [[ -n "$changed" ]]; then
-            echo 'cache-changed=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'cache-changed=false' >> "$GITHUB_OUTPUT"
+          # Pushes always run the cache smoke.
+          cache_changed=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            # Compare the tested PR merge commit to its first parent (the base).
+            changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+              .github/actions/setup-rust-build-cache/ \
+              .github/workflows/deploy-action.yml \
+              .tool-versions Cargo.toml Cargo.lock)
+            [[ -n "$changed" ]] || cache_changed=false
           fi
+          echo "cache-changed=$cache_changed" >> "$GITHUB_OUTPUT"
 
   # Exercise source reuse and revision-isolated target caching across real jobs.
   # Run-specific compiler inputs prevent accidental hits from older smoke runs.
   # The tiny per-run target archive lets downstream jobs verify exact restores.
   cache-restore-seed:
     needs: cache-smoke-scope
-    # Pushes skip the PR-only scope check, not the cache smoke.
-    if: ${{ !cancelled() && (github.event_name == 'push' || needs.cache-smoke-scope.outputs.cache-changed == 'true') }}
+    if: needs.cache-smoke-scope.outputs.cache-changed == 'true'
     runs-on: ubuntu-latest
     # Publication retries are bounded; bound hung builds and cache calls too.
     timeout-minutes: 20
