@@ -607,18 +607,32 @@ impl Adapter for SpinCliAdapter {
                 .native_name
                 .clone()
                 .unwrap_or_else(|| entry.key_value.to_ascii_lowercase());
+            // Implicit lookups supply a native name; legacy `#[secret]` leaves do not.
+            let native = entry.native_name.is_some();
             if !is_valid_spin_key(&spin_var) {
                 let reason = spin_key_rule_violation(&spin_var);
-                return Err(format!(
-                    "secret lookup at `{field}` does not reference a valid Spin variable name. {reason}. Use a conforming native name; the name is redacted.",
-                    field = entry.field_name,
-                ));
+                let field = &entry.field_name;
+                return Err(if native {
+                    format!(
+                        "secret lookup at `{field}` does not reference a valid Spin variable name. {reason}. Use a conforming native name; the name is redacted."
+                    )
+                } else {
+                    format!(
+                        "`#[secret]` field `{field}` does not reference a valid Spin variable name. {reason}. Pick a secret reference that conforms; its value is redacted."
+                    )
+                });
             }
             if let Some(prev_field) = seen.insert(spin_var.clone(), entry.field_name.as_str()) {
-                return Err(format!(
-                    "secret lookups at `{prev_field}` and `{this_field}` reference the same Spin variable; Spin's flat variable namespace cannot disambiguate them. Use distinct native names; the names are redacted.",
-                    this_field = entry.field_name,
-                ));
+                let this_field = &entry.field_name;
+                return Err(if native {
+                    format!(
+                        "secret lookups at `{prev_field}` and `{this_field}` reference the same Spin variable; Spin's flat variable namespace cannot disambiguate them. Use distinct native names; the names are redacted."
+                    )
+                } else {
+                    format!(
+                        "`#[secret]` fields `{prev_field}` and `{this_field}` reference the same Spin variable after lowercasing; Spin's flat variable namespace cannot disambiguate them. Pick distinct secret references; their values are redacted."
+                    )
+                });
             }
         }
         Ok(())
@@ -1723,6 +1737,59 @@ mod tests {
         assert!(
             !err.contains("shared_name") && err.contains("first") && err.contains("second"),
             "error names both fields without the shared value: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_typed_secrets_wording_matches_legacy_references_or_native_names() {
+        let legacy_invalid = SpinCliAdapter
+            .validate_typed_secrets(&[TypedSecretEntry::new("default", "api_token", "api-token")])
+            .unwrap_err();
+        assert!(
+            legacy_invalid.starts_with("`#[secret]` field `api_token`")
+                && legacy_invalid.contains("Pick a secret reference that conforms")
+                && !legacy_invalid.contains("native name"),
+            "{legacy_invalid}"
+        );
+        let legacy_collision = SpinCliAdapter
+            .validate_typed_secrets(&[
+                TypedSecretEntry::new("default", "first", "SHARED_NAME"),
+                TypedSecretEntry::new("default", "second", "shared_name"),
+            ])
+            .unwrap_err();
+        assert!(
+            legacy_collision.starts_with("`#[secret]` fields `first` and `second`")
+                && legacy_collision.contains("after lowercasing")
+                && legacy_collision.contains("Pick distinct secret references")
+                && !legacy_collision.contains("native name"),
+            "{legacy_collision}"
+        );
+
+        let native_invalid = SpinCliAdapter
+            .validate_typed_secrets(&[TypedSecretEntry::new("default", "owners[0]", "fictional")
+                .with_native_name("native-hyphen".to_owned())])
+            .unwrap_err();
+        assert!(
+            native_invalid.starts_with("secret lookup at `owners[0]`")
+                && native_invalid.contains("Use a conforming native name")
+                && !native_invalid.contains("#[secret]")
+                && !native_invalid.contains("native-hyphen"),
+            "{native_invalid}"
+        );
+        let native_collision = SpinCliAdapter
+            .validate_typed_secrets(&[
+                TypedSecretEntry::new("default", "owners[0]", "fictional_a")
+                    .with_native_name("native_shared".to_owned()),
+                TypedSecretEntry::new("default", "owners[1]", "fictional_b")
+                    .with_native_name("native_shared".to_owned()),
+            ])
+            .unwrap_err();
+        assert!(
+            native_collision.starts_with("secret lookups at `owners[0]` and `owners[1]`")
+                && native_collision.contains("Use distinct native names")
+                && !native_collision.contains("#[secret]")
+                && !native_collision.contains("native_shared"),
+            "{native_collision}"
         );
     }
 

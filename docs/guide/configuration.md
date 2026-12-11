@@ -442,9 +442,11 @@ runtime lookup scoping and destination restrictions.
 
 Host-side application CLIs can use `edgezero_cli::fastly_secrets`:
 
-- `context_from_manifest(path, service_id)` uses the same manifest-selected paths,
-  logical stores and variable defaults as deploy. Supply the effective application
-  manifest path, including any `EDGEZERO_MANIFEST` selection.
+- `context_from_manifest(path, service_id)` uses the same resolved target,
+  manifest-selected paths, logical stores and variable defaults as a production
+  deploy. Supply the effective application manifest path, including any
+  `EDGEZERO_MANIFEST` selection; a relative path resolves against the current
+  directory.
 - `resolve_resources(&context)` returns the selected service and comparable
   logical/physical resource metadata. **Every declared Config, KV and Secret
   Store must already exist**, even when the intended operation writes only one
@@ -453,17 +455,21 @@ Host-side application CLIs can use `edgezero_cli::fastly_secrets`:
   never the credential value. An operational error is distinct from absence.
   Repeated key checks currently repeat the listing.
 - `write_secret(resource_id, key, bytes, SecretWriteAction::Create)` uses POST;
-  `Replace` uses PATCH. The provider enforces the selected action without a
-  delete/recreate gap. Injectable `_with_transport` variants support fictional tests.
+  `Replace` uses PATCH. POST fails if the name exists and PATCH fails if it does
+  not; EdgeZero never deletes first or falls back between them. Fastly does not
+  document whether recreation is atomic for concurrent readers, so that remains
+  unverified. Injectable `_with_transport` variants support fictional tests.
 
 Credentials travel to curl through stdin, not argv. Errors redact provider bodies,
 transport text and stderr. Manifest-load errors include the path and error kind,
 not parser source. Explicit HTTP rejections are distinguished from uncertain
 outcomes; unclassified responses and transport failures remain uncertain. Writes
 are never retried automatically. The local `FASTLY_SECRET_MAX_BYTES` is 65,536 raw
-bytes before Base64; [Fastly documents the limit as "64KB"](https://www.fastly.com/documentation/reference/api/services/resources/secret-store-secret/)
-without disambiguating 64,000 versus 65,536 bytes. Exact provider boundary
-acceptance remains unverified.
+bytes (64 KiB) before Base64. The [secret store API reference](https://www.fastly.com/documentation/reference/api/services/resources/secret-store-secret/)
+states "64KB", and the Fastly Compute Rust SDK documents a
+[maximum secret value length of 64 KiB](https://docs.rs/fastly/latest/fastly/secret_store/struct.Secret.html).
+Whether the management API accepts exactly 65,536 bytes has not been verified
+against the provider.
 
 Successful storage does not deploy, link, activate or refresh retained runtime
 state, and does not guarantee immediate fleet-wide rotation. These host helpers

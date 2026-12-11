@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-/// Local maximum raw bytes, before Base64 encoding. Fastly documents "64KB"
-/// without specifying whether it means 64,000 or 65,536 bytes; provider boundary
-/// acceptance remains unverified.
+/// Local maximum raw bytes (64 KiB), before Base64 encoding. The secret store API
+/// reference states "64KB"; the Fastly Compute Rust SDK documents a 64 KiB maximum
+/// secret value length. Management API acceptance of exactly this boundary
+/// remains unverified.
 pub const FASTLY_SECRET_MAX_BYTES: usize = 0x0001_0000;
 
 /// Exact physical resources selected by deployment configuration.
@@ -327,8 +328,10 @@ pub fn secret_exists_with_transport(
 }
 
 /// Create or replace exact raw bytes at the already-resolved physical ID.
-/// POST/PATCH enforce the reviewed action without deleting the former value.
-/// There is no retry after an uncertain result and no fleet-refresh guarantee.
+/// POST fails if the name exists and PATCH fails if it does not; this never
+/// deletes first or falls back between them. Fastly does not document whether
+/// recreation is atomic for concurrent readers. There is no retry after an
+/// uncertain result and no fleet-refresh guarantee.
 ///
 /// # Errors
 /// Rejects invalid keys/limits before mutation and sanitizes provider failures.

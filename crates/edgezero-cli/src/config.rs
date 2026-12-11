@@ -1962,6 +1962,10 @@ fn collect_secret_leaves<'raw>(
 
 /// Compile and validate implicit lookup metadata once before adapter checks.
 /// Applications that do not opt in retain the legacy leaf and store checks.
+///
+/// `--no-env` skips only the `<APP_NAME>__…` app-config overlay. Physical store
+/// names follow deployment rules, as push and diff target selection do, so
+/// `EDGEZERO__STORES__*` parent variables still apply to native rendering.
 fn typed_secret_checks<C>(
     typed: &C,
     ctx: &ValidationContext,
@@ -6120,6 +6124,9 @@ ids = ["default"]
             if self.bad == "manifest_store" && store != "fictional_manifest_store" {
                 return Err("renderer did not receive effective manifest defaults".to_owned());
             }
+            if self.bad == "parent_store" && store != "fictional_parent_secrets" {
+                return Err("renderer did not receive parent store selectors".to_owned());
+            }
             Ok(match adapter {
                 "spin" => format!("secret_{}_{}", store, lookup.key),
                 "axum" => format!("TS_SECRET_{}_{}", store, lookup.key).to_ascii_uppercase(),
@@ -6182,6 +6189,35 @@ ids = ["default"]
         run_config_push_typed::<ImplicitConfig>(&push).expect("manifest environment in push");
         run_config_diff_typed::<ImplicitConfig>(&implicit_diff_args(&manifest))
             .expect("manifest environment in diff");
+    }
+
+    #[test]
+    fn no_env_preflight_and_push_target_use_the_same_store_selectors() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let _secrets = EnvOverride::set(
+            "EDGEZERO__STORES__SECRETS__DEFAULT__NAME",
+            "fictional_parent_secrets",
+        );
+        let _config = EnvOverride::set(
+            "EDGEZERO__STORES__CONFIG__APP_CONFIG__NAME",
+            "fictional_parent_config",
+        );
+        let (_dir, manifest, _) = setup_project(PUSH_MANIFEST, "bad = \"parent_store\"");
+        let validate = args_for(&manifest);
+        assert!(validate.no_env);
+        run_config_validate_typed::<ImplicitConfig>(&validate)
+            .expect("--no-env validate renders with parent store selectors");
+        let mut push = push_args(&manifest, "axum");
+        assert!(push.no_env);
+        push.yes = true;
+        let push_context = load_push_context(&push).expect("push context");
+        assert_eq!(push_context.store.platform, "fictional_parent_config");
+        run_config_push_typed::<ImplicitConfig>(&push)
+            .expect("--no-env push preflight renders with parent store selectors");
+        let diff = implicit_diff_args(&manifest);
+        assert!(diff.no_env);
+        run_config_diff_typed::<ImplicitConfig>(&diff)
+            .expect("--no-env diff renders with parent store selectors");
     }
 
     struct CountingImplicitAdapter {
