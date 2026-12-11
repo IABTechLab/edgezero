@@ -14,6 +14,11 @@
 - Spin CLI moves to `4.3.1` (verified tarball digest in CI) and Wasmtime, the wasm32-wasip2 test
   runner, to `51.0.1`. Spin's local KV schema is byte-identical at 4.3.1, so `config push --adapter
   spin --local` is unchanged.
+- **Behavior change:** on Spin, a request-completion failure whose code does not describe the
+  request body (Wasmtime 50 and later repeat the response future's error there) now waits for the
+  response future. Without a response head, the failure reports the response's error in the `Send`
+  phase instead of `RequestBodyUpload`. Body-size and trailer codes, and failures after a head
+  arrived, keep `RequestBodyUpload`.
 - Crates move to their latest releases: `reqwest 0.13.5` with `base64 0.23`, `rustls 0.23.48`,
   `tokio-rustls 0.26.6`, `toml 1.2`, `walkdir 3` and `rusqlite 0.43`, whose bundled SQLite moves
   from 3.53.2 to 3.54.1 for the Spin local config writer. The test harness moves to `nix 0.32`,
