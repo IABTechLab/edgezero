@@ -81,6 +81,7 @@
     - a stale `crates/beta/Cargo.lock`.
     - `CHANGELOG.md` with `## [Unreleased]`, one entry, then `## [0.0.9] - 2026-01-01`.
   - Every lockfile comes from `cargo generate-lockfile` and is committed.
+  - It copies the repository's `.tool-versions` into `<dir>/work` and `<dir>/work/examples/nested`. Under asdf, `cargo` in a directory without one fails to pick a toolchain.
 - `fake-curl` serves canned responses from `$FAKE_GH_DIR/<METHOD><path with / as _>.json` and `.status`, where a missing file means 404. It appends `METHOD URL BODY` to `$FAKE_GH_LOG`.
 
 - [ ] **Step 1: Write the failing tests in `tests/run.sh`.** Use the pass and fail counters from `require-github-environment/tests/run.sh`. Each test runs in a fresh fixture.
@@ -157,25 +158,21 @@
 - Modify: `crates/edgezero-cli/src/args.rs:14`. Add `version` to `#[command(...)]`.
 - Test: `crates/edgezero-cli/src/args.rs`, in its existing `#[cfg(test)]` module, or a new one if it has none.
 
-- [ ] **Step 1: Write the failing test** `version_flag_prints_package_version`. It runs `Cli::try_parse_from(["edgezero", "--version"])`, expects `Err(e)` with `e.kind() == clap::error::ErrorKind::DisplayVersion`, and expects `e.to_string()` to contain `env!("CARGO_PKG_VERSION")`.
+The parser is `pub struct Args` at `args.rs:15`. Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, so this change does not reach them.
+
+- [ ] **Step 1: Write the failing test** `version_flag_prints_package_version`. It runs `Args::try_parse_from(["edgezero", "--version"])`, expects `Err(e)` with `e.kind() == clap::error::ErrorKind::DisplayVersion`, and expects `e.to_string()` to contain `env!("CARGO_PKG_VERSION")`.
 - [ ] **Step 2: Run it and confirm it fails.**
   Run: `cargo test -p edgezero-cli version_flag_prints_package_version`
   Expected: FAIL, because the kind is `UnknownArgument`.
 - [ ] **Step 3: Add `version` to the command attribute.**
-- [ ] **Step 4: Run the script with an empty Cargo home, as on a fresh CI runner.**
-  Run: `CARGO_HOME="$(mktemp -d)" .github/actions/set-workspace-version/scripts/set-workspace-version.sh 1.1.0-dev`
-  Then run `git diff --stat`. Expected: `Cargo.toml` plus exactly the six lockfiles named in the spec.
+- [ ] **Step 4: Run the script.**
+  Run: `.github/actions/set-workspace-version/scripts/set-workspace-version.sh 1.1.0-dev`
+  Then run `git diff --stat`. Expected: `Cargo.toml` plus exactly the six lockfiles named in the spec. Task 9 repeats the run on a fresh runner with an empty Cargo cache.
 - [ ] **Step 5: Edit the changelog and the overview link text.**
-- [ ] **Step 6: Run the gates.**
-  Run each of these and expect all to pass:
-  - `cargo test -p edgezero-cli version_flag_prints_package_version`
-  - `cargo test --workspace --all-targets`
-  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-  - `cargo fmt --all -- --check`
-  - `node scripts/check_outbound_docs_contract.mjs`
-  - `cargo fetch --locked` in each of the six workspaces
-
-  Also check that `cargo run -p edgezero-cli -- --version` prints `edgezero 1.1.0-dev`.
+- [ ] **Step 6: Run the full prescribed suite.** This is the first prerelease version to go through every gate.
+  Run: `VICEROY_BIN=<repaired viceroy> scripts/run_tests.sh`, with Viceroy built per `patches/viceroy/README.md`. The suite includes the five CI gates, the feature matrices, `examples/app-demo`, the harness and `check_outbound_docs_contract.mjs`.
+  Then run `bash .github/actions/deploy-core/tests/run.sh`.
+  Expected: both pass, and `cargo run -p edgezero-cli -- --version` prints `edgezero 1.1.0-dev`.
 - [ ] **Step 7: Commit.**
   `git commit -am "Align main to 1.1.0-dev and add edgezero --version"`
 
@@ -311,6 +308,7 @@ This task is manual and produces no code. Record each result in the second PR's 
 - [ ] **Step 1: Prepare the fork.** Fork `IABTechLab/edgezero` and push the second PR's branch to the fork's `main`.
 - [ ] **Step 2: Release once.** Dispatch `release-prepare.yml` with version `1.1.0` and squash-merge the PR it opens.
   Expected:
+  - `release-prepare.yml` refreshes the lockfiles on a fresh runner with an empty Cargo cache, and the PR's `--locked` checks pass.
   - `release.yml` creates the lightweight tag `v1.1.0` on the squash commit.
   - It creates a release whose notes equal the changelog section.
   - It opens `Start 1.2.0-dev development`.

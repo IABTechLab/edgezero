@@ -202,7 +202,7 @@ It runs on pushes to the base branch that change `Cargo.toml`. The caller puts i
 
 1. **Read the version.** It reads `V` from the checked-out tree. If `V` ends in `-dev`, there is nothing to release, so it stops.
 2. **Check the commit.** The checked-out `HEAD` must equal `GITHUB_SHA`, so the tag lands on the commit the version was read from.
-3. **Tag.** If `v<V>` already exists, the `Cargo.toml` at that tag must say `V`, or the run fails. If `V` is not greater than the newest `vX.Y.Z` tag, the run fails. That check stops `main` at `0.1.0` today from producing a `v0.1.0` tag. Otherwise it creates a lightweight tag `v<V>` at `GITHUB_SHA` and pushes it with the token.
+3. **Tag.** If `v<V>` already exists, the `Cargo.toml` at that tag must say `V`, or the run fails. A matching tag means an earlier run got this far, so the step is done. If the tag is absent, `V` must be greater than the newest `vX.Y.Z` tag, or the run fails. That check stops `main` at `0.1.0` today from producing a `v0.1.0` tag. Then it creates a lightweight tag `v<V>` at `GITHUB_SHA` and pushes it with the token.
 4. **GitHub release.** When `create-release` is `true` and no release exists for `v<V>`, it creates one with the changelog section for `V` as its notes. Trusted Server passes `false`, because its own publisher creates the release with the signed binaries and refuses to run if one exists.
 5. **Next development version.** The next version `N` is `MAJOR.(MINOR+1).0-dev`. It fetches the base branch and reads its current `Cargo.toml`. If that no longer says `V`, or a PR from `release/start-<N>` is already open, it does nothing. Otherwise it branches from the base branch, runs `set-workspace-version <N>`, commits, pushes and opens a PR titled `Start <N> development`.
 
@@ -227,6 +227,7 @@ This section is based on reading Trusted Server's repository, plus the version-b
 - Its new `release-prepare.yml` calls `IABTechLab/edgezero/.github/actions/open-release-pr@<edgezero tag>`.
 - Its new `release-finish.yml` calls `finish-release` with `create-release: false` and an App token. The App token is what lets the tag push start Trusted Server's existing tag-triggered `release.yml`. That workflow then builds, signs and publishes as it does today. Its publisher's lightweight-tag requirement is met, because `finish-release` creates lightweight tags.
 - Its `release.yml` adds `verify-release-tag` to the jobs that run on tags, before `build`.
+- It also publishes prerelease tags such as `v0.1.1-rc.202610.1`, and its publisher accepts them. This design has no prerelease path (decision 4), so `verify-release-tag` would fail those tags. Trusted Server's tag job therefore runs it only for tags without a `-`, for example with `if: ${{ !contains(github.ref_name, '-') }}`. Its prerelease tags keep working as they do today.
 - Its owners choose a first version that clears the headings already in its changelog (decision 2).
 
 ### Versioning the actions
@@ -247,7 +248,7 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
 
 ### `edgezero --version`
 
-Add `version` to the `#[command(...)]` attribute at `crates/edgezero-cli/src/args.rs:14`. Clap then prints `CARGO_PKG_VERSION`. A unit test asserts that the output equals `env!("CARGO_PKG_VERSION")`. It is the quickest check that a build reflects its tag.
+Add `version` to the `#[command(...)]` attribute at `crates/edgezero-cli/src/args.rs:14`. Clap then prints `CARGO_PKG_VERSION`. Generated app CLIs declare their own top-level `Args` in `crates/edgezero-cli/src/templates/cli/src/main.rs.hbs`, so this does not make them print EdgeZero's version. A unit test asserts that the output equals `env!("CARGO_PKG_VERSION")`. It is the quickest check that a build reflects its tag.
 
 ### Rollout
 
@@ -275,7 +276,7 @@ Add `version` to the `#[command(...)]` attribute at `crates/edgezero-cli/src/arg
 ## Verification
 
 - Action tests run with no network, against a path-only fixture workspace and a bare git remote, with `curl` faked. They are registered in `.github/actions/deploy-core/tests/run.sh`.
-- `set-workspace-version 1.1.0-dev` on EdgeZero with an empty `CARGO_HOME`: `git diff --stat` lists `Cargo.toml` and the six lockfiles, and every `--locked` CI gate passes.
+- `set-workspace-version 1.1.0-dev` on EdgeZero: `git diff --stat` lists `Cargo.toml` and the six lockfiles, and every `--locked` CI gate passes. The fork trial repeats it on a fresh runner with an empty Cargo cache.
 - Workflows, on a fork with a throwaway version:
   - after the merge, a lightweight tag points at the squash commit on `main`.
   - the release notes match the changelog section.
