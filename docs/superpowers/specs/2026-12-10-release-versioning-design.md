@@ -16,7 +16,7 @@ In scope:
   - `verify-release-tag` fails a tag-triggered job whose tag disagrees with the manifest.
 - EdgeZero's own workflows that call those actions.
 - `edgezero --version`.
-- A release GitHub App, a `release` environment that only `main` can use, and two tag rulesets.
+- A release GitHub App, `release` and `release-candidate` environments that only `main` can use, and two tag rulesets.
 - A guide for downstream projects, with Trusted Server as the worked example.
 
 Out of scope:
@@ -40,8 +40,8 @@ The owner settled these on 2026-12-11. Each entry gives the answer, then the rea
 1. **Approach: the composite actions in this spec.** The owner chose "Yes, as recommended". `main` moves to a development version after each release, and nothing is published to crates.io. The alternative was the hashbrown setup, release-plz with `git_only = true`, where `main` keeps the last released version until the next release PR. It has no development-version bump, and the survey below explains why it fits EdgeZero less well. Downstream reuse widens the gap: Trusted Server's publisher rejects annotated tags, and the one release-plz tag I looked at (hashbrown's `v0.17.2`) is annotated.
 2. **First aligned version: `1.1.0-dev`,** set in the first implementation PR (part of the same answer). `v1.0.0` stays as published, with `0.1.0` in its manifest. Users pin that tag, and moving it would change what their pins resolve to. Each downstream project picks its own first version; Trusted Server's is discussed below.
 3. **Development version scheme: after releasing `X.Y.Z`, `main` becomes `X.(Y+1).0-dev`** (part of the same answer), the way Bevy does. The next release's size is unknown at that point, and a minor release is the common case. The release PR sets an explicit version, so a patch or a major release is one input away. A patch release comes from the base branch and ships everything merged since the previous tag. After `v1.1.0`, `main` says `1.2.0-dev`. Releasing `1.1.1` moves it to `1.1.1` and then back to `1.2.0-dev`. Once `v1.2.0` exists, `1.1.1` can no longer be released. Maintenance branches are out of scope. nushell's alternative is a plain patch bump with no suffix (`0.117.1`). It reads like a real release, and that is the confusion the `-dev` suffix exists to prevent.
-4. **Release candidates: a snapshot of any branch, tagged `v` plus a prerelease version.** The owner chose "Add an RC path now", picked "Snapshot any branch", and added: "previous tags without v should be ignored. tags should always have v". `tag-prerelease` commits a candidate version such as `1.1.0-rc.1` or `1.1.0-rc-axum.202612.1` on top of a branch tip, in a commit that only the tag points to. The branch keeps its `-dev` version and needs no PR. This replaces the hand-made `v0.0.12-rc-*` tags on integration branches. Every new tag starts with `v`. Earlier tags without one, such as `ts-axum-rc-20261111`, are ignored by every lookup.
-5. **GitHub App: create one for EdgeZero releases.** The owner chose a GitHub App with two tag rulesets. An org admin creates it. Its ID and private key live in a `release` environment whose deployment-branch policy admits only `main`, so no other branch can mint its token. Without an App, a maintainer would have to approve the CI runs on every release PR and bump PR, and a tag pushed with `GITHUB_TOKEN` starts no workflows (see Token below). Every action takes the token as an input, so this choice changes no action code.
+4. **Release candidates: a snapshot of any branch, tagged `v` plus a prerelease version.** The owner chose "Add an RC path now", picked "Snapshot any branch", and added: "previous tags without v should be ignored. tags should always have v". `tag-prerelease` commits a candidate version such as `1.1.0-rc.1` or `1.1.0-rc-axum.202612.1` on top of a branch tip, in a commit that only the tag points to. The branch keeps its `-dev` version and needs no PR. This replaces the hand-made `v0.0.12-rc-*` tags on integration branches. Every new tag starts with `v`. Earlier tags without one, such as `ts-axum-rc-20261111`, are ignored by every lookup. A candidate uses the release App to get past the creation ruleset, so each candidate run waits for a named reviewer's approval. The owner chose "Approve each candidate" over limiting the branches or accepting the risk.
+5. **GitHub App: create one for EdgeZero releases.** The owner chose a GitHub App with two tag rulesets. An org admin creates it. Its client ID and private key live in two environments whose deployment-branch policy admits only `main`, so no other branch can mint its token. `release` serves the release workflows. `release-candidate` serves the candidate workflow and also requires a reviewer's approval for every run (decision 4). Without an App, a maintainer would have to approve the CI runs on every release PR and bump PR, and a tag pushed with `GITHUB_TOKEN` starts no workflows (see Token below). Every action takes the token as an input, so this choice changes no action code.
 6. **Tag rulesets: two rulesets on `refs/tags/v*`, without immutable releases.** The owner chose "App + 2 rulesets, not immutable". Bypass actors apply to a whole ruleset, so the rules are split in two:
    - **Creation.** Only the release App may create `v*` tags. It is the ruleset's only bypass actor.
    - **Update and deletion.** Nobody may move or delete a `v*` tag. This ruleset has no bypass actors.
@@ -175,7 +175,7 @@ The actions work in any repository that meets these conditions:
 
 ### Remote access and credentials
 
-The actions never read local tags. A default `actions/checkout` is shallow and fetches no tags, so a check against local tags would pass without checking anything. The actions list tags with `git ls-remote --tags origin`. To read the manifest at a tag or branch, they fetch that one ref with `--depth 1` and read the file from it. To read the parent of a commit, they fetch that commit with `--depth 2`. The GitHub REST API is used only for pull requests and releases.
+The actions never read local tags. A default `actions/checkout` is shallow and fetches no tags, so a check against local tags would pass without checking anything. The actions list tags with `git ls-remote --tags origin`. To read the manifest at a tag or branch, they fetch that one ref with `--depth 1` and read the file from it. To read the manifest at a commit, they fetch that commit by SHA with `--depth 1`. The GitHub REST API is used only for pull requests and releases.
 
 Every `ls-remote`, `fetch` and `push` authenticates with the token the action receives, because a private repository refuses even reads without it:
 
@@ -246,20 +246,20 @@ It runs on pushes to the base branch that change `Cargo.toml`, in a concurrency 
 1. **Check the trigger.** `GITHUB_EVENT_NAME` must be `push`, `GITHUB_REF` must be `refs/heads/<base-branch>`, and the checked-out `HEAD` must equal `GITHUB_SHA`. Otherwise the run fails before it touches the remote.
 2. **Read the version.** It reads `V` from the checked-out tree.
    - If `V` is a prerelease version, the run fails, because no branch should carry one.
-   - If `V` is a development version, there is nothing to release. It reads the base branch's current version `B` from the remote. If `B` is a release version and `v<B>` does not exist, an earlier release run never finished, and this run fails with a message that names `B`. Otherwise it stops.
+   - If `V` is a development version, there is nothing to release. It reads the base branch's current version `B` from the remote. If `B` is a release version and `v<B>` does not exist, the release of `B` has not finished, and this run fails with a message that names `B`. Otherwise it stops. A run that was already in progress when the release PR merged can fail here while the release run still waits in the concurrency group. That failure is expected, and a re-run after the release run finishes passes.
 3. **Tag.**
    - If `v<V>` already exists, the `Cargo.toml` at that tag must say `V`, or the run fails. A matching tag means an earlier run got this far, so the step is done.
    - If the tag is absent, `V` must be greater than the newest release tag, or the run fails. That check stops `main` at `0.1.0` today from producing a `v0.1.0` tag.
-   - `GITHUB_SHA` must also be the commit that set `V`. The action fetches its first parent and fails unless the parent's workspace version differs from `V`. Without this check, a later commit that changes `Cargo.toml` before the release run has tagged would get the tag. The failure message names `V` and says to re-run the release commit's run.
+   - The push must also be the one that set `V`. The action reads the push's `before` commit from `GITHUB_EVENT_PATH`, fetches it, and fails unless its workspace version differs from `V`. `before` is the base branch tip before the push, so this holds whether the release PR was squashed, rebased with several commits, or merged with a merge commit. A re-run keeps the same event and passes too. Without this check, a later commit that changes `Cargo.toml` before the release run has tagged would get the tag. The failure message names `V` and says to re-run the release push's run. A `before` of all zeros fails.
    - Then it creates a lightweight tag `v<V>` at `GITHUB_SHA` and pushes it.
 4. **GitHub release.** When `create-release` is `true` and no release exists for `v<V>`, it creates one with the changelog section for `V` as its notes. If GitHub answers 422, it checks again and accepts a release that now exists. Trusted Server passes `false`, because its own publisher creates the release with the signed binaries and refuses to run if one exists.
 5. **Next development version.** The next version `N` is `MAJOR.(MINOR+1).0-dev` of `V`. It records the remote SHA of `release/start-<N>`, then reads the base branch's current `Cargo.toml` from the remote. If that no longer says `V`, or an open PR from `<owner>:release/start-<N>` exists, it does nothing. Otherwise it branches from the base branch's tip, runs `set-workspace-version <N>`, commits, pushes with the lease from `open-release-pr`, and opens a PR titled `Start <N> development`. A rejected push or a 422 gets the same second lookup as in `open-release-pr`.
 
-**Recovering a release run.** With the default queue, a concurrency group keeps one pending run and cancels an older pending run when a new one arrives. A release run that was cancelled while it waited, or that failed, is recovered by re-running that run. Its `GITHUB_SHA` is still the release commit, so step 3 passes. Until then, every later run on the base branch fails at step 2 or 3, with a message naming the version, and `open-release-pr` refuses to start the next release. GitHub's `queue: max` would keep every pending run, but the pinned actionlint 1.7.7 rejects that key. The workflows can adopt it after an actionlint upgrade.
+**Recovering a release run.** With the default queue, a concurrency group keeps one pending run and cancels an older pending run when a new one arrives. A release run that was cancelled while it waited, or that failed, is recovered by re-running that run. Its event is still the release push, so step 3 passes. Until then, every later run on the base branch fails at step 2 or 3, with a message naming the version, and `open-release-pr` refuses to start the next release. GitHub's `queue: max` would keep every pending run, but the pinned actionlint 1.7.7 rejects that key. The workflows can adopt it after an actionlint upgrade.
 
 ### `tag-prerelease`
 
-It runs from a manually dispatched workflow. The workflow is dispatched on the base branch, so the `release` environment admits it, and the `branch` input names the branch to snapshot. It fails unless:
+It runs from a manually dispatched workflow. The workflow is dispatched on the base branch, so the `release-candidate` environment admits it, and the `branch` input names the branch to snapshot. That environment holds each run until a named reviewer approves it. It fails unless:
 
 - `version` is a prerelease version.
 - the `X.Y.Z` part of `version` is greater than the newest release tag.
@@ -275,7 +275,7 @@ If `v<version>` already exists, the `Cargo.toml` at that tag must say `version`,
 
 The tag's commit is on no branch. The branch keeps its development version, and later commits on it are unaffected. A git dependency at `tag = "v1.1.0-rc.1"` resolves through the tag as usual.
 
-A candidate publishes whatever the branch holds, without a review. Anyone who can dispatch the workflow can push branches anyway, so this adds no new power. The tag rulesets still stop the tag from being moved afterwards.
+A candidate publishes whatever the branch holds, and the release App lets it past the creation ruleset that stops writers from creating `v*` tags. Without a gate, any writer could turn unreviewed work into a `v…-rc…` tag, and Trusted Server's tag-triggered release builds on such tags. The approval required by the `release-candidate` environment is that gate: the reviewer sees the branch and version before the tag exists. The tag rulesets still stop the tag from being moved afterwards.
 
 ### `verify-release-tag`
 
@@ -287,12 +287,12 @@ EdgeZero calls its actions by local path (`./.github/actions/...`), so a change 
 
 - `.github/workflows/release-prepare.yml` runs on `workflow_dispatch` with a `version` input and calls `open-release-pr`. Concurrency group `release-prepare`.
 - `.github/workflows/release.yml` runs on pushes to `main` that change `Cargo.toml`, and calls `finish-release` with `create-release: true`. Concurrency group `release`.
-- `.github/workflows/release-candidate.yml` runs on `workflow_dispatch` with `version` and `branch` inputs and calls `tag-prerelease`. Concurrency group `release-candidate`.
+- `.github/workflows/release-candidate.yml` runs on `workflow_dispatch` with `version` and `branch` inputs and calls `tag-prerelease`. Concurrency group `release-candidate`. Its job uses the `release-candidate` environment.
 - `.github/workflows/release-tag-guard.yml` runs on pushed `v*` tags and calls `verify-release-tag`.
 
 Every concurrency group uses `cancel-in-progress: false`. The three jobs that mint the App token:
 
-- declare `environment: release` and `if: github.ref == 'refs/heads/main'`.
+- declare `environment: release` (`release-candidate` for the candidate job) and `if: github.ref == 'refs/heads/main'`.
 - mint it with `actions/create-github-app-token`, narrowed with `permission-contents: write`, plus `permission-pull-requests: write` for `open-release-pr` and `finish-release`.
 - install Rust from `.tool-versions` the way `test.yml` does.
 
@@ -301,7 +301,8 @@ Every concurrency group uses `cancel-in-progress: false`. The three jobs that mi
 An org admin sets these up before the workflows merge:
 
 - **The release App.** It has contents and pull-requests write access and is installed on `IABTechLab/edgezero`.
-- **The `release` environment.** Its deployment-branch policy admits only `main`. It holds the variable `RELEASE_APP_ID` and the secret `RELEASE_APP_PRIVATE_KEY`.
+- **The `release` environment.** Its deployment-branch policy admits only `main`. It holds the variable `RELEASE_APP_CLIENT_ID` and the secret `RELEASE_APP_PRIVATE_KEY`.
+- **The `release-candidate` environment.** The same branch policy, variable and secret, plus required reviewers: the maintainers who may approve a candidate.
 - **Tag ruleset "Release tag creation".** Target `tag`, include `refs/tags/v*`, rule `creation`, with the App as its only bypass actor.
 - **Tag ruleset "Release tags are permanent".** Target `tag`, include `refs/tags/v*`, rules `update` and `deletion`, with no bypass actors.
 
@@ -382,7 +383,7 @@ Add `version` to the `#[command(...)]` attribute at `crates/edgezero-cli/src/arg
   - the release notes match the changelog section.
   - the bump PR opens, and its required checks start without an approval.
   - a cancelled release run, re-run after a later `Cargo.toml` commit, still tags the release commit, and the later commit's run fails naming the version.
-  - a candidate tag from a second branch points at a commit whose manifest says the candidate version, and the branch is unchanged.
+  - a candidate run waits for approval. Once approved, its tag points at a commit whose manifest says the candidate version, and the branch is unchanged.
   - re-running each workflow after it succeeds changes nothing.
   - a hand-made `v*` tag, and an attempt to move `v1.1.0`, are both rejected.
 - `edgezero --version` prints the manifest version (unit test, plus one manual run on the built binary).

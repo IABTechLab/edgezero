@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-10-release-versioning-design.md`
 
-**Decisions:** The owner settled the spec's seven decisions on 2026-12-11. They are recorded in the spec's Decisions section, and this plan follows them: composite actions with a `-dev` bump, `main` at `1.1.0-dev`, `X.(Y+1).0-dev` after a release with patch releases only from `main`, a branch-snapshot prerelease path where every tag starts with `v`, a release App whose key lives in a `main`-only `release` environment, two tag rulesets without immutable releases, and Keep a Changelog headings with today's section relabeled `1.0.0`.
+**Decisions:** The owner settled the spec's seven decisions on 2026-12-11. They are recorded in the spec's Decisions section, and this plan follows them: composite actions with a `-dev` bump, `main` at `1.1.0-dev`, `X.(Y+1).0-dev` after a release with patch releases only from `main`, a branch-snapshot prerelease path where every tag starts with `v`, a release App whose key lives in `main`-only `release` and `release-candidate` environments, with every candidate run approved by a reviewer, two tag rulesets without immutable releases, and Keep a Changelog headings with today's section relabeled `1.0.0`.
 
 **Delivery:**
 
@@ -52,7 +52,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 
 ## Review Focus
 
-1. **A `Cargo.toml` push that is not the release commit,** while the tag is still missing. It must fail without tagging, and re-running the release commit's own run must tag the right commit. Owner: Task 5.
+1. **A `Cargo.toml` push that did not set the version,** while the tag is still missing. It must fail without tagging, and re-running the release push's own run must tag the right commit, whether the release PR was squashed, rebased or merged. Owner: Task 5.
 2. **Shallow checkout without tags.** The default `actions/checkout` fetches no tags. A lower-bound check against local tags would pass vacuously, so every check reads remote tags. Owner: Tasks 1 and 5.
 3. **The token leaking.** It must never reach a command's arguments, `.git/config` or a log line, and must be sent only to `GITHUB_SERVER_URL`. Owner: Task 1, with a check in each action's tests.
 4. **A failure partway through `set-workspace-version`.** A changelog heading collision or a non-inheriting member must fail before anything is written, and a retry must fail the same way. Owner: Tasks 1 and 2.
@@ -87,8 +87,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `vc_remote_release_tags` prints the release tags on `origin`, using `vc_git ls-remote --tags` and dropping `^{}` entries and everything that does not match the release tag pattern.
   - `vc_newest_release_tag` prints the greatest of those by `vc_version_gt`, or nothing.
   - `vc_remote_ref_sha <ref>` prints the SHA of `<ref>` on `origin`, or nothing when it is absent.
-  - `vc_manifest_at_ref <ref>` runs `vc_git fetch --depth 1 origin <ref>` and prints `Cargo.toml` from `FETCH_HEAD`.
-  - `vc_parent_manifest <sha>` runs `vc_git fetch --depth 2 origin <sha>` and prints `Cargo.toml` from `<sha>^1`.
+  - `vc_manifest_at_ref <ref-or-sha>` runs `vc_git fetch --depth 1 origin <ref-or-sha>` and prints `Cargo.toml` from `FETCH_HEAD`.
   - `vc_push_lease <local-ref> <remote-ref> <expected-sha>` pushes with `--force-with-lease=<remote-ref>:<expected-sha>`. An empty SHA means the ref must be absent. It returns 3 when the lease rejects the push.
   - `vc_github_api <method> <path> [json]` prints the response body. It returns 0 for 2xx, 4 for 404, 5 for 422 and 1 otherwise. It reads `EDGEZERO__VERSION__API_URL`, `EDGEZERO__VERSION__REPOSITORY` and `EDGEZERO__VERSION__GITHUB_TOKEN`.
   - `vc_find_open_pr <branch>` requests `pulls?state=open&head=<owner>:<branch>` and prints the URL of the returned PR whose `head.ref` is `<branch>` and whose `head.repo.full_name` is the repository, or nothing.
@@ -128,7 +127,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
     - clone from `file://<dir>/remote.git` with `--depth 1 --no-tags`, and assert the clone is shallow.
     - expect `v0.0.10`.
   - `manifest_at_ref reads a tag's Cargo.toml in a shallow clone`
-  - `parent_manifest reads the parent's Cargo.toml in a shallow clone`
+  - `manifest_at_ref reads a commit by SHA in a shallow clone`: the SHA is not a branch tip.
   - `remote commands carry the scoped header only in the environment`:
     - run `vc_remote_release_tags`, `vc_manifest_at_ref main` and `vc_push_lease` with `GITHUB_SERVER_URL=https://github.example`.
     - the git shim logs `http.https://github.example/.extraheader` as `GIT_CONFIG_KEY_0` for `ls-remote`, `fetch` and `push`.
@@ -269,20 +268,22 @@ The parser is `pub struct Args` at `args.rs:15`. Generated app CLIs declare thei
 - Modify: `.github/actions/deploy-core/tests/run.sh` in the three places from Task 2.
 
 **Interfaces:**
-- Consumes: `set-workspace-version.sh`, plus the Task 1 functions used in Task 4 and `vc_is_prerelease_version`, `vc_parent_manifest`, `vc_next_dev_version` and `vc_github_api`.
+- Consumes: `set-workspace-version.sh`, plus the Task 1 functions used in Task 4 and `vc_is_prerelease_version`, `vc_next_dev_version` and `vc_github_api`.
 - Produces:
   - Inputs: `github-token`, `create-release` (default `true`), `base-branch` (default `main`), `changelog`, `git-user-name` and `git-user-email`.
   - Outputs: `version`, `tag`, `tag-created` (`true` or `false`) and `next-version-pr-url`, each written with `append_output`.
-  - It reads `GITHUB_EVENT_NAME`, `GITHUB_REF` and `GITHUB_SHA`.
+  - It reads `GITHUB_EVENT_NAME`, `GITHUB_REF`, `GITHUB_SHA`, and `.before` from the JSON file at `GITHUB_EVENT_PATH`.
 
-- [ ] **Step 1: Write the failing tests.** The fixture's remote `main` has a `1.1.0-dev` commit followed by the release commit, which says `1.1.0` with the changelog cut. The test clone is a shallow `file://` clone with no tags, `GITHUB_EVENT_NAME=push`, `GITHUB_REF=refs/heads/main`, and `GITHUB_SHA` is the release commit unless a test says otherwise.
+- [ ] **Step 1: Write the failing tests.** The fixture's remote `main` has a `1.1.0-dev` commit followed by the release commit, which says `1.1.0` with the changelog cut. The test clone is a shallow `file://` clone with no tags, `GITHUB_EVENT_NAME=push`, `GITHUB_REF=refs/heads/main`, `GITHUB_SHA` is the release commit, and `GITHUB_EVENT_PATH` names a file whose `before` is the `1.1.0-dev` commit, unless a test says otherwise.
   - `does nothing on a -dev version when the base is -dev` checks that the curl log is empty and no tag is pushed.
   - `fails on a -dev version when the base says an untagged release`: the run's tree says `1.1.0-dev`, the remote `main` says `1.1.0`, and the error names `1.1.0`.
   - `fails on a prerelease version`
   - `fails when the event is not push`, and `fails when GITHUB_REF is not refs/heads/main`. In both, the remote has no `v1.1.0`.
   - `fails when GITHUB_SHA is not HEAD`
   - `fails when the version is not above the newest remote tag`
-  - `fails without tagging when GITHUB_SHA did not set the version`: a later commit that edits `Cargo.toml` but keeps `1.1.0` is `GITHUB_SHA`. The run fails, the error names `1.1.0`, and the remote has no `v1.1.0`.
+  - `fails without tagging when GITHUB_SHA did not set the version`: a later commit that edits `Cargo.toml` but keeps `1.1.0` is `GITHUB_SHA`, and `before` is the release commit. The run fails, the error names `1.1.0`, and the remote has no `v1.1.0`.
+  - `tags the tip of a rebase-merged release with two commits`: the release commit is followed by a changelog edit, `GITHUB_SHA` is the edit, and `before` is the `1.1.0-dev` commit. The tag points at the edit.
+  - `fails when before is all zeros`
   - `creates a lightweight tag at GITHUB_SHA`: in the remote, `git cat-file -t v1.1.0` prints `commit` and the tag resolves to `GITHUB_SHA`.
   - `a later commit's run after tagging does nothing new`
   - `creates the release from the changelog section`: the log has `POST .../releases` whose body contains the section text.
@@ -359,7 +360,7 @@ The parser is `pub struct Args` at `args.rs:15`. Generated app CLIs declare thei
 This task is done by an org admin, before Task 9's workflows merge. It produces no code.
 
 - [ ] **Step 1: Create the release App.** Give it repository permissions contents (write) and pull requests (write), and install it on `IABTechLab/edgezero`.
-- [ ] **Step 2: Create the `release` environment.** Set its deployment-branch policy to selected branches, with `main` only. Add the environment variable `RELEASE_APP_ID` and the environment secret `RELEASE_APP_PRIVATE_KEY`.
+- [ ] **Step 2: Create the `release` and `release-candidate` environments.** Set each one's deployment-branch policy to selected branches, with `main` only. Add the environment variable `RELEASE_APP_CLIENT_ID`, with the App's client ID, and the environment secret `RELEASE_APP_PRIVATE_KEY` to each. Give `release-candidate` required reviewers: the maintainers who may approve a candidate.
 - [ ] **Step 3: Add the two tag rulesets.**
   - "Release tag creation": target `tag`, include `refs/tags/v*`, rule `creation`, bypass actor the App with mode `always`.
   - "Release tags are permanent": target `tag`, include `refs/tags/v*`, rules `update` and `deletion`, no bypass actors.
@@ -367,7 +368,7 @@ This task is done by an org admin, before Task 9's workflows merge. It produces 
   Run: `gh api repos/IABTechLab/edgezero/rulesets --jq '.[] | {name, target}'`
   Expected: the two branch rulesets plus the two tag rulesets.
   Run: `gh api repos/IABTechLab/edgezero/environments/release --jq .deployment_branch_policy`
-  Expected: `custom_branch_policies` is `true`. `gh api repos/IABTechLab/edgezero/environments/release/deployment-branch-policies --jq '.branch_policies[].name'` prints `main`.
+  Expected: `custom_branch_policies` is `true`. `gh api repos/IABTechLab/edgezero/environments/release/deployment-branch-policies --jq '.branch_policies[].name'` prints `main`. The same two calls for `release-candidate` give the same results, and `gh api repos/IABTechLab/edgezero/environments/release-candidate --jq '.protection_rules[].type'` includes `required_reviewers`.
 
 ### Task 9: EdgeZero release workflows
 
@@ -378,9 +379,9 @@ This task is done by an org admin, before Task 9's workflows merge. It produces 
 - Create: `.github/workflows/release-tag-guard.yml`. It runs on `push` of tags `v*` with `contents: read`, and its steps are checkout and `./.github/actions/verify-release-tag`.
 
 The three token-minting jobs:
-- declare `environment: release` and `if: github.ref == 'refs/heads/main'`.
+- declare `environment: release`, or `environment: release-candidate` in `release-candidate.yml`, and `if: github.ref == 'refs/heads/main'`.
 - set workflow permissions to `contents: read`, because the App token carries the write access.
-- get the token from `actions/create-github-app-token` pinned to a full SHA, with `app-id: ${{ vars.RELEASE_APP_ID }}`, `private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}` and `permission-contents: write`, plus `permission-pull-requests: write` in `release-prepare.yml` and `release.yml`.
+- get the token from `actions/create-github-app-token` pinned to a full SHA, with `client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}` (its `app-id` input is deprecated), `private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}` and `permission-contents: write`, plus `permission-pull-requests: write` in `release-prepare.yml` and `release.yml`.
 
 - [ ] **Step 1: Write the four workflows.**
 - [ ] **Step 2: Run every check the `static-checks` job in `deploy-action.yml` runs.**
@@ -398,7 +399,7 @@ The three token-minting jobs:
 **Files:**
 - Create: `docs/guide/release-actions.md`. It covers these topics:
   - the requirements on a calling repository, copied from the spec, including the **Allow GitHub Actions to create and approve pull requests** setting when the token is `GITHUB_TOKEN`, and the concurrency groups.
-  - the App setup: a `release` environment limited to the base branch, `environment: release` on the token jobs, and a narrowed token.
+  - the App setup: `release` and `release-candidate` environments limited to the base branch, required reviewers on `release-candidate`, `environment:` on the token jobs, and a narrowed token.
   - one workflow example per action, pinned by full SHA with the tag in a comment, and the reason: the actions receive write tokens.
   - how to recover a cancelled or failed release run.
   - the Trusted Server setup from the spec, in its adoption order. It covers `## [Unreleased]` and #1799, moving `main` to a `-dev` version above every tag and changelog heading before `release-finish.yml` lands, and enabling publication or creating the release by hand. It also covers `verify-release-tag` in the `checks` job of `release-build.yml` with `if: ${{ startsWith(github.ref, 'refs/tags/v') }}`, and the `phase1.test.mjs` assertion it must relax.
@@ -438,16 +439,18 @@ This task is manual and produces no code. Record each result in the second PR's 
   - Merge a PR that edits `Cargo.toml` without changing the version.
   - Expected: that PR's run fails and names `1.2.0`.
   - Re-run the cancelled run. Expected: it tags the release commit and opens the bump PR.
-- [ ] **Step 5: Tag a candidate.** Push a branch `integration/x` from `main`, then dispatch `release-candidate.yml` on `main` with `branch: integration/x` and `version: 1.3.0-rc-x.1`.
+  - Merge the bump PR, then release `1.3.0` with a rebase merge of a release PR that has a second commit editing the changelog. Expected: the tag points at that second commit. Merge the `1.4.0-dev` bump PR.
+- [ ] **Step 5: Tag a candidate.** Push a branch `integration/x` from `main`, then dispatch `release-candidate.yml` on `main` with `branch: integration/x` and `version: 1.4.0-rc-x.1`.
   Expected:
-  - `v1.3.0-rc-x.1` points at a commit whose `Cargo.toml` says `1.3.0-rc-x.1`.
+  - The run waits for a reviewer's approval, and nothing is tagged before it.
+  - After approval, `v1.4.0-rc-x.1` points at a commit whose `Cargo.toml` says `1.4.0-rc-x.1`.
   - `integration/x` is unchanged.
   - `release-tag-guard.yml` passes.
-  - Dispatching the workflow on `integration/x` itself fails, because the `release` environment rejects the job.
+  - Dispatching the workflow on `integration/x` itself fails, because the `release-candidate` environment rejects the job.
 - [ ] **Step 6: Check the tag protection.**
   - Push `v9.9.9` by hand. Expected: the creation ruleset rejects it.
   - Try to move or delete `v1.1.0`. Expected: rejected.
-  - Disable the creation ruleset, push `v9.9.9` on a commit that says `1.3.0-dev`, then enable the ruleset again. Expected: `release-tag-guard.yml` fails.
+  - Disable the creation ruleset, push `v9.9.9` on a commit that says `1.4.0-dev`, then enable the ruleset again. Expected: `release-tag-guard.yml` fails.
 
 ### Task 12: Release `v1.1.0`
 
