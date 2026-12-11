@@ -156,7 +156,11 @@ test(yamlContractName, () => {
   assert.equal(toolchain.with.cache, "false");
   assert.equal(
     tests.concurrency.group,
-    "${{ github.workflow }}-${{ github.ref }}",
+    "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+  );
+  assert.equal(
+    tests.concurrency["cancel-in-progress"],
+    "${{ github.event_name == 'pull_request' }}",
   );
   const fetch = host.steps.find(
     (step) => step.name === "Fetch dependencies (locked)",
@@ -459,6 +463,50 @@ test("consolidated static checks follow every locked dependency fetch", () => {
       ),
       path,
     );
+  }
+});
+
+test("Axum feature sets are linted in the format job, not a separate runner", () => {
+  const step = format.jobs.format.steps.find(
+    (candidate) => candidate.name === "Run cargo clippy (axum adapter feature sets)",
+  );
+  for (const features of ["axum", "axum,test-utils"]) {
+    assert.ok(
+      step.run.includes(
+        `cargo clippy --locked -p edgezero-adapter-axum --no-default-features --features ${features} --all-targets -- -D warnings`,
+      ),
+      features,
+    );
+  }
+  const native = format.jobs.format.steps.find(
+    (candidate) => candidate.name === "Run cargo clippy (native lifecycle fixtures)",
+  );
+  assert.match(native.run, /-p fixture-core -p fixture-axum --all-targets -- -D warnings/);
+  assert.deepEqual(
+    format.jobs["adapter-clippy"].strategy.matrix.include.map((entry) => entry.adapter),
+    ["cloudflare", "fastly", "spin"],
+  );
+});
+
+test("advisory AWS emulator runs on pushes and on PRs that change its inputs", () => {
+  const scope = tests.jobs["native-aws-emulator-scope"];
+  const emulator = tests.jobs["native-aws-emulator"];
+  assert.equal(scope.if, "github.event_name == 'pull_request'");
+  assert.equal(emulator.needs, "native-aws-emulator-scope");
+  assert.equal(
+    emulator.if,
+    "${{ !cancelled() && (github.event_name == 'push' || needs.native-aws-emulator-scope.outputs.changed == 'true') }}",
+  );
+  const paths = scope.steps.find((step) => step.id === "paths").run;
+  for (const path of [
+    "crates/ ':(exclude)crates/edgezero-test-harness/'",
+    "scripts/run_native_aws_integration.mjs",
+    "scripts/native_aws_test_admin.mjs",
+    "scripts/run_test_nonzero.sh",
+    ".github/workflows/test.yml",
+    ".tool-versions Cargo.toml Cargo.lock",
+  ]) {
+    assert.ok(paths.includes(path), path);
   }
 });
 
