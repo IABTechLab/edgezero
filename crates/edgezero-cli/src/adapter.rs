@@ -226,17 +226,6 @@ pub(crate) fn execute_with_env_overlay(
     adapter_args: &[String],
     env_overlay: &[(String, String)],
 ) -> Result<(), String> {
-    // Enforce declaration CONSISTENCY on EVERY dispatch path, including
-    // the manifest `commands.<action>` shell override -- otherwise a
-    // partially-declared adapter (`.manifest` without `.crate`, or the
-    // reverse) that provision and the registry fallback reject would be
-    // silently accepted by build/deploy/serve via the shell path. A
-    // fully commands-only adapter (neither field) stays valid: it manages
-    // its own build and never touches discovery.
-    if action.requires_runtime_configuration() {
-        assert_adapter_declaration_consistent(manifest_loader, adapter_name)?;
-    }
-
     if let Some(loader) = manifest_loader
         && let Some(command) = manifest_command(loader.manifest(), adapter_name, action)
     {
@@ -347,42 +336,6 @@ where
     execute(&ctx)
 }
 
-/// Reject a PARTIALLY-declared adapter (`.manifest` set without `.crate`
-/// or the reverse) on every dispatch path. A fully commands-only adapter
-/// (neither field) is left valid -- it owns its own build and never
-/// discovers -- while the registry fallback separately requires BOTH via
-/// [`resolve_declared_adapter_paths`]. This closes the gap where a
-/// `[adapters.<name>.commands]` shell override accepted a half-declared
-/// manifest that provision and the registry path reject.
-#[cfg(feature = "cli")]
-fn assert_adapter_declaration_consistent(
-    manifest_loader: Option<&ManifestLoader>,
-    adapter_name: &str,
-) -> Result<(), String> {
-    let Some(cfg) = manifest_loader
-        .and_then(|loader| loader.manifest().adapter_entry(adapter_name))
-        .map(|(_canonical, cfg)| cfg)
-    else {
-        return Ok(());
-    };
-    let has_manifest = cfg.adapter.manifest.is_some();
-    let has_crate = cfg.adapter.crate_path.is_some();
-    if has_manifest != has_crate {
-        let (present, missing) = if has_manifest {
-            ("manifest", "crate")
-        } else {
-            ("crate", "manifest")
-        };
-        return Err(format!(
-            "`[adapters.{adapter_name}.adapter].{present}` is declared but `.{missing}` is not. \
-             They are required together: a half-declared adapter is rejected by provision and the \
-             registry fallback, so build/deploy/serve must not accept it either. Add `.{missing}` \
-             (or remove `.{present}` for a commands-only adapter)."
-        ));
-    }
-    Ok(())
-}
-
 /// Resolve the declared, project-root-resolved
 /// `[adapters.<name>.adapter]` `manifest` / `crate` paths for the
 /// registry-fallback dispatch.
@@ -418,8 +371,7 @@ fn resolve_declared_adapter_paths(
     // A COMMANDS-ONLY adapter (`[adapters.<name>.commands]` with no
     // `[adapters.<name>.adapter]` fields at all) is valid: it manages its own
     // build/deploy and never relies on declared-path discovery. That is the
-    // same contract `assert_adapter_declaration_consistent` enforces, which
-    // rejects only a HALF-declared adapter. Such an adapter still reaches here
+    // same contract provision's local write checks apply. Such an adapter still reaches here
     // on dispatch paths that bypass `commands.<action>` (a staged deploy drives
     // the vendor CLI directly), so returning `(None, None)` -- exactly as for an
     // undeclared adapter -- lets the adapter fall back to its own discovery
@@ -522,7 +474,6 @@ fn deploy_with_exec(
     env_overlay: &[(String, String)],
     lifecycle_exec: &AdapterExecContext<'_>,
 ) -> Result<(), String> {
-    assert_adapter_declaration_consistent(manifest_loader, adapter_name)?;
     let registered_adapter = adapter_registry::get_adapter(adapter_name);
     let ownership = registered_adapter
         .map_or(Ok(DeployOwnership::ManifestCommand), |registered| {
@@ -1294,7 +1245,6 @@ pub(crate) fn execute_runtime_with_env_overlay(
     overlay: &[(String, String)],
 ) -> Result<(), String> {
     ensure_action_capabilities(runtime)?;
-    assert_adapter_declaration_consistent(runtime.manifest_loader(), runtime.adapter_name())?;
     execute_after_gate(runtime, args, overlay)
 }
 
@@ -1324,9 +1274,16 @@ fn prepare_execution_target(
         child_env.push(("EDGEZERO_MANIFEST".to_owned(), value.to_owned()));
     }
     let mut selected = target.clone().with_environment_defaults(child_env);
-    if runtime.manifest().is_some() {
-        let (_, crate_path) =
-            resolve_declared_adapter_paths(runtime.manifest_loader(), runtime.adapter_name())?;
+    if let Some(manifest) = runtime.manifest() {
+        let crate_path = if matches!(runtime.target(), ResolvedAdapterTarget::Shell(_)) {
+            // A shell command owns its build; attach a declared crate without requiring the pair.
+            manifest
+                .adapter_entry(runtime.adapter_name())
+                .and_then(|(_name, config)| config.adapter.crate_path.as_deref())
+                .map(|rel| manifest.root().unwrap_or_else(|| Path::new(".")).join(rel))
+        } else {
+            resolve_declared_adapter_paths(runtime.manifest_loader(), runtime.adapter_name())?.1
+        };
         if let Some(path) = crate_path {
             selected = selected.with_adapter_crate(path);
         }
@@ -1373,8 +1330,8 @@ fn adapter_build_features<'manifest>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, AdapterDeployContext, ResolvedEnvironment, assert_adapter_declaration_consistent,
-        build_child_env, deploy, resolve_declared_adapter_paths,
+        Action, AdapterDeployContext, ResolvedEnvironment, build_child_env, deploy,
+        resolve_declared_adapter_paths,
     };
     use crate::test_support::manifest_guard;
     use edgezero_core::manifest::{ManifestLoader, ResolvedEnvironmentBinding};
@@ -1440,41 +1397,6 @@ mod tests {
             Some(root.join("crates/server")),
             "crate root is the DECLARED `.crate`, not the manifest's parent"
         );
-    }
-
-    #[test]
-    fn declaration_consistency_rejects_manifest_without_crate() {
-        // A half-declared adapter must be refused on every path, so a
-        // `[commands]` shell override can't accept what provision rejects.
-        let loader = ManifestLoader::load_from_str(
-            "[app]\nname = \"demo\"\n\n[adapters.spin.adapter]\nmanifest = \"crates/spin/spin.toml\"\n\n[adapters.spin.commands]\nbuild = \"echo\"\n",
-        );
-        let err = assert_adapter_declaration_consistent(Some(&loader), "spin")
-            .expect_err("manifest-without-crate must be refused");
-        assert!(
-            err.contains(".crate") && err.contains("half-declared"),
-            "error explains the missing half: {err}"
-        );
-    }
-
-    #[test]
-    fn declaration_consistency_allows_commands_only_adapter() {
-        // Neither field set: a commands-only adapter owns its own build
-        // and is valid.
-        let loader = ManifestLoader::load_from_str(
-            "[app]\nname = \"demo\"\n\n[adapters.fastly.commands]\nbuild = \"echo build\"\n",
-        );
-        assert_adapter_declaration_consistent(Some(&loader), "fastly")
-            .expect("a commands-only adapter is valid");
-    }
-
-    #[test]
-    fn declaration_consistency_allows_fully_declared_adapter() {
-        let loader = ManifestLoader::load_from_str(
-            "[app]\nname = \"demo\"\n\n[adapters.spin.adapter]\ncrate = \"crates/spin\"\nmanifest = \"crates/spin/spin.toml\"\n",
-        );
-        assert_adapter_declaration_consistent(Some(&loader), "spin")
-            .expect("both fields present is valid");
     }
 
     #[test]
@@ -2443,6 +2365,48 @@ mod integrated_runtime_tests {
             .expect_err("registered target host drift must fail before adapter dispatch");
         assert!(error.contains("Spin outbound host drift"), "{error}");
         assert!(!marker.exists(), "registered adapter must not run on drift");
+    }
+
+    #[test]
+    fn shell_commands_run_with_a_declared_manifest_and_no_crate() {
+        let dir = tempdir().expect("temp dir");
+        let manifest_path = dir.path().join("edgezero.toml");
+        let wrangler = dir.path().join("wrangler.toml");
+        fs::write(&wrangler, "name = \"demo\"\n").expect("write wrangler.toml");
+        for action in [Action::Build, Action::Serve, Action::Deploy] {
+            let marker = dir.path().join(format!("{action}-ran"));
+            fs::write(
+                &manifest_path,
+                format!(
+                    "[adapters.cloudflare.adapter]\nmanifest = \"wrangler.toml\"\n\
+                     [adapters.cloudflare.commands]\nbuild = \"touch {m}\"\nserve = \"touch {m}\"\ndeploy = \"touch {m}\"\n",
+                    m = marker.display()
+                ),
+            )
+            .expect("write application manifest");
+            let runtime = resolve_runtime_from(
+                "cloudflare",
+                action,
+                dir.path(),
+                Some(OsString::from(&manifest_path)),
+            )
+            .expect("resolve runtime");
+            let result = if matches!(action, Action::Deploy) {
+                let context = AdapterDeployContext {
+                    execution_target: Some(AdapterExecutionTarget::new(
+                        dir.path().to_path_buf(),
+                        None,
+                        Some(wrangler.clone()),
+                    )),
+                    ..AdapterDeployContext::default()
+                };
+                deploy_runtime(&runtime, &context, None, &[])
+            } else {
+                execute_runtime(&runtime, &[])
+            };
+            result.expect("a shell command owns its build and needs no `.crate`");
+            assert!(marker.exists(), "{action} command did not run");
+        }
     }
 
     #[test]
