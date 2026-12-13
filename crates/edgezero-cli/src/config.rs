@@ -3362,6 +3362,7 @@ default = "remote"
     #[test]
     fn bindings_only_validation_and_push_share_structural_errors() {
         use std::io::ErrorKind;
+        let _guard = manifest_guard().lock().unwrap();
 
         let (dir, manifest, app_config) = setup_project(PUSH_MANIFEST, FIXTURE_APP_CONFIG);
         fs::remove_file(app_config).expect("neither path needs app TOML for this rejection");
@@ -3488,6 +3489,7 @@ token_env = "CELLD_TEST_TOKEN_MUST_NOT_BE_RESOLVED"
     #[cfg(feature = "edgezero-adapter-axum")]
     #[test]
     fn celld_validation_and_push_share_strict_structural_rejection() {
+        let _guard = manifest_guard().lock().unwrap();
         let manifest_text = format!("{PUSH_MANIFEST}{CELLD_MANIFEST_STORES}");
         let (dir, manifest, app_config) = setup_project(&manifest_text, FIXTURE_APP_CONFIG);
         fs::remove_file(app_config).expect("structural errors need no app TOML");
@@ -5468,6 +5470,7 @@ ids = ["default"]
     #[test]
     fn typed_push_writes_blob_envelope_to_local_config_file() {
         use edgezero_core::blob_envelope::{BlobEnvelope, ENVELOPE_VERSION_V1};
+        let _guard = manifest_guard().lock().unwrap();
 
         let (dir, manifest, _) = setup_project(PUSH_MANIFEST, FIXTURE_APP_CONFIG);
         let mut args = push_args(&manifest, "axum");
@@ -5518,6 +5521,7 @@ ids = ["default"]
     fn typed_push_envelope_sha_matches_hand_computed_hash() {
         use edgezero_core::blob_envelope::BlobEnvelope;
         use edgezero_core::canonical_form::canonical_data_sha256;
+        let _guard = manifest_guard().lock().unwrap();
 
         // Prove that the SHA embedded in the pushed envelope matches
         // the canonical-form SHA for the same data, computed via the
@@ -5654,6 +5658,7 @@ ids = ["default"]
 
     #[test]
     fn typed_push_runs_validator_and_errors_on_bad_config() {
+        let _guard = manifest_guard().lock().unwrap();
         let bad_config = r#"
 api_token = "demo"
 greeting = "hi"
@@ -5673,6 +5678,7 @@ timeout_ms = 50
 
     #[test]
     fn typed_push_dry_run_does_not_write() {
+        let _guard = manifest_guard().lock().unwrap();
         let (dir, manifest, _) = setup_project(PUSH_MANIFEST, FIXTURE_APP_CONFIG);
         let mut args = push_args(&manifest, "axum");
         args.dry_run = true;
@@ -5689,6 +5695,7 @@ timeout_ms = 50
     /// `--key staging`, the blob must appear under "staging" instead.
     #[test]
     fn push_typed_honours_key_override() {
+        let _guard = manifest_guard().lock().unwrap();
         // --- Without --key: key == store.logical ("app_config") ---
         let (dir, manifest, _) = setup_project(PUSH_MANIFEST, FIXTURE_APP_CONFIG);
         let mut args = push_args(&manifest, "axum");
@@ -5788,6 +5795,7 @@ ids = ["default"]
 
     #[test]
     fn typed_push_runs_strict_capability_completeness_before_push() {
+        let _guard = manifest_guard().lock().unwrap();
         // Spin is Single-capable for `[stores.secrets]`;
         // declaring two ids is a `--strict` capability violation
         // that the typed push must catch before invoking the
@@ -5837,6 +5845,7 @@ default = "one"
 
     #[test]
     fn config_push_local_rejects_parent_traversal_in_adapter_manifest() {
+        let _guard = manifest_guard().lock().unwrap();
         let manifest_bad = r#"
 [app]
 name = "demo-app"
@@ -5869,6 +5878,7 @@ ids = ["default"]
 
     #[test]
     fn config_push_local_rejects_absolute_adapter_manifest() {
+        let _guard = manifest_guard().lock().unwrap();
         let manifest_bad = r#"
 [app]
 name = "demo-app"
@@ -5910,6 +5920,7 @@ ids = ["default"]
     /// containment violation (proving the guard fired first).
     #[test]
     fn config_push_local_ignores_unselected_sibling_paths() {
+        let _guard = manifest_guard().lock().unwrap();
         let manifest_bad = r#"
 [app]
 name = "demo-app"
