@@ -2,6 +2,7 @@
 //! manifest-declared paths and let adapters write files through
 //! them. See spec §"Path containment (MUST)".
 
+use edgezero_adapter::env_file as adapter_env_file;
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout};
 use edgezero_adapter::registry::Adapter;
 use std::collections::BTreeMap;
@@ -288,40 +289,8 @@ pub(crate) fn reject_symlink_components(
     candidate: &Path,
     label: &str,
 ) -> Result<(), String> {
-    let mut walk = start.to_path_buf();
-    for comp in candidate
-        .strip_prefix(start)
-        .unwrap_or(candidate)
-        .components()
-    {
-        walk.push(comp.as_os_str());
-        match fs::symlink_metadata(&walk) {
-            Ok(md) if md.file_type().is_symlink() => {
-                return Err(format!(
-                    "{label} resolves through a symlink at `{}`; \
-                     a symlink here would let EdgeZero's `fs::write` follow the link \
-                     off the project tree. Replace the \
-                     symlink with a regular file or directory",
-                    walk.display()
-                ));
-            }
-            // Missing intermediate is fine — the adapter creates
-            // it from EdgeZero-owned code.
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            // Ok(md) where md is not a symlink: continue walking.
-            // Any other Err (permission denied, invalid input,
-            // etc.) is surfaced as a hard error rather than
-            // silently letting the path through.
-            Ok(_) => {}
-            Err(err) => {
-                return Err(format!(
-                    "{label}: failed to inspect `{}` for symlink safety: {err}",
-                    walk.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+    adapter_env_file::reject_symlink_components(start, candidate)
+        .map_err(|err| format!("{label}: {err}"))
 }
 
 /// Refuse a manifest symlinked from another directory. Build and serve resolve
@@ -639,7 +608,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.contains("through a symlink"),
+            err.contains("is a symlink"),
             "symlinked crate must be rejected: {err}"
         );
     }
@@ -667,7 +636,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.contains("through a symlink"),
+            err.contains("is a symlink"),
             "symlinked intermediate must be rejected: {err}"
         );
     }
@@ -693,7 +662,7 @@ mod tests {
             Some("crates/worker"),
         )
         .unwrap_err();
-        assert!(err.contains("through a symlink"), "safe variant: {err}");
+        assert!(err.contains("is a symlink"), "safe variant: {err}");
     }
 
     #[cfg(unix)]
