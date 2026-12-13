@@ -343,8 +343,9 @@ fn resolve_component_id(
 /// `[adapters.spin.adapter].component` selector. Spin's loader rejects
 /// a manifest whose trigger names a component id that has no matching
 /// `[component.<id>]` block, so both edits happen together. ALL trigger
-/// types are repointed (`[[trigger.http]]`, `[[trigger.redis]]`, …) --
-/// a stale reference under any type would leave the manifest invalid.
+/// types are repointed (`[[trigger.http]]`, `[[trigger.redis]]`, …), in
+/// array-of-tables or inline-array form -- a stale reference under any
+/// type would leave the manifest invalid.
 fn rename_component(
     doc: &mut toml_edit::DocumentMut,
     old: &str,
@@ -363,28 +364,40 @@ fn rename_component(
     if let Some(item) = component_root.remove(old) {
         component_root.insert(new, item);
     }
-    if let Some(trigger_tbl) = doc
+    // Update values IN PLACE, cloning the old decor onto the replacement.
+    // Swapping the whole `Item` would drop a trailing inline comment.
+    let repoint = |existing: &mut toml_edit::Value| {
+        if existing.as_str() == Some(old) {
+            let mut replacement = toml_edit::Value::from(new);
+            *replacement.decor_mut() = existing.decor().clone();
+            *existing = replacement;
+        }
+    };
+    if let Some(triggers) = doc
         .get_mut("trigger")
-        .and_then(toml_edit::Item::as_table_mut)
+        .and_then(toml_edit::Item::as_table_like_mut)
     {
-        // Iterate EVERY trigger type, not just `http`.
-        for (_trigger_type, item) in trigger_tbl.iter_mut() {
-            let Some(rows) = item.as_array_of_tables_mut() else {
-                continue;
-            };
-            for trigger in rows.iter_mut() {
-                // Update the value IN PLACE, cloning the old decor onto
-                // the replacement. `Table::insert` swaps the whole `Item`
-                // and drops the decor -- here that would strip a trailing
-                // inline comment on the `component = "..."` line.
-                if let Some(existing) = trigger
-                    .get_mut("component")
-                    .and_then(toml_edit::Item::as_value_mut)
-                    && existing.as_str() == Some(old)
+        // Iterate EVERY trigger type, not just `http`, in both TOML forms:
+        // `[[trigger.<type>]]` tables and inline `[{ ... }]` arrays.
+        for (_trigger_type, item) in triggers.iter_mut() {
+            if let Some(rows) = item.as_array_of_tables_mut() {
+                for trigger in rows.iter_mut() {
+                    if let Some(existing) = trigger
+                        .get_mut("component")
+                        .and_then(toml_edit::Item::as_value_mut)
+                    {
+                        repoint(existing);
+                    }
+                }
+            }
+            if let Some(rows) = item.as_array_mut() {
+                for trigger in rows
+                    .iter_mut()
+                    .filter_map(toml_edit::Value::as_inline_table_mut)
                 {
-                    let mut replacement = toml_edit::Value::from(new);
-                    *replacement.decor_mut() = existing.decor().clone();
-                    *existing = replacement;
+                    if let Some(existing) = trigger.get_mut("component") {
+                        repoint(existing);
+                    }
                 }
             }
         }
@@ -1085,6 +1098,31 @@ mod tests {
             2,
             "both the http AND redis triggers must be repointed: {out}"
         );
+    }
+
+    #[test]
+    fn rename_component_repoints_inline_trigger_arrays() {
+        let trigger = "route = \"/...\", component = \"demo\"";
+        for triggers in [
+            format!("[[trigger.http]]\n{}\n", trigger.replace(", ", "\n")),
+            format!("[trigger]\nhttp = [{{ {trigger} }}]\n"),
+            format!("trigger.http = [{{ {trigger} }}]\n"),
+            format!("trigger = {{ http = [{{ {trigger} }}] }}\n"),
+        ] {
+            let input = format!(
+                "spin_manifest_version = 2\n{triggers}\n[component.demo]\nsource = \"demo.wasm\"\n"
+            );
+            let mut doc: toml_edit::DocumentMut = input.parse().expect("parse");
+            super::rename_component(&mut doc, "demo", "worker", Path::new("spin.toml"))
+                .expect("rename");
+            let out: toml::Value = toml::from_str(&doc.to_string()).expect("reparse");
+            assert_eq!(
+                out["trigger"]["http"][0]["component"].as_str(),
+                Some("worker"),
+                "{input}"
+            );
+            assert!(out["component"].get("demo").is_none(), "{input}");
+        }
     }
 
     #[test]
