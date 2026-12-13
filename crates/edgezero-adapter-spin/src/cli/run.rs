@@ -295,12 +295,9 @@ pub fn deploy(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(),
 
     let mut command = Command::new("spin");
     command
-        // `spin cloud deploy`, NOT bare `spin deploy`: on Spin 3+/4 a bare
-        // `spin deploy` errors ("needs to be told which deployment plugin to
-        // use") -- it now requires a `SPIN_DEPLOY_PLUGIN` / `spin <plugin>
-        // deploy`. Fermyon Cloud is EdgeZero's Spin deploy target, and
-        // `spin cloud deploy` is its first-class command.
-        .args(["cloud", "deploy"])
+        // `spin deploy` dispatches to the plugin named by `SPIN_DEPLOY_PLUGIN`
+        // on Spin 3+, so an operator's chosen backend is honoured.
+        .arg("deploy")
         // Pass the DECLARED manifest explicitly (`-f/--from`). `current_dir`
         // alone makes `spin` load whatever `spin.toml` sits in that dir --
         // wrong when the declared manifest has a non-standard filename
@@ -309,6 +306,10 @@ pub fn deploy(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(),
         .arg(&manifest)
         .args(extra_args)
         .current_dir(manifest_dir);
+    // Fermyon Cloud is the default only when no plugin was selected.
+    if env::var_os("SPIN_DEPLOY_PLUGIN").is_none() {
+        command.env("SPIN_DEPLOY_PLUGIN", "cloud");
+    }
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
@@ -954,6 +955,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(located, artifact);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deploy_runs_spin_deploy_with_selected_manifest_and_plugin() {
+        use edgezero_core::test_env::{EnvOverride, PathPrepend, env_lock};
+        use std::os::unix::fs::PermissionsExt as _;
+        let _lock = env_lock().lock().unwrap();
+        let fake = tempdir().unwrap();
+        let record = fake.path().join("argv.log");
+        let program = fake.path().join("spin");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$SPIN_DEPLOY_PLUGIN\" \"$@\" > '{}'\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = PathPrepend::new(fake.path());
+        let app = tempdir().unwrap();
+        let manifest = app.path().join("selected-spin.toml");
+        fs::write(&manifest, "spin_manifest_version = 2\n").unwrap();
+        let selected = [("SPIN_DEPLOY_PLUGIN".to_owned(), "from-context".to_owned())];
+        for (inherited, context_env, plugin) in [
+            (None, &[][..], "cloud"),
+            (Some("custom"), &[][..], "custom"),
+            (Some("custom"), &selected[..], "from-context"),
+        ] {
+            let _plugin = inherited.map_or_else(
+                || EnvOverride::remove("SPIN_DEPLOY_PLUGIN"),
+                |value| EnvOverride::set("SPIN_DEPLOY_PLUGIN", value),
+            );
+            let ctx = AdapterExecContext::new()
+                .with_adapter_manifest(&manifest)
+                .with_env(context_env);
+            deploy(&[], &ctx).unwrap();
+            let argv = fs::read_to_string(&record).unwrap();
+            assert_eq!(
+                argv.lines().collect::<Vec<_>>(),
+                [plugin, "deploy", "--from", manifest.to_str().unwrap()]
+            );
+        }
     }
 
     #[test]

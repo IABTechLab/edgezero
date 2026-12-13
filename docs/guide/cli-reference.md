@@ -211,7 +211,7 @@ edgezero deploy --adapter spin
   Only a direct, store-free production call without a release retains the
   manifest command for compatibility.
 - **Cloudflare**: Runs `wrangler deploy`
-- **Spin**: Runs `spin cloud deploy` (Fermyon Cloud; bare `spin deploy` needs a plugin on Spin 3+/4)
+- **Spin**: Runs `spin deploy --from <manifest>`, which uses the plugin named by `SPIN_DEPLOY_PLUGIN` (default `cloud`, Fermyon Cloud)
 
 Deployment ownership is resolved through the adapter registry. This is
 provider-neutral deployment ownership: the generic CLI has no Fastly branch or

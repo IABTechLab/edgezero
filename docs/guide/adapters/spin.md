@@ -117,11 +117,11 @@ SPIN_VARIABLE_API_TOKEN=local-secret spin up --from spin.toml \
 ## Deployment
 
 ```bash
-# Using the CLI
+# Using the CLI: runs `spin deploy --from <manifest>` with the plugin named by
+# SPIN_DEPLOY_PLUGIN, defaulting to `cloud` (Fermyon Cloud) when it is unset.
 edgezero deploy --adapter spin
 
-# Or directly (Fermyon Cloud). Bare `spin deploy` needs a deployment
-# plugin on Spin 3+/4; `spin cloud deploy` is the first-class command.
+# Or directly (Fermyon Cloud)
 spin cloud deploy --from crates/my-app-adapter-spin/spin.toml
 ```
 
