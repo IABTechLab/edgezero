@@ -631,6 +631,18 @@ impl Adapter for CloudflareCliAdapter {
                     }
                 }),
         };
+        // Provision keeps an existing manifest, so only a new one needs a name
+        // that Wrangler's config parser accepts.
+        if !manifest_root.join(&rel).exists() && !is_wrangler_worker_name(&crate_name) {
+            return Err(format!(
+                "cannot generate {}: Worker name `{crate_name}` (from the adapter crate's package \
+                 name) is not valid for Wrangler, which accepts lowercase letters, digits, `-` and \
+                 `_`, not starting with `-`. Rename the package, or create {} with your Worker's \
+                 `name`; provision keeps an existing manifest",
+                rel.display(),
+                rel.display()
+            ));
+        }
         // `main` must climb from the manifest dir back to the crate root's
         // `build/worker/shim.mjs` (see `run::wrangler_main_relpath`) so a
         // nested manifest still resolves the worker-build output.
@@ -640,6 +652,15 @@ impl Adapter for CloudflareCliAdapter {
             run::synthesise_wrangler_toml(&crate_name, &main_rel),
         )])
     }
+}
+
+/// Wrangler's config parser accepts `[a-z0-9_][a-z0-9_-]*` as a Worker `name`.
+fn is_wrangler_worker_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
 }
 
 #[inline]

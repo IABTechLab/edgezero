@@ -29,7 +29,7 @@ The Wrangler manifest configures your Worker:
 # edgezero-provision: v1
 name = "my-app-adapter-cloudflare"
 main = "build/worker/shim.mjs"
-compatibility_date = "2023-05-01"
+compatibility_date = "2024-01-01"
 compatibility_flags = ["enable_request_signal", "enable_weak_ref", "cache_option_enabled"]
 
 [build]
@@ -39,7 +39,11 @@ command = "worker-build --release"
 This is the exact baseline `provision --local` synthesises. `name`
 spells the **adapter crate's** Cargo package name (the scaffold names
 it `<app>-adapter-cloudflare`, honouring any
-`[adapters.cloudflare.adapter].crate` rename). The `[build]` command is
+`[adapters.cloudflare.adapter].crate` rename). Wrangler accepts only lowercase
+letters, digits, `-` and `_` there, not starting with `-`, so provision refuses
+to generate the file for any other package name. An existing `wrangler.toml`
+keeps its `name`, but a clean clone regenerates it from the crate: rename the
+package if your Worker's name must stay the same. The `[build]` command is
 **required**: `main` points at the `worker-build`-generated
 `build/worker/shim.mjs`, so without it `edgezero serve` / `edgezero deploy`
 (which shell out to `wrangler dev` / `wrangler deploy` from the crate root)

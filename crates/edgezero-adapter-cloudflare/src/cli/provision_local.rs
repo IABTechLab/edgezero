@@ -1497,6 +1497,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn synthesis_refuses_a_worker_name_wrangler_rejects() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let crate_dir = root.join("crates/worker");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"DemoWorker\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let synthesise = |crate_rel: Option<&str>, app_name: &str| {
+            CloudflareCliAdapter.synthesise_baseline_manifest(
+                root,
+                Some("crates/worker/wrangler.toml"),
+                crate_rel,
+                None,
+                app_name,
+                None,
+                &[],
+            )
+        };
+        let error = synthesise(Some("crates/worker"), "demo")
+            .expect_err("a mixed-case Worker name must not reach wrangler.toml");
+        assert!(error.contains("`DemoWorker`"), "{error}");
+        fs::remove_file(crate_dir.join("Cargo.toml")).unwrap();
+        let derived = synthesise(None, "DemoApp").expect_err("derived app name is checked too");
+        assert!(
+            derived.contains("`DemoApp-adapter-cloudflare`"),
+            "{derived}"
+        );
+
+        fs::write(
+            crate_dir.join("wrangler.toml"),
+            "name = \"legacy-worker\"\n",
+        )
+        .unwrap();
+        synthesise(None, "DemoApp").expect("an existing wrangler.toml keeps its Worker name");
+    }
+
     // ---------- provision_local_ contract suite (spec §"Per-adapter test contract") ----------
 
     #[test]
