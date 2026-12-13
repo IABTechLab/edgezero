@@ -1293,6 +1293,35 @@ deploy = "touch '{}'"
 
     #[cfg(not(windows))]
     #[test]
+    fn adapter_managed_deploy_requires_the_declared_crate_pair() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_ADAPTER_MANAGED);
+        let temp = TempDir::new().expect("temp dir");
+        fs::write(temp.path().join("adapter.toml"), "name = \"recording\"\n")
+            .expect("adapter manifest");
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(
+            &manifest_path,
+            "[app]\nname = \"demo-app\"\n\n[adapters.recording_deploy_test.adapter]\nmanifest = \"adapter.toml\"\n\n[adapters.recording_deploy_test.commands]\ndeploy = \"true\"\n",
+        )
+        .expect("write manifest");
+        let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_path);
+
+        let error = run_deploy(&DeployArgs {
+            adapter: "recording_deploy_test".to_owned(),
+            application_release: None,
+            adapter_args: Vec::new(),
+            service_id: None,
+            staging: false,
+        })
+        .expect_err("an adapter-managed deploy must not guess the crate root");
+
+        assert!(error.contains(".crate"), "{error}");
+        assert_eq!(DEPLOY_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn deploy_preflight_receives_confined_application_release_paths() {
         let _lock = manifest_guard().lock().expect("manifest guard");
         reset_recording_deploy_adapter(PREFLIGHT_ADAPTER_MANAGED);

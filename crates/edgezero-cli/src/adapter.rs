@@ -495,6 +495,9 @@ fn deploy_with_exec(
                 "adapter `{adapter_name}` selected managed deployment without being registered"
             ));
         };
+        // The adapter, not a shell command, owns this deploy and resolves the
+        // crate itself, so a half-declared adapter must not fall back to guessing.
+        resolve_declared_adapter_paths(manifest_loader, adapter_name)?;
         return managed_adapter.deploy(context, adapter_args, lifecycle_exec);
     }
 
