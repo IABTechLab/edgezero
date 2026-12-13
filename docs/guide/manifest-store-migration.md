@@ -234,24 +234,23 @@ Back up existing provider manifests and custom settings before creating their
 removal commit or asking teammates to pull it. Complete the following tracked
 settings first; regeneration cannot recover them from a deleted manifest.
 
-### Spin outbound HTTPS permissions
+### Spin outbound permissions
 
-Older scaffolded `spin.toml` files allowed outbound HTTPS, commonly with
-`allowed_outbound_hosts = ["https://*:*"]`. Regeneration now reads that setting
-from the tracked application manifest. Without it, outbound HTTP becomes
-deny-all, including an older scaffold's `/proxy` route.
+Regeneration takes Spin's HTTP hosts from `[capabilities.outbound].hosts`
+in `edgezero.toml`. If that list is omitted, EdgeZero uses `https://*:*`.
 
-Copy the hosts your app requires from the old component into `edgezero.toml`
-and commit the change **before** removing manifests or asking teammates to pull:
+To preserve a narrower or custom HTTP policy from an existing `spin.toml`, copy
+its HTTP hosts into `[capabilities.outbound].hosts` and commit that setting
+**before** removing manifests or asking teammates to pull:
 
 ```toml
-[adapters.spin.adapter]
-# Preserve the existing manifest/crate/component settings in this table.
-allowed_outbound_hosts = ["https://*:*"]
+[capabilities.outbound]
+hosts = ["https://api.example.com"]
 ```
 
-Use the existing app's host list if it is narrower or otherwise customized.
-Fresh scaffolds already declare their HTTPS proxy permission here.
+If the component also needs non-HTTP hosts, keep those in the optional
+`[adapters.spin.adapter].allowed_outbound_hosts` list alongside the matching
+HTTP hosts. The HTTP portion of that list must match the application policy.
 
 ### Existing Cloudflare namespace IDs
 

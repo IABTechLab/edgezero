@@ -520,16 +520,18 @@ themselves choose an HTTP status or grant permission. Applications must define u
 cache behavior, including error responses. Local runtime verification does not certify
 hosted proxy protection, data accuracy, licensed-data permissions or production load.
 
-Track regeneration settings in `edgezero.toml`:
+Track the outbound HTTP policy in `edgezero.toml`; regeneration derives the
+component's `allowed_outbound_hosts` from it:
 
 ```toml
-[adapters.spin.adapter]
-allowed_outbound_hosts = ["https://*:*"]
+[capabilities.outbound]
+hosts = ["https://api.example.com"]
 ```
 
-New scaffolds declare HTTPS access for their `/proxy` route. Existing apps
-without this declaration use `[capabilities.outbound].hosts` (HTTPS wildcard by default); specify the hosts your app
-needs. Existing local manifest edits are preserved during re-provision.
+When `hosts` is omitted, EdgeZero uses `https://*:*`. Non-HTTP hosts go in the
+optional `[adapters.spin.adapter].allowed_outbound_hosts` list, whose HTTP
+entries must match the application policy. Existing local manifest edits are
+preserved during re-provision.
 
 ## Context Access
 

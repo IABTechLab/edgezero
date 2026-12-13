@@ -656,14 +656,12 @@ pub(crate) fn synthesise_spin_toml(
             "{target_prefix}target/wasm32-wasip2/release/{crate_name_under}.wasm"
         )),
     );
-    // Spin defaults outbound HTTP to deny-all. That secure baseline is
-    // the default here too: the key is emitted ONLY when the operator
-    // opts in via `[adapters.spin.adapter].allowed_outbound_hosts`
-    //. Both `edgezero new` and clean-clone
-    // provision read the same manifest, so the emitted file stays
-    // byte-identical across the two paths whether or not the knob is
-    // set -- the scaffold-parity contract does not require a specific
-    // value, only that both paths agree.
+    // The CLI passes the hosts derived from `[capabilities.outbound].hosts`
+    // (`https://*:*` when omitted) or the explicit adapter list; an empty
+    // slice emits no key, leaving Spin's deny-all default. Both `edgezero new`
+    // and clean-clone provision read the same manifest, so the emitted file
+    // stays byte-identical across the two paths -- the scaffold-parity
+    // contract does not require a specific value, only that both paths agree.
     if !allowed_outbound_hosts.is_empty() {
         let mut allowed_hosts = Array::new();
         for host in allowed_outbound_hosts {
@@ -728,8 +726,8 @@ mod tests {
     use tempfile::tempdir;
 
     const TEST_COMPONENT_ID: &str = "demo";
-    /// The common case: no `[adapters.spin.adapter].allowed_outbound_hosts`
-    /// declared, so synthesis stays at Spin's deny-all baseline.
+    /// An empty host slice: synthesis emits no `allowed_outbound_hosts` key,
+    /// leaving Spin's deny-all default.
     const NO_HOSTS: &[String] = &[];
 
     #[test]
@@ -1391,8 +1389,8 @@ mod tests {
 
     #[test]
     fn synthesises_spin_toml_matches_spec_minimal_baseline() {
-        // Exact-content test: with
-        // no `allowed_outbound_hosts` declared, synthesis must equal
+        // Exact-content test: with an
+        // empty host slice, synthesis must equal
         // the spec's normative Spin baseline byte-for-byte -- NEITHER
         // an `allowed_outbound_hosts` key (Spin stays deny-all) NOR a
         // `[component.<id>.build]` table. The `crates/demo-adapter-spin`
