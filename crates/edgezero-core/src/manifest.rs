@@ -791,7 +791,7 @@ pub struct ManifestAdapter {
     /// `edgezero.toml` so teammates' `provision --local` can regenerate
     /// adapter manifests with real ids. See spec §"Where durable
     /// identifiers live".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub deployed: Option<ManifestAdapterDeployed>,
     /// Geo selection for native Axum or authenticated-IP Spin KV lookup.
