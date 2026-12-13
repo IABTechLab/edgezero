@@ -324,6 +324,30 @@ pub(crate) fn reject_symlink_components(
     Ok(())
 }
 
+/// Refuse a manifest symlinked from another directory. Build and serve resolve
+/// the link to its target's directory, so provisioning beside the link would
+/// write state the runtime never reads. Same-directory links stay supported.
+pub(crate) fn reject_cross_directory_manifest_link(manifest: &Path) -> Result<(), String> {
+    let canonical = |path: &Path| {
+        fs::canonicalize(path).map_err(|err| format!("resolve {}: {err}", path.display()))
+    };
+    let target = canonical(manifest)?;
+    let spelled_dir = manifest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if target.parent() == Some(canonical(spelled_dir)?.as_path()) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} links to {} in another directory, but build and serve use the link target's \
+         directory. Pass `--manifest {}` instead (a link in the same directory is fine)",
+        manifest.display(),
+        target.display(),
+        target.display()
+    ))
+}
+
 /// Lexically normalise: collapse `.` components and pass `..`
 /// through unchanged (caller already rejected `..`). No
 /// `fs::canonicalize` -- paths may not exist on first-run

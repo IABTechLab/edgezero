@@ -25,7 +25,10 @@ use crate::args::{
 use crate::diff::{collect_changes, render_json, render_structured};
 use crate::ensure_adapter_defined;
 use crate::manifest_variable_defaults;
-use crate::path_safety::{assert_provision_paths_contained, assert_provision_paths_safe};
+use crate::path_safety::{
+    assert_provision_paths_contained, assert_provision_paths_safe,
+    reject_cross_directory_manifest_link,
+};
 use crate::provision_lock::ProvisionLock;
 use crate::stream::{info_line as write_to_stderr_line, prompt as prompt_stderr};
 use edgezero_adapter::registry::{
@@ -563,6 +566,7 @@ where
     reject_aws_bound_config_push(args)?;
     fs::metadata(&args.manifest)
         .map_err(|err| format!("inspect {}: {err}", args.manifest.display()))?;
+    reject_cross_directory_manifest_link(&args.manifest)?;
     // Cross-process advisory lock (shared with `provision`) --
     // config push --local writes into `fastly.toml` / `.dev.vars` /
     // spin's local SQLite key-value store, all of which provision
@@ -3545,6 +3549,28 @@ token_env = "CELLD_TEST_TOKEN_MUST_NOT_BE_RESOLVED"
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_push_rejects_a_manifest_linked_from_another_directory() {
+        use std::os::unix::fs::symlink;
+        let _guard = manifest_guard().lock().unwrap();
+        let project = TempDir::new().unwrap();
+        let (app, other) = (project.path().join("app"), project.path().join("other"));
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(app.join("edgezero.toml"), VALID_MANIFEST).unwrap();
+        let link = other.join("edgezero.toml");
+        symlink("../app/edgezero.toml", &link).unwrap();
+        let mut args = push_args(&link, "axum");
+        args.local = true;
+        args.yes = true;
+        args.no_diff = true;
+        let error = run_config_push_typed::<FixtureConfig>(&args)
+            .expect_err("a cross-directory manifest link must be refused");
+        assert!(error.contains("another directory"), "{error}");
+        assert!(!other.join(".edgezero").exists());
     }
 
     #[test]

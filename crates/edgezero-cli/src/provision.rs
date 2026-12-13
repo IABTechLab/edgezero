@@ -27,7 +27,7 @@ use crate::config::{
 use crate::ensure_adapter_defined;
 use crate::path_safety::{
     assert_provision_paths_contained, assert_provision_paths_safe, local_layout,
-    reject_symlink_components,
+    reject_cross_directory_manifest_link, reject_symlink_components,
 };
 use crate::provision_lock::ProvisionLock;
 use crate::stream;
@@ -150,6 +150,7 @@ fn enforce_adapter_path_guard(
 fn acquire_provision_lock(args: &ProvisionArgs) -> Result<Option<ProvisionLock>, String> {
     fs::metadata(&args.manifest)
         .map_err(|err| format!("inspect {}: {err}", args.manifest.display()))?;
+    reject_cross_directory_manifest_link(&args.manifest)?;
     if args.dry_run {
         // A dry-run stays truly non-mutating: it must NOT create the
         // `.edgezero/provision.lock` sentinel in the worktree. Snapshot
@@ -3230,8 +3231,8 @@ ids = ["default"]
             let target = restricted.join("edgezero.toml");
             fs::write(&target, FAKE_MANIFEST_BODY).unwrap();
             let manifest = if through_link {
-                let link = project.path().join("edgezero.toml");
-                symlink(&target, &link).unwrap();
+                let link = restricted.join("alias.toml");
+                symlink("edgezero.toml", &link).unwrap();
                 link
             } else {
                 target.clone()
@@ -3259,6 +3260,32 @@ ids = ["default"]
             assert!(error.contains("writeback"), "{error}");
             assert_eq!(fs::read_to_string(&target).unwrap(), FAKE_MANIFEST_BODY);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provision_rejects_a_manifest_linked_from_another_directory() {
+        use std::os::unix::fs::symlink;
+        let _guard = manifest_guard().lock().unwrap();
+        let project = TempDir::new().unwrap();
+        let (app, other) = (project.path().join("app"), project.path().join("other"));
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(app.join("edgezero.toml"), FAKE_MANIFEST_BODY).unwrap();
+        let link = other.join("edgezero.toml");
+        symlink("../app/edgezero.toml", &link).unwrap();
+        for (local, dry_run) in [(true, false), (true, true), (false, false)] {
+            let error = run_provision(&ProvisionArgs {
+                manifest: link.clone(),
+                adapter: FAKE_ADAPTER.name().to_owned(),
+                local,
+                dry_run,
+            })
+            .expect_err("a cross-directory manifest link must be refused");
+            assert!(error.contains("another directory"), "{error}");
+        }
+        assert!(!other.join(".edgezero").exists());
+        assert!(!app.join(".edgezero").exists());
     }
 
     #[cfg(unix)]

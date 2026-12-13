@@ -129,6 +129,8 @@
 - Atomically replace env files and deployed manifest state. Check the canonical
   manifest target's directory before creating cloud resources; skip unchanged
   writeback and retain supported top-level manifest symlinks and permissions.
+  Provision and `config push` refuse a manifest symlinked from another
+  directory, because build and serve use the link target's directory.
 
 - Resolve relative Cargo homes from the adapter build directory and treat an
   empty `CARGO_HOME` as unset, avoiding stale WASM selection across adapters.
