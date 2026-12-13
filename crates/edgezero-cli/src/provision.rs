@@ -1001,6 +1001,8 @@ pub(crate) fn merge_deployed_into_manifest(
     for (key, val) in &state.fields {
         set_str_preserving_decor(deployed_tbl, key, val);
     }
+    // Add or update only: a cloud ID is never dropped silently. Adapters read
+    // IDs for declared stores only, so an entry for a removed store is inert.
     for (sub_name, sub_map) in &state.sub_tables {
         let sub_tbl = get_or_insert_table_like(
             deployed_tbl,
