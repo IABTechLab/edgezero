@@ -9,8 +9,7 @@ The production CLI consumes those neutral contracts without switching on provide
 identity. Its serve overlay applies only to children; parent exports take
 precedence and the parent environment remains unchanged.
 
-The [review repair plan](../plans/2026-11-10-pr287-prfection-feedback.md) specifies
-the current safety contract: preserve existing env records by logical key,
+The current safety contract is to preserve existing env records by logical key,
 including commented and duplicate records; redact untrusted preview comments and
 malformed prefixes; stage only declared artifacts and Cargo/application metadata
 in a private directory; propagate preview write errors; atomically replace env
