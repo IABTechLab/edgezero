@@ -6,6 +6,8 @@ use crate::path_safety::reject_symlink_components;
 use crate::stream;
 use fs4::fs_std::FileExt as _;
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -23,13 +25,10 @@ impl ProvisionLock {
         reject_symlink_components(root, &path, "the provision lock")?;
         fs::create_dir_all(root.join(".edgezero"))
             .map_err(|err| format!("create lock directory: {err}"))?;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|err| format!("open {}: {err}", path.display()))?;
+        let file = open_lock_file(&path)?;
+        // A `.edgezero/` swapped for a link after the first check is refused
+        // before the lock is used. Closing that window fully needs `openat`.
+        reject_symlink_components(root, &path, "the provision lock")?;
         if !file
             .try_lock_exclusive()
             .map_err(|err| format!("lock {}: {err}", path.display()))?
@@ -52,6 +51,18 @@ impl ProvisionLock {
     fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Open the lock file without following a final symlink on Unix, so a link
+/// planted after the component check cannot redirect the open.
+fn open_lock_file(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    options
+        .open(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))
 }
 
 #[cfg(test)]
@@ -132,6 +143,24 @@ mod tests {
         assert!(
             !victim.exists(),
             "the refused acquire must not have created the link target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_open_refuses_a_symlink_planted_after_the_check() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().expect("tempdir");
+        let victim = temp.path().join("victim");
+        let link = temp.path().join("provision.lock");
+        symlink(&victim, &link).expect("symlink");
+        assert!(
+            open_lock_file(&link).is_err(),
+            "the open must not follow the link"
+        );
+        assert!(
+            !victim.exists(),
+            "the refused open must not create the target"
         );
     }
 

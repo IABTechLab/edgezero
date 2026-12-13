@@ -1364,6 +1364,7 @@ dependencies = [
  "futures",
  "handlebars",
  "httparse",
+ "libc",
  "log",
  "proc-macro2",
  "serde",

@@ -46,6 +46,9 @@ proc-macro2 = { workspace = true, features = ["span-locations"], optional = true
 syn = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [build-dependencies]
 toml = { workspace = true }
 
