@@ -443,8 +443,12 @@ fn read_spin_application_name(spin_path: &Path) -> Result<String, String> {
             spin_path.display()
         )
     })?;
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|err| format!("failed to parse {} as TOML: {err}", spin_path.display()))?;
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|_err| {
+        format!(
+            "failed to parse {} (parse details redacted)",
+            spin_path.display()
+        )
+    })?;
     parsed
         .as_table()
         .and_then(|root| root.get("application"))
@@ -596,8 +600,8 @@ pub(super) fn dispatch_push(
     let parsed = runtime_config::read(&runtime_config_path)?;
     let backend = parsed.key_value_stores.get(platform);
     match backend {
-        Some(runtime_config::KeyValueBackend::Redis { url }) => Err(format!(
-            "store `{platform}` (logical id `{logical}`) is backed by `type = \"redis\"` (url: `{url}`) in {}; `config push --adapter spin` does not yet support the redis backend in this version. Use `redis-cli -u {url} SET <key> <value>` directly.",
+        Some(runtime_config::KeyValueBackend::Redis) => Err(format!(
+            "store `{platform}` (logical id `{logical}`) is backed by `type = \"redis\"` in {0}; `config push --adapter spin` does not yet support the redis backend in this version. Use `redis-cli -u <url from {0}> SET <key> <value>` directly.",
             runtime_config_path.display()
         )),
         Some(runtime_config::KeyValueBackend::AzureCosmos) => Err(format!(
@@ -696,7 +700,7 @@ pub(super) fn local_sqlite_path<'backend>(
     match backend {
         Some(runtime_config::KeyValueBackend::Spin { path }) => Ok(path.as_deref()),
         None => Ok(None),
-        Some(runtime_config::KeyValueBackend::Redis { .. }) => refuse("redis"),
+        Some(runtime_config::KeyValueBackend::Redis) => refuse("redis"),
         Some(runtime_config::KeyValueBackend::AzureCosmos) => refuse("azure_cosmos"),
         Some(runtime_config::KeyValueBackend::Unknown { type_name }) => refuse(type_name),
     }
@@ -1537,7 +1541,7 @@ mod tests {
         write_minimal_spin_toml(dir.path());
         fs::write(
             dir.path().join("runtime-config.toml"),
-            "[key_value_store.app_config]\ntype = \"redis\"\nurl = \"redis://localhost:6379\"\n",
+            "[key_value_store.app_config]\ntype = \"redis\"\nurl = \"redis://:REDIS_PASSWORD_SENTINEL@localhost:6379\"\n",
         )
         .expect("write runtime-config");
 
@@ -1552,9 +1556,27 @@ mod tests {
         )
         .expect_err("redis backend without --local must error");
         assert!(
-            err.contains("redis-cli") && err.contains("redis://localhost:6379"),
-            "redis error must name the cli + url: {err}"
+            err.contains("redis-cli") && err.contains("runtime-config.toml"),
+            "redis error must name the cli and where the url lives: {err}"
         );
+        assert!(!err.contains("REDIS_PASSWORD_SENTINEL"), "{err}");
+    }
+
+    #[test]
+    fn spin_application_name_parse_errors_redact_source() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("spin.toml");
+        fs::write(
+            &path,
+            "[application]\nname = 'PRIVATE_PARSE_SENTINEL' broken\n",
+        )
+        .expect("write");
+        let err = read_spin_application_name(&path).expect_err("malformed spin.toml");
+        assert!(
+            err.contains("failed to parse") && err.contains("redacted"),
+            "{err}"
+        );
+        assert!(!err.contains("PRIVATE_PARSE_SENTINEL"), "{err}");
     }
 
     #[test]
@@ -1714,7 +1736,7 @@ mod tests {
         )
         .expect_err("custom runtime-config's redis declaration must fire");
         assert!(
-            err.contains("redis://elsewhere"),
+            err.contains("alternate-runtime.toml") && err.contains("redis"),
             "custom runtime-config was read: {err}"
         );
     }

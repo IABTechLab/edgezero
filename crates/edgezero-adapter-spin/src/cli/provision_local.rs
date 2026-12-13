@@ -173,7 +173,7 @@ pub(super) fn provision(
     Ok(ProvisionOutcome::from_status_lines(status_lines))
 }
 
-fn parse_local_toml(raw: &str, path: &Path) -> Result<DocumentMut, String> {
+pub(super) fn parse_local_toml(raw: &str, path: &Path) -> Result<DocumentMut, String> {
     raw.parse().map_err(|_error| {
         format!(
             "failed to parse {} (parse details redacted)",

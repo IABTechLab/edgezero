@@ -576,9 +576,9 @@ impl Adapter for SpinCliAdapter {
         push_local::verify_label_declared(platform, &parsed, &runtime_config_path)?;
         let backend = parsed.key_value_stores.get(platform);
         match backend {
-            Some(runtime_config::KeyValueBackend::Redis { url }) => Err(format!(
-                "store `{platform}` is backed by `type = \"redis\"` (url: `{url}`) in {}; \
-                 use `redis-cli -u {url} GET <key>` to read entries from this store. \
+            Some(runtime_config::KeyValueBackend::Redis) => Err(format!(
+                "store `{platform}` is backed by `type = \"redis\"` in {0}; \
+                 use `redis-cli -u <url from {0}> GET <key>` to read entries from this store. \
                  edgezero does not read from redis backends.",
                 runtime_config_path.display()
             )),
@@ -794,17 +794,19 @@ impl Adapter for SpinCliAdapter {
                 spin_path.display()
             )
         })?;
-        let parsed: toml::Value = toml::from_str(&raw)
-            .map_err(|err| format!("failed to parse {} as TOML: {err}", spin_path.display()))?;
+        let parsed: toml::Value = toml::from_str(&raw).map_err(|_err| {
+            format!(
+                "failed to parse {} (parse details redacted)",
+                spin_path.display()
+            )
+        })?;
         // The `toml` crate parse above can't distinguish an inline
         // `[component]` table from a standard one, but provision CAN only
         // edit standard tables. Reject inline/scalar component tables here
         // too (via the same helper provision uses) so validation and
         // provision agree instead of validation passing what provision
         // then rejects.
-        let edit_doc: toml_edit::DocumentMut = raw
-            .parse()
-            .map_err(|err| format!("failed to parse {} as TOML: {err}", spin_path.display()))?;
+        let edit_doc = provision_local::parse_local_toml(&raw, &spin_path)?;
         provision_local::reject_inline_component_tables(&edit_doc, &spin_path)?;
         let component_ids = collect_spin_component_ids(&parsed);
         validate_component_selection(&component_ids, component_selector, allow_component_refresh)?;
@@ -1011,8 +1013,12 @@ fn resolve_spin_component(
             spin_path.display()
         )
     })?;
-    let parsed: toml::Value = toml::from_str(&raw)
-        .map_err(|err| format!("failed to parse {} as TOML: {err}", spin_path.display()))?;
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|_err| {
+        format!(
+            "failed to parse {} (parse details redacted)",
+            spin_path.display()
+        )
+    })?;
     let component_ids = collect_spin_component_ids(&parsed);
     validate_component_selection(&component_ids, component_selector, false)?;
 
@@ -1058,9 +1064,12 @@ fn ensure_kv_label_in_component(
 
     let raw = fs::read_to_string(spin_path)
         .map_err(|err| format!("failed to read {}: {err}", spin_path.display()))?;
-    let mut doc: DocumentMut = raw
-        .parse()
-        .map_err(|err| format!("failed to parse {}: {err}", spin_path.display()))?;
+    let mut doc: DocumentMut = raw.parse().map_err(|_err| {
+        format!(
+            "failed to parse {} (parse details redacted)",
+            spin_path.display()
+        )
+    })?;
 
     let component_root = doc.get_mut("component").ok_or_else(|| {
         format!(
@@ -1380,7 +1389,7 @@ mod tests {
         .expect("write spin.toml");
         fs::write(
             dir.path().join("runtime-config.toml"),
-            "[key_value_store.app_config]\ntype = \"redis\"\nurl = \"redis://localhost\"\n",
+            "[key_value_store.app_config]\ntype = \"redis\"\nurl = \"redis://:REDIS_PASSWORD_SENTINEL@localhost\"\n",
         )
         .expect("write runtime-config");
         let store = ResolvedStoreId::new("app_config".to_owned(), "app_config".to_owned());
@@ -1399,6 +1408,22 @@ mod tests {
         assert!(
             err.contains("redis") && err.contains("app_config"),
             "error names the backend and label: {err}"
+        );
+        assert!(!err.contains("REDIS_PASSWORD_SENTINEL"), "{err}");
+        let Err(remote_err) = SpinCliAdapter.read_config_entry(
+            dir.path(),
+            Some("spin.toml"),
+            None,
+            &store,
+            "greeting",
+            &AdapterPushContext::new(),
+        ) else {
+            panic!("a redis backend must be refused on the non-local read path");
+        };
+        assert!(remote_err.contains("redis-cli"), "{remote_err}");
+        assert!(
+            !remote_err.contains("REDIS_PASSWORD_SENTINEL"),
+            "{remote_err}"
         );
     }
 
@@ -1667,6 +1692,28 @@ mod tests {
         let path = dir.join("spin.toml");
         fs::write(&path, contents).expect("write spin.toml");
         path
+    }
+
+    #[test]
+    fn spin_manifest_parse_errors_redact_source() {
+        let dir = tempdir().expect("tempdir");
+        let path = write_spin(
+            dir.path(),
+            "[component.demo]\nsource = 'd.wasm'\ntoken = 'PRIVATE_PARSE_SENTINEL' broken\n",
+        );
+        for err in [
+            SpinCliAdapter
+                .validate_adapter_manifest(dir.path(), Some("spin.toml"), Some("demo"), true)
+                .expect_err("validate"),
+            resolve_spin_component(&path, None).expect_err("resolve"),
+            ensure_kv_label_in_component(&path, "demo", "default").expect_err("kv label"),
+        ] {
+            assert!(
+                err.contains("spin.toml") && err.contains("redacted"),
+                "{err}"
+            );
+            assert!(!err.contains("PRIVATE_PARSE_SENTINEL"), "{err}");
+        }
     }
 
     #[test]

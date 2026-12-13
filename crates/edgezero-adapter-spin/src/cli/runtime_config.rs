@@ -34,9 +34,8 @@ pub(crate) enum KeyValueBackend {
     /// Azure backend's native CLI.
     AzureCosmos,
     /// `type = "redis"` — deferred to a follow-up PR; the dispatcher
-    /// returns an error pointing at `redis-cli SET` against `url`.
-    /// `url` is also pre-parsed for the upcoming redis writer.
-    Redis { url: String },
+    /// returns an error pointing at `redis-cli`. A present `url` must be a string.
+    Redis,
     /// `type = "spin"` — local `SQLite` at the path Spin would use
     /// (`<runtime-config dir>/.spin/sqlite_key_value.db` by default,
     /// or the explicit `path` if set).
@@ -82,9 +81,10 @@ impl<'de> Deserialize<'de> for KeyValueBackend {
             "spin" => Self::Spin {
                 path: str_field("path")?.map(PathBuf::from),
             },
-            "redis" => Self::Redis {
-                url: str_field("url")?.unwrap_or("").to_owned(),
-            },
+            "redis" => {
+                str_field("url")?;
+                Self::Redis
+            }
             "azure_cosmos" => Self::AzureCosmos,
             other => Self::Unknown {
                 type_name: other.to_owned(),
@@ -127,9 +127,10 @@ pub(crate) fn read(path: &Path) -> Result<ParsedRuntimeConfig, String> {
             ));
         }
     };
-    toml::from_str::<ParsedRuntimeConfig>(&contents).map_err(|err| {
+    // Parser and serde messages can echo source text, which may hold Redis credentials.
+    toml::from_str::<ParsedRuntimeConfig>(&contents).map_err(|_err| {
         format!(
-            "failed to parse runtime-config at `{}`: {err}",
+            "failed to parse runtime-config at `{}` (parse details redacted)",
             path.display()
         )
     })
@@ -140,6 +141,24 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn parse_errors_redact_source() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("runtime-config.toml");
+        for body in [
+            "[key_value_store.a]\nurl = 'redis://:PRIVATE_PARSE_SENTINEL@h' broken\n",
+            "[key_value_store.a]\ntype = 'redis'\nurl = ['redis://:PRIVATE_PARSE_SENTINEL@h']\n",
+        ] {
+            fs::write(&path, body).expect("write");
+            let err = read(&path).expect_err("malformed runtime-config");
+            assert!(
+                err.contains("failed to parse") && err.contains("redacted"),
+                "{err}"
+            );
+            assert!(!err.contains("PRIVATE_PARSE_SENTINEL"), "{err}");
+        }
+    }
 
     #[test]
     fn missing_runtime_config_returns_empty() {
@@ -205,13 +224,11 @@ mod tests {
         )
         .expect("write");
         let parsed = read(&path).expect("parse");
-        let KeyValueBackend::Redis { url } = &parsed.key_value_stores["cache"] else {
-            panic!(
-                "expected Redis, got: {:?}",
-                parsed.key_value_stores["cache"]
-            );
-        };
-        assert_eq!(url, "redis://localhost:6379");
+        assert!(
+            matches!(parsed.key_value_stores["cache"], KeyValueBackend::Redis),
+            "expected Redis, got: {:?}",
+            parsed.key_value_stores["cache"]
+        );
     }
 
     #[test]
@@ -259,8 +276,8 @@ mod tests {
         .expect("write");
         let err = read(&path).expect_err("a non-string `path` must error, not silently default");
         assert!(
-            err.contains("`path`") && err.contains("must be a string"),
-            "error names the offending field: {err}"
+            err.contains("failed to parse") && err.contains("redacted"),
+            "error is refused without echoing the value: {err}"
         );
     }
 
@@ -275,8 +292,8 @@ mod tests {
         .expect("write");
         let err = read(&path).expect_err("a non-string `url` must error");
         assert!(
-            err.contains("`url`") && err.contains("must be a string"),
-            "error names the offending field: {err}"
+            err.contains("failed to parse") && err.contains("redacted"),
+            "error is refused without echoing the value: {err}"
         );
     }
 

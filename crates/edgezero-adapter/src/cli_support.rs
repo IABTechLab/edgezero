@@ -665,9 +665,9 @@ pub fn validate_spin_outbound_host_contract(
             spin_manifest_path.display()
         )
     })?;
-    let parsed: toml::Value = toml::from_str(&raw).map_err(|error| {
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|_error| {
         format!(
-            "failed to parse {} as TOML: {error}",
+            "failed to parse {} (parse details redacted)",
             spin_manifest_path.display()
         )
     })?;
@@ -1584,6 +1584,34 @@ mod tests {
 
         validate_spin_outbound_host_contract(loader.manifest(), &manifest_path, &spin_path, None)
             .expect("canonical host sets match");
+    }
+
+    #[test]
+    fn spin_outbound_contract_parse_errors_redact_source() {
+        let dir = tempdir().expect("temp dir");
+        let manifest_path = dir.path().join("edgezero.toml");
+        let spin_path = dir.path().join("spin.toml");
+        fs::write(&manifest_path, "").expect("write app manifest");
+        fs::write(
+            &spin_path,
+            "[component.app]\ntoken = 'PRIVATE_PARSE_SENTINEL' broken\n",
+        )
+        .expect("write Spin manifest");
+        let loader = ManifestLoader::from_path(&manifest_path).expect("load manifest");
+
+        let error = validate_spin_outbound_host_contract(
+            loader.manifest(),
+            &manifest_path,
+            &spin_path,
+            None,
+        )
+        .expect_err("malformed Spin manifest");
+
+        assert!(
+            error.contains("spin.toml") && error.contains("redacted"),
+            "{error}"
+        );
+        assert!(!error.contains("PRIVATE_PARSE_SENTINEL"), "{error}");
     }
 
     #[test]
