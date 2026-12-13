@@ -1404,6 +1404,7 @@ dependencies = [
  "fs4",
  "futures",
  "handlebars",
+ "libc",
  "log",
  "serde",
  "serde_json",
