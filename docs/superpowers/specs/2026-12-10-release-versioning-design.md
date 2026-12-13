@@ -273,12 +273,12 @@ The action fails unless:
 - the `X.Y.Z` part of `version` is greater than the newest release tag.
 - the manifest at `source-sha` says a development version.
 
-If `v<version>` already exists, the `Cargo.toml` at that tag must say `version`, in which case the run is done, or the run fails. Otherwise:
+If `v<version>` already exists, the run is done only when the tag's commit says `version` in its `Cargo.toml` and has exactly one parent, `source-sha`. That is a re-run of the same approval. Any other existing tag fails the run, which leaves the tag alone and says to choose a new candidate version. A tag made from another commit, by an earlier dispatch or a concurrent one, is never reported as this approval's result. Otherwise:
 
 1. It fetches `source-sha` and adds it as a detached worktree in a new directory under `RUNNER_TEMP`. The caller's checkout, which holds the action's own files, is never switched. A branch that changes or deletes `.github/actions/` therefore can't replace the scripts the job runs.
 2. In that directory it runs its own copy of `set-workspace-version`, found from the action's path, with the token removed from that command's environment. It leaves the changelog unchanged. Cargo still reads the snapshot's own configuration, such as `.cargo/config.toml`, while it runs there. The approval of that commit covers this.
 3. It commits there as `Prerelease v<version>`, with the same author inputs as `open-release-pr`.
-4. It creates the lightweight tag `v<version>` on that commit and pushes only the tag. If the push is rejected because the tag appeared in the meantime, it applies the existing-tag check above.
+4. It creates the lightweight tag `v<version>` on that commit and pushes only the tag. If the push is rejected because the tag appeared in the meantime, it applies the existing-tag check above, parent included.
 
 The tag's commit is on no branch. The branch keeps its development version, and later commits on it are unaffected. A git dependency at `tag = "v1.1.0-rc.1"` resolves through the tag as usual. Candidates create no GitHub release. Trusted Server's rehearsals got HTTP 403 when they created a draft release for a commit on no branch, and decision 4 keeps candidate commits off every branch.
 
@@ -391,7 +391,7 @@ Add `version` to the `#[command(...)]` attribute at `crates/edgezero-cli/src/arg
   - the release notes match the changelog section.
   - the bump PR opens, and its required checks start without an approval.
   - a cancelled release run, re-run after a later `Cargo.toml` commit, still tags the release commit, and the later commit's run fails naming the version.
-  - a candidate run waits for approval. A commit pushed to the branch while it waits is not included. Once approved, the tag points at a commit whose parent is the SHA shown in the resolve job's summary and whose manifest says the candidate version, and the branch is unchanged.
+  - a candidate run waits for approval. A commit pushed to the branch while it waits is not included. Once approved, the tag points at a commit whose parent is the SHA shown in the resolve job's summary and whose manifest says the candidate version, and the branch is unchanged. A second approved dispatch with the same version on the advanced branch fails and leaves the tag where it was.
   - re-running each workflow after it succeeds changes nothing.
   - a hand-made `v*` tag, and an attempt to move `v1.1.0`, are both rejected.
 - `edgezero --version` prints the manifest version (unit test, plus one manual run on the built binary).

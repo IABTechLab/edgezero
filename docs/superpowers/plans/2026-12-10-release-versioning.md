@@ -337,10 +337,12 @@ The parser is `pub struct Args` at `args.rs:15`. Generated app CLIs declare thei
   - `rejects 1.1.0, 1.1.0-dev, 1.1.0-rc and 1.1.0-beta.1`
   - `rejects a candidate whose release is not above the newest tag`: with `v1.1.0` on the remote, `1.1.0-rc.2` fails.
   - `rejects a source commit that is not a development version`
-  - `re-run with the tag present and matching does nothing`, and `fails when the existing tag's manifest disagrees`.
-  - `a tag that appears before the push gets the existing-tag check`: `FAKE_GIT_BEFORE_PUSH` pushes `v1.1.0-rc.1` on another commit. The push is rejected, the run fails because that tag's manifest disagrees, and the remote tag keeps the other commit.
+  - `re-run for the same source-sha does nothing`: a second run with the same `version` and `source-sha` succeeds, pushes nothing, and outputs the existing tag's commit.
+  - `fails when the existing tag's manifest disagrees`.
+  - `fails when the existing tag was made from another source`: after a successful run, a commit is pushed to `integration/axum`, and a run with the same `version` and the new tip as `source-sha` fails. Its message says to choose a new candidate version, and the remote tag keeps its commit.
+  - `a tag that appears before the push gets the existing-tag check`: `FAKE_GIT_BEFORE_PUSH` pushes `v1.1.0-rc.1` before the action's push, which is rejected. Three cases. On a commit whose manifest disagrees, the run fails. On a commit that says `1.1.0-rc.1` and whose parent is another commit, the run fails. On a commit that says `1.1.0-rc.1` and whose only parent is `source-sha`, the run succeeds and outputs that commit. The remote tag keeps the pushed commit every time.
   - `the token stays out of arguments and .git/config`, as in Task 4.
-- [ ] **Step 2: Run them and confirm they fail.** Then implement the spec's steps, run them again, and confirm they pass. Run `bash .github/actions/deploy-core/tests/run.sh`.
+- [ ] **Step 2: Run them and confirm they fail.** Then implement the spec's steps, run them again, and confirm they pass. The existing-tag check reads the tag's parents with `git cat-file commit FETCH_HEAD`, from its `parent` lines, after `vc_manifest_at_ref`. That fetch has depth 1, and `git rev-list --parents` shows no parent for a commit fetched that way. Run `bash .github/actions/deploy-core/tests/run.sh`.
 - [ ] **Step 3: Commit.**
   `git add .github/actions && git commit -m "Add tag-prerelease action"`
 
@@ -418,7 +420,7 @@ The three token-minting jobs:
   - how to recover a cancelled or failed release run.
   - the Trusted Server setup from the spec, in its adoption order. It covers `## [Unreleased]` and #1799, moving `main` to a `-dev` version above every tag and changelog heading before `release-finish.yml` lands, and enabling publication or creating the release by hand. It also covers `verify-release-tag` in the `checks` job of `release-build.yml` with `if: ${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}`, and the `phase1.test.mjs` assertion it must relax.
   - why Trusted Server does not adopt `tag-prerelease` yet: its build refuses tags on commits outside every branch, and candidate commits are on no branch.
-  - how a caller of `tag-prerelease` resolves `source-sha` in an unprivileged job before the approval-gated job.
+  - how a caller of `tag-prerelease` resolves `source-sha` in an unprivileged job before the approval-gated job, and that a candidate version belongs to one commit: re-running the same approval is safe, and a new commit needs a new candidate version.
   - the note that no tag before `v1.1.0` contains the actions.
 - Modify: `docs/.vitepress/config.mts`. Add the page next to the `deploy-github-actions` entry at about line 77.
 - Modify: `CHANGELOG.md`. Add an entry under `## [Unreleased]` for the actions and `edgezero --version`.
@@ -463,6 +465,7 @@ This task is manual and produces no code. Record each result in the second PR's 
   - `v1.4.0-rc-x.1` points at a commit whose parent is the SHA from the summary and whose `Cargo.toml` says `1.4.0-rc-x.1`.
   - `integration/x` is unchanged.
   - `release-tag-guard.yml` passes.
+  - Dispatch again with the same version and approve. Expected: the resolve job shows the newer SHA, the tag job fails and says to choose a new candidate version, and `v1.4.0-rc-x.1` keeps its commit.
   - Dispatching the workflow on `integration/x` itself fails, because the `release-candidate` environment rejects the job.
 - [ ] **Step 6: Check the tag protection.**
   - Push `v9.9.9` by hand. Expected: the creation ruleset rejects it.
