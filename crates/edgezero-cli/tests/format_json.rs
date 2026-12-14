@@ -367,7 +367,7 @@ crate = "crates/demo-cloudflare"
                 "dry_run": false,
                 "entries": [{
                     "action": "not_applicable",
-                    "message": "axum KV store `sessions` is in-memory; nothing to provision",
+                    "message": "axum KV store `sessions` persists in `.edgezero/kv-<slug>-<hash>.redb`; nothing to provision",
                     "store": {"kind": "kv", "logical": "sessions", "platform": "sessions"}
                 }]
             })
@@ -936,7 +936,7 @@ crate = "crates/demo-cloudflare"
         assert!(output.status.success(), "stderr: {}", stderr_of(&output));
         assert_eq!(
             stdout_of(&output),
-            "axum KV store `sessions` is in-memory; nothing to provision\n"
+            "axum KV store `sessions` persists in `.edgezero/kv-<slug>-<hash>.redb`; nothing to provision\n"
         );
         assert!(output.stderr.is_empty(), "stderr: {}", stderr_of(&output));
     }
