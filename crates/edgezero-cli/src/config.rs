@@ -242,23 +242,22 @@ pub fn run_config_validate(args: &ConfigValidateArgs) -> Result<(), String> {
     output::finish(CommandName::ConfigValidate, args.format, validate_raw(args))
 }
 
-/// Bindings-only validation (`--adapter` / `--store-bindings`) has no JSON
-/// result schema yet, so under `--format json` it reports a failure envelope
-/// instead of running.
+/// Bindings-only validation (`--adapter` / `--store-bindings`).
 fn run_bindings_only_validate(args: &ConfigValidateArgs) -> Result<(), String> {
-    if matches!(args.format, OutputFormat::Text) {
-        return run_native_bindings_validate(args);
-    }
     let _scope = OutputScope::enter(args.format);
     output::finish(
         CommandName::ConfigValidate,
         args.format,
-        Err::<ValidateResult, _>(
-            "`--format json` is not supported with bindings-only validation (`--adapter` / `--store-bindings`)"
-                .to_owned()
-                .into(),
-        ),
+        validate_bindings_only(args),
     )
+}
+
+fn validate_bindings_only(args: &ConfigValidateArgs) -> Outcome<ValidateResult> {
+    run_native_bindings_validate(args)?;
+    let store_bindings = args.store_bindings.as_deref().ok_or_else(|| {
+        "bindings-only validation requires `--store-bindings <absolute-path>`".to_owned()
+    })?;
+    Ok(ValidateResult::bindings(&args.manifest, store_bindings))
 }
 
 fn validate_raw(args: &ConfigValidateArgs) -> Outcome<ValidateResult> {

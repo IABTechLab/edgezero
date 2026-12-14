@@ -485,14 +485,30 @@ struct GcSummaryResult {
 /// `config validate` result. Present only when validation passed.
 #[derive(Debug, Serialize)]
 pub(crate) struct ValidateResult {
-    app_config: String,
-    app_name: String,
+    /// `None` in bindings-only mode, which reads no app config.
+    app_config: Option<String>,
+    /// `None` in bindings-only mode.
+    app_name: Option<String>,
     manifest: String,
     mode: ValidateMode,
+    /// The validated native store bindings file (bindings-only mode).
+    store_bindings: Option<String>,
     strict: bool,
 }
 
 impl ValidateResult {
+    /// Result of bindings-only validation (`--adapter` / `--store-bindings`).
+    pub(crate) fn bindings(manifest: &Path, store_bindings: &Path) -> Self {
+        Self {
+            app_config: None,
+            app_name: None,
+            manifest: path_string(manifest),
+            mode: ValidateMode::Bindings,
+            store_bindings: Some(path_string(store_bindings)),
+            strict: false,
+        }
+    }
+
     pub(crate) fn new(
         manifest: &Path,
         app_config: &Path,
@@ -501,10 +517,11 @@ impl ValidateResult {
         mode: ValidateMode,
     ) -> Self {
         Self {
-            app_config: path_string(app_config),
-            app_name: app_name.to_owned(),
+            app_config: Some(path_string(app_config)),
+            app_name: Some(app_name.to_owned()),
             manifest: path_string(manifest),
             mode,
+            store_bindings: None,
             strict,
         }
     }
@@ -514,6 +531,8 @@ impl ValidateResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ValidateMode {
+    /// Native store bindings only (`--adapter axum --store-bindings`).
+    Bindings,
     Raw,
     Typed,
 }
@@ -895,7 +914,7 @@ mod tests {
         .expect("serialize");
         assert_eq!(
             raw,
-            json!({"app_config": "demo.toml", "app_name": "demo", "manifest": "edgezero.toml", "mode": "raw", "strict": true})
+            json!({"app_config": "demo.toml", "app_name": "demo", "manifest": "edgezero.toml", "mode": "raw", "store_bindings": null, "strict": true})
         );
         let typed = serde_json::to_value(ValidateResult::new(
             Path::new("edgezero.toml"),

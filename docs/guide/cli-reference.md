@@ -996,13 +996,14 @@ and `error.message` carries the recovery commands.
 
 **`config validate`**
 
-| Key          | Type    | Nullable | Meaning                                                    |
-| ------------ | ------- | -------- | ---------------------------------------------------------- |
-| `mode`       | string  | no       | `raw` for the bundled binary, `typed` for a generated CLI. |
-| `manifest`   | string  | no       | The validated manifest.                                    |
-| `app_config` | string  | no       | The app-config file both modes read and require.           |
-| `app_name`   | string  | no       | The app name from the manifest.                            |
-| `strict`     | boolean | no       | Whether `--strict` was passed.                             |
+| Key              | Type    | Nullable | Meaning                                                                                                     |
+| ---------------- | ------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `mode`           | string  | no       | `raw` for the bundled binary, `typed` for a generated CLI, `bindings` for `--adapter` / `--store-bindings`. |
+| `manifest`       | string  | no       | The validated manifest.                                                                                     |
+| `app_config`     | string  | yes      | The app-config file `raw` and `typed` read and require; `null` for `bindings`.                              |
+| `app_name`       | string  | yes      | The app name from the manifest; `null` for `bindings`.                                                      |
+| `store_bindings` | string  | yes      | The validated native store bindings file; `null` unless `bindings`.                                         |
+| `strict`         | boolean | no       | Whether `--strict` was passed (always `false` for `bindings`, which rejects it).                            |
 
 A validation failure gives `ok: false` and `result: null`, with the first
 failing check in `error.message`.

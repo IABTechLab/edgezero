@@ -390,12 +390,57 @@ crate = "crates/demo-cloudflare"
             envelope["result"],
             json!({
                 "app_config": "demo-app.toml", "app_name": "demo-app", "manifest": "edgezero.toml",
-                "mode": "raw", "strict": false
+                "mode": "raw", "store_bindings": null, "strict": false
             })
         );
         assert!(
             stderr_of(&output).contains("config validate (raw): edgezero.toml OK"),
             "the human summary moves to stderr"
+        );
+    }
+
+    #[test]
+    fn json_config_validate_reports_bindings_only_validation() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(
+            dir.path().join("edgezero.toml"),
+            "[app]\nname = \"demo-app\"\n[adapters.axum.adapter]\ncrate = \"crates/demo-axum\"\n\
+             [stores.config]\nids = [\"remote\"]\ndefault = \"remote\"\n",
+        )
+        .expect("write manifest");
+        let bindings = dir.path().join("bindings.toml");
+        fs::write(
+            &bindings,
+            "version = 1\n[config.remote]\nprovider = \"aws-appconfig-agent\"\n\
+             default_key = \"main\"\nendpoint = \"http://127.0.0.1:2772\"\n\
+             [config.remote.documents.main]\napplication = \"demo-app\"\n\
+             environment = \"production\"\nprofile = \"envelope\"\n",
+        )
+        .expect("write bindings");
+        let bindings_arg = bindings.to_str().expect("utf-8 path");
+        let output = edgezero(
+            dir.path(),
+            &[
+                "config",
+                "validate",
+                "--adapter",
+                "axum",
+                "--store-bindings",
+                bindings_arg,
+                "--format",
+                "json",
+            ],
+            None,
+        );
+        assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+        let envelope = sole_json_document(&output);
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(
+            envelope["result"],
+            json!({
+                "app_config": null, "app_name": null, "manifest": "edgezero.toml",
+                "mode": "bindings", "store_bindings": bindings_arg, "strict": false
+            })
         );
     }
 
