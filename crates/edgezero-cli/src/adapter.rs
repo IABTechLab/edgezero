@@ -1,6 +1,8 @@
 use edgezero_adapter::cli_support::validate_spin_outbound_host_contract;
+use edgezero_adapter::process;
 use edgezero_adapter::registry::{
-    self as adapter_registry, AdapterAction, AdapterDeployContext, DeployOwnership,
+    self as adapter_registry, ActionOutcome, AdapterAction, AdapterDeployContext, AuthState,
+    AuthStatusOutcome, DeployOwnership,
 };
 #[cfg(feature = "edgezero-adapter-axum")]
 use edgezero_adapter_axum::native_build::{NativeCargoSelection, generated_axum_cargo_action};
@@ -74,6 +76,26 @@ impl From<Action> for AdapterAction {
     }
 }
 
+/// Why [`deploy`] failed.
+#[derive(Debug)]
+pub enum DeployFailure {
+    /// The deploy failed with no version to report. It may still have changed
+    /// the service: a deploy command can fail after activating, and a clone
+    /// response can be lost after the clone committed. A deploy that fails
+    /// after reporting a version is instead an `Ok` [`ActionOutcome::Deploy`]
+    /// carrying that version and a `failure`.
+    Deploy(String),
+    /// The deploy went live, but finalizing it (e.g. resolving the activated
+    /// version) failed.
+    Finalize(String),
+}
+
+impl From<String> for DeployFailure {
+    fn from(message: String) -> Self {
+        Self::Deploy(message)
+    }
+}
+
 fn apply_environment(
     adapter_name: &str,
     environment: &ResolvedEnvironment,
@@ -114,7 +136,7 @@ pub fn execute(
     action: Action,
     manifest_loader: Option<&ManifestLoader>,
     adapter_args: &[String],
-) -> Result<(), String> {
+) -> Result<ActionOutcome, String> {
     if let Some(loader) = manifest_loader
         && let Some(command) = manifest_command(loader.manifest(), adapter_name, action)
     {
@@ -166,13 +188,17 @@ fn require_adapter(
 /// Select deployment ownership through the registered adapter's preflight.
 /// Manifest-owned and fallback deployments invoke the finalizer, while
 /// adapter-managed deployments own the complete lifecycle in `deploy`.
+///
+/// Returns what the deploy produced: the finalizer's outcome when it reports
+/// one, else the adapter deploy's (always [`ActionOutcome::Empty`] for a
+/// manifest command).
 pub fn deploy(
     adapter_name: &str,
     context: &AdapterDeployContext,
     adapter_manifest_path_error: Option<&str>,
     manifest_loader: Option<&ManifestLoader>,
     adapter_args: &[String],
-) -> Result<(), String> {
+) -> Result<ActionOutcome, DeployFailure> {
     let registered_adapter = adapter_registry::get_adapter(adapter_name);
     let ownership = registered_adapter
         .map_or(Ok(DeployOwnership::ManifestCommand), |registered| {
@@ -182,19 +208,21 @@ pub fn deploy(
     if ownership != DeployOwnership::AdapterManaged && context.application_release_root.is_some() {
         return Err(format!(
             "adapter `{adapter_name}` does not support immutable application releases; omit --application-release"
-        ));
+        )
+        .into());
     }
 
     if ownership == DeployOwnership::AdapterManaged {
         if let Some(err) = adapter_manifest_path_error {
-            return Err(err.to_owned());
+            return Err(err.to_owned().into());
         }
         let Some(managed_adapter) = registered_adapter else {
             return Err(format!(
                 "adapter `{adapter_name}` selected managed deployment without being registered"
-            ));
+            )
+            .into());
         };
-        return managed_adapter.deploy(context, adapter_args);
+        return Ok(managed_adapter.deploy(context, adapter_args)?);
     }
 
     if !context.staging
@@ -205,7 +233,7 @@ pub fn deploy(
             && !context.stores.is_empty()
             && let Some(err) = adapter_manifest_path_error
         {
-            return Err(err.to_owned());
+            return Err(err.to_owned().into());
         }
         let root = loader.manifest().root().unwrap_or_else(|| Path::new("."));
         let env = loader.manifest().environment_for(adapter_name);
@@ -223,18 +251,29 @@ pub fn deploy(
             adapter_bind,
             &command_args,
         )?;
-        if let Some(finalizer) = registered_adapter {
-            finalizer.finalize_deploy(context, Some(&output))?;
-        }
-        return Ok(());
+        return registered_adapter.map_or(Ok(ActionOutcome::Empty), |finalizer| {
+            finalizer
+                .finalize_deploy(context, Some(&output))
+                .map_err(DeployFailure::Finalize)
+        });
     }
 
     if let Some(err) = adapter_manifest_path_error {
-        return Err(err.to_owned());
+        return Err(err.to_owned().into());
     }
     let fallback_adapter = require_adapter(adapter_name, manifest_loader.is_some())?;
-    fallback_adapter.deploy(context, adapter_args)?;
-    fallback_adapter.finalize_deploy(context, None)
+    let deployed = fallback_adapter.deploy(context, adapter_args)?;
+    if matches!(&deployed, ActionOutcome::Deploy(outcome) if outcome.failure.is_some()) {
+        return Ok(deployed);
+    }
+    let finalized = fallback_adapter
+        .finalize_deploy(context, None)
+        .map_err(DeployFailure::Finalize)?;
+    Ok(if finalized == ActionOutcome::Empty {
+        deployed
+    } else {
+        finalized
+    })
 }
 
 /// Check the selected runtime contract before deployment preflight or provider work.
@@ -243,8 +282,8 @@ pub(crate) fn deploy_runtime(
     context: &AdapterDeployContext,
     adapter_manifest_path_error: Option<&str>,
     adapter_args: &[String],
-) -> Result<(), String> {
-    ensure_action_capabilities(runtime)?;
+) -> Result<ActionOutcome, DeployFailure> {
+    ensure_action_capabilities(runtime).map_err(DeployFailure::Deploy)?;
     deploy(
         runtime.adapter_name(),
         context,
@@ -258,7 +297,7 @@ pub(crate) fn deploy_runtime(
 pub(crate) fn execute_runtime(
     runtime: &ResolvedRuntime,
     adapter_args: &[String],
-) -> Result<(), String> {
+) -> Result<ActionOutcome, String> {
     ensure_action_capabilities(runtime)?;
     execute_after_gate(runtime, adapter_args)
 }
@@ -311,7 +350,10 @@ fn ensure_spin_outbound_hosts(runtime: &ResolvedRuntime) -> Result<(), String> {
     validate_spin_outbound_host_contract(manifest, manifest_path, platform_manifest_path, component)
 }
 
-fn execute_after_gate(runtime: &ResolvedRuntime, adapter_args: &[String]) -> Result<(), String> {
+fn execute_after_gate(
+    runtime: &ResolvedRuntime,
+    adapter_args: &[String],
+) -> Result<ActionOutcome, String> {
     match runtime.target() {
         ResolvedAdapterTarget::Registered(_target) => {
             execute_registered_after_gate(runtime, adapter_args)
@@ -339,7 +381,7 @@ fn execute_after_gate(runtime: &ResolvedRuntime, adapter_args: &[String]) -> Res
 fn execute_registered_after_gate(
     runtime: &ResolvedRuntime,
     adapter_args: &[String],
-) -> Result<(), String> {
+) -> Result<ActionOutcome, String> {
     let ResolvedAdapterTarget::Registered(target) = runtime.target() else {
         return Err("registered runtime dispatcher received a shell target".to_owned());
     };
@@ -717,6 +759,12 @@ fn shell_command(command: &str, adapter_args: &[String], cwd: &Path) -> Command 
     clippy::too_many_arguments,
     reason = "keeps command, action, environment, bind, passthrough, and selected features explicit for inherited stdio"
 )]
+/// Run a manifest-declared adapter command with inherited stdio (stdout
+/// routed to stderr under `--format json`, see [`process::status`]).
+///
+/// A manifest `auth_status` command is a session probe: its non-zero exit
+/// is an `Unauthenticated` outcome (carrying the usual message), not an
+/// error. Every other command reports no structured outcome.
 fn run_shell(
     command: &str,
     cwd: &Path,
@@ -726,7 +774,7 @@ fn run_shell(
     adapter_bind: (Option<String>, Option<u16>),
     adapter_args: &[String],
     manifest_features: &[String],
-) -> Result<(), String> {
+) -> Result<ActionOutcome, String> {
     let mut cmd = build_shell_command(
         command,
         cwd,
@@ -738,16 +786,19 @@ fn run_shell(
         manifest_features,
     )?;
 
-    let status = cmd
-        .status()
+    let status = process::status(&mut cmd)
         .map_err(|err| format!("failed to run {action} command `{command}`: {err}"))?;
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{action} command `{command}` exited with status {status}"
-        ))
+    let exit_failure = (!status.success())
+        .then(|| format!("{action} command `{command}` exited with status {status}"));
+    match (action, exit_failure) {
+        (Action::AuthStatus, failure) => Ok(ActionOutcome::AuthStatus(AuthStatusOutcome {
+            state: failure.map_or(AuthState::Authenticated, |reason| {
+                AuthState::Unauthenticated { reason }
+            }),
+        })),
+        (_, Some(message)) => Err(message),
+        (_, None) => Ok(ActionOutcome::Empty),
     }
 }
 
@@ -784,8 +835,11 @@ where
     captured
 }
 
-/// Run a manifest deploy command with stdout/stderr both echoed and captured
-/// so the caller can parse lines such as Fastly's activated `version=<N>`.
+/// Same dispatch as [`run_shell`], but the child's stdout/stderr are
+/// piped, echoed through to our own stdout/stderr as they arrive (stdout
+/// is echoed to OUR stderr under `--format json`), AND captured. Returns the captured `stdout + stderr` text so the caller
+/// can parse machine-readable lines (e.g. Fastly's activated
+/// `version=<N>`) out of a command it does not otherwise control.
 fn run_shell_tee(
     command: &str,
     cwd: &Path,
@@ -806,6 +860,11 @@ fn run_shell_tee(
         &[],
     )?;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stdout/stderr are piped above; the echo target below honours the stdout policy"
+    )]
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed to run {action} command `{command}`: {err}"))?;
@@ -821,7 +880,16 @@ fn run_shell_tee(
     // stderr is drained on a worker thread so a chatty child cannot
     // deadlock by filling the stderr pipe while we block on stdout.
     let stderr_worker = thread::spawn(move || tee_stream(child_stderr, io::stderr()));
-    let captured_stdout = tee_stream(child_stdout, io::stdout());
+    let captured_stdout = if process::child_stdout_to_stderr() {
+        tee_stream(child_stdout, io::stderr())
+    } else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "text mode echoes the child's stdout to stdout, exactly as before `--format`"
+        )]
+        let stdout = io::stdout();
+        tee_stream(child_stdout, stdout)
+    };
     let captured_stderr = stderr_worker.join().unwrap_or_default();
 
     let status = child
@@ -862,14 +930,14 @@ mod tests {
     #[cfg(feature = "edgezero-adapter-axum")]
     use super::native_axum_cargo_command;
     use super::{
-        AdapterDeployContext, ResolvedEnvironment, apply_environment, build_shell_command, deploy,
-        deploy_runtime, ensure_capabilities, execute_runtime,
+        AdapterDeployContext, DeployFailure, ResolvedEnvironment, apply_environment,
+        build_shell_command, deploy, deploy_runtime, ensure_capabilities, execute_runtime,
     };
     use crate::adapter::Action;
     use crate::manifest_source::resolve_runtime_from;
     use crate::test_support::manifest_guard;
     use edgezero_adapter::registry::{
-        Adapter, AdapterAction, AdapterExecutionTarget, register_adapter,
+        ActionOutcome, Adapter, AdapterAction, AdapterExecutionTarget, register_adapter,
     };
     use edgezero_core::manifest::{
         Capability, CapabilitySupport, Manifest, ManifestContract, ManifestLoader,
@@ -921,8 +989,12 @@ mod tests {
             CapabilitySupport::Native
         }
 
-        fn execute(&self, _action: AdapterAction, _args: &[String]) -> Result<(), String> {
-            Ok(())
+        fn execute(
+            &self,
+            _action: AdapterAction,
+            _args: &[String],
+        ) -> Result<ActionOutcome, String> {
+            Ok(ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -945,7 +1017,11 @@ mod tests {
         reason = "records pinned target dispatch without launching a child"
     )]
     impl Adapter for EnvironmentAdapter {
-        fn execute(&self, _action: AdapterAction, _args: &[String]) -> Result<(), String> {
+        fn execute(
+            &self,
+            _action: AdapterAction,
+            _args: &[String],
+        ) -> Result<ActionOutcome, String> {
             Err("pinned dispatch must not rediscover the invocation project".to_owned())
         }
 
@@ -954,12 +1030,12 @@ mod tests {
             _action: AdapterAction,
             target: &AdapterExecutionTarget,
             _args: &[String],
-        ) -> Result<(), String> {
+        ) -> Result<ActionOutcome, String> {
             ENVIRONMENT_TARGETS
                 .lock()
                 .map_err(|_poison| "fixture target lock poisoned")?
                 .push(target.clone());
-            Ok(())
+            Ok(ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -976,8 +1052,12 @@ mod tests {
             self.support
         }
 
-        fn execute(&self, _action: AdapterAction, _args: &[String]) -> Result<(), String> {
-            Ok(())
+        fn execute(
+            &self,
+            _action: AdapterAction,
+            _args: &[String],
+        ) -> Result<ActionOutcome, String> {
+            Ok(ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -1133,9 +1213,13 @@ mod tests {
 
         let error = deploy("unregistered", &context, None, None, &[])
             .expect_err("a manifest-owned adapter must not ignore the release contract");
-        assert_eq!(
-            error,
-            "adapter `unregistered` does not support immutable application releases; omit --application-release"
+        assert!(
+            matches!(
+                &error,
+                DeployFailure::Deploy(message)
+                    if message == "adapter `unregistered` does not support immutable application releases; omit --application-release"
+            ),
+            "unexpected failure: {error:?}"
         );
     }
 
@@ -1420,7 +1504,13 @@ mod tests {
             .expect("resolve runtime");
             // Production sends deploy through `deploy_runtime`, never `execute_runtime`.
             let result = if matches!(action, Action::Deploy) {
-                deploy_runtime(&runtime, &AdapterDeployContext::default(), None, &[])
+                deploy_runtime(&runtime, &AdapterDeployContext::default(), None, &[]).map_err(
+                    |failure| match failure {
+                        DeployFailure::Deploy(message) | DeployFailure::Finalize(message) => {
+                            message
+                        }
+                    },
+                )
             } else {
                 execute_runtime(&runtime, &[])
             };
