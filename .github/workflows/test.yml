@@ -526,7 +526,8 @@ jobs:
             scripts/native_aws_test_admin.mjs \
             scripts/run_test_nonzero.sh \
             .github/workflows/test.yml \
-            .tool-versions Cargo.toml Cargo.lock)
+            .tool-versions Cargo.toml Cargo.lock \
+            .cargo/config.toml .cargo/config)
           if [[ -n "$changed" ]]; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else

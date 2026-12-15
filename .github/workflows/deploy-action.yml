@@ -11,6 +11,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .tool-versions
+      - .cargo/config.toml
+      - .cargo/config
       - crates/edgezero-adapter/**
       - crates/edgezero-adapter-fastly/**
       - crates/edgezero-cli/**
@@ -31,6 +33,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .tool-versions
+      - .cargo/config.toml
+      - .cargo/config
       - crates/edgezero-adapter/**
       - crates/edgezero-adapter-fastly/**
       - crates/edgezero-cli/**
@@ -129,7 +133,8 @@ jobs:
             changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
               .github/actions/setup-rust-build-cache/ \
               .github/workflows/deploy-action.yml \
-              .tool-versions Cargo.toml Cargo.lock)
+              .tool-versions Cargo.toml Cargo.lock \
+              .cargo/config.toml .cargo/config)
             [[ -n "$changed" ]] || cache_changed=false
           fi
           echo "cache-changed=$cache_changed" >> "$GITHUB_OUTPUT"

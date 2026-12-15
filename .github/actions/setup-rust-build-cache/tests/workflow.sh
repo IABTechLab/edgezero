@@ -90,16 +90,31 @@ done
   fail 'cache seed is not gated on the scope output'
 # Run the scope check for a push (no checkout) and for PR merge commits.
 scope_script=$(yq -r '.jobs."cache-smoke-scope".steps[] | select(.id == "paths") | .run' "$workflow")
+# A scope path outside the workflow triggers never starts a run to check it.
+scope_paths=$(printf '%s\n' "$scope_script" | sed -n '/HEAD -- /,/)/p' | sed 's/.*HEAD -- //; s/[\\)]//g' | tr -s ' ' '\n' | sed '/^$/d')
+[[ -n "$scope_paths" ]] || fail 'cache scope paths not found'
+for event in pull_request push; do
+  mapfile -t triggers < <(EVENT="$event" yq -r '.on[strenv(EVENT)].paths[]' "$workflow")
+  while read -r path; do
+    covered=false
+    for trigger in "${triggers[@]}"; do
+      # shellcheck disable=SC2053 # Trigger paths are globs.
+      [[ "$path" == $trigger ]] && covered=true && break
+    done
+    [[ "$covered" == true ]] || fail "cache scope path $path is missing from the $event trigger"
+  done <<<"$scope_paths"
+done
 repo="$WORK_DIR/scope-repo"
 git_repo() {
   git -C "$repo" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
     -c commit.gpgsign=false "$@"
 }
-mkdir -p "$repo/docs" "$WORK_DIR/no-checkout"
+mkdir -p "$repo/docs" "$repo/.cargo" "$WORK_DIR/no-checkout"
 printf 'version = 3\n' >"$repo/Cargo.lock"
+printf '# root config\n' >"$repo/.cargo/config.toml"
 printf 'guide\n' >"$repo/docs/guide.md"
 git_repo init -q
-git_repo add Cargo.lock docs/guide.md
+git_repo add Cargo.lock .cargo/config.toml docs/guide.md
 git_repo commit -qm base
 base=$(git_repo rev-parse HEAD)
 scope_result() {
@@ -124,6 +139,9 @@ scope_result push "$WORK_DIR/no-checkout"
 pr_merge Cargo.lock
 scope_result pull_request "$repo"
 [[ "$scope_changed" == true ]] || fail 'cache-related PR change does not run the cache smoke'
+pr_merge .cargo/config.toml
+scope_result pull_request "$repo"
+[[ "$scope_changed" == true ]] || fail 'root Cargo config PR change does not run the cache smoke'
 pr_merge docs/guide.md
 scope_result pull_request "$repo"
 [[ "$scope_changed" == false ]] || fail 'unrelated PR change runs the cache smoke'

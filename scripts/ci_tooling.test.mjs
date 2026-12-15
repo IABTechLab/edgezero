@@ -505,6 +505,7 @@ test("advisory AWS emulator runs on pushes and on PRs that change its inputs", (
     "scripts/run_test_nonzero.sh",
     ".github/workflows/test.yml",
     ".tool-versions Cargo.toml Cargo.lock",
+    ".cargo/config.toml .cargo/config",
   ]) {
     assert.ok(paths.includes(path), path);
   }
