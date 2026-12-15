@@ -280,7 +280,9 @@ fresh data. The manifest names values; it cannot call constructors itself.
 - Call `mark_headers_ready()` and `mark_request_complete()` at explicit application
   boundaries, first successful write wins; `set_response_bytes(bytes)` is last-write.
   T0 is collector creation at the chosen boundary, not socket ingress or browser
-  navigation. Wrapping or reattaching a handle never resets that origin.
+  navigation. Wrapping or reattaching a handle never resets that origin. For time
+  since adapter ingress, use `ctx.request_start()`. The collector reads the platform
+  monotonic clock, not a clock injected with `App::set_monotonic_clock`.
 
 Attachment does not finalize a request, consume a streamed body, render
 `Server-Timing`, or change cache/privacy policy. Header rendering and exposure
@@ -299,8 +301,9 @@ mark their completion.
   closure runs only for routed responses. Applications that own dispatch and
   delivery can use `lifecycle::run_custom`. See
   [Fastly raw-request signals](./adapters/fastly.md#capturing-raw-request-signals-h2-fingerprint-and-others).
-- **Axum:** wrap `RouterService` in an application-owned tower service to retain
-  the handle across dispatch, including unmatched routes and rendered errors.
+- **Axum:** the managed runners accept no per-request wrapper, so use the hook and
+  boundary pattern below, as on Cloudflare and Spin. Wrapping `RouterService`
+  requires running your own server, which bypasses EdgeZero's ingress and egress path.
 - **Cloudflare and Spin:** use `PreDispatchHook` for installation within standard
   dispatch and application middleware for matched-route result marks. Their
   registry-aware dispatchers remain private; manually converting and dispatching
@@ -369,7 +372,9 @@ This example deliberately installs a handle on **every path**, including `/healt
 and unmatched routes. An exclusion on the later attachment middleware does not
 remove a preinstalled handle. Applications that exclude paths must apply the
 same creation policy in the hook, boundary middleware and attachment middleware;
-skipping installation in only one of them is not sufficient.
+skipping installation in only one of them is not sufficient. To share one list,
+register the attachment middleware from a named const and check
+`TIMING.excludes(path)` in the hook and boundary before creating a handle.
 
 The mark records when the downstream result becomes available. For a handler
 error it precedes `oneshot`'s error-response rendering; it does not observe that

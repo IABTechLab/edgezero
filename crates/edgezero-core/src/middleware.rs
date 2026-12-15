@@ -91,6 +91,14 @@ impl<const N: usize, D> Default for RequestTimingMiddleware<N, D> {
 }
 
 impl<const N: usize, D> RequestTimingMiddleware<N, D> {
+    /// Whether this exact URI path, without its query string, is excluded from fresh
+    /// installation. Hooks and boundaries that create handles share the list through it.
+    #[must_use]
+    #[inline]
+    pub fn excludes(&self, path: &str) -> bool {
+        self.excluded_paths.contains(&path)
+    }
+
     /// Creates attachment middleware with no excluded paths.
     #[must_use]
     #[inline]
@@ -116,7 +124,7 @@ impl<const N: usize, D: Default + Send + 'static> Middleware for RequestTimingMi
     #[inline]
     async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
         if ctx.extensions().get::<RequestTimings<N, D>>().is_none()
-            && !self.excluded_paths.contains(&ctx.uri().path())
+            && !self.excludes(ctx.uri().path())
         {
             ctx.extensions_mut().insert(RequestTimings::<N, D>::new());
         }
@@ -277,6 +285,25 @@ mod request_timing_tests {
             .build();
         let response = block_on(default_router.oneshot(request(Method::GET, "/health"))).unwrap();
         assert_eq!(response.body().as_bytes().unwrap(), b"yes");
+    }
+
+    #[test]
+    fn request_timing_excludes_matches_only_exact_listed_paths() {
+        const TIMING: RequestTimingMiddleware<1> =
+            RequestTimingMiddleware::new().with_excluded_paths(&["/health", "/ready"]);
+        assert!(TIMING.excludes("/health"));
+        assert!(TIMING.excludes("/ready"));
+        for path in [
+            "/health/",
+            "/healthy",
+            "/Health",
+            "/health?check=1",
+            "/",
+            "",
+        ] {
+            assert!(!TIMING.excludes(path), "{path:?} must not be excluded");
+        }
+        assert!(!RequestTimingMiddleware::<1>::default().excludes("/health"));
     }
 
     #[test]

@@ -178,14 +178,14 @@ Files in Trusted Server:
 
 - `crates/trusted-server-core/src/request_timing.rs`.
 - Cloudflare/Spin `src/middleware.rs` and `src/app.rs`.
-- Axum `src/timing.rs` and Fastly `src/main.rs`, plus any existing attachment sites
+- Axum boundary middleware and Fastly `src/main.rs`, plus any existing attachment sites
   in their app modules identified by searching `RequestTimings`.
 - Core timing consumers only where generic extension lookup requires migration.
 - Temporary exact pushed git-revision pins and regenerated lockfile; replace with
   the eventual approved release tag before final TS delivery.
 
 - Record the exact candidate EdgeZero revision and any uncommitted diff used
-  for validation. Temporarily pin all six TS dependencies to that pushed git
+  for validation. Temporarily pin all TS EdgeZero dependencies to that pushed git
   commit. Do not publish
   developer-specific paths or local patches.
 - Resolve the complete EdgeZero package dependency closure from the same
@@ -202,8 +202,8 @@ Files in Trusted Server:
 - Replace both Cloudflare/Spin middleware copies with shared registrations.
   Keep sanitization first, preserve exclusions, and retain adapter integration
   tests even though generic middleware unit tests now live upstream.
-- Make Axum retrieve-or-create the same handle for non-excluded requests and
-  use it for terminal rendering. Run the task 4 regression and show it passes.
+- Make Axum's boundary middleware retrieve-or-create the same handle for
+  non-excluded requests. Run the task 4 regression and show it passes.
 - Keep Fastly's clock creation and streaming/finalization boundaries unchanged.
   Reuse its existing handle through every core-request conversion path.
 - Preserve both diagnostic clock labels and browser payloads. Do not add the
@@ -302,7 +302,7 @@ release-backed delivery.
   before approving the upstream release.
 - Merge/tag EdgeZero through its normal release process. Select the tag then;
   do not invent a tag or assume crates.io publication.
-- Point all six TS EdgeZero dependencies at the released tag. Remove every
+- Point all TS EdgeZero dependencies at the released tag. Remove every
   local override, regenerate `Cargo.lock`, and inspect the full dependency diff.
 - Verify the released source matches the candidate tested jointly. If merge
   changes alter it, re-run joint checks rather than relying on stale results.

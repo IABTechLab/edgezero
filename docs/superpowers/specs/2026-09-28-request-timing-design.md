@@ -155,12 +155,12 @@ consumed or sent.
 
 Consequently:
 
-- Axum retains its outer terminal timing service and error-response coverage.
-  For non-excluded requests, the migrated service retrieves the configured
-  concrete handle if present, creating and inserting one only when absent. Both
-  the handler and terminal renderer use that handle. A regression protects
-  against unconditional replacement of a preinstalled handle. The health bypass
-  remains unchanged.
+- Axum's managed runners accept no per-request wrapper, so Trusted Server's
+  Axum adapter installs the collector in boundary middleware inside the chain.
+  For non-excluded requests it retrieves the configured concrete handle if
+  present, creating and inserting one only when absent, so a preinstalled
+  handle keeps its origin. A catch-all route keeps unmatched publisher paths
+  inside middleware. The health bypass remains unchanged.
 - Fastly retains its early collector creation, app-build span, header emission,
   streaming duration, and successfully written-byte accounting.
 - Cloudflare and Spin adopt the shared attachment middleware without gaining
@@ -295,7 +295,7 @@ flowchart TD
    and shared middleware in `src/middleware.rs`. Colocate tests. Add usage docs in
    `docs/guide/middleware.md`. Router changes are not expected.
 3. Prepare Trusted Server adoption against the candidate EdgeZero revision using
-   temporary exact git-revision pins to a pushed candidate. Pin all six TS dependencies to that same commit and verify one core
+   temporary exact git-revision pins to a pushed candidate. Pin all TS EdgeZero dependencies to that same commit and verify one core
    package identity, without developer-specific paths. Replace collector mechanics
    and the Cloudflare/Spin middleware copies; preserve the TS domain facade and
    Fastly/Axum boundaries.
@@ -303,7 +303,7 @@ flowchart TD
 4. With separate publication approval, merge and tag EdgeZero through its normal
    git-tag process. Do not assume a tag number or promise crates.io publication;
    the inspected workspace has `publish = false`.
-5. Update all six EdgeZero pins in TS `Cargo.toml` and review regenerated
+5. Update all EdgeZero pins in TS `Cargo.toml` and review regenerated
    `Cargo.lock`, including unrelated dependency changes since the previous pins.
    Remove local overrides and revalidate against the released tag before TS delivery.
 
@@ -460,8 +460,8 @@ These review suggestions remain outside this release's scope:
 ## Remaining release checkpoints
 
 1. Update the six dependency-facing TS facade accesses for the renamed EdgeZero
-   fields/methods while preserving TS facade and wire names. Refresh all six
-   temporary dependency pins to one pushed candidate and verify one core identity.
+   fields/methods while preserving TS facade and wire names. Refresh all
+   temporary EdgeZero dependency pins to one pushed candidate and verify one core identity.
 2. Revalidate both repositories against that exact candidate. Earlier joint
    evidence does not cover later API or dependency changes.
 3. Approve the EdgeZero merge/tag through its normal release process, then replace
