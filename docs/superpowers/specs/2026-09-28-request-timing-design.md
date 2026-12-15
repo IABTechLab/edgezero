@@ -167,8 +167,8 @@ Consequently:
   `Server-Timing` emission incidentally.
 - No middleware return or guard drop automatically stamps request completion.
 
-Later change: EdgeZero's Axum runners no longer accept a per-request wrapper, so
-Trusted Server #1261 replaced the outer Axum service with boundary middleware
+Later change: EdgeZero made its Axum service private, so Trusted Server #1261
+(at `8623f0d1`) moves Axum timing from that outer service into boundary middleware
 inside the chain. That boundary reuses a preinstalled handle and keeps `/health`
 untimed. An inner finalize middleware renders handler errors before the boundary
 sees them, and a catch-all route keeps unmatched publisher paths inside

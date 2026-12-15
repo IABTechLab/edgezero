@@ -204,7 +204,7 @@ Files in Trusted Server:
   tests even though generic middleware unit tests now live upstream.
 - Make Axum retrieve-or-create the same handle for non-excluded requests and
   use it for terminal rendering. Run the task 4 regression and show it passes.
-  Trusted Server later moved this to boundary middleware inside the chain; see
+  Trusted Server #1261 moves this to boundary middleware inside the chain; see
   the spec's boundaries section.
 - Keep Fastly's clock creation and streaming/finalization boundaries unchanged.
   Reuse its existing handle through every core-request conversion path.
