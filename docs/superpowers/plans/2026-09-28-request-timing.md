@@ -178,7 +178,7 @@ Files in Trusted Server:
 
 - `crates/trusted-server-core/src/request_timing.rs`.
 - Cloudflare/Spin `src/middleware.rs` and `src/app.rs`.
-- Axum boundary middleware and Fastly `src/main.rs`, plus any existing attachment sites
+- Axum `src/timing.rs` and Fastly `src/main.rs`, plus any existing attachment sites
   in their app modules identified by searching `RequestTimings`.
 - Core timing consumers only where generic extension lookup requires migration.
 - Temporary exact pushed git-revision pins and regenerated lockfile; replace with
@@ -202,8 +202,10 @@ Files in Trusted Server:
 - Replace both Cloudflare/Spin middleware copies with shared registrations.
   Keep sanitization first, preserve exclusions, and retain adapter integration
   tests even though generic middleware unit tests now live upstream.
-- Make Axum's boundary middleware retrieve-or-create the same handle for
-  non-excluded requests. Run the task 4 regression and show it passes.
+- Make Axum retrieve-or-create the same handle for non-excluded requests and
+  use it for terminal rendering. Run the task 4 regression and show it passes.
+  Trusted Server later moved this to boundary middleware inside the chain; see
+  the spec's boundaries section.
 - Keep Fastly's clock creation and streaming/finalization boundaries unchanged.
   Reuse its existing handle through every core-request conversion path.
 - Preserve both diagnostic clock labels and browser payloads. Do not add the

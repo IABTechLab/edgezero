@@ -281,8 +281,11 @@ fresh data. The manifest names values; it cannot call constructors itself.
   boundaries, first successful write wins; `set_response_bytes(bytes)` is last-write.
   T0 is collector creation at the chosen boundary, not socket ingress or browser
   navigation. Wrapping or reattaching a handle never resets that origin. For time
-  since adapter ingress, use `ctx.request_start()`. The collector reads the platform
-  monotonic clock, not a clock injected with `App::set_monotonic_clock`.
+  since adapter ingress, use
+  `ctx.monotonic_clock().now().saturating_duration_since(ctx.request_start())`,
+  which reads the application clock that stamped `request_start`. The collector
+  reads the platform monotonic clock, not a clock injected with
+  `App::set_monotonic_clock`.
 
 Attachment does not finalize a request, consume a streamed body, render
 `Server-Timing`, or change cache/privacy policy. Header rendering and exposure
@@ -301,9 +304,10 @@ mark their completion.
   closure runs only for routed responses. Applications that own dispatch and
   delivery can use `lifecycle::run_custom`. See
   [Fastly raw-request signals](./adapters/fastly.md#capturing-raw-request-signals-h2-fingerprint-and-others).
-- **Axum:** the managed runners accept no per-request wrapper, so use the hook and
-  boundary pattern below, as on Cloudflare and Spin. Wrapping `RouterService`
-  requires running your own server, which bypasses EdgeZero's ingress and egress path.
+- **Axum:** the runners and `AxumDevServer` accept no per-request wrapper, so use
+  the hook and boundary pattern below, as on Cloudflare and Spin. Wrapping
+  `RouterService` requires running your own server, which bypasses the Axum
+  adapter's managed ingress and egress handling.
 - **Cloudflare and Spin:** use `PreDispatchHook` for installation within standard
   dispatch and application middleware for matched-route result marks. Their
   registry-aware dispatchers remain private; manually converting and dispatching
@@ -373,8 +377,10 @@ and unmatched routes. An exclusion on the later attachment middleware does not
 remove a preinstalled handle. Applications that exclude paths must apply the
 same creation policy in the hook, boundary middleware and attachment middleware;
 skipping installation in only one of them is not sufficient. To share one list,
-register the attachment middleware from a named const and check
-`TIMING.excludes(path)` in the hook and boundary before creating a handle.
+register the attachment middleware from a named const and, before creating a
+handle, check `TIMING.excludes(request.uri().path())` in the hook and
+`TIMING.excludes(ctx.uri().path())` in the boundary. Pass the path without its
+query string.
 
 The mark records when the downstream result becomes available. For a handler
 error it precedes `oneshot`'s error-response rendering; it does not observe that

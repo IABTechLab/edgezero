@@ -155,17 +155,25 @@ consumed or sent.
 
 Consequently:
 
-- Axum's managed runners accept no per-request wrapper, so Trusted Server's
-  Axum adapter installs the collector in boundary middleware inside the chain.
-  For non-excluded requests it retrieves the configured concrete handle if
-  present, creating and inserting one only when absent, so a preinstalled
-  handle keeps its origin. A catch-all route keeps unmatched publisher paths
-  inside middleware. The health bypass remains unchanged.
+- Axum retains its outer terminal timing service and error-response coverage.
+  For non-excluded requests, the migrated service retrieves the configured
+  concrete handle if present, creating and inserting one only when absent. Both
+  the handler and terminal renderer use that handle. A regression protects
+  against unconditional replacement of a preinstalled handle. The health bypass
+  remains unchanged.
 - Fastly retains its early collector creation, app-build span, header emission,
   streaming duration, and successfully written-byte accounting.
 - Cloudflare and Spin adopt the shared attachment middleware without gaining
   `Server-Timing` emission incidentally.
 - No middleware return or guard drop automatically stamps request completion.
+
+Later change: EdgeZero's Axum runners no longer accept a per-request wrapper, so
+Trusted Server #1261 replaced the outer Axum service with boundary middleware
+inside the chain. That boundary reuses a preinstalled handle and keeps `/health`
+untimed. An inner finalize middleware renders handler errors before the boundary
+sees them, and a catch-all route keeps unmatched publisher paths inside
+middleware. The Axum regression and error coverage below were written for the
+outer-service design.
 
 A cancelled phase span can record work up to its drop. That is not evidence that
 the request, response body, or auction completed. Panic-abort environments do not
