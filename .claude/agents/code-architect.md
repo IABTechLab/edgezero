@@ -10,9 +10,10 @@ architectural principles:
 1. **Portable core**: `edgezero-core` must have zero platform-specific
    dependencies. All platform code lives in adapter crates behind feature gates.
 
-2. **WASM-first**: no Tokio, no `Send`/`Sync` bounds in core, no
-   `std::time::Instant` (use `web-time`). Async tests use
-   `futures::executor::block_on`.
+2. **WASM-first**: no Tokio production dependencies, no `Send`/`Sync` bounds in
+   core, no `std::time::Instant` (use `web-time`). Async tests use
+   `#[tokio::test]` with Tokio as a dev-dependency only; keep
+   `futures::executor::block_on` where a test must prove no runtime is present.
 
 3. **Thin adapters**: each adapter translates platform types to/from core types.
    Business logic never lives in adapters. The adapter file structure is:
