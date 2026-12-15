@@ -319,6 +319,64 @@ for (const [label, source] of [
   });
 }
 
+// Runs the shipping publisher on its loopback path, where every optional argument array
+// is empty, with stub node and docker. Run this suite under Bash 3.2 as well.
+for (const copyStatus of [0, 1]) {
+  test(`loopback publisher reaches the registry with empty optional arrays, copy exit ${copyStatus}`, t => {
+    const directory = scratch(t);
+    const bin = join(directory, 'bin'), events = join(directory, 'events'), output = join(directory, 'release');
+    for (const name of [bin, join(directory, 'amd64'), join(directory, 'arm64')]) mkdirSync(name);
+    const stub = (name, body) => {
+      writeFileSync(join(bin, name), `#!/bin/sh\nset -eu\n${body}`);
+      chmodSync(join(bin, name), 0o755);
+    };
+    const digest = 'printf "%s" "$1" | sha256sum | cut -d" " -f1';
+    stub('node', `digest() { ${digest}; }
+printf 'node %s\\n' "$2" >> "$EVENTS"
+platform=
+for arg in "$@"; do case $arg in linux/*) platform=$arg ;; esac; done
+case $2 in
+  verify) printf '{"manifest_digest":"sha256:%s"}\\n' "$(digest "$platform")" ;;
+  extract) mkdir -p "$4/blobs/sha256"; printf '%s' "$platform" > "$4/blobs/sha256/$(digest "$platform")" ;;
+  index) printf '{"manifests":[]}' ;;
+  tag-check) printf '{"state":"absent"}\\n' ;;
+  *) exit 64 ;;
+esac
+`);
+    stub('docker', `digest() { ${digest}; }
+printf 'docker' >> "$EVENTS"; for arg in "$@"; do printf ' <%s>' "$arg" >> "$EVENTS"; done; echo >> "$EVENTS"
+for ref in "$@"; do :; done
+case " $* " in *' copy '*) exit "$COPY_STATUS" ;; esac
+for platform in linux/amd64 linux/arm64; do
+  case $ref in *"@sha256:$(digest "$platform")") printf '%s' "$platform"; exit 0 ;; esac
+done
+cat "$INDEX"
+`);
+    const result = spawnSync('bash', [new URL('examples/container-publishing/publish.sh', root).pathname,
+      '127.0.0.1:5000/fixture', 'fixture', join(directory, 'amd64'), join(directory, 'arm64'), output,
+      'a'.repeat(40), '123-1'], {
+      encoding: 'utf8', timeout: 10000,
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, EVENTS: events, INDEX: join(output, 'index.json'),
+        COPY_STATUS: String(copyStatus), SCAN_POLICY: '', SCAN_EXCEPTIONS: '', REGISTRY_AUTH_FILE: '' },
+    });
+    assert.ifError(result.error);
+    assert.doesNotMatch(result.stderr, /unbound variable/);
+    const calls = readFileSync(events, 'utf8');
+    assert.match(calls, /^node tag-check$/m);
+    assert.match(calls, /<copy> <--all> <--preserve-digests> <--dest-tls-verify=false> <oci:\/work\/merged:release> <docker:\/\/127\.0\.0\.1:5000\/fixture:fixture>/);
+    assert.doesNotMatch(calls, /--authfile|auth\.json/);
+    if (copyStatus === 0) {
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /^Published unchanged runtime children and index: 127\.0\.0\.1:5000\/fixture@sha256:[0-9a-f]{64}$/m);
+      assert.equal((calls.match(/<inspect> <--raw> <--tls-verify=false>/g) ?? []).length, 4);
+    } else {
+      assert.notEqual(result.status, 0);
+      assert.doesNotMatch(result.stdout, /Published/);
+      assert.doesNotMatch(calls, /<inspect>/);
+    }
+  });
+}
+
 test('localhost index publication requires registry readiness', () => {
   const source = readFileSync(new URL('.github/workflows/axum-container.yml', root), 'utf8');
   const readiness = source.slice(source.indexOf('          for _ in $(seq 1 30);'),

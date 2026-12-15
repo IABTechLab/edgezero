@@ -62,6 +62,8 @@ jq -n --arg digest "sha256:$digest" --argjson size "$size" \
     annotations: {"org.opencontainers.image.ref.name": "release"}
   }]}' > "$WORK/merged/index.json"
 printf 'sha256:%s\n' "$digest" > "$OUTPUT/digest"
+# Optional arrays may stay empty. Expand them with ${A[@]+"${A[@]}"}: under set -u,
+# Bash before 4.4 treats an empty "${A[@]}" as unbound and can exit 0 from here.
 AUTH=(); TLS=()
 if "$LOCAL"; then
   TLS=(--dest-tls-verify=false)
@@ -80,14 +82,14 @@ if "$LOCAL"; then INSPECT_TLS=(--tls-verify=false); fi
 TAG_AUTH=()
 if ! "$LOCAL"; then TAG_AUTH=(--auth-file "$AUTH_FILE"); fi
 node "$HERE/verify_artifacts.mjs" tag-check "$REPO" "$TAG" "$(< "$OUTPUT/digest")" \
-  "${TAG_AUTH[@]}" > "$OUTPUT/prior-tag.json"
+  ${TAG_AUTH[@]+"${TAG_AUTH[@]}"} > "$OUTPUT/prior-tag.json"
 docker run --rm --network host --user "$(id -u):$(id -g)" --cap-drop=ALL \
   --security-opt=no-new-privileges:true --mount "type=bind,src=$WORK,dst=/work,readonly" \
-  "${AUTH[@]}" "$SKOPEO_IMAGE" copy --all --preserve-digests "${TLS[@]}" "${COPY_AUTH[@]}" \
+  ${AUTH[@]+"${AUTH[@]}"} "$SKOPEO_IMAGE" copy --all --preserve-digests ${TLS[@]+"${TLS[@]}"} ${COPY_AUTH[@]+"${COPY_AUTH[@]}"} \
   oci:/work/merged:release "docker://$REPO:$TAG"
 docker run --rm --network host --user "$(id -u):$(id -g)" --cap-drop=ALL \
-  --security-opt=no-new-privileges:true "${AUTH[@]}" "$SKOPEO_IMAGE" inspect --raw \
-  "${INSPECT_TLS[@]}" "${COPY_AUTH[@]}" "docker://$REPO:$TAG" > "$OUTPUT/tag.json"
+  --security-opt=no-new-privileges:true ${AUTH[@]+"${AUTH[@]}"} "$SKOPEO_IMAGE" inspect --raw \
+  ${INSPECT_TLS[@]+"${INSPECT_TLS[@]}"} ${COPY_AUTH[@]+"${COPY_AUTH[@]}"} "docker://$REPO:$TAG" > "$OUTPUT/tag.json"
 [[ "sha256:$(sha256sum "$OUTPUT/tag.json" | awk '{print $1}')" == "$(< "$OUTPUT/digest")" ]] \
   || { echo 'Version tag moved during publication' >&2; exit 1; }
 for subject in "$(< "$OUTPUT/digest")" \
@@ -95,8 +97,8 @@ for subject in "$(< "$OUTPUT/digest")" \
   "$(jq -er '.manifest_digest' "$OUTPUT/arm64.json")"; do
   raw="$OUTPUT/${subject#sha256:}.json"
   docker run --rm --network host --user "$(id -u):$(id -g)" --cap-drop=ALL \
-    --security-opt=no-new-privileges:true "${AUTH[@]}" "$SKOPEO_IMAGE" inspect --raw \
-    "${INSPECT_TLS[@]}" "${COPY_AUTH[@]}" "docker://$REPO@$subject" > "$raw"
+    --security-opt=no-new-privileges:true ${AUTH[@]+"${AUTH[@]}"} "$SKOPEO_IMAGE" inspect --raw \
+    ${INSPECT_TLS[@]+"${INSPECT_TLS[@]}"} ${COPY_AUTH[@]+"${COPY_AUTH[@]}"} "docker://$REPO@$subject" > "$raw"
   [[ "sha256:$(sha256sum "$raw" | awk '{print $1}')" == "$subject" ]] \
     || { echo 'Published manifest digest mismatch' >&2; exit 1; }
 done
