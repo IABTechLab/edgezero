@@ -17,6 +17,8 @@ export function auditLock(lockfile, inputsFile, output, binary, version) {
   });
   assert.ifError(result.error);
   assert.ok(result.status === 0 || result.status === 1, `cargo-audit execution failed (${result.status})`);
+  // A failed advisory-database fetch exits 1 with no report; keep cargo-audit's reason.
+  assert.ok(result.stdout.trim(), `cargo-audit produced no report: ${result.stderr.trim().slice(-2000)}`);
   const report = JSON.parse(result.stdout);
   const record = { schema: 1, lock_sha256: inputs.lock_sha256, tool: { name: 'cargo-audit', version }, report };
   check_advisories(record, inputs, { policy: 'report-only' });

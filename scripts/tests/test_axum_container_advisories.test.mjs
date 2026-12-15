@@ -116,6 +116,13 @@ for (const options of [{ status: 2 }, { status: 1 }, { count: 1, status: 0 }, { 
     assert.ok(!fs.existsSync(f.output));
   });
 }
+test('audit reports cargo-audit stderr when it produces no report', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.binary, `#!${process.execPath}\nif (process.argv[2] === '--version') console.log('cargo-audit 0.22.2');\nelse { console.error('error: couldn\\'t fetch advisory database'); process.exitCode = 1; }\n`, { mode: 0o755 });
+  assert.throws(() => auditLock(f.lock, f.inputsFile, f.output, f.binary, '0.22.2'),
+    /^AssertionError.*cargo-audit produced no report: error: couldn't fetch advisory database$/s);
+  assert.ok(!fs.existsSync(f.output));
+});
 test('audit rejects mismatched lock bytes before invoking the tool', t => {
   const f = fixture(t);
   fs.appendFileSync(f.lock, '# modified\n');
