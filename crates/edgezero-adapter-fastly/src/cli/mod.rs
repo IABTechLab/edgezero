@@ -203,6 +203,10 @@ pub(super) enum ConfigStoreLookup {
 //   LOCAL path has its own: `provision --local` derives each
 //   secret's Viceroy env var as `key.to_ascii_uppercase()`, which
 //   is lossy — see the impl for the collision this rejects.
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "Fastly KV supports records natively and inherits the default `provision_with_records` delegation"
+)]
 impl Adapter for FastlyCliAdapter {
     fn capability(&self, capability: Capability) -> CapabilitySupport {
         match capability {

@@ -4,13 +4,14 @@ use std::path::Path;
 use std::process::Command;
 
 use edgezero_adapter::registry::{
-    AdapterDeployedState, ProvisionOutcome, ProvisionStores, ResolvedStoreId,
+    AdapterDeployedState, ProvisionOutcome, ProvisionStores, RecordProvisionConfig, ResolvedStoreId,
 };
 
 use super::WRANGLER_INSTALL_HINT;
 use super::provision_local::{
-    check_kv_namespaces_writeback_shape, existing_real_namespace_id, read_namespace_id,
-    upsert_kv_namespace,
+    RECORD_MIGRATION_TAG, RECORD_SHARD_CLASS_NAME, check_kv_namespaces_writeback_shape,
+    existing_real_namespace_id, read_namespace_id, upsert_kv_namespace,
+    upsert_record_durable_object_file,
 };
 
 /// Cloud-mode `provision` arm: shells out to `wrangler kv namespace
@@ -19,10 +20,11 @@ use super::provision_local::{
 /// `wrangler.toml` via [`upsert_kv_namespace`]. Secret stores are
 /// runtime-managed via `wrangler secret put` — the Cloud arm reports
 /// each declared secret but performs no side effect.
-pub(super) fn provision(
+pub(super) fn provision_with_records(
     manifest_root: &Path,
     adapter_manifest_path: Option<&str>,
     stores: &ProvisionStores<'_>,
+    records: Option<&RecordProvisionConfig<'_>>,
     deployed: Option<&AdapterDeployedState>,
     dry_run: bool,
 ) -> Result<ProvisionOutcome, String> {
@@ -66,17 +68,28 @@ pub(super) fn provision(
     // contribute nothing (no real wrangler invocation, no id to
     // record).
     let mut created_kv_ns: BTreeMap<String, String> = BTreeMap::new();
+    let workers_kv_stores: Vec<&ResolvedStoreId> = stores
+        .kv
+        .iter()
+        .filter(|store| !records.is_some_and(|rec| rec.contains_kv_id(&store.logical)))
+        .chain(stores.config.iter())
+        .collect();
     // Preflight EVERY store's deterministic preconditions (local/tracked id
     // conflicts, writeback-shape validity) BEFORE the first `wrangler`
     // call. Without this an earlier store could create a namespace remotely
     // and only then a later store's knowable-up-front conflict aborts the
     // run, orphaning the freshly-created namespace. All checks are pure
     // local reads, so a bad manifest fails before any account mutation.
-    for store in stores.kv.iter().chain(stores.config.iter()) {
+    if let Some(rec) = records
+        && !rec.kv_ids.is_empty()
+    {
+        upsert_record_durable_object_file(&wrangler_path, stores, rec.binding, true)?;
+    }
+    for store in &workers_kv_stores {
         preflight_one_kv_store(store, &wrangler_path, deployed)?;
     }
     let mut pending_error: Option<String> = None;
-    for store in stores.kv.iter().chain(stores.config.iter()) {
+    for store in &workers_kv_stores {
         if let Err(err) = provision_one_kv_store(
             store,
             &wrangler_path,
@@ -93,6 +106,14 @@ pub(super) fn provision(
             pending_error = Some(err);
             break;
         }
+    }
+    if pending_error.is_none()
+        && let Some(rec) = records
+        && !rec.kv_ids.is_empty()
+        && let Err(err) =
+            provision_record_durable_object(stores, rec, &wrangler_path, dry_run, &mut out)
+    {
+        pending_error = Some(err);
     }
     if pending_error.is_none() {
         for store in stores.secrets {
@@ -123,6 +144,38 @@ pub(super) fn provision(
         Some(err) => outcome.with_error(err),
         None => outcome,
     })
+}
+
+fn provision_record_durable_object(
+    stores: &ProvisionStores<'_>,
+    records: &RecordProvisionConfig<'_>,
+    wrangler_path: &Path,
+    dry_run: bool,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    for store in stores.kv {
+        if records.contains_kv_id(&store.logical) {
+            out.push(format!(
+                "cloudflare record kv `{}` (logical id `{}`) uses Durable Object binding `{}`; skipping Workers KV namespace creation",
+                store.platform, store.logical, records.binding
+            ));
+        }
+    }
+    if dry_run {
+        out.push(format!(
+            "would upsert durable object binding `{}` -> class `{RECORD_SHARD_CLASS_NAME}` (SQLite migration `{RECORD_MIGRATION_TAG}`) in {}",
+            records.binding,
+            wrangler_path.display()
+        ));
+    } else {
+        upsert_record_durable_object_file(wrangler_path, stores, records.binding, false)?;
+        out.push(format!(
+            "cloudflare: durable object binding `{}` -> class `{RECORD_SHARD_CLASS_NAME}` (SQLite migration `{RECORD_MIGRATION_TAG}`) in {}",
+            records.binding,
+            wrangler_path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Provision a single KV/config store's Cloudflare namespace. Split out
@@ -1410,6 +1463,169 @@ id = "00112233445566778899aabbccddeeff"
         assert!(
             err.contains("provision"),
             "error points at provision: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_preflight_rejects_collisions_without_writing_in_either_mode() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let fake = fake_wrangler_returning("", "must not provision", 1);
+        let _path = PathPrepend::new(fake.path());
+        let dir = tempdir().expect("tempdir");
+        let kv = ResolvedStoreId::from_logicals(&["identity"]);
+        let records = RecordProvisionConfig {
+            binding: "SHARDS",
+            kv_ids: &["identity".to_owned()],
+        };
+        for (input, config) in [
+            (
+                "[[migrations]]\ntag = 'edgezero-records-v1'\nnew_sqlite_classes = ['Other']\n",
+                vec![],
+            ),
+            (
+                "[[migrations]]\ntag = 'operator'\nnew_classes = ['EdgeZeroRecordShard']\n",
+                vec![],
+            ),
+            (
+                "[[durable_objects.bindings]]\nname = 'SHARDS'\nclass_name = 'Other'\n",
+                vec![],
+            ),
+            (
+                "[[durable_objects.bindings]]\nname = 'SHARDS'\nclass_name = 'EdgeZeroRecordShard'\nscript_name = 'other-worker'\n",
+                vec![],
+            ),
+            (
+                "[[kv_namespaces]]\nbinding = 'SHARDS'\nid = 'existing'\n",
+                vec![],
+            ),
+            ("[vars]\nSHARDS = 'other'\n", vec![]),
+            (
+                "",
+                vec![ResolvedStoreId::new(
+                    "settings".to_owned(),
+                    "SHARDS".to_owned(),
+                )],
+            ),
+        ] {
+            let path = write_wrangler(dir.path(), input);
+            let stores = ProvisionStores {
+                kv: &kv,
+                config: &config,
+                secrets: &[],
+            };
+            for mode in [ProvisionMode::Local, ProvisionMode::Cloud] {
+                for dry_run in [true, false] {
+                    CloudflareCliAdapter
+                        .provision_with_records(
+                            dir.path(),
+                            Some("wrangler.toml"),
+                            None,
+                            &stores,
+                            Some(&records),
+                            None,
+                            mode,
+                            dry_run,
+                        )
+                        .expect_err("conflict must fail preflight");
+                    assert_eq!(fs::read_to_string(&path).expect("read").as_str(), input);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_record_cloud_provision_previews_then_tracks_only_workers_kv() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let dir = tempdir().expect("tempdir");
+        let original =
+            "[[migrations]]\ntag = 'operator' # preserved\nnew_sqlite_classes = ['Other']\n";
+        let path = write_wrangler(dir.path(), original);
+        let kv = ResolvedStoreId::from_logicals(&["identity", "cache"]);
+        let stores = ProvisionStores {
+            kv: &kv,
+            config: &[],
+            secrets: &[],
+        };
+        let records = RecordProvisionConfig {
+            binding: "SHARDS",
+            kv_ids: &["identity".to_owned()],
+        };
+        let run = |dry_run| {
+            provision_with_records(
+                dir.path(),
+                Some("wrangler.toml"),
+                &stores,
+                Some(&records),
+                None,
+                dry_run,
+            )
+            .expect("valid")
+        };
+        let preview = run(true);
+        assert!(preview.deployed.is_none());
+        assert_eq!(fs::read_to_string(&path).expect("read"), original);
+        let fake = fake_wrangler_returning(
+            "[[kv_namespaces]]\nbinding = \"cache\"\nid = \"00112233445566778899aabbccddeeff\"\n",
+            "",
+            0,
+        );
+        let _path = PathPrepend::new(fake.path());
+        let outcome = run(false);
+        assert!(outcome.error.is_none());
+        let state = outcome.deployed.expect("created");
+        let namespaces = state.sub_tables.get("kv_namespaces").expect("kv");
+        assert_eq!(namespaces.len(), 1);
+        assert!(namespaces.contains_key("cache"));
+        let rendered = fs::read_to_string(&path).expect("read");
+        assert!(rendered.contains(original));
+        assert_eq!(rendered.matches("[[migrations]]").count(), 2);
+        assert!(!rendered.contains("identity"));
+        assert!(run(false).error.is_none());
+        assert_eq!(fs::read_to_string(&path).expect("read"), rendered);
+    }
+
+    #[test]
+    fn cloud_provision_record_only_kv_skips_wrangler_and_upserts_durable_object() {
+        let dir = tempdir().expect("tempdir");
+        let path = write_wrangler(dir.path(), "name = \"demo\"\n");
+        let kv_ids = ResolvedStoreId::from_logicals(&["identity"]);
+        let stores = ProvisionStores {
+            config: &[],
+            kv: &kv_ids,
+            secrets: &[],
+        };
+        let record_ids = vec!["identity".to_owned()];
+        let records = RecordProvisionConfig {
+            binding: "EDGEZERO_RECORD_SHARDS",
+            kv_ids: &record_ids,
+        };
+
+        let outcome = provision_with_records(
+            dir.path(),
+            Some("wrangler.toml"),
+            &stores,
+            Some(&records),
+            None,
+            false,
+        )
+        .expect("record-only cloud provision should succeed without wrangler");
+        assert!(outcome.error.is_none());
+        assert!(outcome.deployed.is_none());
+        let rendered = fs::read_to_string(&path).expect("read wrangler.toml");
+        assert!(!rendered.contains("[[kv_namespaces]]"), "{rendered}");
+        assert!(
+            rendered.contains("[[durable_objects.bindings]]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("name = \"EDGEZERO_RECORD_SHARDS\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("new_sqlite_classes = [\"EdgeZeroRecordShard\"]"),
+            "{rendered}"
         );
     }
 }

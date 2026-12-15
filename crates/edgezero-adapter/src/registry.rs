@@ -381,6 +381,26 @@ impl ProvisionStores<'_> {
     }
 }
 
+/// Record-store provisioning configuration supplied from
+/// `[adapters.<name>.records]` (Cloudflare SQLite Durable Object shards).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecordProvisionConfig<'cfg> {
+    /// Durable Object namespace binding name in `wrangler.toml`.
+    pub binding: &'cfg str,
+    /// Logical `[stores.kv]` IDs backed by Durable Object records rather than
+    /// ordinary Workers KV.
+    pub kv_ids: &'cfg [String],
+}
+
+impl RecordProvisionConfig<'_> {
+    /// Whether `logical_id` is declared as a record-capable KV store.
+    #[inline]
+    #[must_use]
+    pub fn contains_kv_id(&self, logical_id: &str) -> bool {
+        self.kv_ids.iter().any(|id| id == logical_id)
+    }
+}
+
 /// Execution context passed to [`Adapter::execute`] carrying the
 /// manifest-derived working directory and child environment.
 ///
@@ -1073,6 +1093,41 @@ pub trait Adapter: Sync + Send {
         _dry_run: bool,
     ) -> Result<ProvisionOutcome, String> {
         Ok(ProvisionOutcome::default())
+    }
+
+    /// Provision stores with optional adapter record-store declarations
+    /// (`[adapters.cloudflare.records]`).
+    ///
+    /// Defaults to delegating to [`Self::provision`] for adapters that do not
+    /// distinguish record-capable bindings during provisioning.
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if provisioning fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `provision` plus optional record-store provisioning descriptor so non-Cloudflare adapters do not churn"
+    )]
+    #[inline]
+    fn provision_with_records(
+        &self,
+        manifest_root: &Path,
+        adapter_manifest_path: Option<&str>,
+        component_selector: Option<&str>,
+        stores: &ProvisionStores<'_>,
+        _records: Option<&RecordProvisionConfig<'_>>,
+        deployed: Option<&AdapterDeployedState>,
+        mode: ProvisionMode,
+        dry_run: bool,
+    ) -> Result<ProvisionOutcome, String> {
+        self.provision(
+            manifest_root,
+            adapter_manifest_path,
+            component_selector,
+            stores,
+            deployed,
+            mode,
+            dry_run,
+        )
     }
 
     /// Push config entries into the platform's config store backing

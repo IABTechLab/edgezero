@@ -4,9 +4,10 @@ A record-capable KV binding adds generations, atomic Add/CAS, exact authoritativ
 existence and strongly consistent partition pages. It uses the same value rows as
 ordinary `KvHandle` operations. It is not a second store or registry.
 
-Built-in implementations are Fastly KV and Axum's persistent redb, DynamoDB and
-celld record modes. Cloudflare and Spin built-ins reject record requirements during
-application construction. Ordinary-only KV bindings keep their existing behavior.
+Built-in implementations are Fastly KV, Cloudflare SQLite Durable Object shards
+(`cf-rows-v1`), and Axum's persistent redb, DynamoDB and celld record modes.
+Workers KV (`CloudflareKvStore`) and Spin remain ordinary-only and reject record
+requirements. Ordinary-only KV bindings keep their existing behavior.
 
 ## Declare grouping before preparation
 
@@ -73,6 +74,7 @@ A changed layout ID or version migrates nothing, and providers react differently
 | Provider              | Existing records after a layout ID or version change                                                                                                               |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Axum redb             | The store fails to open, so startup fails.                                                                                                                         |
+| Cloudflare DO records | A new layout selects new shard names. Old rows and allocators remain in their original shards and are not migrated.                                                |
 | DynamoDB records      | Preparation succeeds on an empty keyspace. Old rows and allocators stay in the table unseen: lookups miss and `Add` succeeds for keys stored under the old layout. |
 | celld records, Fastly | Old rows stay visible under the new rules, and a key the new layout does not cover breaks listing as described below. Old cursors are rejected.                    |
 
@@ -82,9 +84,9 @@ move records explicitly.
 A record-bound store must contain only keys its layout covers. Ordinary
 operations on the binding reject other keys, and listing never skips one that is
 already stored: a partition page containing it fails, and so does an ordinary
-list page on Fastly, redb and DynamoDB, leaving later pages unreachable. Do not
-seed such a store with placeholder keys; for Viceroy, declare it empty with
-`sessions = []` under `[local_server.kv_stores]`.
+list page on Fastly, Cloudflare DO records, redb and DynamoDB, leaving later
+pages unreachable. Do not seed such a store with placeholder keys; for Viceroy,
+declare it empty with `sessions = []` under `[local_server.kv_stores]`.
 
 Declarations are sealed after configure. The initializer may call
 `kv.require_records()?`, but cannot change routing. That acquisition performs no
@@ -182,8 +184,8 @@ match update.result? {
 - After a precondition rejection, a miss or a re-read of the rejected
   generation ends the update as `StaleRead` without running the planner again.
   A miss can be current if the row was deleted or expired before or after the
-  rejection. It can also come from an eventually consistent lookup. On celld,
-  lookup hides expired rows that still block Add/CAS until the sweep, so
+  rejection. It can also come from an eventually consistent lookup. On celld
+  and Cloudflare DO records, lookup hides expired rows that still block Add/CAS until the sweep, so
   `StaleRead` can repeat until that row is swept.
 - Generations are not ordered, so an older distinct generation cannot be
   detected. A replacement planned on it loses its precondition.
@@ -203,8 +205,8 @@ arbitrary bytes.
 TTL uses native provider behavior. There is no portable exact visibility/deletion
 deadline or added expiry envelope. In particular, DynamoDB record values remain
 visible and block Add while their expired TTL attribute awaits native deletion.
-redb and celld can hide expired rows before physical cleanup. The existing portable
-TTL input bounds remain 60 seconds through one year.
+redb, celld and Cloudflare DO records can hide expired rows before physical
+cleanup. The existing portable TTL input bounds remain 60 seconds through one year.
 
 ## Complete pagination
 
@@ -318,18 +320,50 @@ requires records. The standalone provider features are `dynamodb-records` and
 on this line. Settings-only,
 ordinary-only and WASM builds do not gain native SDK/runtime dependencies.
 
+For Cloudflare Workers, declare record-backed logical KV IDs under
+`[adapters.cloudflare.records]` in `edgezero.toml`:
+
+```toml
+[stores.kv]
+ids = ["sessions", "cache"]
+default = "cache"
+
+[adapters.cloudflare.records]
+ids = ["sessions"]
+# Optional; defaults to "EDGEZERO_RECORD_SHARDS"
+# binding = "EDGEZERO_RECORD_SHARDS"
+```
+
+`edgezero provision` skips Workers KV namespace creation for listed record IDs
+and upserts the `EdgeZeroRecordShard` Durable Object binding and SQLite
+migration (`new_sqlite_classes`) into `wrangler.toml`. Keep this list in sync
+with the IDs passed to `app.require_record_store`: the manifest drives provisioning
+while the Rust declarations select the runtime provider. A missing binding or
+a Workers KV binding in place of the DO namespace fails request assembly.
+If you override the binding with `EDGEZERO__ADAPTER__RECORD_BINDING`, make sure
+that name points to the provisioned namespace.
+
+Each record store distributes rows across 64 SQLite Durable Objects by hashing
+the declared
+partition prefix (`cf-rows-v1`), so point operations and strong partition
+listings execute in one Durable Object hop while ordinary global listings step
+deterministically across shards. SQLite Durable Objects require a paid
+Cloudflare Workers plan; ordinary-only Workers KV bindings continue working on
+the free tier.
+
 ## Binding limits
 
 Existing portable key, body, TTL and page validation still applies, followed by
 provider limits. `records.binding().max_metadata_bytes` reports the supported
 metadata byte maximum, excluding empty/absent metadata.
 
-| Binding          | Metadata supported by this binding                                                                                             |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Fastly native    | 2000 UTF-8 bytes                                                                                                               |
-| redb records     | Existing 25 MiB value ceiling                                                                                                  |
-| DynamoDB records | Configured payload budget, default 384 KiB; body plus metadata must fit together and the complete native item must fit 400 KiB |
-| celld service    | 1024 UTF-8 bytes                                                                                                               |
+| Binding               | Metadata supported by this binding                                                                                             |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Fastly native         | 2000 UTF-8 bytes                                                                                                               |
+| Cloudflare DO records | 1024 UTF-8 bytes (body limit 1 MiB)                                                                                            |
+| redb records          | Existing 25 MiB value ceiling                                                                                                  |
+| DynamoDB records      | Configured payload budget, default 384 KiB; body plus metadata must fit together and the complete native item must fit 400 KiB |
+| celld service         | 1024 UTF-8 bytes                                                                                                               |
 
 Generation history survives value overwrite, expiry, deletion/recreation and
 provider reopen. It is not safe to delete allocator state while continuing to

@@ -12,12 +12,11 @@ workspace = true
 
 [features]
 default = []
-cloudflare = ["dep:async-stream", "dep:worker", "dep:serde_json", "dep:web-sys", "dep:wasm-streams"]
+cloudflare = ["dep:async-stream", "dep:wasm-bindgen", "dep:worker", "dep:web-sys", "dep:wasm-streams"]
 cli = [
     "dep:edgezero-adapter",
     "edgezero-adapter/cli",
     "dep:ctor",
-    "dep:serde_json",
     "dep:tempfile",
     "dep:toml_edit",
     "dep:walkdir",
@@ -32,6 +31,7 @@ edgezero-adapter = { path = "../edgezero-adapter", optional = true, features = [
 ] }
 async-trait = { workspace = true }
 async-stream = { workspace = true, optional = true }
+base64 = { workspace = true }
 brotli = { workspace = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
@@ -40,9 +40,12 @@ futures-util = { workspace = true }
 fern = { workspace = true }
 log = { workspace = true }
 ctor = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true, optional = true }
 toml_edit = { workspace = true, optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
 worker = { workspace = true, optional = true }
 wasm-streams = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }

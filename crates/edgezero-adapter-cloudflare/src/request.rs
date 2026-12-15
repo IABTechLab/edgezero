@@ -59,8 +59,10 @@ use crate::config_store::CloudflareConfigStore;
 use crate::context::CloudflareRequestContext;
 use crate::key_value_store::CloudflareKvStore;
 use crate::outbound::{CloudflareOutboundClient, native_time};
+use crate::record_store::{CloudflareRecordStore, validate_store_aliases};
 use crate::response::{CloudflareEgressRuntime, from_egress_response};
 use crate::secret_store::CloudflareSecretStore;
+use edgezero_core::record_store::RecordStoreRequirements;
 
 /// Groups the optional per-request store handles injected at dispatch time.
 ///
@@ -289,6 +291,7 @@ pub(crate) struct RegistryInputs<'env> {
     pub direct_ingress: bool,
     pub env_config: &'env EnvConfig,
     pub kv_meta: Option<StoreMetadata>,
+    pub record_binding: &'env str,
     pub runtime_variables: RuntimeVariables,
     pub secret_meta: Option<StoreMetadata>,
 }
@@ -819,7 +822,25 @@ pub(crate) async fn dispatch_with_registries(
     inputs: RegistryInputs<'_>,
 ) -> Result<CfResponse, WorkerError> {
     let request_start = app.monotonic_now();
-    let kv_registry = build_kv_registry(&env, inputs.kv_meta, inputs.env_config);
+    let kv_registry = match build_kv_registry(
+        &env,
+        inputs.kv_meta,
+        inputs.env_config,
+        app.record_store_requirements(),
+        inputs.record_binding,
+    ) {
+        Ok(registry) => registry,
+        Err(error) => {
+            drop(env);
+            return send_assembly_error(
+                req,
+                EdgeError::internal(error),
+                ctx,
+                request_start,
+                MonotonicClock::default(),
+            );
+        }
+    };
     let config_registry = build_config_registry(&env, inputs.config_meta, inputs.env_config);
     let secret_registry = build_secret_registry(&env, inputs.secret_meta, inputs.env_config);
     dispatch_with_handles(
@@ -901,21 +922,37 @@ fn build_kv_registry(
     env: &Env,
     kv_meta: Option<StoreMetadata>,
     env_config: &EnvConfig,
-) -> Option<KvRegistry> {
-    let meta = kv_meta?;
+    record_requirements: &RecordStoreRequirements,
+    record_do_binding: &str,
+) -> Result<Option<KvRegistry>, KvError> {
+    let Some(meta) = kv_meta else {
+        return Ok(None);
+    };
+    let resolved: Vec<(&'static str, String)> = meta
+        .ids
+        .iter()
+        .map(|id| (*id, env_config.store_name("kv", id)))
+        .collect();
+    validate_store_aliases(
+        resolved.iter().map(|(id, backing)| (*id, backing.as_str())),
+        record_requirements,
+    )?;
     let mut by_id: BTreeMap<String, KvHandle> = BTreeMap::new();
-    for id in meta.ids {
-        let binding = env_config.store_name("kv", id);
-        by_id.insert(
-            (*id).to_owned(),
+    for (id, binding) in resolved {
+        let handle = if let Some(layout) = record_requirements.get(id) {
+            let store =
+                CloudflareRecordStore::from_env(env, record_do_binding, binding, layout.clone())?;
+            KvHandle::new(Arc::new(store))
+        } else {
             KvHandle::new(Arc::new(CloudflareKvStore::declared(
                 env.clone(),
                 id,
                 binding,
-            ))),
-        );
+            )))
+        };
+        by_id.insert(id.to_owned(), handle);
     }
-    StoreRegistry::from_parts(by_id, meta.default.to_owned())
+    Ok(StoreRegistry::from_parts(by_id, meta.default.to_owned()))
 }
 
 fn build_secret_registry(

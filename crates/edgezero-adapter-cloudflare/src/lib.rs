@@ -1,4 +1,11 @@
 //! Adapter helpers for Cloudflare Workers.
+#![cfg_attr(
+    all(feature = "cloudflare", target_arch = "wasm32"),
+    expect(
+        clippy::pub_use,
+        reason = "re-export Cloudflare record store and Durable Object class at the crate root for generated Worker templates"
+    )
+)]
 
 #[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
 pub mod cli;
@@ -21,6 +28,7 @@ mod logger;
     all(feature = "cloudflare", target_arch = "wasm32")
 ))]
 pub mod outbound;
+pub mod record_store;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 pub mod request;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
@@ -43,16 +51,16 @@ use edgezero_core::context::RuntimeVariables;
 use edgezero_core::env_config::EnvConfig;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
 use edgezero_core::error::EdgeError;
-#[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
-use edgezero_core::key_value_store::KvError;
 use edgezero_core::logging::ManagedLoggerError;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-use edgezero_core::manifest::BakedManifest;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
 use edgezero_core::manifest::ResolvedEnvironmentBinding;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+use edgezero_core::manifest::{BakedManifest, DEFAULT_CLOUDFLARE_RECORD_BINDING};
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use edgezero_core::time::MonotonicClock;
 use log::LevelFilter;
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+pub use record_store::{CloudflareRecordStore, EdgeZeroRecordShard};
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use worker::{Context, Env, Error as WorkerError, Request, Response};
 
@@ -92,12 +100,6 @@ where
         return Err(EdgeError::internal(anyhow::anyhow!(
             "record declaration uses an undeclared ID"
         )));
-    }
-    if !app.record_store_requirements().is_empty() {
-        return Err(KvError::Unsupported {
-            operation: "records".to_owned(),
-        }
-        .into());
     }
     Ok(app)
 }
@@ -238,10 +240,14 @@ where
 {
     let stores = A::stores();
     let mut direct_ingress = false;
+    let mut record_binding = DEFAULT_CLOUDFLARE_RECORD_BINDING.to_owned();
     let runtime_variables = match A::manifest() {
         BakedManifest::Absent => RuntimeVariables::default(),
         BakedManifest::Present(manifest) => {
             direct_ingress = manifest.client_info_direct_ingress("cloudflare");
+            manifest
+                .cloudflare_record_binding()
+                .clone_into(&mut record_binding);
             let resolved = manifest.environment_for("cloudflare");
             collect_worker_variables(&resolved.variables, |key| {
                 env.var(key).ok().map(|value| value.to_string())
@@ -253,6 +259,12 @@ where
             ));
         }
     };
+    if let Ok(override_binding) = env.var("EDGEZERO__ADAPTER__RECORD_BINDING") {
+        let candidate = override_binding.to_string();
+        if !candidate.is_empty() {
+            record_binding = candidate;
+        }
+    }
     request::dispatch_with_registries(
         app,
         req,
@@ -262,6 +274,7 @@ where
             config_meta: stores.config,
             direct_ingress,
             kv_meta: stores.kv,
+            record_binding: &record_binding,
             secret_meta: stores.secrets,
             env_config: &env_config,
             runtime_variables,
@@ -330,11 +343,10 @@ mod record_requirement_tests {
     }
 
     #[test]
-    fn record_requirement_refuses_unsupported_platform_before_store_preparation() {
-        let error = super::build_target_app::<Required<true>>()
-            .err()
-            .expect("unsupported records");
-        assert_eq!(error.status(), StatusCode::NOT_IMPLEMENTED);
+    fn record_requirement_admits_declared_store_and_rejects_undeclared_id() {
+        let app = super::build_target_app::<Required<true>>()
+            .expect("declared Cloudflare record store must assemble");
+        assert!(app.record_store_requirements().contains_key("identity"));
         let undeclared = super::build_target_app::<Required<false>>()
             .err()
             .expect("undeclared record ID");

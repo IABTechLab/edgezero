@@ -18,7 +18,8 @@ use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArti
 use edgezero_adapter::registry::{
     Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
     AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
-    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    ProvisionStores, ReadConfigEntry, RecordProvisionConfig, ResolvedStoreId, TypedSecretEntry,
+    register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -420,24 +421,49 @@ impl Adapter for CloudflareCliAdapter {
         &self,
         manifest_root: &Path,
         adapter_manifest_path: Option<&str>,
-        _component_selector: Option<&str>,
+        component_selector: Option<&str>,
         stores: &ProvisionStores<'_>,
         deployed: Option<&AdapterDeployedState>,
         mode: ProvisionMode,
         dry_run: bool,
     ) -> Result<ProvisionOutcome, String> {
+        self.provision_with_records(
+            manifest_root,
+            adapter_manifest_path,
+            component_selector,
+            stores,
+            None,
+            deployed,
+            mode,
+            dry_run,
+        )
+    }
+
+    fn provision_with_records(
+        &self,
+        manifest_root: &Path,
+        adapter_manifest_path: Option<&str>,
+        _component_selector: Option<&str>,
+        stores: &ProvisionStores<'_>,
+        records: Option<&RecordProvisionConfig<'_>>,
+        deployed: Option<&AdapterDeployedState>,
+        mode: ProvisionMode,
+        dry_run: bool,
+    ) -> Result<ProvisionOutcome, String> {
         match mode {
-            ProvisionMode::Local => provision_local::provision(
+            ProvisionMode::Local => provision_local::provision_with_records(
                 manifest_root,
                 adapter_manifest_path,
                 stores,
+                records,
                 deployed,
                 dry_run,
             ),
-            ProvisionMode::Cloud => provision_cloud::provision(
+            ProvisionMode::Cloud => provision_cloud::provision_with_records(
                 manifest_root,
                 adapter_manifest_path,
                 stores,
+                records,
                 deployed,
                 dry_run,
             ),
