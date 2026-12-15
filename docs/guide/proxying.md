@@ -305,10 +305,11 @@ let result = client.follow(request, OutboundRedirectLimit::new(4)?, |hop| {
 ```
 
 The initial target is not passed to the redirect policy: authorize it before calling `follow`.
-The policy is the only target authorization policy. An open policy also follows private or
-link-local addresses. There is no built-in SSRF filter; select schemes, hosts, ports and any
-application-specific network restrictions deliberately. A platform host declaration is not a
-substitute for application authorization.
+By default, an open redirect policy can follow hops to private or link-local addresses.
+When `require_public_destination()` is set, the built-in Axum client checks each prepared
+redirect hop against the [public destination policy](#public-outbound-destinations). Use the
+redirect policy to authorize schemes, hosts, ports and any other targets your application
+restricts. Apply those rules alongside platform host declarations.
 
 ### Methods And Replay
 

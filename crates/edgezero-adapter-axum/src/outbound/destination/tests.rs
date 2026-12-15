@@ -3,9 +3,9 @@ use crate::outbound::{AxumOutboundClient, native_time};
 use crate::outbound_executor::AxumOutboundExecutor;
 use edgezero_core::http::{HeaderMap, HeaderValue, StatusCode};
 use edgezero_core::{
-    EdgeError, HttpClient, MonotonicClock, OutboundBatch, OutboundDispatchRequest,
-    OutboundExchangeOwner, OutboundFollowFailure, OutboundFuture, OutboundHead,
-    OutboundHeaderFidelity, OutboundHeaderInput, OutboundHttpClient, OutboundPending,
+    BadGatewayReason, EdgeError, HttpClient, MonotonicClock, OutboundBatch,
+    OutboundDispatchRequest, OutboundExchangeOwner, OutboundFollowFailure, OutboundFuture,
+    OutboundHead, OutboundHeaderFidelity, OutboundHeaderInput, OutboundHttpClient, OutboundPending,
     OutboundPreparedBatch, OutboundProgressRuntime, OutboundRedirectAction, OutboundRedirectLimit,
     OutboundRequest, OutboundSendMode, OutboundTime,
 };
@@ -23,11 +23,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
+use tower::{layer::layer_fn, service_fn};
 
 const PROXY_LITERAL_CONTROLS: [&str; 2] = ["http://169.254.169.254/", "http://100.64.0.1/"];
 const WITNESS_TIMEOUT: Duration = Duration::from_secs(3);
 const PROXY_CASE: &str = "EDGEZERO_PUBLIC_DESTINATION_PROXY_CASE";
 
+#[derive(Clone)]
 struct Addresses(Vec<SocketAddr>);
 
 impl Resolve for Addresses {
@@ -123,9 +125,13 @@ fn assert_refusal(error: &EdgeError) {
 
 fn with_resolver(executor: &AxumOutboundExecutor, resolver: impl Resolve + 'static) -> HttpClient {
     let client = AxumOutboundClient::try_new(executor.handle()).expect("client");
+    with_filtered_transport(client, transport(resolver).expect("filtered transport"))
+}
+
+fn with_filtered_transport(client: AxumOutboundClient, filtered: reqwest::Client) -> HttpClient {
     client
         .public_client
-        .set(Ok(transport(resolver).expect("filtered transport")))
+        .set(Ok(filtered))
         .expect("fresh lazy transport");
     HttpClient::with_client(client)
 }
@@ -210,12 +216,12 @@ fn mixed_answers_keep_only_permitted_candidates_in_order() {
 #[tokio::test(flavor = "current_thread")]
 async fn flagged_names_and_literals_are_refused_without_a_connection() {
     let executor = AxumOutboundExecutor::new();
-    let transport = reqwest::Client::builder()
+    let loopback_transport = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("direct client");
     let native = AxumOutboundClient::with_transport_and_time(
-        transport.into(),
+        loopback_transport.into(),
         executor.handle(),
         native_time(MonotonicClock::default()),
     );
@@ -244,23 +250,23 @@ async fn flagged_names_and_literals_are_refused_without_a_connection() {
         "the clones share lazy state"
     );
 
-    let other_client = with_resolver(
-        &executor,
-        Addresses(vec![
-            address,
-            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], address.port())),
-        ]),
+    let answers = Addresses(vec![
+        address,
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], address.port())),
+    ]);
+    let direct = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(answers.clone())
+        .build()
+        .expect("fixture client");
+    let fixture = AxumOutboundClient::with_transport_and_time(
+        direct.into(),
+        executor.handle(),
+        native_time(MonotonicClock::default()),
     );
-    let target = format!(
-        "http://origin.test:{}/private-path?private-query",
-        address.port()
-    );
-    let error = other_client
-        .send(request(&target).require_public_destination())
-        .await
-        .expect_err("refused DNS answer");
-    assert_refusal(&error);
-    assert_no_connection(&listener).await;
+    let dns_client =
+        with_filtered_transport(fixture, transport(answers).expect("filtered transport"));
+    assert_local_control(&dns_client, &listener, "origin.test").await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -281,23 +287,29 @@ async fn transport_failures_keep_their_existing_kinds() {
         .expect_err("DNS timeout");
     assert_eq!(timeout_error.kind(), "gateway_timeout");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-    let target = format!("http://{}/", listener.local_addr().expect("address"));
-    drop(listener);
-    let direct = reqwest::Client::builder()
+    // Inject a connector failure so the opted-in request never needs a public socket.
+    let filtered = reqwest::Client::builder()
         .no_proxy()
+        .connector_layer(layer_fn(|_connector| {
+            service_fn(|_target| {
+                ready(Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()))
+            })
+        }))
         .build()
-        .expect("direct client");
-    let client = HttpClient::with_client(AxumOutboundClient::with_transport_and_time(
-        direct.into(),
-        executor.handle(),
-        native_time(MonotonicClock::default()),
-    ));
+        .expect("fixture connector");
+    let native = AxumOutboundClient::try_new(executor.handle()).expect("client");
+    let client = with_filtered_transport(native, filtered);
     let connect_error = client
-        .send(request(&target))
+        .send(request("http://origin.test/").require_public_destination())
         .await
         .expect_err("connect failure");
-    assert_eq!(connect_error.kind(), "bad_gateway");
+    assert!(matches!(
+        connect_error,
+        EdgeError::BadGateway {
+            reason: BadGatewayReason::Unreachable,
+            ..
+        }
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]

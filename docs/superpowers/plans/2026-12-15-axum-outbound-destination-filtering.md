@@ -29,5 +29,5 @@
       harness, the Spin WASM check, `scripts/run_tests.sh` with repaired Viceroy,
       and the docs format, lint and build commands. Exercise a disposable app
       served by Axum with real local origin and proxy witnesses.
-- [ ] Review the diff and verification evidence, sign the commit and open
+- [x] Review the diff and verification evidence, sign the commit and open
       a draft PR with `Closes #612` after the local gates complete.
