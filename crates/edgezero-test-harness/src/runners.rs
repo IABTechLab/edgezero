@@ -171,7 +171,7 @@ fn settle_events<T>(
     outcome
 }
 fn wrangler_runtime_config(package: &Path, main: &Path) -> Result<String> {
-    let config = fs::read_to_string(package.join("wrangler.toml"))?;
+    let config = fs::read_to_string(package.join("wrangler.fixture.toml"))?;
     let mut skip = false;
     let mut lines = Vec::new();
     for line in config.lines() {
@@ -444,7 +444,7 @@ pub fn fastly(args: &Args, run: &Path, records: &mut Records) -> Result<()> {
     stage_fastly_artifacts(run)?;
     let config_snapshot = run.join("fastly.toml");
     fs::copy(
-        fixture_root().join("crates/fixture-fastly/fastly.toml"),
+        fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"),
         &config_snapshot,
     )?;
     if args.suite == "smoke" {
@@ -1437,7 +1437,8 @@ fn smoke_origin_checks(
     Ok(())
 }
 fn logging(exe: &Path, run: &Path, records: &mut Records) -> Result<()> {
-    let base = fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.toml"))?;
+    let base =
+        fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"))?;
     let config = run.join("logging.toml");
     fs::write(&config, base)?;
     for variant in ["b", "c", "custom-c", "logger-negative"] {
@@ -1710,6 +1711,8 @@ fn provider_command(
                     "--persist-to",
                 ])
                 .arg(&state)
+                .arg("--config")
+                .arg(package.join("wrangler.fixture.toml"))
                 .current_dir(package),
         )?;
         command.arg(serde_json::to_string(&json!({
@@ -1724,7 +1727,7 @@ fn provider_command(
         }))?);
     } else {
         let manifest = spin_manifest(
-            &fs::read_to_string(package.join("spin.toml"))?,
+            &fs::read_to_string(package.join("spin.fixture.toml"))?,
             staged,
             mode,
         )?;
@@ -1734,7 +1737,7 @@ fn provider_command(
             .args(["up", "--listen", &format!("127.0.0.1:{port}"), "--from"])
             .arg(config)
             .arg("--runtime-config-file")
-            .arg(package.join("runtime-config.toml"));
+            .arg(package.join("runtime-config.fixture.toml"));
         command.args(["--env", &format!("{}={nonce}", startup::NONCE)]);
     }
     Ok(command)
@@ -1920,7 +1923,7 @@ fn faults(exe: &Path, run: &Path, records: &mut Records) -> Result<()> {
         &config,
         format!(
             "{}\n[local_server.backends.fault-origin]\nurl = {:?}\n",
-            fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.toml"))?,
+            fs::read_to_string(fixture_root().join("crates/fixture-fastly/fastly.fixture.toml"))?,
             backend.url("/")
         ),
     )?;
@@ -2171,7 +2174,8 @@ mod tests {
     #[test]
     fn spin_manifest_rewrites_exactly_the_staged_source_and_mode() {
         let shipped =
-            fs::read_to_string(fixture_root().join("crates/fixture-spin/spin.toml")).unwrap();
+            fs::read_to_string(fixture_root().join("crates/fixture-spin/spin.fixture.toml"))
+                .unwrap();
         let staged = Path::new("/run/artifacts/fixture_spin.wasm");
         let manifest = spin_manifest(&shipped, staged, "per-request").unwrap();
         assert!(manifest.contains("source = \"/run/artifacts/fixture_spin.wasm\""));
@@ -2744,14 +2748,27 @@ mod tests {
         assert!(cloudflare_module_files(&root.path().join("escape")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn cloudflare_runtime_command_preserves_native_listener_and_bindings() {
+        use std::os::unix::fs::PermissionsExt as _;
         let run = tempfile::tempdir().unwrap();
         let staged = run.path().join("build");
         fs::create_dir_all(staged.join("worker")).unwrap();
         fs::write(staged.join("worker/shim.mjs"), b"export default {};").unwrap();
         let package = fixture_root().join("crates/fixture-cloudflare");
-        let cli = Path::new("/usr/bin/true");
+        let seed_log = run.path().join("seed-argv");
+        let cli_path = run.path().join("record-wrangler");
+        fs::write(
+            &cli_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                seed_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = cli_path.as_path();
         let command = provider_command(
             "cloudflare",
             "retained",
@@ -2762,6 +2779,26 @@ mod tests {
             1234,
         )
         .unwrap();
+        let seeded = fs::read_to_string(seed_log).unwrap();
+        let state = run.path().join("retained/worker-state");
+        let selected = package.join("wrangler.fixture.toml");
+        assert_eq!(
+            seeded.lines().collect::<Vec<_>>(),
+            [
+                "kv",
+                "key",
+                "put",
+                "marker",
+                "local-fixture",
+                "--binding",
+                "fixture_config",
+                "--local",
+                "--persist-to",
+                state.to_str().unwrap(),
+                "--config",
+                selected.to_str().unwrap()
+            ]
+        );
         let arguments = command.get_args().collect::<Vec<_>>();
         assert_eq!(arguments.len(), 3);
         assert_eq!(arguments[0], package.join("serve.cjs"));

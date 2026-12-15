@@ -377,7 +377,7 @@ mod tests {
         "crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml",
         "crates/edgezero-test-harness/fixtures/reusable-app/Cargo.lock",
         "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin-wire/src/lib.rs",
-        "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin-wire/spin.toml",
+        "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin-wire/spin.fixture.toml",
         "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin-support/Cargo.toml",
         "crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin-support/src/outbound.rs",
         "crates/edgezero-test-harness/acceptance/outbound-cutover-cases.json",
