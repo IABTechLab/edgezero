@@ -2905,7 +2905,10 @@ mod tests {
                     },
                 )
             } else {
-                AxumDevServer::new(App::new(router))
+                let server = AxumDevServer::new(App::new(router));
+                assert_eq!(server.config.addr.port(), 8787);
+                assert!(server.config.enable_ctrl_c);
+                server
             };
             let configured_server = if let Some(limit) = configured_limit {
                 server.with_json_body_limit_bytes(limit).expect("JSON cap")
