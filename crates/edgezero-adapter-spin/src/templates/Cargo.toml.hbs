@@ -18,15 +18,10 @@ path = "src/lib.rs"
 default = ["spin"]
 spin = ["edgezero-adapter-spin/spin"]
 
-# Base dependency provides types and context on all targets (including native
-# `cargo check`).  The wasm32-only section below adds the `spin` feature and
-# `spin-sdk` so that WASM-gated modules compile only on the real target.
-[dependencies]
-{{proj_core}} = { path = "../{{proj_core}}" }
-{{{dep_edgezero_adapter_spin}}}
-anyhow = { workspace = true }
-
+# Host builds compile only a stub, so every dependency is wasm-only.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+{{proj_core}} = { path = "../{{proj_core}}" }
 {{{dep_edgezero_adapter_spin_wasm}}}
 {{{dep_edgezero_core_spin}}}
+anyhow = { workspace = true }
 spin-sdk = { workspace = true }
