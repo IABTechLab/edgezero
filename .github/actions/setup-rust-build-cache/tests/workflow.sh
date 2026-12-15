@@ -88,6 +88,10 @@ done
 [[ "$(yq -r '.jobs."cache-restore-seed".needs' "$workflow")" == cache-smoke-scope &&
   "$(yq -r '.jobs."cache-restore-seed".if' "$workflow")" == "needs.cache-smoke-scope.outputs.cache-changed == 'true'" ]] ||
   fail 'cache seed is not gated on the scope output'
+# The seed reads the job output, so it must forward the step's result.
+# shellcheck disable=SC2016 # Literal GitHub output reference.
+[[ "$(yq -r '.jobs."cache-smoke-scope".outputs."cache-changed"' "$workflow")" == '${{ steps.paths.outputs.cache-changed }}' ]] ||
+  fail 'cache scope job does not forward the scope result'
 # Run the scope check for a push (no checkout) and for PR merge commits.
 scope_script=$(yq -r '.jobs."cache-smoke-scope".steps[] | select(.id == "paths") | .run' "$workflow")
 # A scope path outside the workflow triggers never starts a run to check it.

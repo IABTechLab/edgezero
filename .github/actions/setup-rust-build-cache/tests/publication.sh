@@ -81,4 +81,7 @@ reject_mutation 'root Cargo config outside PR trigger' \
 reject_mutation 'root Cargo config outside push trigger' \
   '.on.push.paths |= map(select(. != ".cargo/config.toml"))' \
   'cache scope path .cargo/config.toml is missing from the push trigger'
+reject_mutation 'hardcoded scope output' \
+  '.jobs."cache-smoke-scope".outputs."cache-changed" = "false"' \
+  'cache scope job does not forward the scope result'
 printf 'source and target publication workflow mutation contracts passed\n'
