@@ -304,6 +304,16 @@ mod tests {
             "generated workspace should pass `edgezero config validate --strict`",
         );
 
+        // Cargo's own lints sit outside `-D warnings`; deny them here so the
+        // host and wasm checks below fail on any dependency the scaffold
+        // declares but does not use.
+        let root_manifest = project.join("Cargo.toml");
+        let mut manifest = fs::read_to_string(&root_manifest).expect("read generated Cargo.toml");
+        manifest.push_str(
+            "\n[workspace.lints.cargo]\nunused_dependencies = \"deny\"\nunused_workspace_dependencies = \"deny\"\n",
+        );
+        fs::write(&root_manifest, manifest).expect("deny Cargo's unused-dependency lints");
+
         assert_cargo_success(
             &project,
             &["fmt", "--all", "--", "--check"],
