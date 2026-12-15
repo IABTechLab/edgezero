@@ -101,6 +101,10 @@ printf 'disposable secret\n' > "$CONTEXT/.env.local"
 printf 'disposable secret\n' > "$CONTEXT/.dev.vars"
 printf 'disposable secret\n' > "$CONTEXT/.cargo/credentials.toml"
 printf 'disposable config\n' > "$CONTEXT/$NAME.toml"
+# Adapter-owned provisioning output is machine-local at any depth.
+mkdir -p "$CONTEXT/crates/$NAME-adapter-axum"
+printf 'disposable config\n' > "$CONTEXT/crates/$NAME-adapter-axum/axum.toml"
+printf 'disposable state\n' > "$CONTEXT/.edgezero-write-sentinel"
 # Test Docker's actual context rules, not a substring interpretation of ignore patterns.
 cat > "$WORK/context.Dockerfile" <<'DOCKER'
 FROM debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
@@ -114,6 +118,8 @@ RUN test ! -e "/context/$APP_NAME.toml" \
     && test -f /context/.tool-versions \
     && test ! -e /context/.env.local && test ! -e /context/.dev.vars \
     && test ! -e /context/.cargo/credentials.toml \
+    && test ! -e "/context/crates/$APP_NAME-adapter-axum/axum.toml" \
+    && test ! -e /context/.edgezero-write-sentinel \
     && ! find /context -name container-sentinel | grep .
 DOCKER
 docker build --progress=plain --build-arg "APP_NAME=$NAME" -f "$WORK/context.Dockerfile" -t "$PROBE" "$CONTEXT" 2>&1 | tee "$WORK/context.log"

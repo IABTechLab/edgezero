@@ -8,15 +8,13 @@
 {{name}}.toml
 **/.env
 **/.env.*
-**/.dev.vars
-**/.dev.vars.*
 **/.cargo/credentials
 **/.cargo/credentials.toml
 **/.edgezero
-**/.wrangler
-**/.spin
-**/.*.edgezero-lock
-**/.*.edgezero-*.tmp
+**/.edgezero-write-*
+
+# Adapter-owned local artifacts, kept in step with .gitignore.
+{{{adapter_docker_ignore_patterns}}}
 
 # Repository/editor metadata.
 **/.git
