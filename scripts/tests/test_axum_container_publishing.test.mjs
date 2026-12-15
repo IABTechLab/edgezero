@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { contextHash } from '../axum_container_helpers.mjs';
 import { baseImages, hashContext, prepareInputs, verifyContext } from '../../examples/container-publishing/prepare_inputs.mjs';
-import { check_inputs } from '../../examples/container-publishing/verify_artifacts.mjs';
+import { artifact_ids, check_inputs } from '../../examples/container-publishing/verify_artifacts.mjs';
 
 const root = new URL('../../', import.meta.url);
 const workflow = readFileSync(new URL('examples/container-publishing/release.yml', root), 'utf8');
@@ -282,7 +282,9 @@ for (const [label, source] of [
     assert.doesNotMatch(step.slice(0, step.indexOf('        run: |\n')), /^\s+shell:/m);
     assert.doesNotMatch(source, /^defaults:/m);
     function select(duplicate = false, apiFailure = false) {
-      writeFileSync(pages, JSON.stringify([first, { artifacts: [accepted[0]] },
+      // Same-run failure diagnostics share the run identity but must never be selected.
+      const diagnostics = ['amd64', 'arm64'].map((arch, index) => ({ ...accepted[index], id: 7 + index, name: `failed-${arch}-123-1` }));
+      writeFileSync(pages, JSON.stringify([first, { artifacts: [accepted[0], ...diagnostics] },
         { artifacts: [accepted[1], ...(duplicate ? [{ ...accepted[0], id: 3 }] : [])] }]));
       writeFileSync(join(directory, 'output'), '');
       return spawnSync('bash', ['--noprofile', '--norc', '-e', '-c', `
@@ -306,7 +308,7 @@ for (const [label, source] of [
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(readFileSync(join(directory, 'output'), 'utf8'), 'ids=1,2\n');
-    assert.equal(JSON.parse(readFileSync(join(directory, 'artifacts.json'))).artifacts.length, 102);
+    assert.equal(JSON.parse(readFileSync(join(directory, 'artifacts.json'))).artifacts.length, 104);
     const duplicate = select(true);
     assert.ifError(duplicate.error);
     assert.notEqual(duplicate.status, 0);
@@ -376,6 +378,24 @@ cat "$INDEX"
     }
   });
 }
+
+test('both workflows retain failure diagnostics under names artifact-ids never selects', () => {
+  const native = readFileSync(new URL('.github/workflows/axum-container.yml', root), 'utf8');
+  const temp = '${{ runner.temp }}/accepted/';
+  for (const [label, source] of [['framework', native], ['application', workflow]]) {
+    const upload = source.match(/        if: failure\(\)\n        uses: actions\/upload-artifact@[^\n]+\n        with:\n((?:          [^\n]*\n)+)/)?.[1];
+    assert.ok(upload, `${label}: expected a failure-only diagnostics upload`);
+    assert.match(upload, /^          name: failed-\$\{\{ matrix\.arch \}\}-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}\n/, label);
+    for (const evidence of ['*.log', 'scan.json', 'scanner.json', 'rust-advisories.json', 'inputs.json']) {
+      assert.ok(upload.includes(`${temp}${evidence}\n`), `${label}: ${evidence}`);
+    }
+    assert.doesNotMatch(upload, /image\.tar|provenance\.json|sbom\.json|receipt\.json/, label);
+    assert.match(upload, /if-no-files-found: warn\n/, label);
+  }
+  const metadata = { artifacts: ['amd64', 'arm64'].map((arch, index) => ({ id: index + 1, name: `failed-${arch}-123-1`,
+    expired: false, digest: 'sha256:' + 'a'.repeat(64), workflow_run: { id: 123, head_sha: 'a'.repeat(40) } })) };
+  assert.throws(() => artifact_ids(metadata, '123', '1'), /Accepted artifacts missing or duplicated/);
+});
 
 test('localhost index publication requires registry readiness', () => {
   const source = readFileSync(new URL('.github/workflows/axum-container.yml', root), 'utf8');

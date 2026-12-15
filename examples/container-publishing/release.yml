@@ -107,6 +107,22 @@ jobs:
             ${{ runner.temp }}/accepted/rust-advisories.json
           if-no-files-found: error
           retention-days: 7
+      # Show which finding or check blocked the release. The failed- prefix is never an
+      # accepted name, so artifact-ids cannot select these diagnostics as release inputs.
+      - name: Retain failure diagnostics (never release inputs)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/accepted/*.log
+            ${{ runner.temp }}/accepted/scan.json
+            ${{ runner.temp }}/accepted/scanner.json
+            ${{ runner.temp }}/accepted/image.json
+            ${{ runner.temp }}/accepted/inputs.json
+            ${{ runner.temp }}/accepted/rust-advisories.json
+          if-no-files-found: warn
+          retention-days: 7
 
   publish:
     needs: native
