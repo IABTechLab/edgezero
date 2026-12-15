@@ -41,14 +41,20 @@ actual=$(rustup run "$RUST_VERSION" rustc --version | awk '{print $2}')
 test "$actual" = "$pin" || fail 'the installed builder compiler does not match the application pin'
 SH
 
+# Cache downloaded dependencies only. Compile into a fresh, explicit target
+# directory: a reused one can keep an older executable when source timestamps
+# move backwards, and --target-dir overrides any CARGO_TARGET_DIR or
+# build.target-dir so the copy below reads what this build produced.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/target <<'SH'
+    --mount=type=cache,target=/usr/local/cargo/git <<'SH'
 set -eu
 host=$(rustc -vV | awk '$1 == "host:" {print $2}')
-cargo build -p {{proj_axum}} --bin {{proj_axum}} --release --locked --target "$host"
+target_dir=$(mktemp -d)
+cargo build -p {{proj_axum}} --bin {{proj_axum}} --release --locked --target "$host" \
+    --target-dir "$target_dir"
 mkdir /out
-cp "target/$host/release/{{proj_axum}}" /out/app
+cp "$target_dir/$host/release/{{proj_axum}}" /out/app
+rm -rf "$target_dir"
 strip --strip-debug /out/app
 SH
 

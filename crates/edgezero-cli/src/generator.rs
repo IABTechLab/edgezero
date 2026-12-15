@@ -1702,24 +1702,105 @@ git = "https://example.invalid/spin-sdk-test"
     }
 
     #[test]
-    fn container_build_caches_dependencies_and_exports_binary() {
+    fn container_build_caches_downloads_but_not_compiled_output() {
         let template = include_str!("templates/root/Dockerfile.hbs");
-        for target in [
-            "/usr/local/cargo/registry",
-            "/usr/local/cargo/git",
-            "/build/target",
-        ] {
+        for target in ["/usr/local/cargo/registry", "/usr/local/cargo/git"] {
             assert!(template.contains(&format!("--mount=type=cache,target={target}")));
         }
+        assert!(!template.contains("target=/build/target"));
+    }
+
+    /// Runs the real build heredoc with stub tools. A stale executable sits in
+    /// `target/`, and `CARGO_TARGET_DIR` points elsewhere, as in the two
+    /// review probes; only the executable this build produced may ship.
+    #[cfg(unix)]
+    #[test]
+    fn container_build_ships_the_executable_it_just_built() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = TempDir::new().expect("temporary directory");
+        let (bin, work, out, scratch, conflict) = (
+            temp.path().join("bin"),
+            temp.path().join("work"),
+            temp.path().join("out"),
+            temp.path().join("tmp"),
+            temp.path().join("configured-target"),
+        );
+        for directory in [&bin, &scratch] {
+            fs::create_dir_all(directory).expect("directory");
+        }
+        let stale = work.join("target/x86_64-test-linux/release/demo-adapter-axum");
+        fs::create_dir_all(stale.parent().expect("stale parent")).expect("stale directory");
+        fs::write(&stale, "stale\n").expect("stale executable");
+        for (name, body) in [
+            ("rustc", "printf 'host: x86_64-test-linux\\n'\n"),
+            ("strip", "test \"$1\" = --strip-debug && test -f \"$2\"\n"),
+            (
+                "cargo",
+                r#"printf '%s\n' "$*" > "$CARGO_ARGS"
+dir=${CARGO_TARGET_DIR:-target}; triple=; name=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --target-dir) dir=$2; shift ;;
+    --target) triple=$2; shift ;;
+    --bin) name=$2; shift ;;
+  esac
+  shift
+done
+test ! -e "$dir/$triple/release/$name" || { echo 'reused target directory' >&2; exit 1; }
+mkdir -p "$dir/$triple/release"
+printf 'fresh\n' > "$dir/$triple/release/$name"
+"#,
+            ),
+        ] {
+            let tool = bin.join(name);
+            fs::write(&tool, format!("#!/bin/sh\nset -eu\n{body}")).expect("stub tool");
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("executable stub");
+        }
+        let template = include_str!("templates/root/Dockerfile.hbs");
         let build = template
-            .split("target=/build/target <<'SH'\n")
+            .split("target=/usr/local/cargo/git <<'SH'\n")
             .nth(1)
-            .expect("cached build heredoc")
+            .expect("build heredoc")
             .split("\nSH")
             .next()
-            .expect("cached build heredoc end");
-        assert!(build.contains("cp \"target/$host/release/"));
-        assert!(build.contains("/out/app"));
+            .expect("build heredoc end")
+            .replace("{{proj_axum}}", "demo-adapter-axum")
+            .replace("/out", &out.to_string_lossy());
+        let path = format!("{}:{}", bin.display(), env::var("PATH").expect("PATH"));
+        let output = Command::new("sh")
+            .args(["-c", &build])
+            .current_dir(&work)
+            .env("PATH", &path)
+            .env("TMPDIR", &scratch)
+            .env("CARGO_TARGET_DIR", &conflict)
+            .env("CARGO_ARGS", temp.path().join("cargo-args"))
+            .output()
+            .expect("run container build");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(out.join("app")).expect("shipped executable"),
+            "fresh\n"
+        );
+        let args = fs::read_to_string(temp.path().join("cargo-args")).expect("cargo args");
+        for flag in [
+            "--release",
+            "--locked",
+            "--target x86_64-test-linux",
+            "--target-dir ",
+        ] {
+            assert!(args.contains(flag), "{flag}: {args}");
+        }
+        assert!(!conflict.exists(), "configured target directory was used");
+        assert_eq!(
+            fs::read_dir(&scratch).expect("scratch").count(),
+            0,
+            "temporary target directory was not removed"
+        );
     }
 
     #[test]
