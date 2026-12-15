@@ -212,8 +212,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Separate commands: a failed page must stop the step under any shell options.
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            | jq '{artifacts: [.[].artifacts[]]}' > "$RUNNER_TEMP/artifacts.json"
+            > "$RUNNER_TEMP/artifact-pages.json"
+          jq '{artifacts: [.[].artifacts[]]}' "$RUNNER_TEMP/artifact-pages.json" > "$RUNNER_TEMP/artifacts.json"
           ids=$(node examples/container-publishing/verify_artifacts.mjs artifact-ids \
             "$RUNNER_TEMP/artifacts.json" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")
           echo "ids=$ids" >> "$GITHUB_OUTPUT"

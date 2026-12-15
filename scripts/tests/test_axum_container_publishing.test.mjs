@@ -246,11 +246,15 @@ for (const [label, source] of [
       step.indexOf('      - uses: actions/download-artifact@'));
     const script = selection.replace(/^          /gm, '');
     assert.match(script, /artifact-ids/);
+    // Without a shell key or run defaults, Actions runs `bash --noprofile --norc -e {0}`:
+    // no pipefail and no nounset. Exercise exactly that configuration.
+    assert.doesNotMatch(step.slice(0, step.indexOf('        run: |\n')), /^\s+shell:/m);
+    assert.doesNotMatch(source, /^defaults:/m);
     function select(duplicate = false, apiFailure = false) {
       writeFileSync(pages, JSON.stringify([first, { artifacts: [accepted[0]] },
         { artifacts: [accepted[1], ...(duplicate ? [{ ...accepted[0], id: 3 }] : [])] }]));
       writeFileSync(join(directory, 'output'), '');
-      return spawnSync('bash', ['-euo', 'pipefail', '-c', `
+      return spawnSync('bash', ['--noprofile', '--norc', '-e', '-c', `
         gh() {
           if [[ " $* " == *' --paginate '* && " $* " == *' --slurp '* ]]; then
             cat "$PAGES"
