@@ -3076,7 +3076,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(
             response.headers().get("allow").expect("Allow header"),
-            "GET"
+            "GET, HEAD"
         );
     }
 
@@ -3337,7 +3337,7 @@ mod tests {
             let response = complete_envelope(envelope);
             assert_eq!(response.status(), status);
             if status == StatusCode::METHOD_NOT_ALLOWED {
-                assert_eq!(response.headers()["allow"], "GET");
+                assert_eq!(response.headers()["allow"], "GET, HEAD");
             }
             assert_eq!(response.headers()["x-robots-tag"], "noindex");
             let payload: serde_json::Value =
@@ -3697,7 +3697,7 @@ mod tests {
             let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)));
             assert_eq!(response.status(), status);
             if status == StatusCode::METHOD_NOT_ALLOWED {
-                assert_eq!(response.headers()["allow"], "GET");
+                assert_eq!(response.headers()["allow"], "GET, HEAD");
             }
             let payload: serde_json::Value =
                 serde_json::from_slice(response.body().as_bytes().expect("body")).expect("json");
@@ -3870,7 +3870,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(
             response.headers().get("allow").expect("Allow header"),
-            "GET"
+            "GET, HEAD"
         );
         assert_eq!(
             response.body().as_bytes().expect("buffered body"),
@@ -4027,7 +4027,7 @@ mod tests {
         let wrong_method = dispatch_request(&app, Method::POST, "/", Body::empty());
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(wrong_method.headers()["x-build"], "configured");
-        assert_eq!(wrong_method.headers()["allow"], "GET");
+        assert_eq!(wrong_method.headers()["allow"], "GET, HEAD");
         assert_eq!(wrong_method.headers().get_all("allow").iter().count(), 1);
         let upstream = dispatch_request(&app, Method::GET, "/", Body::empty());
         assert_eq!(upstream.headers()["retry-after"], "120");
@@ -4323,7 +4323,7 @@ mod tests {
         assert_eq!(grant_drops.load(Ordering::SeqCst), 1);
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(response.headers().get_all("allow").iter().count(), 1);
-        assert_eq!(response.headers()["allow"], "GET");
+        assert_eq!(response.headers()["allow"], "GET, HEAD");
         assert!(
             response
                 .extensions()

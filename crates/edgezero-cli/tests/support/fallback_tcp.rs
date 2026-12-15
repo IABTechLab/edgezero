@@ -387,7 +387,7 @@ pub fn assert_fallbacks(command: Command, app: &str, expected_health: &[u8]) {
                     assert_eq!(replies[0].status, fallback);
                     assert!(replies[0].values("retry-after").is_empty());
                     if fallback == 405 {
-                        assert_eq!(replies[0].values("allow"), [b"GET".as_slice()]);
+                        assert_eq!(replies[0].values("allow"), [b"GET, HEAD".as_slice()]);
                     }
                 }
                 record(

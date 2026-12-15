@@ -195,7 +195,11 @@ pub type RouteInfo = RouteMetadata;
 #[non_exhaustive]
 pub enum RouteResolution {
     Matched(RouteMetadata),
-    MethodNotAllowed { allowed: Arc<[RouteMetadata]> },
+    /// `allowed` lists only explicitly registered routes. The 405 `Allow` header also
+    /// advertises HEAD wherever GET is allowed, because GET routes answer HEAD.
+    MethodNotAllowed {
+        allowed: Arc<[RouteMetadata]>,
+    },
     NotFound,
 }
 
@@ -491,10 +495,12 @@ impl RouterInner {
                     .await
             }
             RouteMatch::MethodNotAllowed(allowed) => {
-                let methods = allowed
-                    .iter()
-                    .map(|metadata| metadata.method().clone())
-                    .collect::<Vec<_>>();
+                let methods = with_implicit_head(
+                    allowed
+                        .iter()
+                        .map(|metadata| metadata.method().clone())
+                        .collect(),
+                );
                 Err(EdgeError::method_not_allowed(&method, &methods))
             }
             RouteMatch::NotFound => Err(EdgeError::not_found(path)),
@@ -538,8 +544,16 @@ impl RouterInner {
     }
 
     fn find_route(&self, method: &Method, path: &str) -> RouteMatch<'_> {
-        if let Some(router) = self.routes.get(method)
-            && let Ok(matched) = router.at(path)
+        // HEAD falls back to the GET route. Any matching HEAD route wins, even a broader
+        // pattern than the matching GET route (e.g. `HEAD /{*rest}` over `GET /users/{id}`).
+        let candidates: &[&Method] = if *method == Method::HEAD {
+            &[&Method::HEAD, &Method::GET]
+        } else {
+            &[method]
+        };
+        if let Some(matched) = candidates
+            .iter()
+            .find_map(|candidate| self.routes.get(*candidate)?.at(path).ok())
         {
             let params = PathParams::new(
                 matched
@@ -693,10 +707,12 @@ impl RouterService {
                         failure = Some(category);
                         return Ok(response);
                     }
-                    let methods = allowed
-                        .iter()
-                        .map(|metadata| metadata.method().clone())
-                        .collect::<Vec<_>>();
+                    let methods = with_implicit_head(
+                        allowed
+                            .iter()
+                            .map(|metadata| metadata.method().clone())
+                            .collect(),
+                    );
                     route_error = Some(RouteErrorKind::MethodNotAllowed);
                     Err(EdgeError::method_not_allowed(&resolved.method, &methods))
                 }
@@ -851,6 +867,14 @@ fn fallback_response_for_outcome(
             ),
         )),
     }
+}
+
+/// Every GET route also answers HEAD, so 405 responses advertise HEAD with GET.
+fn with_implicit_head(mut methods: Vec<Method>) -> Vec<Method> {
+    if methods.contains(&Method::GET) {
+        methods.push(Method::HEAD);
+    }
+    methods
 }
 
 #[cfg(test)]
@@ -1355,6 +1379,112 @@ mod tests {
 
         let error = block_on(service.clone().call(request)).expect_err("error");
         assert_eq!(error.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn head_falls_back_to_get_route_and_egress_strips_body() {
+        use crate::response_egress_framing::{ResponseEgressFramingMode, prepare_response_egress};
+
+        async fn get_body(_ctx: RequestContext) -> Result<Response, EdgeError> {
+            response_with_body(StatusCode::OK, Body::from("get body"))
+        }
+        let service = RouterService::builder()
+            .get("/users/{id}", get_body)
+            .build();
+        let request = request_builder()
+            .method(Method::HEAD)
+            .uri("/users/1")
+            .body(Body::empty())
+            .expect("request");
+
+        let response = block_on(service.oneshot(request)).expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let prepared = prepare_response_egress(
+            ResponseEgressFramingMode::ExplicitBufferedLength,
+            &Method::HEAD,
+            response,
+        )
+        .expect("egress");
+        assert!(!prepared.transmits_body());
+    }
+
+    #[test]
+    fn explicit_head_route_wins_over_get() {
+        async fn get_status(_ctx: RequestContext) -> Result<Response, EdgeError> {
+            response_with_body(StatusCode::OK, Body::empty())
+        }
+        async fn head_status(_ctx: RequestContext) -> Result<Response, EdgeError> {
+            response_with_body(StatusCode::ACCEPTED, Body::empty())
+        }
+        let service = RouterService::builder()
+            .get("/thing", get_status)
+            .route("/thing", Method::HEAD, head_status)
+            .build();
+        let request = request_builder()
+            .method(Method::HEAD)
+            .uri("/thing")
+            .body(Body::empty())
+            .expect("request");
+
+        let response = block_on(service.oneshot(request)).expect("response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn broad_head_route_wins_over_specific_get_route() {
+        async fn get_status(_ctx: RequestContext) -> Result<Response, EdgeError> {
+            response_with_body(StatusCode::OK, Body::empty())
+        }
+        async fn head_status(_ctx: RequestContext) -> Result<Response, EdgeError> {
+            response_with_body(StatusCode::ACCEPTED, Body::empty())
+        }
+        let service = RouterService::builder()
+            .get("/users/{id}", get_status)
+            .route("/{*rest}", Method::HEAD, head_status)
+            .build();
+        let request = request_builder()
+            .method(Method::HEAD)
+            .uri("/users/1")
+            .body(Body::empty())
+            .expect("request");
+
+        let response = block_on(service.oneshot(request)).expect("response");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn method_not_allowed_lists_head_with_get() {
+        let service = RouterService::builder().get("/submit", ok_handler).build();
+        let request = request_builder()
+            .method(Method::POST)
+            .uri("/submit")
+            .body(Body::empty())
+            .expect("request");
+
+        let error = block_on(service.clone().call(request)).expect_err("error");
+        assert_eq!(
+            error.to_string(),
+            "method POST not allowed; allowed: GET, HEAD"
+        );
+    }
+
+    #[test]
+    fn method_not_allowed_dedups_explicit_and_implicit_head() {
+        let service = RouterService::builder()
+            .get("/submit", ok_handler)
+            .route("/submit", Method::HEAD, ok_handler)
+            .build();
+        let request = request_builder()
+            .method(Method::POST)
+            .uri("/submit")
+            .body(Body::empty())
+            .expect("request");
+
+        let error = block_on(service.clone().call(request)).expect_err("error");
+        assert_eq!(
+            error.to_string(),
+            "method POST not allowed; allowed: GET, HEAD"
+        );
     }
 
     #[test]

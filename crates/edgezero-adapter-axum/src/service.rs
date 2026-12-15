@@ -2658,7 +2658,7 @@ mod tests {
             if expected == StatusCode::METHOD_NOT_ALLOWED {
                 assert_eq!(
                     response.headers().get("allow").expect("Allow header"),
-                    "GET"
+                    "GET, HEAD"
                 );
             }
             assert_eq!(body_polls.load(Ordering::SeqCst), 3);
@@ -4643,7 +4643,7 @@ mod tests {
                     .expect("error response");
                 assert_eq!(response.status(), status);
                 if status == StatusCode::METHOD_NOT_ALLOWED {
-                    assert_eq!(response.headers().get("allow").expect("Allow"), "GET");
+                    assert_eq!(response.headers().get("allow").expect("Allow"), "GET, HEAD");
                 }
                 let body = to_bytes(response.into_body(), 2048)
                     .await
