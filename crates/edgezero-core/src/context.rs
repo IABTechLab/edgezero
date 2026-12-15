@@ -192,6 +192,7 @@ enum StoredError {
     MethodNotAllowed(Method, Vec<Method>),
     NotFound(String),
     NotImplemented(String),
+    OutboundDestinationRefused,
     PayloadTooLarge(RequestBodyOverflowOrigin),
     RequestHeaderFieldsTooLarge(String),
     RequestTimeout(String),
@@ -236,6 +237,7 @@ impl StoredError {
             }
             EdgeError::NotFound { path } => Self::NotFound(path.clone()),
             EdgeError::NotImplemented { message } => Self::NotImplemented(message.clone()),
+            EdgeError::OutboundDestinationRefused => Self::OutboundDestinationRefused,
             EdgeError::PayloadTooLarge { origin } => Self::PayloadTooLarge(*origin),
             EdgeError::RequestHeaderFieldsTooLarge { message } => {
                 Self::RequestHeaderFieldsTooLarge(message.clone())
@@ -291,6 +293,7 @@ impl StoredError {
             },
             Self::NotFound(path) => EdgeError::not_found(path.clone()),
             Self::NotImplemented(message) => EdgeError::not_implemented(message.clone()),
+            Self::OutboundDestinationRefused => EdgeError::OutboundDestinationRefused,
             Self::PayloadTooLarge(origin) => EdgeError::payload_too_large(*origin),
             Self::RequestHeaderFieldsTooLarge(message) => {
                 EdgeError::request_header_fields_too_large(message.clone())

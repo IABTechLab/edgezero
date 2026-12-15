@@ -1526,6 +1526,7 @@ fn redirect_replay_preserves_tagged_default_and_bypass_without_a_wire_tag() {
 
 fn configured_request(time: &ManualTime) -> OutboundRequest {
     request(Method::GET)
+        .require_public_destination()
         .timeout(Duration::from_millis(120))
         .deadline(Deadline::at_instant(time.at(200)))
         .connect_timeout(Duration::from_millis(30))
@@ -1552,6 +1553,10 @@ fn assert_same_options(actual: &OutboundRequestParts, expected: &OutboundRequest
     assert_eq!(actual.connect_timeout, expected.connect_timeout);
     assert_eq!(actual.cache_policy, expected.cache_policy);
     assert_eq!(actual.proxy_marker, expected.proxy_marker);
+    assert_eq!(
+        actual.require_public_destination,
+        expected.require_public_destination
+    );
     assert_eq!(actual.response_decoding, expected.response_decoding);
     assert_eq!(actual.response_mode, expected.response_mode);
     assert_eq!(

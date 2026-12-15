@@ -179,6 +179,13 @@ const expectedOutboundRows = [
     'BestEffort',
     'Unsupported',
   ],
+  [
+    'outbound-public-destination',
+    'Native',
+    'Unsupported',
+    'Unsupported',
+    'Unsupported',
+  ],
   ['outbound-redirect-following', 'Native', 'Native', 'Native', 'Native'],
   [
     'outbound-flexible-phase-budget',

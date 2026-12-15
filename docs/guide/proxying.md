@@ -256,6 +256,23 @@ stay in `Display`, logs and `client_identity_error()`.
 Only Fastly presents identities today; Cloudflare, Spin and Axum reject them with `Unsupported`.
 See [Fastly client certificates](/guide/adapters/fastly#client-certificates) for its binding.
 
+## Public Outbound Destinations
+
+Call `require_public_destination()` on an `OutboundRequest` when its destination
+comes from an untrusted source. The option is off by default. The built-in Axum
+client checks IP literals, filters resolved addresses before connecting and
+ignores forward proxies for opted-in requests. A refused request returns
+`EdgeError::OutboundDestinationRefused` with kind `outbound_destination_refused`
+and status 403. The error contains no target URL. The shared `is_non_public_ip`
+predicate exposes the same address policy to applications.
+
+Prepared redirects copy the option to each hop. Apply it yourself when
+constructing a hop or supplying a replacement request to a redirect callback.
+Fastly, Cloudflare and Spin reject the option before dispatch, since the
+guest cannot inspect the dialed address. Applications that install their own
+outbound client must enforce or reject the option in that client.
+See the [outbound capability matrix](/guide/capabilities#outbound-matrix).
+
 ## Following Redirects
 
 `HttpClient::follow` is an explicit per-call choice with a mandatory target policy and hop limit.

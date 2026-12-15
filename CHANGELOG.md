@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Axum outbound requests can opt in to public-destination filtering. Fastly,
+  Cloudflare and Spin reject the option explicitly before dispatch.
+
 ### Local provisioning
 
 #### Breaking changes

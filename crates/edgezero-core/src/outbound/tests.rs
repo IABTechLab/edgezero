@@ -48,7 +48,7 @@ use super::{
     OutboundProxyMarker, OutboundRequest, OutboundResponse, OutboundSendMode, OutboundTime,
     PROXY_HEADER, ResponseBodyDisposition, ResponseBodyPolicy, ResponseDecoding,
     ResponseHeaderLimiter, ResponseMode, apply_response_body_policy, collect_response_stream,
-    enforce_payload_content_length, insert_proxy_header, limit_decoded_stream,
+    enforce_payload_content_length, insert_proxy_header, is_non_public_ip, limit_decoded_stream,
     limit_encoded_stream, normalize_for_dispatch, normalize_response_headers, rechunk_stream,
     validate_for_dispatch,
 };
@@ -279,6 +279,67 @@ fn forwarded_length_fixture(headers: &[(&str, &str)]) -> OutboundRequest {
         ))])))
         .unwrap();
     OutboundRequest::from_request(input, "https://example.com/upload".parse().unwrap()).unwrap()
+}
+
+#[test]
+fn non_public_address_ranges_match_the_outbound_policy() {
+    for (addresses, refused) in [
+        (
+            &[
+                "0.0.0.0",
+                "0.255.255.255",
+                "10.0.0.1",
+                "127.255.255.255",
+                "169.254.0.1",
+                "172.16.0.0",
+                "172.31.255.255",
+                "192.168.0.1",
+                "100.64.0.0",
+                "100.127.255.255",
+                "255.255.255.255",
+                "::",
+                "::1",
+                "fc00::",
+                "fdff::1",
+                "fe80::",
+                "febf::1",
+                "::ffff:127.0.0.1",
+                "::ffff:100.64.0.1",
+            ][..],
+            true,
+        ),
+        (
+            &[
+                "1.0.0.0",
+                "100.63.255.255",
+                "100.128.0.0",
+                "169.255.0.0",
+                "172.15.255.255",
+                "172.32.0.0",
+                "192.0.2.1",
+                "255.255.255.254",
+                "2001:db8::1",
+                "fe7f::1",
+                "fec0::",
+                "::ffff:192.0.2.1",
+            ][..],
+            false,
+        ),
+    ] {
+        for raw in addresses {
+            assert_eq!(is_non_public_ip(raw.parse().expect("IP")), refused, "{raw}");
+        }
+    }
+}
+
+#[test]
+fn public_destination_option_defaults_off_and_round_trips() {
+    let request = OutboundRequest::get("https://example.com/resource").expect("request");
+    assert!(!request.requires_public_destination());
+    let parts = request.require_public_destination().into_parts();
+    assert!(parts.require_public_destination);
+    let restored = OutboundRequest::from_parts(parts).expect("restored request");
+    assert!(restored.requires_public_destination());
 }
 
 #[test]

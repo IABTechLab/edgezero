@@ -200,6 +200,9 @@ pub enum EdgeError {
     NotFound { path: String },
     #[error("not implemented: {message}")]
     NotImplemented { message: String },
+    /// The outbound public-destination policy refused a destination. HTTP 403.
+    #[error("outbound destination refused")]
+    OutboundDestinationRefused,
     /// An EdgeZero-owned inbound or upload byte cap was exceeded. HTTP 413.
     #[error("request body too large")]
     PayloadTooLarge { origin: RequestBodyOverflowOrigin },
@@ -321,6 +324,7 @@ impl EdgeError {
             | Self::MethodNotAllowed { .. }
             | Self::NotFound { .. }
             | Self::NotImplemented { .. }
+            | Self::OutboundDestinationRefused
             | Self::PayloadTooLarge { .. }
             | Self::RequestHeaderFieldsTooLarge { .. }
             | Self::RequestTimeout { .. }
@@ -407,6 +411,7 @@ impl EdgeError {
             | EdgeError::GatewayTimeout { .. }
             | EdgeError::NotFound { .. }
             | EdgeError::NotImplemented { .. }
+            | EdgeError::OutboundDestinationRefused
             | EdgeError::PayloadTooLarge { .. }
             | EdgeError::RequestHeaderFieldsTooLarge { .. }
             | EdgeError::RequestTimeout { .. }
@@ -469,6 +474,7 @@ impl EdgeError {
             | EdgeError::MethodNotAllowed { .. }
             | EdgeError::NotFound { .. }
             | EdgeError::NotImplemented { .. }
+            | EdgeError::OutboundDestinationRefused
             | EdgeError::RequestHeaderFieldsTooLarge { .. }
             | EdgeError::RequestTimeout { .. }
             | EdgeError::ResponseTooLarge { .. }
@@ -521,6 +527,7 @@ impl EdgeError {
             EdgeError::MethodNotAllowed { .. } => "method_not_allowed",
             EdgeError::NotFound { .. } => "not_found",
             EdgeError::NotImplemented { .. } => "not_implemented",
+            EdgeError::OutboundDestinationRefused => "outbound_destination_refused",
             EdgeError::PayloadTooLarge { .. } => "payload_too_large",
             EdgeError::RequestHeaderFieldsTooLarge { .. } => "request_header_fields_too_large",
             EdgeError::RequestTimeout { .. } => "request_timeout",
@@ -557,6 +564,7 @@ impl EdgeError {
                 )
             }
             EdgeError::Internal { source, .. } => format!("internal error: {source}"),
+            EdgeError::OutboundDestinationRefused => self.to_string(),
             EdgeError::PayloadTooLarge { .. } => "request body too large".to_owned(),
             EdgeError::ClientIdentity { name, reason } => {
                 format!("client identity `{name}`: {reason}")
@@ -622,6 +630,7 @@ impl EdgeError {
             | Self::MethodNotAllowed { .. }
             | Self::NotFound { .. }
             | Self::NotImplemented { .. }
+            | Self::OutboundDestinationRefused
             | Self::PayloadTooLarge { .. }
             | Self::RequestHeaderFieldsTooLarge { .. }
             | Self::RequestTimeout { .. }
@@ -740,6 +749,7 @@ impl EdgeError {
             EdgeError::NotFound { .. } => StatusCode::NOT_FOUND,
             EdgeError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
             EdgeError::NotImplemented { .. } => StatusCode::NOT_IMPLEMENTED,
+            EdgeError::OutboundDestinationRefused => StatusCode::FORBIDDEN,
             EdgeError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             EdgeError::StoreExtraction { reason, .. } => reason.wire_status(),
             EdgeError::ClientIdentity { reason, .. } => reason.wire_status(),
@@ -799,6 +809,7 @@ impl EdgeError {
             | Self::MethodNotAllowed { .. }
             | Self::NotFound { .. }
             | Self::NotImplemented { .. }
+            | Self::OutboundDestinationRefused
             | Self::PayloadTooLarge { .. }
             | Self::RequestHeaderFieldsTooLarge { .. }
             | Self::RequestTimeout { .. }
@@ -849,6 +860,7 @@ impl EdgeError {
             | EdgeError::MethodNotAllowed { .. }
             | EdgeError::NotFound { .. }
             | EdgeError::NotImplemented { .. }
+            | EdgeError::OutboundDestinationRefused
             | EdgeError::PayloadTooLarge { .. }
             | EdgeError::RequestHeaderFieldsTooLarge { .. }
             | EdgeError::RequestTimeout { .. }
@@ -1471,6 +1483,7 @@ mod tests {
             | EdgeError::MethodNotAllowed { .. }
             | EdgeError::NotFound { .. }
             | EdgeError::NotImplemented { .. }
+            | EdgeError::OutboundDestinationRefused
             | EdgeError::RequestHeaderFieldsTooLarge { .. }
             | EdgeError::RequestTimeout { .. }
             | EdgeError::ResponseTooLarge { .. }
