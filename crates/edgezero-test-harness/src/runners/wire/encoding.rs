@@ -146,6 +146,10 @@ fn validate_case(event: &Value, adapter: &str, port: u64) -> Result<()> {
     if case.kind == "relay" {
         super::super::progress::validate_relay_response(client, "gzip", 200, true)?;
         require(
+            field_values(client, "set-cookie")? == net::WIRE_CODING_COOKIES,
+            "upstream cookies did not survive relay as separate ordered fields",
+        )?;
+        require(
             field_values(client, "x-coding-token")? == [token]
                 && field_values(client, "x-coding-slot")?.is_empty()
                 && event["report"].is_null()
@@ -377,6 +381,8 @@ pub(super) mod tests {
                 ("x-coding-token", token.clone()),
             ]);
             let client = if case.kind == "relay" {
+                headers
+                    .extend(net::WIRE_CODING_COOKIES.map(|value| ("set-cookie", value.to_owned())));
                 json!({"status":200,"headers":headers,"body_bytes":net::coding_body("gzip").unwrap()})
             } else {
                 json!({"status":200,"body_bytes":serde_json::to_vec(&observed).unwrap()})
@@ -472,6 +478,26 @@ pub(super) mod tests {
         let mut relay = artifact("cloudflare");
         relay[9]["client"]["body_bytes"] = json!(b"decoded".as_slice());
         assert!(validate_artifact(&relay, "cloudflare").is_err());
+    }
+
+    #[test]
+    fn cloudflare_relay_rejects_folded_missing_or_reordered_cookies() {
+        let valid = artifact("cloudflare");
+        let [first, second] = net::WIRE_CODING_COOKIES;
+
+        for case in [9, 10] {
+            for values in [
+                vec![format!("{first}, {second}")],
+                vec![first.to_owned()],
+                vec![second.to_owned(), first.to_owned()],
+            ] {
+                let mut changed = valid.clone();
+                let headers = changed[case]["client"]["headers"].as_array_mut().unwrap();
+                headers.retain(|pair| pair[0] != "set-cookie");
+                headers.extend(values.into_iter().map(|value| json!(["set-cookie", value])));
+                assert!(validate_artifact(&changed, "cloudflare").is_err());
+            }
+        }
     }
 
     #[test]

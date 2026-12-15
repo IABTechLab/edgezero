@@ -491,6 +491,7 @@ fn serve(mut socket: TcpStream, port: u16, second: u16, shared: &Shared) -> Resu
         if let Some(slot) = slots.first() {
             extra.push(("x-coding-slot", slot));
         }
+        extra.extend(super::WIRE_CODING_COOKIES.map(|value| ("Set-Cookie", value)));
         return super::coding_response(&mut socket, coding, status.parse()?, &extra);
     }
     if let Some(tail) = target.strip_prefix("/forward/") {

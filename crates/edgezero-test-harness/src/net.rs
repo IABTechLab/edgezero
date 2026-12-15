@@ -21,6 +21,10 @@ pub type Signal = Arc<(Mutex<bool>, Condvar)>;
 static CLIENT_EVENTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
+pub const WIRE_CODING_COOKIES: [&str; 2] = [
+    "session=first; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT",
+    "preference=second; Path=/",
+];
 
 struct BoundedStream {
     stream: TcpStream,
