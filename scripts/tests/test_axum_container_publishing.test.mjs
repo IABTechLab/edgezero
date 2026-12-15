@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -46,12 +46,16 @@ test('application preparation hashes exactly the sorted committed context bytes'
   assert.equal(result.status, 0, result.stderr);
   const inputs = JSON.parse(readFileSync(join(app, 'fixture-inputs.json')));
   const context = createHash('sha256');
+  const prefixed = value => {
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64BE(BigInt(value.length));
+    context.update(length).update(value);
+  };
   for (const name of Object.keys(files).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
-    for (const value of [Buffer.from(name), Buffer.from(files[name])]) {
-      const length = Buffer.alloc(8);
-      length.writeBigUInt64BE(BigInt(value.length));
-      context.update(length).update(value);
-    }
+    // Length-prefixed name, owner-executable flag byte, length-prefixed payload.
+    prefixed(Buffer.from(name));
+    context.update(Buffer.from([0]));
+    prefixed(Buffer.from(files[name]));
   }
   assert.equal(inputs.context_sha256, context.digest('hex'));
   assert.equal(inputs.context_sha256, fixtureHash);
@@ -76,6 +80,33 @@ test('base extraction rejects unpinned bases regardless of instruction spelling 
       ...Object.fromEntries(['source_sha256', 'context_sha256', 'lock_sha256', 'dockerfile_sha256'].map(key => [key, 'c'.repeat(64)])) };
     assert.throws(() => check_inputs(inputs, inputs.revision, '123-1'), /Pinned base trace missing/);
   }
+});
+
+test('context hashes and verification include the executable bit', t => {
+  const directory = scratch(t);
+  const app = join(directory, 'context');
+  mkdirSync(app);
+  const files = { 'Cargo.lock': 'lock\n', Dockerfile: 'FROM gcr.io/distroless/cc-debian13:nonroot\n', '.tool-versions': 'rust 1.95.0\n', 'run.sh': '#!/bin/sh\n' };
+  for (const [name, data] of Object.entries(files)) writeFileSync(join(app, name), data);
+  chmodSync(join(app, 'run.sh'), 0o755);
+  const source = join(directory, 'source.tar');
+  writeFileSync(source, 'archive');
+  const executable = contextHash(app);
+  assert.notEqual(executable, hashContext(Object.entries(files)));
+  assert.equal(executable, hashContext(Object.entries(files).map(([name, data]) => [name, { bytes: Buffer.from(data), executable: name === 'run.sh' }])));
+  // Group/other bits are not part of the normalized mode.
+  chmodSync(join(app, 'run.sh'), 0o700);
+  assert.equal(contextHash(app), executable);
+  const result = prepare(app, source);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(readFileSync(join(app, 'fixture-inputs.json'))).context_sha256, executable);
+  verifyContext(app);
+  chmodSync(join(app, 'run.sh'), 0o644);
+  assert.throws(() => verifyContext(app), /Prepared context hash mismatch/);
+  chmodSync(join(app, 'run.sh'), 0o755);
+  verifyContext(app);
+  writeFileSync(join(app, 'run.sh'), '#!/bin/sh\nexit 1\n');
+  assert.throws(() => verifyContext(app), /Prepared context hash mismatch/);
 });
 
 test('context hashes distinguish embedded NUL bytes from file boundaries', () => {

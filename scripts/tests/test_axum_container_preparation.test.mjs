@@ -7,10 +7,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import test from 'node:test';
-import { hashContext, verifyContext } from '../../examples/container-publishing/prepare_inputs.mjs';
+import { contextEntries, hashContext, verifyContext } from '../../examples/container-publishing/prepare_inputs.mjs';
 import { paxRecord, tarEntry } from './axum_container_tar.mjs';
 import {
-  appName, assertRegistrySubset, contextFiles, contextHash, isWithin, parseToml, recordInputs,
+  appName, assertRegistrySubset, contextHash, isWithin, parseToml, recordInputs,
   rewriteManifest, stageSources, validateRuntimeTar,
 } from '../axum_container_helpers.mjs';
 
@@ -231,6 +231,19 @@ test('source staging rejects symlinks and missing tracked sources', (t) => {
   }
 });
 
+test('fixture recording and verification share one walker that rejects links', (t) => {
+  const { root, app } = sourceFixture(t);
+  stageSources(root, app);
+  const before = contextHash(app);
+  fs.symlinkSync(path.join(app, 'Cargo.toml'), path.join(app, 'linked.toml'));
+  assert.throws(() => contextHash(app), /must not contain links or special files/);
+  assert.throws(() => contextEntries(app), /must not contain links or special files/);
+  fs.unlinkSync(path.join(app, 'linked.toml'));
+  assert.equal(contextHash(app), before);
+  fs.chmodSync(path.join(app, 'Cargo.toml'), 0o755);
+  assert.notEqual(contextHash(app), before, 'the recorded fixture hash includes the executable bit');
+});
+
 test('record-inputs verifies confinement and retains context, lock, Dockerfile and source hash contracts', (t) => {
   const { root, app } = sourceFixture(t);
   stageSources(root, app);
@@ -241,7 +254,7 @@ test('record-inputs verifies confinement and retains context, lock, Dockerfile a
     { name: 'app', source: null, manifest_path: path.join(app, 'Cargo.toml') },
     { name: 'registry', source: 'registry+example', manifest_path: '/outside/context' },
   ] }));
-  const before = hashContext(contextFiles(app).map(file => [path.relative(app, file), fs.readFileSync(file)]));
+  const before = hashContext(contextEntries(app));
   assert.equal(contextHash(app), before);
   recordInputs(app, metadata);
   const inputs = readJson(path.join(app, 'fixture-inputs.json'));

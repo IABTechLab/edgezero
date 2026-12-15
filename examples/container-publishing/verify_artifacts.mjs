@@ -166,7 +166,7 @@ export async function readTar(stream, visit) {
     const payload = take(size);
     // A visitor may stop after a prefix without closing the underlying payload.
     const data = { [Symbol.asyncIterator]: () => ({ next: () => payload.next(), return: async () => ({ done: true }) }) };
-    await visit({ name, type, size, linkname }, data);
+    await visit({ name, type, size, linkname, mode: tarNumber(header.subarray(100, 108)) }, data);
     // Always consume the remainder, including after a visitor reads only a prefix.
     for await (const chunk of payload) { void chunk; }
     await bytes((512 - size % 512) % 512);
@@ -441,13 +441,13 @@ export async function release_record(source, bundles, metadata, revision, runId,
       if (['0', '7'].includes(entry.type)) {
         const chunks = [];
         for await (const chunk of data) chunks.push(chunk);
-        files.set(entry.name, Buffer.concat(chunks));
+        files.set(entry.name, { bytes: Buffer.concat(chunks), executable: (entry.mode & 0o100) !== 0 });
       }
     });
     await git.done;
   } finally { if (git.process.exitCode === null) git.process.kill(); }
 
-  const expected = { source_sha256: sourceHash.digest('hex'), context_sha256: hashContext(files), lock_sha256: hash(files.get('Cargo.lock')), dockerfile_sha256: hash(files.get('Dockerfile')), toolchain: utf8(files.get('.tool-versions')), base_images: baseImages(utf8(files.get('Dockerfile'))), dirty: false };
+  const expected = { source_sha256: sourceHash.digest('hex'), context_sha256: hashContext(files), lock_sha256: hash(files.get('Cargo.lock').bytes), dockerfile_sha256: hash(files.get('Dockerfile').bytes), toolchain: utf8(files.get('.tool-versions').bytes), base_images: baseImages(utf8(files.get('Dockerfile').bytes)), dirty: false };
   require(/^[0-9]+-[0-9]+(?![\s\S])/.test(runId), 'Invalid release run identity');
   const [run, attempt] = runId.split('-');
   artifact_ids(metadata, run, attempt, revision);

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
 import { readTar } from '../examples/container-publishing/verify_artifacts.mjs';
 import { parse as parseToml } from 'smol-toml';
-import { baseImages, compareNames, hashContext } from '../examples/container-publishing/prepare_inputs.mjs';
+import { baseImages, compareNames, contextEntries, hashContext } from '../examples/container-publishing/prepare_inputs.mjs';
 
 export { parseToml };
 const read = (file) => fs.readFileSync(file, 'utf8');
@@ -79,23 +79,9 @@ export function stageSources(root, app) {
   });
 }
 
-export function contextFiles(app) {
-  const files = [];
-  function walk(directory) {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const file = path.join(directory, entry.name);
-      // Directory symlinks are not followed; file symlinks hash their target bytes.
-      if (entry.isDirectory()) walk(file);
-      else if (fs.statSync(file, { throwIfNoEntry: false })?.isFile()) files.push(file);
-    }
-  }
-  walk(app);
-  return files.sort((a, b) => compareNames(path.relative(app, a), path.relative(app, b)));
-}
+// Record with the same walker that prepare_inputs.mjs --verify checks against.
 export function contextHash(app) {
-  return hashContext(contextFiles(app).map(file => [
-    path.relative(app, file).split(path.sep).join('/'), fs.readFileSync(file),
-  ]));
+  return hashContext(contextEntries(app));
 }
 export function assertRegistrySubset(seed, derived) {
   const tuple = pkg => JSON.stringify([pkg.name, pkg.version, pkg.source]);

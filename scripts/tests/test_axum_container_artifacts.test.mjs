@@ -11,7 +11,7 @@ import https from 'node:https';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { hashContext } from '../../examples/container-publishing/prepare_inputs.mjs';
+import { contextEntries, hashContext } from '../../examples/container-publishing/prepare_inputs.mjs';
 import * as v from '../../examples/container-publishing/verify_artifacts.mjs';
 import { paxRecord, tarEntry } from './axum_container_tar.mjs';
 
@@ -340,12 +340,20 @@ test('registry preflight accepts valid image-name separators and rejects malform
 });
 caseTest('release record recomputes committed source', async ({ root }) => {
   const source = path.join(root, 'source'); fs.mkdirSync(source);
-  const contents = { 'Cargo.lock': '# locked\n', '.tool-versions': 'rust 1.95.0\n', Dockerfile: `  FrOm --platform=$BUILDPLATFORM debian@sha256:${'b'.repeat(64)} AS tools\n\tfrom gcr.io/distroless/cc-debian13:nonroot\n`, 'a/b': 'nested', 'a-extra/c': 'ordering', 'unicode/é': 'UTF-8', 'unicode/\ue000': 'BMP scalar', 'unicode/\u{10000}': 'astral scalar' };
+  const contents = { 'Cargo.lock': '# locked\n', '.tool-versions': 'rust 1.95.0\n', Dockerfile: `  FrOm --platform=$BUILDPLATFORM debian@sha256:${'b'.repeat(64)} AS tools\n\tfrom gcr.io/distroless/cc-debian13:nonroot\n`, 'a/b': 'nested', 'a-extra/c': 'ordering', 'unicode/é': 'UTF-8', 'unicode/\ue000': 'BMP scalar', 'unicode/\u{10000}': 'astral scalar', 'bin/run.sh': '#!/bin/sh\n' };
   for (const [name, text] of Object.entries(contents)) { const file = path.join(source, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
+  fs.chmodSync(path.join(source, 'bin/run.sh'), 0o755);
   function git(...args) { const result = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args], { cwd: source }); assert.equal(result.status, 0, result.stderr.toString()); return result.stdout; }
   git('init', '-q'); git('add', '.'); git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
   const revision = git('rev-parse', 'HEAD').toString().trim(), archive = git('archive', '--format=tar', revision);
-  const contextDigest = hashContext(Object.entries(contents)), bundles = [];
+  const contextDigest = hashContext(Object.entries(contents).map(([name, text]) => [name, { bytes: Buffer.from(text), executable: name === 'bin/run.sh' }])), bundles = [];
+  // Docker COPY keeps modes: the executable bit is part of the context identity.
+  assert.notEqual(contextDigest, hashContext(Object.entries(contents)));
+  // A context prepared from the same archive hashes identically to the release record.
+  const prepared = path.join(root, 'prepared'); fs.mkdirSync(prepared);
+  const extracted = spawnSync('tar', ['-xf', '-', '-C', prepared, '--no-same-owner'], { input: archive });
+  assert.equal(extracted.status, 0, extracted.stderr.toString());
+  assert.equal(hashContext(contextEntries(prepared)), contextDigest);
   for (const arch of ['amd64', 'arm64']) {
     const bundle = path.join(root, 'release-' + arch); fs.mkdirSync(bundle); fixture(bundle, arch, revision, arch === 'arm64' ? 'v8' : undefined);
     const inputs = { ...v.load(path.join(bundle, 'inputs.json')), base_images: [`debian@sha256:${'b'.repeat(64)}`, 'gcr.io/distroless/cc-debian13:nonroot'], source_sha256: sha(archive), context_sha256: contextDigest, lock_sha256: v.checksum(path.join(source, 'Cargo.lock')), dockerfile_sha256: v.checksum(path.join(source, 'Dockerfile')) };

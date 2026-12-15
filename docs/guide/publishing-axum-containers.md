@@ -69,8 +69,11 @@ This is a derived fixture lockfile, not a claim that both lockfiles are identica
 Consumers still prepare their own lockfiles. This is explicit test preparation,
 not a new scaffold dependency-selection option or consumer release recipe.
 
-Context hashes sort relative paths by UTF-8 bytes, then hash each UTF-8 name and
-file payload with an unsigned 64-bit big-endian byte length before each field.
+Context hashes sort relative paths by UTF-8 bytes, then hash each UTF-8 name, one
+byte for the owner-executable bit (Git's `100755`, which Docker `COPY` keeps), and
+the file payload. The name and payload each have an unsigned 64-bit big-endian
+byte length before them. Preparation, fixture recording and the release record
+share one file set: regular files only, with links and special files rejected.
 Before building, the handoff rechecks the extracted context, excluding only the
 root `fixture-inputs.json` receipt. Regenerate prepared inputs when updating the
 hash encoding; receipts from a different encoding are not interchangeable.
