@@ -27,6 +27,37 @@ updates:
           - "miniz_oxide"
           - "simd-adler32"
 
+  # Nested Cargo workspaces, each with its own Cargo.lock. One weekly PR covers
+  # them all. Root bumps that change a shared requirement are reconciled into
+  # these lockfiles by .github/workflows/dependabot-lockfiles.yml.
+  - package-ecosystem: "cargo"
+    directories:
+      - "/crates/edgezero-test-harness"
+      - "/crates/edgezero-test-harness/fixtures/reusable-app"
+      - "/crates/edgezero-test-harness/fixtures/request-fidelity"
+      - "/examples/app-demo"
+      - "/examples/geo-kv-prototype"
+      - "/examples/geo-spin-loader"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      nested-workspaces:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
   - package-ecosystem: "npm" # See documentation for possible values
     directory: "docs/" # Location of package manifests
     schedule:

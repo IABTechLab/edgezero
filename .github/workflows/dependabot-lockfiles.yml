@@ -1,0 +1,67 @@
+name: "Refresh nested lockfiles"
+
+# A Dependabot cargo bump at the repository root can change a requirement that the
+# nested workspaces inherit through their path dependencies on our crates. Their
+# lockfiles then go stale and every `--locked` job fails. This workflow refreshes
+# the path-dependent lockfiles on Dependabot PRs and pushes the result.
+#
+# A push made with GITHUB_TOKEN does not start new workflow runs: after this job
+# pushes, re-run the PR's checks (or close and reopen the PR) to test the commit.
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          persist-credentials: true # zizmor: ignore[artipacked] the job pushes the refreshed lockfiles
+
+      - name: Retrieve Rust version
+        id: rust-version
+        run: echo "rust-version=$(grep '^rust ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust tool chain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: "false"
+          toolchain: ${{ steps.rust-version.outputs.rust-version }}
+
+      - name: Refresh path-dependent lockfiles
+        run: |
+          for dir in \
+            crates/edgezero-test-harness/fixtures/reusable-app \
+            crates/edgezero-test-harness/fixtures/request-fidelity \
+            examples/app-demo \
+            examples/geo-kv-prototype \
+            examples/geo-spin-loader; do
+            cargo update --workspace --manifest-path "$dir/Cargo.toml"
+          done
+
+      - name: Push refreshed lockfiles
+        run: |
+          if git diff --quiet -- '*Cargo.lock'; then
+            echo "Nested lockfiles are current."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*Cargo.lock'
+          git commit -m "Refresh nested lockfiles after root dependency bump"
+          git push
