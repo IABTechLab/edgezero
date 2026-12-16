@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+records = ["edgezero-core/test-utils"]
 qualification = ["fixture-core/qualification"]
 progress = ["fixture-core/qualification", "fixture-core/native-body-witness", "edgezero-adapter-cloudflare/test-utils", "dep:futures"]
 

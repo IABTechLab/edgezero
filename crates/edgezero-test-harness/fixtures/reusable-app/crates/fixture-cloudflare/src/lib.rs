@@ -3,6 +3,8 @@
 mod managed_logging;
 #[cfg(feature = "progress")]
 mod progress;
+#[cfg(feature = "records")]
+mod records;
 
 use edgezero_core::MonotonicClock;
 use edgezero_core::app::{App, Hooks};
@@ -81,6 +83,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response>
 }
 
 async fn fetch_inner(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+    #[cfg(feature = "records")]
+    if req.path().starts_with("/records/") {
+        return records::dispatch(req, env, ctx).await;
+    }
     if req.path().starts_with("/managed-logging") {
         return managed_logging::dispatch(req, env, ctx).await;
     }

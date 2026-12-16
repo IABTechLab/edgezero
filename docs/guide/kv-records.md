@@ -336,20 +336,25 @@ ids = ["sessions"]
 
 `edgezero provision` skips Workers KV namespace creation for listed record IDs
 and upserts the `EdgeZeroRecordShard` Durable Object binding and SQLite
-migration (`new_sqlite_classes`) into `wrangler.toml`. Keep this list in sync
-with the IDs passed to `app.require_record_store`: the manifest drives provisioning
-while the Rust declarations select the runtime provider. A missing binding or
-a Workers KV binding in place of the DO namespace fails request assembly.
-If you override the binding with `EDGEZERO__ADAPTER__RECORD_BINDING`, make sure
-that name points to the provisioned namespace.
+migration (`new_sqlite_classes`) into `wrangler.toml`. If a migration renames
+the shard class or transfers another class into it, verify the class history
+and provision manually. EdgeZero does not create a second class over existing data.
 
-Each record store distributes rows across 64 SQLite Durable Objects by hashing
-the declared
-partition prefix (`cf-rows-v1`), so point operations and strong partition
-listings execute in one Durable Object hop while ordinary global listings step
-deterministically across shards. SQLite Durable Objects require a paid
-Cloudflare Workers plan; ordinary-only Workers KV bindings continue working on
-the free tier.
+When a manifest is baked in, the listed IDs must exactly match the IDs passed
+to `app.require_record_store`. A mismatch, missing namespace, or Workers KV
+binding in its place fails request assembly. Manual Workers without a baked
+manifest supply their own bindings. If you override the binding with
+`EDGEZERO__ADAPTER__RECORD_BINDING`, point it at the provisioned namespace.
+An unrelated Durable Object's HTTP status alone cannot confirm a write or a miss.
+
+Each store hashes the partition prefix to one of 64 SQLite Durable Objects
+(`cf-rows-v1`). Point operations and strong partition pages need one object
+call. Global listings visit every shard, including empty ones. The shard count
+is part of the storage format: changing it requires a data cutover.
+
+SQLite Durable Objects are available on both [Workers Free and Paid](https://developers.cloudflare.com/durable-objects/platform/limits/).
+Check per-object storage and account quotas before sizing a deployment. Ordinary
+Workers KV stores do not require a Durable Object binding.
 
 ## Binding limits
 

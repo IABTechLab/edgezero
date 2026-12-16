@@ -17,14 +17,15 @@ Enable EdgeZero's `KvStore` record contract (`RecordHandle`: generation-bearing 
 
 Workers KV is eventually consistent and lacks compare-and-swap, so it stays ordinary-only and continues returning `KvError::Unsupported` for all record operations.
 
-For a native Cloudflare record store, four designs were evaluated against EdgeZero's record contract (specifically R3 ordinary/record coherence, R4 atomic Add/CAS, R8 strong partition listing, and R13 ordinary empty-prefix `list_keys_page("", ...)` verified by `assert_record_contract`) and Trusted Server's `EcRecordLayout` (millions of tiny partitions keyed by 64-hex IP hashes and per-EC withdrawal marker prefixes):
+For a native Cloudflare record store, the following designs were evaluated against EdgeZero's record contract (specifically R3 ordinary/record coherence, R4 atomic Add/CAS, R8 strong partition listing, and R13 ordinary empty-prefix `list_keys_page("", ...)` verified by `assert_record_contract`) and Trusted Server's `EcRecordLayout` (millions of tiny partitions keyed by 64-hex IP hashes and per-EC withdrawal marker prefixes):
 
 | Option | Write throughput & storage | Strong `list_partition` | Ordinary `list_keys_page("")` | Verdict |
 | --- | --- | --- | --- | --- |
-| **1 SQLite DO per store** (direct `celld-store` copy) | 1 DO ceiling (~1k req/s, 1 region, 10 GB) | 1 DO hop | 1 DO hop | Bottlenecks real identity traffic |
-| **1 SQLite DO per partition** (unbounded) | Scales per partition | 1 DO hop | Impossible without a global partition directory (reintroduces write bottleneck) | Fails R13 cleanly |
-| **Cloudflare D1** | 1 primary SQLite DO under the hood (same 1-region, 10 GB ceiling) | Single SQL query | Single SQL query | Same write ceiling as 1 DO, weaker batch transactions, no built-in DO alarms |
-| **Fixed-bucket sharded SQLite DOs (`N = 64`)** | 64× write concurrency, 640 GB aggregate SQLite storage, zero write-path coordination | 1 DO hop (whole partition maps to 1 shard) | Deterministic scan across shards `0..64` via shard-stepping cursor | **Selected** |
+| **1 SQLite DO per store** | One object's throughput and storage limit | 1 DO hop | 1 DO hop | Simple, but every partition contends for the same writer |
+| **1 SQLite DO per partition** | Scales per partition | 1 DO hop | Needs a separate partition directory | Coordinating that index adds another failure mode to writes |
+| **Cloudflare D1** | One database processes queries serially | Single SQL query | Single SQL query | Conditional SQL is viable, but scaling writes requires routing across databases and separate cleanup scheduling |
+| **Cloudflare R2** | Strong, conditional object writes | Strong prefix listing | Native listing | Object ETags do not supply non-reusable generations after identical rewrites or deletion/recreation; would need additional version and expiry management |
+| **Fixed-bucket SQLite DOs (`N = 64`)** | Independent writers per shard, subject to skew and plan quotas | 1 DO hop | Cursor steps across all shards | **Selected**: no shared directory or cross-shard transaction |
 
 ### Why fixed-bucket sharding (`SHARD_COUNT = 64`) works cleanly
 
@@ -55,7 +56,7 @@ flowchart TD
 
 ### One shared Durable Object class
 
-`edgezero-adapter-cloudflare` defines and exports one Rust SQLite Durable Object class: `EdgeZeroRecordShard` (using `worker` `0.8.5`'s `#[durable_object]` and `storage.sql()`).
+`edgezero-adapter-cloudflare` exports one Rust SQLite Durable Object class, `EdgeZeroRecordShard`, through `wasm_bindgen`. It uses the object’s `storage.sql` and `storage.transaction` APIs.
 
 - One Durable Object namespace binding (default name `EDGEZERO_RECORD_SHARDS`, class `EdgeZeroRecordShard`) serves **all** record-capable logical KV stores in a Worker.
 - Store isolation comes from the deterministic DO instance name:
@@ -70,7 +71,7 @@ flowchart TD
 
 ### Routing and construction invariants
 
-1. **`build_target_app::<A>()`**: Remove the unconditional `KvError::Unsupported` rejection when `!app.record_store_requirements().is_empty()`. Retain the check that every required record ID is declared in `A::stores().kv`.
+1. **Assembly**: Both `run_app` and caller-owned `dispatch_app` check the configured record requirements against `A::stores().kv` before constructing the KV registry. If a manifest is baked in, the requirements must exactly match `[adapters.cloudflare.records].ids` (empty when omitted). Manual Workers without a baked manifest supply bindings themselves.
 2. **Per-ID binding selection in `build_kv_registry`**:
    - Ordinary-only KV IDs (absent from `app.record_store_requirements()`) continue binding `CloudflareKvStore` (Workers KV).
    - Record-required KV IDs bind `CloudflareRecordStore` using the Durable Object namespace binding (`EDGEZERO_RECORD_SHARDS`, or configured binding name from manifest/env).
@@ -114,7 +115,7 @@ CREATE INDEX edgezero_rows_expiry
 - **Generation allocator**: `allocator` is stored as a decimal-encoded `u64` string (avoiding SQLite signed `i64` / JS 53-bit precision limits). Every mutation (`Add`, `IfGenerationMatch`, `Overwrite`, ordinary `put_bytes`, `put_bytes_with_ttl`) increments `allocator` by 1 and stores the new value as `generation`. `delete` and TTL sweeps **never** reset `allocator`. Overflow at `u64::MAX` returns an internal error rather than wrapping.
 - **Corruption guard**: If `edgezero_rows` exists without a valid `edgezero_meta` singleton row (or with an unsupported `schema_version`), every operation fails with an internal error instead of reinitializing `allocator` to `0`.
 - **Lazy initialization**: Read-only operations check `sqlite_master` for `edgezero_meta`; if neither table exists, they return `None` / `false` / empty page without creating tables. Mutations create both tables and seed `edgezero_meta` (`schema_version = 1`, random hex `instance`, `allocator = "0"`) inside the mutation transaction.
-- **Synchronous transactions**: Each mutation runs inside `ctx.storage.transactionSync(...)` (invoked through a narrow `wasm_bindgen`/`js_sys` wrapper on `DurableObjectStorage`, as `worker 0.8.5` exposes `storage.sql()` and async `transaction()` but not `transactionSync()` directly). Condition evaluation, generation allocation, row write/delete, and rollback on error are strictly atomic.
+- **Transactions**: `storage.transaction` encloses the SQL precondition, generation allocation and row mutation, plus any required `txn.setAlarm` call. Rejecting the callback rolls back both SQL and alarm state. Only a resolved outer transaction acknowledges a commit.
 - **Ordinary vs. record coherence (R3)**:
   - Ordinary `get_bytes` / `exists` / `put_bytes` / `put_bytes_with_ttl` / `delete` resolve the key through `RecordBinding::partition_for_key(key)` first; keys outside the declared layout are rejected with `KvError::Validation`.
   - Ordinary `put_bytes` / `put_bytes_with_ttl` act as unconditional `Overwrite` with `metadata = NULL` and a fresh generation. No-TTL `put_bytes` sets `expires_at_ms = NULL`, clearing any prior expiry.
@@ -123,8 +124,8 @@ CREATE INDEX edgezero_rows_expiry
   - `record_exists_strong`, `Add`, and `IfGenerationMatch` check physical row presence/generation until the alarm sweep removes expired rows (matching `celld-store`).
   - TTL inputs follow portable bounds (minimum 60s on ordinary `put_bytes_with_ttl`, positive ms rounded up through max 1 year on record writes; `None` stores `NULL`).
 - **Alarm-based TTL sweep**:
-  - After committing a write with `expires_at_ms IS NOT NULL`, the shard schedules a DO alarm for `max(min_expiry, now + 60_000ms)` if no earlier alarm is already scheduled.
-  - `alarm()` deletes expired rows in bounded batches (256 rows per tick: `DELETE FROM edgezero_rows WHERE key IN (SELECT key FROM edgezero_rows WHERE expires_at_ms <= ? LIMIT 256)`) and reschedules for the next `MIN(expires_at_ms)` if any expiring rows remain.
+  - An insert checks the earliest expiry in its transaction, even after a precondition conflict. A first fetch after activation or alarm failure also repairs missing alarms, without creating tables on empty shards.
+  - Each alarm removes at most 256 expired rows and schedules its successor in the same transaction. Overdue work continues immediately. Future deadlines are coalesced to at least 60 seconds from now, without postponing an existing earlier alarm.
 - **Limits** (reported via `RecordBinding`):
   - Key max: 512 bytes (portable `KvHandle` ceiling).
   - Metadata max: 1024 UTF-8 bytes (empty and absent metadata both normalize to `None`).
@@ -136,13 +137,15 @@ Worker-to-DO calls use internal `stub.fetch(...)` over a fixed synthetic origin 
 
 | Endpoint | Purpose | Response |
 | --- | --- | --- |
-| `POST /v1/lookup` | Logical read (`key`) | `200` body + headers (`x-ez-gen`, optional `x-ez-meta`, `x-ez-instance`) or `404` |
+| `POST /v1/lookup` | Logical read (`key`) | `200` body + headers (`x-ez-gen`, optional `x-ez-meta`) or `404` |
 | `POST /v1/exists-strong` | Physical exact presence (`key`) | `200` or `404` |
 | `POST /v1/insert` | Conditional/unconditional write (`key`, `mode`, optional `gen`, optional `meta`, optional `ttl_ms`, raw body) | `204` written, `412` `PreconditionFailed`, `400` validation |
 | `POST /v1/delete` | Delete value row (`key`), preserve allocator | `204` |
 | `POST /v1/list` | Keyset pagination (`prefix`, optional `after_key`, `limit`) | `200` JSON `{ keys, next_after_key, instance }` |
 
 Using raw HTTP body bytes with headers/JSON envelope for small control fields avoids base64 memory expansion inside Cloudflare Workers' 128 MB isolate memory ceiling.
+
+Every reply carries `x-ez-record-protocol: cf-rows-v1`. The client checks this before interpreting status codes: an unrelated Durable Object’s generic 404 is not authoritative absence, and a bare 204 is not a write acknowledgement. The marker identifies the protocol, not the intended dataset.
 
 ### Error classification and uncertain mutations (R9)
 
@@ -202,9 +205,9 @@ Validation rules in `edgezero-core/src/manifest.rs`:
   tag = "edgezero-records-v1"
   new_sqlite_classes = ["EdgeZeroRecordShard"]
   ```
-- Existing operator migrations in `wrangler.toml` are preserved idempotently (upsert by `tag`, never rewriting an existing migration tag or dropping prior migrations).
-- Runtime mismatch guard: If the app calls `require_record_store("identity", ...)` in Rust, `build_kv_registry` still binds `CloudflareRecordStore` using `EDGEZERO_RECORD_SHARDS` (or the configured binding var); if `wrangler.toml` lacks the DO binding, startup fails loudly with `KvError::OpenFailed` rather than silently talking to Workers KV.
-- Plan note: Document clearly in `docs/guide/kv-records.md` and Cloudflare adapter docs that Cloudflare SQLite Durable Objects require a paid Cloudflare Workers plan, while ordinary-only KV stores remain usable on the free tier.
+- Existing operator migrations are preserved. If a rename involves the local shard class, or a transfer targets it, preflight stops before provisioning. The operator must verify the class history manually rather than risk a duplicate creation or a new empty store.
+- Missing namespaces or Workers KV in place of a DO binding fail assembly; a foreign DO protocol fails the operation.
+- SQLite Durable Objects are available on [Workers Free and Paid](https://developers.cloudflare.com/durable-objects/platform/limits/). Plan quotas and per-object limits apply.
 
 ## Acceptance criteria and verification plan
 
@@ -220,5 +223,5 @@ Validation rules in `edgezero-core/src/manifest.rs`:
 ### Evidence boundaries
 
 - Host unit tests prove routing, cursor framing, manifest parsing, and CLI writeback—not SQLite DO transaction atomicity.
-- Local `workerd` / Miniflare tests prove real Cloudflare Workers runtime SQLite DO execution, `transactionSync`, alarms, and the full shared `assert_record_contract` suite.
+- Run the [Cloudflare record suite](../../../crates/edgezero-test-harness/SUITES.md#cloudflare-record-store) for local `workerd` evidence on the shared contract, competing writers, transaction rollback and real alarm delivery.
 - Hosted Cloudflare account deployment, shard-count benchmarking (measuring sustained RPS, p95/p99 point-op latency, storage growth, and empty-prefix scan cost at `SHARD_COUNT = 64` vs. higher powers of two such as `128` / `256` before freezing `cf-rows-v1` for production), and Trusted Server identity integration (#1588/#1596) remain separate follow-up qualification work.
