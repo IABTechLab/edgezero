@@ -1,6 +1,6 @@
 //! SQLite-backed Durable Object shard for Cloudflare native records.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use base64::Engine as _;
@@ -18,9 +18,9 @@ use worker::worker_sys::web_sys::{Request as SysRequest, Response as SysResponse
 use worker::{Headers, Request, Response, Result as WorkerResult};
 
 use super::{
-    HEADER_GENERATION, HEADER_INSTANCE, HEADER_METADATA, HEADER_ROLLBACK, HEADER_WRITE_META,
+    HEADER_GENERATION, HEADER_METADATA, HEADER_PROTOCOL, HEADER_ROLLBACK, HEADER_WRITE_META,
     InsertMeta, KeyRequest, ListRequest, ListResponse, MAX_BODY_BYTES, MAX_METADATA_BYTES,
-    MAX_TTL_MS, WireWriteMode, prefix_upper_bound,
+    MAX_TTL_MS, RECORD_FORMAT, WireWriteMode, prefix_upper_bound,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -35,7 +35,7 @@ const SWEEP_MIN_INTERVAL_MS: i64 = 60_000;
 #[wasm_bindgen]
 #[derive(Debug)]
 pub struct EdgeZeroRecordShard {
-    storage_js: JsValue,
+    handle: ShardHandle,
 }
 
 #[wasm_bindgen]
@@ -47,12 +47,13 @@ impl EdgeZeroRecordShard {
     /// Handle scheduled Durable Object alarms for bounded expiry sweeps.
     #[wasm_bindgen(js_name = alarm)]
     pub fn alarm(&self) -> Promise {
-        let storage_js = self.storage_js.clone();
+        let handle = self.handle.clone();
         future_to_promise(async move {
-            let handle = ShardHandle { storage_js };
-            handle
-                .run_alarm()
-                .await
+            let result = handle.run_alarm().await;
+            if result.is_err() {
+                handle.check_alarm.set(true);
+            }
+            result
                 .map(|resp| JsValue::from(SysResponse::from(resp)))
                 .map_err(JsValue::from)
         })
@@ -61,12 +62,11 @@ impl EdgeZeroRecordShard {
     /// Handle internal shard RPC requests dispatched by `CloudflareRecordStore`.
     #[wasm_bindgen(js_name = fetch)]
     pub fn fetch(&self, req: JsValue) -> Promise {
-        let storage_js = self.storage_js.clone();
+        let handle = self.handle.clone();
         future_to_promise(async move {
             let web_req = req
                 .dyn_into::<SysRequest>()
                 .map_err(|_err| JsValue::from_str("expected Request"))?;
-            let handle = ShardHandle { storage_js };
             handle
                 .run_fetch(Request::from(web_req))
                 .await
@@ -89,11 +89,18 @@ impl EdgeZeroRecordShard {
         if storage_js.is_null() || storage_js.is_undefined() || !storage_js.is_object() {
             return Err(JsValue::from_str("expected DurableObjectState.storage"));
         }
-        Ok(Self { storage_js })
+        Ok(Self {
+            handle: ShardHandle {
+                check_alarm: Rc::new(Cell::new(true)),
+                storage_js,
+            },
+        })
     }
 }
 
+#[derive(Clone, Debug)]
 struct ShardHandle {
+    check_alarm: Rc<Cell<bool>>,
     storage_js: JsValue,
 }
 
@@ -182,25 +189,12 @@ impl JsSql {
 }
 
 impl ShardHandle {
-    async fn ensure_alarm_scheduled(&self) -> Result<(), ShardError> {
-        let existing = get_alarm(&self.storage_js).await?;
-        // Consult all rows, including earlier writes whose alarm failed to arm.
-        let sql = JsSql::from_storage(&self.storage_js)?;
-        let Some(earliest) = min_expiry(&sql)? else {
-            return Ok(());
-        };
-        let desired = earliest.max(now_ms().saturating_add(SWEEP_MIN_INTERVAL_MS));
-        if existing.is_none_or(|current| desired < current) {
-            set_alarm(&self.storage_js, desired).await?;
-        }
-        Ok(())
-    }
-
     async fn handle_delete(&self, mut req: Request) -> Result<Response, ShardError> {
         let body: KeyRequest = parse_json_body(&mut req).await?;
         validate_key(&body.key)?;
         let key = body.key;
-        self.transaction_sync(move |sql| delete_tx(&sql, &key))?;
+        self.transaction(move |sql| Ok((delete_tx(sql, &key)?, None)))
+            .await?;
         empty_response(204)
     }
 
@@ -289,25 +283,25 @@ impl ShardHandle {
 
         let key = meta.key;
         let mode = meta.mode;
-        let outcome = self.transaction_sync(move |sql| {
-            insert_tx(
-                &sql,
-                &key,
-                &body,
-                metadata.as_deref(),
-                mode,
-                expected_gen,
-                ttl_ms,
-            )
-        })?;
+        let outcome = self
+            .transaction(move |sql| {
+                let outcome = insert_tx(
+                    sql,
+                    &key,
+                    &body,
+                    metadata.as_deref(),
+                    mode,
+                    expected_gen,
+                    ttl_ms,
+                )?;
+                // A duplicate Add can be the only traffic on a shard with a
+                // stranded expired row. Repair the alarm on conflicts as well.
+                Ok((outcome, min_expiry(sql)?))
+            })
+            .await?;
         match outcome {
             InsertOutcome::PreconditionFailed => Err(ShardError::PreconditionFailed),
-            InsertOutcome::Written => {
-                if ttl_ms.is_some() {
-                    self.ensure_alarm_scheduled().await?;
-                }
-                empty_response(204)
-            }
+            InsertOutcome::Written => empty_response(204),
         }
     }
 
@@ -393,9 +387,9 @@ impl ShardHandle {
         let body: KeyRequest = parse_json_body(&mut req).await?;
         validate_key(&body.key)?;
         let sql = JsSql::from_storage(&self.storage_js)?;
-        let Some(meta) = read_meta_if_present(&sql)? else {
+        if read_meta_if_present(&sql)?.is_none() {
             return Err(ShardError::NotFound);
-        };
+        }
         let rows = sql.exec(
             "SELECT body, metadata, generation FROM edgezero_rows WHERE key = ? AND (expires_at_ms IS NULL OR expires_at_ms > ?) LIMIT 1",
             &[SqlVal::String(body.key), SqlVal::Integer(now_ms())],
@@ -428,9 +422,7 @@ impl ShardHandle {
         headers
             .set(HEADER_GENERATION, &generation)
             .map_err(|err| ShardError::Internal(format!("set gen header failed: {err}")))?;
-        headers
-            .set(HEADER_INSTANCE, &meta.instance)
-            .map_err(|err| ShardError::Internal(format!("set instance header failed: {err}")))?;
+
         if let Some(meta_text) = metadata {
             headers
                 .set(
@@ -444,21 +436,30 @@ impl ShardHandle {
             .map_err(|err| ShardError::Internal(format!("build lookup response failed: {err}")))
     }
 
-    async fn run_alarm(&self) -> WorkerResult<Response> {
-        let next_expiry = self
-            .transaction_sync(|sql| sweep_expired_tx(&sql))
-            .map_err(|err| worker::Error::RustError(shard_error_message(&err)))?;
-        if let Some(target_ms) = next_expiry {
-            let now = now_ms();
-            let scheduled = target_ms.max(now.saturating_add(SWEEP_MIN_INTERVAL_MS));
-            set_alarm(&self.storage_js, scheduled)
-                .await
-                .map_err(|err| worker::Error::RustError(shard_error_message(&err)))?;
+    // Cloudflare can abandon an alarm after repeated handler failures. On
+    // wake or after such a failure, repair it even if traffic is read-only.
+    async fn repair_alarm(&self) -> Result<(), ShardError> {
+        if self.check_alarm.get() {
+            let sql = JsSql::from_storage(&self.storage_js)?;
+            if has_table(&sql, "edgezero_rows")? {
+                self.transaction(|db| Ok(((), min_expiry(db)?))).await?;
+            }
+            self.check_alarm.set(false);
         }
+        Ok(())
+    }
+
+    async fn run_alarm(&self) -> WorkerResult<Response> {
+        self.transaction(|sql| Ok(((), sweep_expired_tx(sql)?)))
+            .await
+            .map_err(|err| worker::Error::RustError(shard_error_message(&err)))?;
         Response::empty()
     }
 
     async fn run_fetch(&self, req: Request) -> WorkerResult<Response> {
+        self.repair_alarm()
+            .await
+            .map_err(|err| worker::Error::RustError(shard_error_message(&err)))?;
         let path = req.path();
         let result = match path.as_str() {
             "/v1/lookup" => self.handle_lookup(req).await,
@@ -468,7 +469,7 @@ impl ShardHandle {
             "/v1/list" => self.handle_list(req).await,
             _ => Err(ShardError::NotFound),
         };
-        match result {
+        let mut response = match result {
             Ok(resp) => Ok(resp),
             Err(ShardError::NotFound) => Response::error("not found", 404),
             Err(ShardError::PreconditionFailed) => Response::error("precondition failed", 412),
@@ -479,59 +480,79 @@ impl ShardHandle {
                 headers.set(HEADER_ROLLBACK, "1")?;
                 Ok(Response::error(msg, 500)?.with_headers(headers))
             }
-        }
+        }?;
+        response.headers_mut().set(HEADER_PROTOCOL, RECORD_FORMAT)?;
+        Ok(response)
     }
 
-    fn transaction_sync<T, F>(&self, action: F) -> Result<T, ShardError>
+    // SQLite SQL uses the active storage transaction. Await the alarm write
+    // inside that same transaction so neither change can commit on its own.
+    async fn transaction<T, F>(&self, action: F) -> Result<T, ShardError>
     where
         T: 'static,
-        F: FnOnce(JsSql) -> Result<T, ShardError> + 'static,
+        F: FnOnce(&JsSql) -> Result<(T, Option<i64>), ShardError> + 'static,
     {
-        let tx_fn_val = Reflect::get(&self.storage_js, &JsValue::from_str("transactionSync"))
-            .map_err(|err| {
-                ShardError::Internal(format!("lookup transactionSync failed: {err:?}"))
+        let tx = Reflect::get(&self.storage_js, &JsValue::from_str("transaction"))
+            .map_err(|err| ShardError::Internal(format!("lookup transaction failed: {err:?}")))?
+            .dyn_into::<Function>()
+            .map_err(|_err| {
+                ShardError::Internal("storage.transaction is not callable".to_owned())
             })?;
-        let tx_fn = tx_fn_val.dyn_into::<Function>().map_err(|_err| {
-            ShardError::Internal("storage.transactionSync is not callable".to_owned())
-        })?;
-
         let sql = JsSql::from_storage(&self.storage_js)?;
-        let slot: Rc<RefCell<Option<Result<T, ShardError>>>> = Rc::new(RefCell::new(None));
+        let slot = Rc::new(RefCell::new(None));
         let slot_in = Rc::clone(&slot);
-        let mut func = Some(action);
-        let closure = Closure::once(move || -> Result<JsValue, JsValue> {
-            let outcome = match func.take() {
-                Some(run) => run(sql),
-                None => Err(ShardError::Internal(
-                    "transactionSync invoked callback twice".to_owned(),
-                )),
-            };
-            let should_rollback = outcome.is_err();
-            *slot_in.borrow_mut() = Some(outcome);
-            if should_rollback {
-                Err(JsValue::from_str("edgezero-tx-rollback"))
-            } else {
-                Ok(JsValue::UNDEFINED)
-            }
+        let callback = Closure::once(move |txn: JsValue| {
+            future_to_promise(async move {
+                let outcome = async {
+                    let (value, next_expiry) = action(&sql)?;
+                    if let Some(expiry) = next_expiry {
+                        schedule_expiry(&txn, expiry).await?;
+                    }
+                    Ok(value)
+                }
+                .await;
+                let rollback = outcome.is_err();
+                *slot_in.borrow_mut() = Some(outcome);
+                if rollback {
+                    Err(JsValue::from_str("edgezero-tx-rollback"))
+                } else {
+                    Ok(JsValue::UNDEFINED)
+                }
+            })
         });
-
-        let call_res = tx_fn.call1(&self.storage_js, closure.as_ref());
-        drop(closure);
-
-        // The callback finishes before transactionSync commits. Its success
-        // cannot acknowledge a write if the outer call subsequently throws.
-        match (call_res, slot.take()) {
+        let promise = tx
+            .call1(&self.storage_js, callback.as_ref())
+            .and_then(JsValue::dyn_into::<Promise>)
+            .map_err(|err| ShardError::Internal(format!("start transaction failed: {err:?}")))?;
+        let result = JsFuture::from(promise).await;
+        // A successful callback alone does not acknowledge a commit.
+        match (result, slot.take()) {
             (Err(_), Some(Err(ShardError::Internal(msg)))) => Err(ShardError::RolledBack(msg)),
             (_, Some(Err(err))) => Err(err),
-            (Err(err), _) => Err(ShardError::Internal(format!(
-                "transactionSync failed: {err:?}"
-            ))),
+            (Err(err), _) => Err(ShardError::Internal(format!("transaction failed: {err:?}"))),
             (Ok(_), Some(Ok(value))) => Ok(value),
             (Ok(_), None) => Err(ShardError::Internal(
-                "transactionSync returned without running callback".to_owned(),
+                "transaction returned without running callback".to_owned(),
             )),
         }
     }
+}
+
+async fn schedule_expiry(txn: &JsValue, expiry: i64) -> Result<(), ShardError> {
+    let now = now_ms();
+    // Coalesce future deadlines, never throttle a backlog to one batch/minute.
+    let desired = if expiry <= now {
+        now
+    } else {
+        expiry.max(now.saturating_add(SWEEP_MIN_INTERVAL_MS))
+    };
+    if get_alarm(txn)
+        .await?
+        .is_none_or(|current| desired < current)
+    {
+        set_alarm(txn, desired).await?;
+    }
+    Ok(())
 }
 
 fn delete_tx(sql: &JsSql, key: &str) -> Result<(), ShardError> {

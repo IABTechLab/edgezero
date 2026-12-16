@@ -69,7 +69,7 @@ pub(crate) const CURSOR_VERSION: u8 = 1;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 pub(crate) const HEADER_GENERATION: &str = "x-ez-gen";
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub(crate) const HEADER_INSTANCE: &str = "x-ez-instance";
+pub(crate) const HEADER_PROTOCOL: &str = "x-ez-record-protocol";
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 pub(crate) const HEADER_METADATA: &str = "x-ez-meta";
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]

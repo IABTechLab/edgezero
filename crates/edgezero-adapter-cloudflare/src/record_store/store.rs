@@ -17,10 +17,10 @@ use worker::wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit, Response};
 
 use super::{
-    CURSOR_VERSION, CursorMode, CursorScope, HEADER_GENERATION, HEADER_METADATA, HEADER_ROLLBACK,
-    HEADER_WRITE_META, INTERNAL_ORIGIN, InsertMeta, KeyRequest, ListRequest, ListResponse,
-    MAX_BODY_BYTES, MAX_METADATA_BYTES, RECORD_FORMAT, SHARD_COUNT, ShardCursor, WireWriteMode,
-    decode_cursor, encode_cursor, normalize_record_ttl_ms, record_binding_scope,
+    CURSOR_VERSION, CursorMode, CursorScope, HEADER_GENERATION, HEADER_METADATA, HEADER_PROTOCOL,
+    HEADER_ROLLBACK, HEADER_WRITE_META, INTERNAL_ORIGIN, InsertMeta, KeyRequest, ListRequest,
+    ListResponse, MAX_BODY_BYTES, MAX_METADATA_BYTES, RECORD_FORMAT, SHARD_COUNT, ShardCursor,
+    WireWriteMode, decode_cursor, encode_cursor, normalize_record_ttl_ms, record_binding_scope,
     shard_for_partition, shard_object_name,
 };
 
@@ -61,10 +61,7 @@ impl CloudflareRecordStore {
                 key: key.to_owned(),
             },
         )?;
-        let resp = stub
-            .fetch_with_request(req)
-            .await
-            .map_err(|_err| KvError::MutationUncertain)?;
+        let resp = fetch_shard(stub, req, KvError::MutationUncertain).await?;
         match resp.status_code() {
             204 => Ok(()),
             400 => Err(KvError::Validation("invalid delete request".to_owned())),
@@ -85,10 +82,7 @@ impl CloudflareRecordStore {
                 key: key.to_owned(),
             },
         )?;
-        let resp = stub
-            .fetch_with_request(req)
-            .await
-            .map_err(|_err| KvError::Unavailable)?;
+        let resp = fetch_shard(stub, req, KvError::Unavailable).await?;
         match resp.status_code() {
             200 => Ok(true),
             404 => Ok(false),
@@ -194,10 +188,7 @@ impl CloudflareRecordStore {
 
         let shard = shard_for_partition(partition.prefix());
         let stub = self.stub_for_shard(shard)?;
-        let resp = stub
-            .fetch_with_request(req)
-            .await
-            .map_err(|_err| KvError::MutationUncertain)?;
+        let resp = fetch_shard(stub, req, KvError::MutationUncertain).await?;
         match resp.status_code() {
             204 => Ok(RecordWriteOutcome::Written),
             412 if mode != WireWriteMode::Overwrite => Ok(RecordWriteOutcome::PreconditionFailed),
@@ -234,10 +225,7 @@ impl CloudflareRecordStore {
                 prefix: prefix.to_owned(),
             },
         )?;
-        let mut resp = stub
-            .fetch_with_request(req)
-            .await
-            .map_err(|_err| KvError::Unavailable)?;
+        let mut resp = fetch_shard(stub, req, KvError::Unavailable).await?;
         match resp.status_code() {
             200 => {
                 let bytes = resp.bytes().await.map_err(|err| {
@@ -267,10 +255,7 @@ impl CloudflareRecordStore {
                 key: key.to_owned(),
             },
         )?;
-        let mut resp = stub
-            .fetch_with_request(req)
-            .await
-            .map_err(|_err| KvError::Unavailable)?;
+        let mut resp = fetch_shard(stub, req, KvError::Unavailable).await?;
         match resp.status_code() {
             200 => parse_lookup_response(&mut resp).await.map(Some),
             404 => Ok(None),
@@ -532,6 +517,23 @@ where
         .with_body(Some(JsValue::from_str(&encoded)));
     Request::new_with_init(&format!("{INTERNAL_ORIGIN}{path}"), &init)
         .map_err(|err| KvError::Internal(anyhow::anyhow!("build shard request failed: {err}")))
+}
+
+// A namespace binding proves the type, not the class. A different Durable
+// Object's 404/204 must not be treated as authoritative absence/a commit.
+async fn fetch_shard(stub: Stub, req: Request, failure: KvError) -> Result<Response, KvError> {
+    if let Ok(response) = stub.fetch_with_request(req).await
+        && response
+            .headers()
+            .get(HEADER_PROTOCOL)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(RECORD_FORMAT)
+    {
+        return Ok(response);
+    }
+    Err(failure)
 }
 
 fn mutation_error(resp: &Response) -> KvError {

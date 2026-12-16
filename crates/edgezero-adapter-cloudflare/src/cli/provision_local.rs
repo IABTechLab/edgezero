@@ -280,6 +280,29 @@ fn validate_record_binding(
     Ok(())
 }
 
+// A rename can move existing data in either direction. A transfer's source
+// belongs to another Worker; only its destination changes our namespace.
+fn moves_record_shard(migration: &toml_edit::Table) -> bool {
+    use toml_edit::Item;
+
+    ["renamed_classes", "transferred_classes"]
+        .iter()
+        .any(|&kind| {
+            let Some(entries) = migration.get(kind) else {
+                return false;
+            };
+            // Item::get indexes both inline arrays and [[migrations.*]] tables.
+            (0..)
+                .map_while(|index: usize| entries.get(index))
+                .any(|entry| {
+                    let is_shard = |field: &str| {
+                        entry.get(field).and_then(Item::as_str) == Some(RECORD_SHARD_CLASS_NAME)
+                    };
+                    is_shard("to") || (kind == "renamed_classes" && is_shard("from"))
+                })
+        })
+}
+
 /// Idempotently upsert `[[durable_objects.bindings]]` and the SQLite
 /// `[[migrations]]` entry for [`RECORD_SHARD_CLASS_NAME`] into `doc`.
 fn upsert_record_durable_object_in_doc(
@@ -348,6 +371,12 @@ fn upsert_record_durable_object_in_doc(
     let mut sqlite_class = None;
     let mut reserved_tag = false;
     for table in migrations.iter() {
+        if moves_record_shard(table) {
+            return Err(format!(
+                "{}: migration renames or transfers `{RECORD_SHARD_CLASS_NAME}`; verify its storage backend and provision the binding manually",
+                wrangler_path.display()
+            ));
+        }
         let includes_shard = |key: &str| {
             table
                 .get(key)

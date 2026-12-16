@@ -41,10 +41,10 @@ mod test_runtime;
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use edgezero_core::OutboundScopeOwner;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-use edgezero_core::app::StoresMetadata;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
-use edgezero_core::app::{App, Hooks};
+use edgezero_core::app::{App, StoreMetadata};
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+use edgezero_core::app::{Hooks, StoresMetadata};
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
 use edgezero_core::context::RuntimeVariables;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
@@ -86,14 +86,13 @@ pub const CLOUDFLARE_PLATFORM: edgezero_core::PlatformMetadata =
     );
 
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
-fn build_target_app<A>() -> Result<App, EdgeError>
-where
-    A: Hooks,
-{
-    let app = App::build::<A>(CLOUDFLARE_PLATFORM)?;
-    let metadata = A::stores().kv;
-    if app
-        .record_store_requirements()
+fn validate_record_stores(
+    app: &App,
+    metadata: Option<StoreMetadata>,
+    provisioned: Option<&[String]>,
+) -> Result<(), EdgeError> {
+    let required = app.record_store_requirements();
+    if required
         .keys()
         .any(|id| !metadata.is_some_and(|meta| meta.ids.contains(&id.as_str())))
     {
@@ -101,7 +100,16 @@ where
             "record declaration uses an undeclared ID"
         )));
     }
-    Ok(app)
+    // Manifest validation already guarantees unique IDs. A manual Worker
+    // without a baked manifest owns its bindings and has no list to compare.
+    if let Some(ids) = provisioned
+        && (required.len() != ids.len() || ids.iter().any(|id| !required.contains_key(id)))
+    {
+        return Err(EdgeError::internal(anyhow::anyhow!(
+            "[adapters.cloudflare.records].ids must match app.require_record_store declarations"
+        )));
+    }
+    Ok(())
 }
 
 /// Install the Workers console backend with an immutable level and independent boot warnings.
@@ -192,7 +200,7 @@ where
             }
             let clock = MonotonicClock::default();
             let request_start = clock.now();
-            let app = match build_target_app::<A>() {
+            let app = match App::build::<A>(CLOUDFLARE_PLATFORM) {
                 Ok(app) => app,
                 Err(error) => {
                     drop(env);
@@ -241,9 +249,15 @@ where
     let stores = A::stores();
     let mut direct_ingress = false;
     let mut record_binding = DEFAULT_CLOUDFLARE_RECORD_BINDING.to_owned();
+    let mut provisioned = None;
     let runtime_variables = match A::manifest() {
         BakedManifest::Absent => RuntimeVariables::default(),
         BakedManifest::Present(manifest) => {
+            provisioned = Some(
+                manifest
+                    .cloudflare_records()
+                    .map_or(&[][..], |records| records.ids.as_slice()),
+            );
             direct_ingress = manifest.client_info_direct_ingress("cloudflare");
             manifest
                 .cloudflare_record_binding()
@@ -259,6 +273,16 @@ where
             ));
         }
     };
+    if let Err(error) = validate_record_stores(app, stores.kv, provisioned) {
+        drop(env);
+        return request::send_assembly_error(
+            req,
+            error,
+            ctx,
+            app.monotonic_now(),
+            app.monotonic_clock(),
+        );
+    }
     if let Ok(override_binding) = env.var("EDGEZERO__ADAPTER__RECORD_BINDING") {
         let candidate = override_binding.to_string();
         if !candidate.is_empty() {
@@ -344,18 +368,31 @@ mod record_requirement_tests {
 
     #[test]
     fn record_requirement_admits_declared_store_and_rejects_undeclared_id() {
-        let app = super::build_target_app::<Required<true>>()
-            .expect("declared Cloudflare record store must assemble");
-        assert!(app.record_store_requirements().contains_key("identity"));
-        let undeclared = super::build_target_app::<Required<false>>()
-            .err()
-            .expect("undeclared record ID");
+        let app = App::build::<Required<true>>(crate::CLOUDFLARE_PLATFORM).unwrap();
+        let metadata = Required::<true>::stores().kv;
+        super::validate_record_stores(&app, metadata, None).unwrap();
+        let undeclared = super::validate_record_stores(&app, Required::<false>::stores().kv, None)
+            .expect_err("undeclared record ID");
         assert_eq!(undeclared.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(
             undeclared
                 .message()
                 .contains("record declaration uses an undeclared ID")
         );
+    }
+
+    #[test]
+    fn baked_records_must_match_hooks_in_both_directions() {
+        let app = App::build::<Required<true>>(crate::CLOUDFLARE_PLATFORM).unwrap();
+        let metadata = Some(StoreMetadata {
+            ids: &["identity", "cache"],
+            default: "cache",
+        });
+        let check = |ids: &[String]| super::validate_record_stores(&app, metadata, Some(ids));
+        check(&["identity".to_owned()]).unwrap();
+        assert!(check(&[]).is_err());
+        assert!(check(&["cache".to_owned()]).is_err());
+        assert!(check(&["identity".to_owned(), "cache".to_owned()]).is_err());
     }
 }
 
@@ -388,7 +425,7 @@ mod platform_tests {
 
     #[test]
     fn application_configuration_receives_cloudflare_platform_metadata() {
-        let app = super::build_target_app::<PlatformAwareConfiguration>()
+        let app = App::build::<PlatformAwareConfiguration>(crate::CLOUDFLARE_PLATFORM)
             .expect("configured application");
 
         assert_eq!(app.platform(), crate::CLOUDFLARE_PLATFORM);
@@ -409,7 +446,7 @@ mod platform_tests {
                 Err(EdgeError::service_unavailable("route state unavailable"))
             }
         }
-        let Err(error) = super::build_target_app::<RouteFailure>() else {
+        let Err(error) = App::build::<RouteFailure>(crate::CLOUDFLARE_PLATFORM) else {
             panic!("route failure must prevent target application assembly");
         };
         assert_eq!(error.status().as_u16(), 503);

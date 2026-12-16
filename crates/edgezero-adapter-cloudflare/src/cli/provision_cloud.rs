@@ -1488,6 +1488,18 @@ id = "00112233445566778899aabbccddeeff"
                 vec![],
             ),
             (
+                "[[migrations]]\ntag = 'v1'\nnew_sqlite_classes = ['Old']\n[[migrations]]\ntag = 'v2'\n[[migrations.renamed_classes]]\nfrom = 'Old'\nto = 'EdgeZeroRecordShard'\n",
+                vec![],
+            ),
+            (
+                "[[migrations]]\ntag = 'v1'\nnew_sqlite_classes = ['EdgeZeroRecordShard']\n[[migrations]]\ntag = 'v2'\nrenamed_classes = [{from = 'EdgeZeroRecordShard', to = 'Moved'}]\n",
+                vec![],
+            ),
+            (
+                "[[migrations]]\ntag = 'v1'\ntransferred_classes = [{from = 'Old', from_script = 'other', to = 'EdgeZeroRecordShard'}]\n",
+                vec![],
+            ),
+            (
                 "[[durable_objects.bindings]]\nname = 'SHARDS'\nclass_name = 'Other'\n",
                 vec![],
             ),
@@ -1589,7 +1601,8 @@ id = "00112233445566778899aabbccddeeff"
     #[test]
     fn cloud_provision_record_only_kv_skips_wrangler_and_upserts_durable_object() {
         let dir = tempdir().expect("tempdir");
-        let path = write_wrangler(dir.path(), "name = \"demo\"\n");
+        let history = "[[migrations]]\ntag = 'v1'\nrenamed_classes = [{from = 'Old', to = 'New'}]\ntransferred_classes = [{from = 'EdgeZeroRecordShard', from_script = 'other', to = 'Imported'}]\n";
+        let path = write_wrangler(dir.path(), history);
         let kv_ids = ResolvedStoreId::from_logicals(&["identity"]);
         let stores = ProvisionStores {
             config: &[],
@@ -1614,6 +1627,7 @@ id = "00112233445566778899aabbccddeeff"
         assert!(outcome.error.is_none());
         assert!(outcome.deployed.is_none());
         let rendered = fs::read_to_string(&path).expect("read wrangler.toml");
+        assert!(rendered.contains(history));
         assert!(!rendered.contains("[[kv_namespaces]]"), "{rendered}");
         assert!(
             rendered.contains("[[durable_objects.bindings]]"),
