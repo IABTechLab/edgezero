@@ -4848,7 +4848,10 @@ ids = ["default"]
         let manifest = "[app]\nname='demo-app'\n[adapters.cloudflare.adapter]\ncrate='.'\nmanifest='wrangler.toml'\n[stores.secrets]\nids=['default']\n[stores.kv]\nids=['identity','cache']\ndefault='cache'\n[adapters.cloudflare.records]\nids=['identity']\nbinding='demo_api_token'\n";
         fs::write(&args.manifest, manifest).unwrap();
         let error = run_provision_typed::<TypedTestConfig>(&args).unwrap_err();
-        assert!(error.contains("typed secret key"), "{error}");
+        assert!(
+            error.contains("typed secret key"),
+            "expected a typed secret key collision"
+        );
         assert!(!root.join("wrangler.toml").exists());
 
         fs::write(
