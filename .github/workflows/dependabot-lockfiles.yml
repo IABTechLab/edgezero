@@ -1,18 +1,25 @@
 name: "Refresh nested lockfiles"
 
-# A Dependabot cargo bump at the repository root can change a requirement that the
-# nested workspaces inherit through their path dependencies on our crates. Their
-# lockfiles then go stale and every `--locked` job fails. This workflow refreshes
-# the path-dependent lockfiles on Dependabot PRs and pushes the result.
+# A Dependabot cargo bump in the root workspace (the root manifest or a member
+# crate's) can change a requirement that the nested workspaces inherit through
+# their path dependencies on our crates. Their lockfiles then go stale and every
+# `--locked` job fails. This workflow refreshes the path-dependent lockfiles on
+# Dependabot PRs and pushes the result.
 #
-# A push made with GITHUB_TOKEN does not start new workflow runs: after this job
-# pushes, re-run the PR's checks (or close and reopen the PR) to test the commit.
+# A push made with GITHUB_TOKEN does not start new workflow runs, and re-running
+# the old checks tests the old commit. After this job pushes, close and reopen the
+# PR so CI runs on the refreshed commit.
+#
+# Dependabot stops rebasing a PR once another commit is on it. Comment
+# `@dependabot rebase` to rebuild it: that push comes from Dependabot, so this job
+# runs again and re-applies the refresh.
 
 on:
   pull_request:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/*/Cargo.toml"
 
 permissions:
   contents: read
@@ -23,7 +30,7 @@ concurrency:
 
 jobs:
   refresh:
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.sender.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: write
