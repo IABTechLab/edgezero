@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned};
+use serde_urlencoded::de::Error as UrlencodedError;
 
 /// Normalised view of path parameters captured by the router.
 #[derive(Clone, Debug, Default)]
@@ -9,15 +10,19 @@ pub struct PathParams {
 }
 
 impl PathParams {
+    /// Deserializes the parameters as URL-encoded form fields, so numeric and boolean
+    /// fields parse from their textual values. Values come out exactly as captured.
+    ///
     /// # Errors
-    /// Returns [`serde_json::Error`] if the path parameters cannot be deserialized into `T`.
+    /// Returns [`serde_urlencoded::de::Error`] if the path parameters cannot be deserialized
+    /// into `T`.
     #[inline]
-    pub fn deserialize<T>(&self) -> Result<T, serde_json::Error>
+    pub fn deserialize<T>(&self) -> Result<T, UrlencodedError>
     where
         T: DeserializeOwned,
     {
-        let value = serde_json::to_value(&self.inner)?;
-        serde_json::from_value(value)
+        let encoded = serde_urlencoded::to_string(&self.inner).map_err(de::Error::custom)?;
+        serde_urlencoded::from_str(&encoded)
     }
 
     #[inline]
@@ -55,6 +60,27 @@ mod tests {
         let params = params(&[("id", "42")]);
         let parsed: StringParams = params.deserialize().expect("params");
         assert_eq!(parsed, StringParams { id: "42".into() });
+    }
+
+    #[test]
+    fn deserialize_parses_numeric_fields() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct NumericParams {
+            id: u64,
+            post_id: u64,
+        }
+
+        let params = params(&[("id", "42"), ("post_id", "7")]);
+        let parsed: NumericParams = params.deserialize().expect("numeric params");
+        assert_eq!(parsed, NumericParams { id: 42, post_id: 7 });
+    }
+
+    #[test]
+    fn deserialize_preserves_values_verbatim() {
+        let raw = "a%2Fb/c+d&e=f g";
+        let params = params(&[("id", raw)]);
+        let parsed: StringParams = params.deserialize().expect("params");
+        assert_eq!(parsed, StringParams { id: raw.into() });
     }
 
     #[test]
