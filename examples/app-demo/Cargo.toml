@@ -51,6 +51,10 @@ debug = 1
 codegen-units = 1
 lto = "fat"
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+
 [workspace.lints.clippy]
 # Same strict gate as the main workspace. Allow-list mirrors the parent
 # `Cargo.toml` only where the demo legitimately needs the same exemption —
