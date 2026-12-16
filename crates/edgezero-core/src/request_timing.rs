@@ -294,10 +294,6 @@ pub struct PhaseSpan<const N: usize, D = ()> {
     timings: RequestTimings<N, D>,
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl<const N: usize, D> Drop for PhaseSpan<N, D> {
     #[inline]
     fn drop(&mut self) {
