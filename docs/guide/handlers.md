@@ -117,7 +117,7 @@ Portable ordinary JSON extraction defaults to 8 MiB. On Axum, ordinary `Json` an
 See [Axum body-limit configuration](./adapters/axum.md#buffered-json-body-limits).
 
 `json_within(max)` and `ValidatedJsonWithin<T, MAX>` use the lower of the caller cap and the
-Axum ceiling, even without a JSON Content-Type. Generic buffered reads do the same only on
+Axum ceiling; `json_within` does so even without a JSON Content-Type. Generic buffered reads do the same only on
 original `application/json` or `application/*+json` ingress. That includes `body_bytes`,
 `form_within`, the Form family, and pre-dispatch buffered reads. Ordinary Form still asks for
 at most 1 MiB. Other generic reads keep their existing caps. Size overflow returns typed
