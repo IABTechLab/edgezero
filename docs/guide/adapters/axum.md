@@ -913,11 +913,18 @@ EDGEZERO__ADAPTER__JA4_HEADER=x-ja4
 EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.0.2.7
 ```
 
-Both variables must be set together. Entries are CIDRs or bare IPs; startup
-fails on an invalid entry, an empty list or a `/0` network. IPv4-mapped IPv6
-peers and entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as
-`192.0.2.7`; an IPv6 entry covering every mapped address, such as
-`::ffff:0:0/96` or `::/64`, is rejected like `/0`.
+Both variables must be set together. Use a comma-separated list of CIDRs or bare
+IPs. Startup fails if the list exceeds 256 entries (including duplicates) or
+16 KiB (including commas and whitespace). Only spaces and horizontal tabs are
+allowed around entries. Other ASCII control characters, invalid entries and
+empty entries (including a trailing comma) are errors. The error identifies the
+JA4 proxy list without printing the offending entry.
+
+Startup rejects any `/0` network and lists that cover all of IPv4, such as
+`0.0.0.0/1,128.0.0.0/1`. IPv4-mapped IPv6 peers and
+entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as `192.0.2.7`.
+An IPv6 entry covering every mapped address, such as `::ffff:0:0/96` or `::/64`,
+is rejected like `/0`.
 
 | Request                                          | `ctx.ja4()`                                      |
 | ------------------------------------------------ | ------------------------------------------------ |
@@ -961,8 +968,9 @@ they like, so its requests pass the peer check. Use
 [protected CloudFront JA4](#ja4-from-protected-cloudfront) instead.
 :::
 
-In code, build the setting with `TrustedJa4Header::parse(header, cidrs)` and
-pass it to `AxumDevServer::with_trusted_ja4_header`.
+In code, use `TrustedJa4Header::parse(header, cidrs)?` for a string or
+`TrustedJa4Header::new(header, networks)?` for a `HeaderName` and a `Vec<IpNet>`.
+Both validate the allowlist before you pass it to `AxumDevServer::with_trusted_ja4_header`.
 
 The header cannot be `Forwarded` or an `X-Forwarded-*` name. The listener
 removes those before it reads JA4, so startup fails on one, from the variables
