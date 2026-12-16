@@ -141,6 +141,8 @@ web-time = "1"
 worker = { version = "=0.9.0", default-features = false, features = ["http"] }
 wasm-streams = "=0.7.1"
 
+# `unused_dependencies` stays at Cargo's default warning: it flags `worker` and `spin-sdk`,
+# which host tests use, so denying it would fail CI on false positives.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "deny"
 
