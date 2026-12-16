@@ -301,8 +301,7 @@ fn resolve_component_id(
     let component_ids: Vec<String> = doc
         .get("component")
         .and_then(toml_edit::Item::as_table)
-        .map(|tbl| tbl.iter().map(|(key, _)| key.to_owned()).collect())
-        .unwrap_or_default();
+        .map_or_default(|tbl| tbl.iter().map(|(key, _)| key.to_owned()).collect());
     super::validate_component_selection(&component_ids, selector, true)?;
 
     if component_ids.is_empty() {
@@ -2152,8 +2151,7 @@ mod tests {
     fn extract_runtime_config_store_names(doc: &toml_edit::DocumentMut) -> BTreeSet<String> {
         doc.get("key_value_store")
             .and_then(toml_edit::Item::as_table)
-            .map(|tbl| tbl.iter().map(|(key, _)| key.to_owned()).collect())
-            .unwrap_or_default()
+            .map_or_default(|tbl| tbl.iter().map(|(key, _)| key.to_owned()).collect())
     }
 
     /// Extract `[component.<id>].key_value_stores = [...]`
@@ -2166,13 +2164,12 @@ mod tests {
             .and_then(|item| item.get(component_id))
             .and_then(|item| item.get("key_value_stores"))
             .and_then(toml_edit::Item::as_array)
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(toml_edit::Value::as_str)
                     .map(str::to_owned)
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Run `SpinCliAdapter::provision(Local, dry_run=false)`

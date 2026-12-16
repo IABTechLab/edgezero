@@ -461,7 +461,7 @@ mod tests {
         let partition = records.partition("a/").unwrap();
         block_on(async {
             let first = records.list_partition(&partition, None, 1).await.unwrap();
-            assert!(first.keys.is_empty());
+            assert!(first.keys.is_empty(), "{:?}", first.keys);
             assert!(first.cursor.is_some());
             let second = records
                 .list_partition(&partition, first.cursor.as_deref(), 1)

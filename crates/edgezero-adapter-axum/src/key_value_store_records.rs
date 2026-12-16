@@ -9,18 +9,22 @@ use edgezero_core::record_store::{
     Record, RecordBinding, RecordGeneration, RecordPage, RecordPartition, RecordWrite,
     RecordWriteMode, RecordWriteOutcome,
 };
-use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableError};
+use redb::{Legacy, ReadableDatabase as _, ReadableTable as _, TableDefinition, TableError};
 use serde::{Deserialize, Serialize};
 
 use super::PersistentKvStore;
 
 const ROWS: TableDefinition<&str, RecordRow<'static>> = TableDefinition::new("edgezero-records-v1");
+/// The row table as releases before redb 5 encoded it, opened only to recognize such a file.
+const LEGACY_ROWS: TableDefinition<&str, LegacyRecordRow<'static>> =
+    TableDefinition::new("edgezero-records-v1");
 const STATE: TableDefinition<&str, (u64, &str, u32)> =
     TableDefinition::new("edgezero-records-state-v1");
 const STATE_KEY: &str = "state";
 pub(super) const FORMAT: &str = "redb-records-v1";
 
 type RecordRow<'row> = (&'row [u8], Option<&'row str>, u64, Option<u128>);
+type LegacyRecordRow<'row> = (&'row [u8], Option<Legacy<&'row str>>, u64, Option<u128>);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +55,9 @@ pub(super) fn initialize(store: &PersistentKvStore) -> Result<(), KvError> {
     let rows_exist = match read.open_table(ROWS) {
         Ok(_) => true,
         Err(TableError::TableDoesNotExist(_)) => false,
+        Err(TableError::TableTypeMismatch(_)) if read.open_table(LEGACY_ROWS).is_ok() => {
+            return Err(upgrade_required());
+        }
         Err(_) => return Err(KvError::Unavailable),
     };
     let state_exists = match read.open_table(STATE) {
@@ -99,6 +106,10 @@ pub(super) fn initialize(store: &PersistentKvStore) -> Result<(), KvError> {
 
 fn invalid(message: &str) -> KvError {
     KvError::Validation(message.to_owned())
+}
+
+fn upgrade_required() -> KvError {
+    KvError::Internal(super::RecordsUpgradeRequired.into())
 }
 
 fn validate_partition(
@@ -399,7 +410,7 @@ pub(super) fn page(
         .open_table(ROWS)
         .map_err(|_error| KvError::Unavailable)?;
     let mut range = match after.as_deref() {
-        Some(position) => table.range::<&str>((Bound::Excluded(position), Bound::Unbounded)),
+        Some(position) => table.range((Bound::Excluded(position), Bound::Unbounded)),
         None => table.range(prefix..),
     }
     .map_err(|_error| KvError::Unavailable)?;
@@ -888,7 +899,7 @@ mod tests {
         );
         ordinary_put(&store, "a/zzz", b"live", None).expect("should insert live tail");
         let first = page(&store, "a/", None, 1, "partition").expect("should scan first page");
-        assert!(first.keys.is_empty());
+        assert!(first.keys.is_empty(), "{:?}", first.keys);
         assert!(first.cursor.is_some());
         let second =
             page(&store, "a/", first.cursor.as_deref(), 1, "partition").expect("should continue");

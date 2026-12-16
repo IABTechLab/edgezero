@@ -274,7 +274,7 @@ fn capture(
             }
         }
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::lower_hex(&hash.finalize()))
 }
 
 #[cfg(test)]

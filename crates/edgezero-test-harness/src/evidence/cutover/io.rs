@@ -79,7 +79,7 @@ pub(super) fn artifact_hash(root: &Path, name: &str) -> Result<String> {
         digest.update(&bytes[..read]);
     }
     require(total == metadata.len(), "artifact changed while reading")?;
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(crate::lower_hex(&digest.finalize()))
 }
 
 pub(super) fn verified_bytes(root: &Path, reference: &Value, name: &str) -> Result<Vec<u8>> {

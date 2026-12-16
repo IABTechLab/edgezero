@@ -214,7 +214,7 @@ pub(crate) fn synthesise_fastly_toml(crate_name: &str, service_id: Option<&str>)
     use toml_edit::{DocumentMut, Item, Table, value};
 
     // The `name` field spells the adapter crate's Cargo package
-    // name. The caller in `cli/mod.rs` reads this from the
+    // name. The caller in `cli.rs` reads this from the
     // `Cargo.toml` adjacent to the adapter manifest (honouring the
     // operator's `[adapters.fastly.adapter].crate` rename) and
     // falls back to the scaffold convention
