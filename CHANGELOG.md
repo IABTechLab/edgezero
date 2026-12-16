@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### JSON extractors require a JSON Content-Type
+
+- **Breaking:** `Json`, `ValidatedJson` and `ValidatedJsonWithin` reject a request whose
+  `Content-Type` is not `application/json` or `application/*+json` with HTTP 415 and the new
+  `EdgeError::UnsupportedMediaType` (kind `unsupported_media_type`). Clients that omit
+  `Content-Type` or send `text/plain` must now send `application/json`. This stops cross-site
+  HTML forms from posting JSON-shaped bodies to cookie-authenticated handlers.
+  `RequestContext::json_within` still accepts any type for explicit callers. The RFC 9110
+  media-type parser moved from the Axum adapter to `edgezero_core::media_type`.
+
 ### Axum diagnostics and proxy trust
 
 - **Breaking:** Managed Axum hosting now removes raw `Forwarded` and every `X-Forwarded-*`

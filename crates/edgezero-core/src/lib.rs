@@ -37,6 +37,7 @@ pub mod ja4;
 pub mod key_value_store;
 pub mod logging;
 pub mod manifest;
+pub mod media_type;
 pub mod middleware;
 pub mod outbound;
 pub mod params;

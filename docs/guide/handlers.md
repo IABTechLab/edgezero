@@ -97,6 +97,19 @@ async fn login(Json(body): Json<LoginRequest>) -> Text<String> {
 }
 ```
 
+#### Content-Type
+
+`Json`, `ValidatedJson` and `ValidatedJsonWithin` require a `Content-Type` of
+`application/json` or `application/*+json` (parameters such as `charset` are allowed). Any
+other type, or none, is rejected with HTTP 415 `unsupported_media_type` before the body is
+read. This blocks cross-site HTML forms: a form can post a JSON-shaped body as `text/plain`
+without a CORS preflight, and a cookie-authenticated handler would otherwise run it.
+
+`RequestContext::json_within(max)` does not check the Content-Type. Call it directly only
+when you need to accept JSON sent under another type, and protect state-changing handlers
+some other way, such as `SameSite` cookies or a CSRF token.
+`edgezero_core::media_type::has_json_content_type` performs the same check.
+
 #### Buffered body limits
 
 Portable ordinary JSON extraction defaults to 8 MiB. On Axum, ordinary `Json` and

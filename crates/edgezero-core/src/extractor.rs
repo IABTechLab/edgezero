@@ -18,6 +18,7 @@ use crate::context::{DEFAULT_INBOUND_FORM_BYTES, RequestContext};
 use crate::error::{EdgeError, StoreExtractionReason};
 use crate::http::HeaderMap;
 use crate::ingress::CheckedEffectiveHost;
+use crate::media_type::has_json_content_type;
 use crate::secret_store::SecretError;
 use crate::store_registry::{
     BoundConfigStore, BoundKvStore, BoundSecretStore, ConfigRegistry, ConfigStoreBinding,
@@ -40,6 +41,7 @@ where
 {
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
+        require_json_content_type(ctx)?;
         ctx.json_within(ctx.json_body_default()).await.map(Json)
     }
 }
@@ -92,6 +94,7 @@ where
 {
     #[inline]
     async fn from_request(ctx: &RequestContext) -> Result<Self, EdgeError> {
+        require_json_content_type(ctx)?;
         let value: T = ctx.json_within(MAX).await?;
         value.validate().map_err(|err| ctx.validation_error(&err))?;
         Ok(Self(value))
@@ -1777,6 +1780,19 @@ fn first_violation(errors: &validator::ValidationErrors) -> Option<(String, Stri
     out
 }
 
+/// Rejects a body whose Content-Type is not JSON with 415, before reading it.
+/// A cross-site HTML form can send JSON-shaped bodies only as `text/plain`,
+/// form or multipart types, all without a CORS preflight.
+fn require_json_content_type(ctx: &RequestContext) -> Result<(), EdgeError> {
+    if has_json_content_type(ctx.headers()) {
+        Ok(())
+    } else {
+        Err(EdgeError::unsupported_media_type(
+            "expected Content-Type application/json or application/*+json",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1983,6 +1999,7 @@ mod tests {
         let request = request_builder()
             .method(Method::POST)
             .uri("/test")
+            .header("content-type", "application/json")
             .body(body)
             .expect("request");
         RequestContext::new(request, params)
@@ -2087,6 +2104,60 @@ mod tests {
         let ctx = ctx(body, PathParams::default());
         let payload = block_on(Json::<Payload>::from_request(&ctx)).expect("json");
         assert_eq!(payload.0.name, "demo");
+    }
+
+    #[test]
+    fn json_extractors_require_a_json_content_type() {
+        let request = |content_type: Option<&str>| {
+            let mut builder = request_builder().method(Method::POST).uri("/test");
+            if let Some(value) = content_type {
+                builder = builder.header("content-type", value);
+            }
+            let body = Body::json(&ValidatedPayload {
+                name: "demo".into(),
+            })
+            .expect("json body");
+            RequestContext::new(builder.body(body).expect("request"), PathParams::default())
+        };
+        for content_type in [
+            None,
+            Some("text/plain"),
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=x"),
+            Some("text/json"),
+        ] {
+            for result in [
+                block_on(Json::<Payload>::from_request(&request(content_type))).err(),
+                block_on(ValidatedJson::<ValidatedPayload>::from_request(&request(
+                    content_type,
+                )))
+                .err(),
+                block_on(ValidatedJsonWithin::<ValidatedPayload, 64>::from_request(
+                    &request(content_type),
+                ))
+                .err(),
+            ] {
+                let error = result.expect("415");
+                assert_eq!(
+                    error.status(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "{content_type:?}"
+                );
+                assert_eq!(error.kind(), "unsupported_media_type");
+            }
+            // Explicit callers of `json_within` keep accepting any Content-Type.
+            let value: Payload =
+                block_on(request(content_type).json_within(64)).expect("json_within");
+            assert_eq!(value.name, "demo");
+        }
+        for content_type in [
+            "application/json; charset=utf-8",
+            "application/merge-patch+json",
+        ] {
+            let payload = block_on(Json::<Payload>::from_request(&request(Some(content_type))))
+                .expect("json");
+            assert_eq!(payload.0.name, "demo");
+        }
     }
 
     #[test]

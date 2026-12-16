@@ -1597,6 +1597,7 @@ mod tests {
         let request = request_builder()
             .method(Method::POST)
             .uri(path)
+            .header("content-type", "application/json")
             .body(Body::from(json))
             .expect("request");
         RequestContext::new(request, PathParams::default())
