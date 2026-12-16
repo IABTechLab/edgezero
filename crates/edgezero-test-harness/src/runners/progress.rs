@@ -471,7 +471,7 @@ pub(super) fn build(
     let port = net::port()?;
     let command = if name == "fastly" {
         let config = run.join("fastly.toml");
-        fs::copy(package.join("fastly.toml"), &config)?;
+        fs::copy(package.join("fastly.fixture.toml"), &config)?;
         fastly_command(&exe, &config, run, fastly_variant, port)?
     } else {
         let exe = if name == "axum" { &artifact_path } else { &exe };
