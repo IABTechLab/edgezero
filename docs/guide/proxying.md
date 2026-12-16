@@ -157,11 +157,19 @@ let policy = request.cache_policy_setting();
 Fastly extends origin response surrogate keys without a TTL/stale override. Origin
 `private`/`no-store` remains origin policy; tags are not permission to cache a private response.
 A tag list must contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e`
-and are separated by ASCII spaces. A malformed or empty list returns `BadRequest` before
-body polling or provider I/O. No keys are filtered or deduplicated, and EdgeZero adds no size
-or count limit. Parse application strings into `HeaderValue` at their boundary, but note that
-a successful conversion does not validate the tag list. If the application requires purge
-tags, do not silently fall back to untagged default caching.
+and are separated by ASCII spaces. Shared preflight enforces
+[Fastly’s limits](https://www.fastly.com/documentation/reference/http/http-headers/Surrogate-Key/):
+at most 1,024 bytes per key and 16,384 bytes for the application-supplied value, including
+all spaces. Empty, malformed or oversized lists return `BadRequest` before body polling or
+provider I/O. EdgeZero preserves spacing and duplicate keys.
+
+Preflight cannot account for keys added by the origin. If both sources supply keys, verify
+the combined cache and purge behavior on hosted Fastly. Fastly can ignore the key that
+exceeds a limit and all subsequent keys.
+
+Parse application strings into `HeaderValue` at their boundary, but note that a successful
+conversion does not validate the tag list. If the application requires purge tags, do not
+silently fall back to untagged default caching.
 
 The enum cannot combine a tag with `Bypass`, because Fastly's tag setter clears pass mode.
 Replacing a cache policy replaces that whole selection. The enum is `Clone`, not `Copy`;

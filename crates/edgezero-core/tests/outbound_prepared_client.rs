@@ -399,12 +399,22 @@ mod tests {
         }
     }
 
+    fn surrogate_keys_at_limits() -> String {
+        let keys = format!("{}{}", "x".repeat(1024), " a ".repeat(5120));
+        assert_eq!(keys.len(), 16 * 1024);
+        keys
+    }
+
     #[test]
-    fn tagged_metadata_survives_send_begin_and_batch_preparation() {
+    fn surrogate_keys_at_limits_survive_preparation_in_every_mode() {
+        use std::convert::Infallible;
+
+        use edgezero_core::OutboundRedirectLimit;
+
         let fixture = Fixture::new();
         let client = fixture.client(false);
         let policy = OutboundCachePolicy::PlatformDefaultWithSurrogateKey(
-            HeaderValue::from_static("example-all example-reader-0123"),
+            HeaderValue::from_bytes(surrogate_keys_at_limits().as_bytes()).expect("valid keys"),
         );
         let request = || {
             OutboundRequest::post("https://origin.example.com/resource?signature=literal%2Fvalue")
@@ -417,13 +427,20 @@ mod tests {
         drop(block_on(client.send(request())).expect("send"));
         let pending = block_on(client.begin(request())).expect("begin");
         drop(block_on(pending.collect()).expect("begun response"));
+        let follow = block_on(client.follow(
+            request(),
+            OutboundRedirectLimit::new(1).expect("limit"),
+            |_| -> Result<_, Infallible> { panic!("fixture does not redirect") },
+        ));
+        drop(follow.expect("follow"));
         let cutoff = fixture.clock.clock().deadline_after(Duration::from_secs(1));
         drop(block_on(client.send_all_until(vec![request()], cutoff)).expect("batch"));
         let recording = fixture.state.lock().expect("recording");
-        assert_eq!(recording.requests.len(), 3);
+        assert_eq!(recording.requests.len(), 4);
         for (record, mode) in recording.requests.iter().zip([
             OutboundSendMode::Send,
             OutboundSendMode::Begin,
+            OutboundSendMode::Follow,
             OutboundSendMode::Batch,
         ]) {
             assert_eq!(record.mode, mode);
@@ -438,7 +455,7 @@ mod tests {
             );
             assert_eq!(record.uri.query(), Some("signature=literal%2Fvalue"));
         }
-        assert_eq!(recording.exchanges_released, 3);
+        assert_eq!(recording.exchanges_released, 4);
     }
 
     #[test]
@@ -456,6 +473,9 @@ mod tests {
             b"bad-\xff",
             b"first caf\xc3\xa9 last",
             b"first bad\tkey last",
+            "x".repeat(1025).as_bytes(),
+            format!("first {} last", "x".repeat(1025)).as_bytes(),
+            format!("{} ", surrogate_keys_at_limits()).as_bytes(),
         ] {
             let request = || {
                 OutboundRequest::get("https://origin.example.com/resource")
