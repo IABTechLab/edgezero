@@ -10,10 +10,6 @@ static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 struct PendingFile(PathBuf);
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "ordinary file cleanup needs only Drop::drop"
-)]
 impl Drop for PendingFile {
     fn drop(&mut self) {
         drop(fs::remove_file(&self.0));
