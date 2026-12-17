@@ -26,35 +26,39 @@ check() {
 work=$(mktemp -d)
 
 # 1. A mutated file is restored to its original content.
-printf 'original\n' > "$work/f"
-reset_backups; backup_in_tree "$work/f"
-printf 'mutated\n' > "$work/f"
+printf 'original\n' >"$work/f"
+reset_backups
+backup_in_tree "$work/f"
+printf 'mutated\n' >"$work/f"
 restore_backups
 check "content-restore" "$(cat "$work/f")" "original"
 
 # 2. A present-but-EMPTY file is preserved (not deleted).
-: > "$work/empty"
-reset_backups; backup_in_tree "$work/empty"
-printf 'junk\n' > "$work/empty"
+: >"$work/empty"
+reset_backups
+backup_in_tree "$work/empty"
+printf 'junk\n' >"$work/empty"
 restore_backups
 check "empty-still-exists" "$([ -f "$work/empty" ] && echo yes || echo no)" "yes"
-check "empty-still-empty" "$(wc -c < "$work/empty" | tr -d ' ')" "0"
+check "empty-still-empty" "$(wc -c <"$work/empty" | tr -d ' ')" "0"
 
 # 3. An originally-ABSENT file the smoke creates is removed on restore.
-reset_backups; backup_in_tree "$work/absent"
-printf 'created\n' > "$work/absent"
+reset_backups
+backup_in_tree "$work/absent"
+printf 'created\n' >"$work/absent"
 restore_backups
 check "absent-removed" "$([ -e "$work/absent" ] && echo yes || echo no)" "no"
 
 # 4. A directory is restored exactly: mutated files reverted, added files
 #    dropped, deleted files restored.
 mkdir -p "$work/d/sub"
-printf 'a\n' > "$work/d/a"
-printf 'b\n' > "$work/d/sub/b"
-reset_backups; backup_in_tree "$work/d"
-printf 'mutated\n' > "$work/d/a"
+printf 'a\n' >"$work/d/a"
+printf 'b\n' >"$work/d/sub/b"
+reset_backups
+backup_in_tree "$work/d"
+printf 'mutated\n' >"$work/d/a"
 rm "$work/d/sub/b"
-printf 'extra\n' > "$work/d/added"
+printf 'extra\n' >"$work/d/added"
 restore_backups
 check "dir-file-reverted" "$(cat "$work/d/a")" "a"
 check "dir-deleted-restored" "$(cat "$work/d/sub/b")" "b"
@@ -63,7 +67,7 @@ check "dir-added-dropped" "$([ -e "$work/d/added" ] && echo yes || echo no)" "no
 # 5. FAIL-CLOSED backup: a failing `cp` must abort (exit 1) and leave the
 #    original UNTOUCHED -- never record an empty/partial backup that restore
 #    could later write back over the file.
-printf 'precious\n' > "$work/g"
+printf 'precious\n' >"$work/g"
 (
   # Shadow `cp` so the capture fails; the subshell isolates the exit 1.
   cp() { return 1; }
@@ -79,11 +83,12 @@ check "fail-closed-original-intact" "$(cat "$work/g")" "precious"
 #    metadata (backup path) for recovery. Runs in the PARENT process (not a
 #    subshell) so the retained-metadata mutation is actually observable.
 mkdir -p "$work/live/sub"
-printf 'live-a\n' > "$work/live/a"
-reset_backups; backup_in_tree "$work/live"
+printf 'live-a\n' >"$work/live/a"
+reset_backups
+backup_in_tree "$work/live"
 retained_back="${BK_BACK[0]}"
-printf 'mutated\n' > "$work/live/a"
-cp() { return 1; }   # shadow cp so restore staging fails
+printf 'mutated\n' >"$work/live/a"
+cp() { return 1; } # shadow cp so restore staging fails
 restore_rc=0
 restore_backups 2>/dev/null || restore_rc=$?
 unset -f cp
@@ -96,18 +101,19 @@ reset_backups
 # 8. A path CONTAINING the old `::` delimiter must restore correctly and
 #    must NOT truncate to (and delete) an unrelated ancestor path.
 mkdir -p "$work/proj::review"
-printf 'kept\n' > "$work/proj::review/f"
+printf 'kept\n' >"$work/proj::review/f"
 mkdir -p "$work/proj"
-printf 'unrelated\n' > "$work/proj/keep"
-reset_backups; backup_in_tree "$work/proj::review/f"
-printf 'mutated\n' > "$work/proj::review/f"
+printf 'unrelated\n' >"$work/proj/keep"
+reset_backups
+backup_in_tree "$work/proj::review/f"
+printf 'mutated\n' >"$work/proj::review/f"
 restore_backups
 check "delimiter-path-restored" "$(cat "$work/proj::review/f")" "kept"
 check "delimiter-path-no-collateral" "$([ -f "$work/proj/keep" ] && echo yes || echo no)" "yes"
 
 # 7. SYMLINK capture is refused (exit 1) and the link + its target are left
 #    untouched, so `cp` can't follow the link and lose its identity.
-printf 'target-content\n' > "$work/target"
+printf 'target-content\n' >"$work/target"
 ln -s "$work/target" "$work/link"
 (
   reset_backups
@@ -123,9 +129,15 @@ check "symlink-target-untouched" "$(cat "$work/target")" "target-content"
 #    unrelated service that happens to hold the configured port.
 lsof_calls=0
 kill_calls=0
-lsof() { lsof_calls=$((lsof_calls + 1)); return 0; }
-kill() { kill_calls=$((kill_calls + 1)); return 0; }
-pkill() { kill_calls=$((kill_calls + 1)); return 0; }
+lsof() {
+  lsof_calls=$((lsof_calls + 1)); return 0
+}
+kill() {
+  kill_calls=$((kill_calls + 1)); return 0
+}
+pkill() {
+  kill_calls=$((kill_calls + 1)); return 0
+}
 smoke_stop_server "" "65535"
 stop_rc=$?
 unset -f lsof kill pkill
@@ -157,14 +169,14 @@ ROOT_DIR="$work/fixture"
 # shellcheck source=scripts/lib/smoke_warmup.sh
 . "$DIR/smoke_warmup.sh"
 
-registered_has() {  # $1 = path; true if present in BK_ORIG
+registered_has() { # $1 = path; true if present in BK_ORIG
   local p
   for p in ${BK_ORIG[@]+"${BK_ORIG[@]}"}; do
     [ "$p" = "$1" ] && return 0
   done
   return 1
 }
-has() {  # convenience: echo yes/no for a path's registration
+has() { # convenience: echo yes/no for a path's registration
   registered_has "$1" && echo yes || echo no
 }
 
@@ -175,59 +187,64 @@ SP="$DEMO_DIR/crates/app-demo-adapter-spin"
 
 # `.edgezero/` is created by EVERY adapter's provision (provision.lock), so
 # it must be registered no matter which adapter is warmed up.
-reset_backups; smoke_backup_provision_local axum
-check "provset-axum-edgezero"   "$(has "$DEMO_DIR/.edgezero")" "yes"
-check "provset-axum-toml"       "$(has "$AX/axum.toml")"       "yes"
+reset_backups
+smoke_backup_provision_local axum
+check "provset-axum-edgezero" "$(has "$DEMO_DIR/.edgezero")" "yes"
+check "provset-axum-toml" "$(has "$AX/axum.toml")" "yes"
 
-reset_backups; smoke_backup_provision_local cloudflare
-check "provset-cf-edgezero"     "$(has "$DEMO_DIR/.edgezero")" "yes"
-check "provset-cf-wrangler"     "$(has "$CF/wrangler.toml")"   "yes"
-check "provset-cf-devvars"      "$(has "$CF/.dev.vars")"       "yes"
-check "provset-cf-wranglerdir"  "$(has "$CF/.wrangler")"       "yes"
+reset_backups
+smoke_backup_provision_local cloudflare
+check "provset-cf-edgezero" "$(has "$DEMO_DIR/.edgezero")" "yes"
+check "provset-cf-wrangler" "$(has "$CF/wrangler.toml")" "yes"
+check "provset-cf-devvars" "$(has "$CF/.dev.vars")" "yes"
+check "provset-cf-wranglerdir" "$(has "$CF/.wrangler")" "yes"
 
 # The `cf` alias must resolve to the same cloudflare set.
-reset_backups; smoke_backup_provision_local cf
-check "provset-cfalias-wrangler" "$(has "$CF/wrangler.toml")"  "yes"
+reset_backups
+smoke_backup_provision_local cf
+check "provset-cfalias-wrangler" "$(has "$CF/wrangler.toml")" "yes"
 
-reset_backups; smoke_backup_provision_local fastly
+reset_backups
+smoke_backup_provision_local fastly
 check "provset-fastly-edgezero" "$(has "$DEMO_DIR/.edgezero")" "yes"
-check "provset-fastly-toml"     "$(has "$FA/fastly.toml")"     "yes"
+check "provset-fastly-toml" "$(has "$FA/fastly.toml")" "yes"
 
-reset_backups; smoke_backup_provision_local spin
-check "provset-spin-edgezero"   "$(has "$DEMO_DIR/.edgezero")" "yes"
-check "provset-spin-toml"       "$(has "$SP/spin.toml")"       "yes"
-check "provset-spin-runtime"    "$(has "$SP/runtime-config.toml")" "yes"
-check "provset-spin-env"        "$(has "$SP/.env")"            "yes"
-check "provset-spin-spindir"    "$(has "$SP/.spin")"           "yes"
+reset_backups
+smoke_backup_provision_local spin
+check "provset-spin-edgezero" "$(has "$DEMO_DIR/.edgezero")" "yes"
+check "provset-spin-toml" "$(has "$SP/spin.toml")" "yes"
+check "provset-spin-runtime" "$(has "$SP/runtime-config.toml")" "yes"
+check "provset-spin-env" "$(has "$SP/.env")" "yes"
+check "provset-spin-spindir" "$(has "$SP/.spin")" "yes"
 reset_backups
 
 # Non-listening grandchildren must stop before restoration, even when TERM
 # is ignored. No port is supplied: this contract cannot depend on lsof.
 tree="$work/owned-tree"
 mkdir -p "$tree"
-cat > "$tree/leaf.sh" <<'SH'
+cat >"$tree/leaf.sh" <<'SH'
 trap '' TERM
 printf '%s\n' "$$" > "$1/leaf.pid"
 while [ ! -e "$1/release" ]; do sleep 0.02; done
 printf 'survivor-flush\n' > "$1/state"
 printf done > "$1/done"
 SH
-cat > "$tree/middle.sh" <<'SH'
+cat >"$tree/middle.sh" <<'SH'
 bash "$1/leaf.sh" "$1" &
 wait
 SH
-cat > "$tree/wrapper.sh" <<'SH'
+cat >"$tree/wrapper.sh" <<'SH'
 bash "$1/middle.sh" "$1" &
 wait
 SH
-printf original > "$tree/state"
+printf original >"$tree/state"
 backup_in_tree "$tree/state"
-printf mutated > "$tree/state"
+printf mutated >"$tree/state"
 bash "$tree/wrapper.sh" "$tree" &
 wrapper=$!
 sleep 30 &
 sibling=$!
-for ((attempt=0; attempt<250; attempt++)); do
+for ((attempt = 0; attempt < 250; attempt++)); do
   [ -f "$tree/leaf.pid" ] && break
   sleep 0.02
 done
@@ -237,11 +254,11 @@ if [ -f "$tree/leaf.pid" ]; then
   stopped=$?
   check "complete-tree-stop-succeeds" "$stopped" "0"
   leaf_state=$(ps -o stat= -p "$leaf" 2>/dev/null | tr -d ' ' || true)
-  case "$leaf_state" in ""|Z*|X*) leaf_stopped=yes ;; *) leaf_stopped=no ;; esac
+  case "$leaf_state" in "" | Z* | X*) leaf_stopped=yes ;; *) leaf_stopped=no ;; esac
   check "term-ignoring-grandchild-stopped" "$leaf_stopped" "yes"
   if [ "$stopped" -eq 0 ]; then restore_backups; fi
-  : > "$tree/release"
-  for ((attempt=0; attempt<50; attempt++)); do
+  : >"$tree/release"
+  for ((attempt = 0; attempt < 50; attempt++)); do
     [ -f "$tree/done" ] && break
     sleep 0.02
   done
@@ -272,13 +289,13 @@ wait "$uninspected" 2>/dev/null || true
 # state after its teardown helper reports failure.
 for script in smoke_test_config.sh smoke_test_kv.sh smoke_test_secrets.sh smoke_test_config_key_override.sh; do
   marker="$work/$script.restored"
-  sed -n '/^cleanup() {$/,/^}$/p' "$DIR/../$script" > "$work/cleanup-under-test.sh"
+  sed -n '/^cleanup() {$/,/^}$/p' "$DIR/../$script" >"$work/cleanup-under-test.sh"
   (
     # shellcheck disable=SC1090
     . "$work/cleanup-under-test.sh"
     smoke_stop_server() { return 1; }
     stop_server() { return 1; }
-    restore_backups() { : > "$marker"; }
+    restore_backups() { : >"$marker"; }
     export SERVER_PID=unused PORT=unused
     cleanup
   )

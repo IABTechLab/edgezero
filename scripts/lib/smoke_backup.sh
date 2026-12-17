@@ -15,9 +15,9 @@
 # `::`-joined string -- an operator checkout path can legitimately contain
 # `::` (e.g. `/tmp/project::review`), and splitting on `::` truncated the
 # path and fed the wrong value to `rm -rf`.
-BK_ORIG=()     # the in-tree path that was backed up
-BK_EXISTED=()  # "1" if it existed at capture, "0" if absent
-BK_BACK=()     # the temp path holding the captured copy ("" when absent)
+BK_ORIG=()    # the in-tree path that was backed up
+BK_EXISTED=() # "1" if it existed at capture, "0" if absent
+BK_BACK=()    # the temp path holding the captured copy ("" when absent)
 
 # Clear all recorded backups. Used by tests between cases.
 reset_backups() {
@@ -59,7 +59,7 @@ smoke_live_owned_pids() {
 smoke_stop_server() {
   local pid="$1" port="${2:-}"
   [ -n "$pid" ] || return 0
-  case "$pid" in *[!0-9]*|0|1) return 1 ;; esac
+  case "$pid" in *[!0-9]* | 0 | 1) return 1 ;; esac
   local snapshot owned target live waited
   snapshot=$(ps -eo pid=,ppid=) || {
     printf 'FATAL: cannot inspect owned server descendants; backups will not be restored.\n' >&2
@@ -81,13 +81,13 @@ smoke_stop_server() {
     }
   ' | sort -rn | awk '!seen[$2]++ { print $2 }') || return 1
   for target in $owned; do kill -TERM "$target" 2>/dev/null || true; done
-  for ((waited=0; waited<50; waited++)); do
+  for ((waited = 0; waited < 50; waited++)); do
     live=$(smoke_live_owned_pids "$owned") || return 1
     [ -n "$live" ] || break
     sleep 0.1
   done
   for target in $live; do kill -KILL "$target" 2>/dev/null || true; done
-  for ((waited=0; waited<20; waited++)); do
+  for ((waited = 0; waited < 20; waited++)); do
     live=$(smoke_live_owned_pids "$owned") || return 1
     [ -n "$live" ] || break
     sleep 0.1
@@ -240,7 +240,7 @@ restore_backups() {
   # Entries that FAIL to restore are RETAINED (their backup paths kept) so a
   # retry / manual recovery isn't orphaned; successful ones are dropped.
   local -a f_orig=() f_existed=() f_back=()
-  for (( i=${#BK_ORIG[@]}-1; i>=0; i-- )); do
+  for ((i = ${#BK_ORIG[@]} - 1; i >= 0; i--)); do
     if restore_one "${BK_ORIG[$i]}" "${BK_EXISTED[$i]}" "${BK_BACK[$i]}"; then
       continue
     fi

@@ -25,7 +25,7 @@ validate_member_path() {
   local path="$1" label="$2" part
   [[ "$path" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "$label has an invalid path"
   case "$path" in
-    /* | *\\* | */ | ./* | *//* ) fail "$label has a non-normalized path" ;;
+    /* | *\\* | */ | ./* | *//*) fail "$label has a non-normalized path" ;;
   esac
   IFS=/ read -r -a parts <<<"$path"
   for part in "${parts[@]}"; do

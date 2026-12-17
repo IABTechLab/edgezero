@@ -145,9 +145,9 @@ start_server() {
       (cd "$DEMO_DIR" && cargo build -p app-demo-adapter-axum 2>&1)
       echo "==> Starting Axum adapter on port $PORT..."
       smoke_require_port_free "$PORT"
-      (cd "$DEMO_DIR" && \
+      (cd "$DEMO_DIR" &&
         EDGEZERO__SECRETS__SMOKE_SECRET="$SMOKE_SECRET_VALUE" \
-        cargo run -p app-demo-adapter-axum 2>&1) &
+          cargo run -p app-demo-adapter-axum 2>&1) &
       SERVER_PID=$!
       ;;
     fastly)
@@ -161,7 +161,7 @@ start_server() {
       # declares typed secrets (demo_api_token), so inject this one and
       # map it to the exported $SMOKE_SECRET env var. fastly.toml was
       # backed up before warm-up; cleanup restores it.
-      cat >> "$FASTLY_TOML_FILE" <<'TOML'
+      cat >>"$FASTLY_TOML_FILE" <<'TOML'
 
 [[local_server.secret_stores.default]]
 key = "SMOKE_SECRET"
@@ -179,7 +179,7 @@ TOML
         exit 1
       }
       # `.dev.vars` was backed up before warm-up; cleanup restores it.
-      printf '%s=%s\n' "$SMOKE_SECRET_NAME" "$SMOKE_SECRET_VALUE" > "$DEV_VARS_FILE"
+      printf '%s=%s\n' "$SMOKE_SECRET_NAME" "$SMOKE_SECRET_VALUE" >"$DEV_VARS_FILE"
       echo "==> Starting Cloudflare wrangler dev on port $PORT..."
       smoke_require_port_free "$PORT"
       (cd "$DEMO_DIR" && wrangler dev --cwd crates/app-demo-adapter-cloudflare --port "$PORT" 2>&1) &
@@ -260,9 +260,9 @@ PY
       # `sessions`, `cache`) — Spin's runtime needs the file or
       # `spin up` aborts with `unknown key_value_stores label
       # <name>` before secrets are exercised.
-      (cd "$DEMO_DIR/crates/app-demo-adapter-spin" && \
+      (cd "$DEMO_DIR/crates/app-demo-adapter-spin" &&
         SPIN_VARIABLE_SMOKE_SECRET="$SMOKE_SECRET_VALUE" \
-        spin up --listen "127.0.0.1:$PORT" \
+          spin up --listen "127.0.0.1:$PORT" \
           --runtime-config-file runtime-config.toml 2>&1) &
       SERVER_PID=$!
       ;;

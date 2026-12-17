@@ -143,7 +143,9 @@ check_contains() {
 wait_for_port() {
   local max_wait=60 waited=0
   until curl -s -o /dev/null "http://127.0.0.1:${PORT}/" 2>/dev/null; do
-    kill -0 "$SERVER_PID" 2>/dev/null || { echo "server exited early" >&2; return 1; }
+    kill -0 "$SERVER_PID" 2>/dev/null || {
+      echo "server exited early" >&2; return 1
+    }
     sleep 1
     waited=$((waited + 1))
     if [ "$waited" -ge "$max_wait" ]; then
@@ -155,7 +157,7 @@ wait_for_port() {
 
 write_default_blob() {
   local tmp="$1"
-  cat > "$tmp/app-demo.toml" <<'TOML'
+  cat >"$tmp/app-demo.toml" <<'TOML'
 api_token = "demo_api_token"
 greeting = "default-blob"
 vault = "default"
@@ -170,7 +172,7 @@ TOML
 
 write_staging_blob() {
   local tmp="$1"
-  cat > "$tmp/app-demo.toml" <<'TOML'
+  cat >"$tmp/app-demo.toml" <<'TOML'
 api_token = "demo_api_token"
 greeting = "staging-blob"
 vault = "default"
@@ -240,7 +242,7 @@ seed_secret_for_adapter() {
       local dev_vars="$DEMO_DIR/crates/app-demo-adapter-cloudflare/.dev.vars"
       # `.dev.vars` was backed up BEFORE warm-up (see the per-row backup
       # block), so it is safe to overwrite here; cleanup restores it.
-      printf 'demo_api_token="resolved-token"\n' > "$dev_vars"
+      printf 'demo_api_token="resolved-token"\n' >"$dev_vars"
       return 0
       ;;
     fastly)
@@ -317,8 +319,8 @@ boot_runtime() {
           printf 'EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY="%s"\n' \
             "$EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY"
         fi
-      } > "$cf_dev_vars"
-      (cd "$DEMO_DIR/crates/app-demo-adapter-cloudflare" && \
+      } >"$cf_dev_vars"
+      (cd "$DEMO_DIR/crates/app-demo-adapter-cloudflare" &&
         wrangler dev --local --port "$PORT" 2>&1) &
       ;;
     fastly)
@@ -333,9 +335,9 @@ boot_runtime() {
       # hyphens in the filename (`app-demo-adapter-fastly.wasm`,
       # not `app_demo_adapter_fastly.wasm`).
       #
-      (cd "$DEMO_DIR/crates/app-demo-adapter-fastly" && \
+      (cd "$DEMO_DIR/crates/app-demo-adapter-fastly" &&
         DEMO_API_TOKEN=resolved-token \
-        viceroy serve -C fastly.toml --addr "127.0.0.1:${PORT}" \
+          viceroy serve -C fastly.toml --addr "127.0.0.1:${PORT}" \
           "$DEMO_DIR/target/wasm32-wasip1/debug/app-demo-adapter-fastly.wasm" 2>&1) &
       ;;
     spin)
@@ -353,14 +355,15 @@ boot_runtime() {
         spin_env_args=(--env "EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY=${EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY}")
       fi
       # Empty-array-safe expansion for bash 3.2 under `set -u`.
-      (cd "$DEMO_DIR/crates/app-demo-adapter-spin" && \
+      (cd "$DEMO_DIR/crates/app-demo-adapter-spin" &&
         SPIN_VARIABLE_DEMO_API_TOKEN=resolved-token \
-        spin up --listen "127.0.0.1:${PORT}" \
+          spin up --listen "127.0.0.1:${PORT}" \
           --runtime-config-file runtime-config.toml \
           ${spin_env_args[@]+"${spin_env_args[@]}"} 2>&1) &
       ;;
     *)
-      echo "unknown adapter: $adapter" >&2; return 1 ;;
+      echo "unknown adapter: $adapter" >&2; return 1
+      ;;
   esac
   SERVER_PID=$!
   wait_for_port
@@ -448,7 +451,7 @@ for suite in "${SUITES[@]}"; do
     cleanup
     rm -rf "$tmp"
     trap cleanup EXIT
-  trap 'cleanup; exit 130' INT TERM
+    trap 'cleanup; exit 130' INT TERM
     continue
   fi
 
@@ -497,13 +500,13 @@ for suite in "${SUITES[@]}"; do
   # always 404 on the blob model. Only /config/typed proves the
   # extractor read the right blob.
   if ! EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY=app_config_staging \
-      boot_runtime "$adapter"; then
+    boot_runtime "$adapter"; then
     printf '  FAIL  %s row: runtime failed to boot (staging step)\n' "$adapter" >&2
     FAIL=$((FAIL + 1))
     cleanup
     rm -rf "$tmp"
     trap cleanup EXIT
-  trap 'cleanup; exit 130' INT TERM
+    trap 'cleanup; exit 130' INT TERM
     continue
   fi
   result=$(curl -s "http://127.0.0.1:${PORT}/config/typed")
@@ -519,7 +522,7 @@ for suite in "${SUITES[@]}"; do
     cleanup
     rm -rf "$tmp"
     trap cleanup EXIT
-  trap 'cleanup; exit 130' INT TERM
+    trap 'cleanup; exit 130' INT TERM
     continue
   fi
 
@@ -531,7 +534,7 @@ for suite in "${SUITES[@]}"; do
     cleanup
     rm -rf "$tmp"
     trap cleanup EXIT
-  trap 'cleanup; exit 130' INT TERM
+    trap 'cleanup; exit 130' INT TERM
     continue
   fi
   result=$(curl -s "http://127.0.0.1:${PORT}/config/typed")
@@ -567,7 +570,7 @@ else
   # so the chunked path fires.
   big_greeting=$(printf 'large-fastly-blob-%.0s' {1..500})
 
-  cat > "$tmp/app-demo-large.toml" <<TOML
+  cat >"$tmp/app-demo-large.toml" <<TOML
 api_token = "demo_api_token"
 greeting = "${big_greeting}"
 vault = "default"
@@ -631,7 +634,7 @@ else
   trap 'cleanup; rm -rf "$cloud_fixture"; exit 130' INT TERM
   mkdir -p "$cloud_fixture/adapter"
   cp "$DEMO_DIR/crates/app-demo-adapter-spin/Cargo.toml" "$cloud_fixture/adapter/Cargo.toml"
-  cat > "$cloud_fixture/edgezero.toml" <<'TOML'
+  cat >"$cloud_fixture/edgezero.toml" <<'TOML'
 [app]
 name = "app-demo"
 [adapters.spin.adapter]
@@ -651,16 +654,16 @@ TOML
   (cd "$DEMO_DIR" && cargo run --quiet -p app-demo-cli -- \
     config diff --adapter spin --format unified \
     --manifest "$cloud_fixture/edgezero.toml" \
-    --app-config "$cloud_fixture/app-demo.toml") > "$cloud_fixture/diff.log" 2>&1 || diff_status=$?
+    --app-config "$cloud_fixture/app-demo.toml") >"$cloud_fixture/diff.log" 2>&1 || diff_status=$?
   check "spin cloud diff reports unsupported" "2" "$diff_status"
   check_contains "spin cloud diff names unsupported read" \
     'Spin Cloud key-value CLI exposes no `get`' "$(cat "$cloud_fixture/diff.log")"
 
   # Cloud supports writes despite the unsupported read-back operation.
   if (cd "$DEMO_DIR" && cargo run --quiet -p app-demo-cli -- \
-        config push --adapter spin --key app_config_staging --yes \
-        --manifest "$cloud_fixture/edgezero.toml" \
-        --app-config "$cloud_fixture/app-demo.toml" >/dev/null 2>&1); then
+    config push --adapter spin --key app_config_staging --yes \
+    --manifest "$cloud_fixture/edgezero.toml" \
+    --app-config "$cloud_fixture/app-demo.toml" >/dev/null 2>&1); then
     check "spin cloud --yes push succeeds (write-only)" "ok" "ok"
   else
     check "spin cloud --yes push succeeds (write-only)" "ok" "failed"

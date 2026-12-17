@@ -47,7 +47,7 @@ probe_capabilities() {
     help=$(env -i PATH="/usr/bin:/bin" HOME="${HOME:-/tmp}" "$cli" "${command[@]}" --help 2>&1) ||
       fail "application CLI does not support '${command[*]} --help' required by lifecycle protocol $protocol"
     while IFS= read -r expected; do
-    awk -v flag="$expected" '
+      awk -v flag="$expected" '
       {
         for (field = 1; field <= NF; field++) {
           if ($field == flag || index($field, flag "=") == 1) found = 1
@@ -55,7 +55,7 @@ probe_capabilities() {
       }
       END { exit !found }
     ' <<<"$help" ||
-      fail "application CLI '${command[*]} --help' lacks '$expected' required by lifecycle protocol $protocol"
+        fail "application CLI '${command[*]} --help' lacks '$expected' required by lifecycle protocol $protocol"
     done < <(jq -r ".probes[$index].required_flags[]" "$capabilities")
   done
 }

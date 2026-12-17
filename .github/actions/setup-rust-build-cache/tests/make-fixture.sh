@@ -6,7 +6,9 @@ mode="${1:?fixture mode is required}"
 [[ "$mode" == seed || "$mode" == next ]] || exit 2
 fixture="${GITHUB_WORKSPACE:?}/cache-restore-fixture"
 fixture_id="${CACHE_FIXTURE_ID:-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}}"
-[[ "$fixture_id" =~ ^[0-9]+-[0-9]+$ ]] || { printf 'invalid cache fixture ID\n' >&2; exit 2; }
+[[ "$fixture_id" =~ ^[0-9]+-[0-9]+$ ]] || {
+  printf 'invalid cache fixture ID\n' >&2; exit 2
+}
 mkdir -p "$fixture/src"
 printf '[package]\nname = "edgezero-cache-probe"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n' >"$fixture/Cargo.toml"
 printf 'version = 3\n[[package]]\nname = "edgezero-cache-probe"\nversion = "0.1.0"\n' >"$fixture/Cargo.lock"

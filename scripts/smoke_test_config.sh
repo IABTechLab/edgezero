@@ -120,7 +120,7 @@ case "$ADAPTER" in
       fastly compute serve -C crates/app-demo-adapter-fastly 2>&1) &
     SERVER_PID=$!
     ;;
-  cloudflare|cf)
+  cloudflare | cf)
     PORT=8787
     command -v wrangler >/dev/null 2>&1 || {
       echo "wrangler is required. Install with 'npm i -g wrangler'" >&2
@@ -137,7 +137,7 @@ case "$ADAPTER" in
     # up before warm-up (see the pre-warm-up backup block) and is restored
     # on exit.
     printf 'demo_api_token="%s"\n' "$DEMO_SECRET_VALUE" \
-      > "$DEMO_DIR/crates/app-demo-adapter-cloudflare/.dev.vars"
+      >"$DEMO_DIR/crates/app-demo-adapter-cloudflare/.dev.vars"
     echo "==> Starting Cloudflare wrangler dev on port $PORT..."
     smoke_require_port_free "$PORT"
     (cd "$DEMO_DIR" && wrangler dev --cwd crates/app-demo-adapter-cloudflare --port "$PORT" 2>&1) &
@@ -167,9 +167,9 @@ case "$ADAPTER" in
     # flag, `spin up` aborts with `unknown key_value_stores label
     # <name>` before the server is ready. `SPIN_VARIABLE_DEMO_API_TOKEN`
     # supplies the `demo_api_token` secret /config/typed resolves.
-    (cd "$DEMO_DIR/crates/app-demo-adapter-spin" && \
+    (cd "$DEMO_DIR/crates/app-demo-adapter-spin" &&
       SPIN_VARIABLE_DEMO_API_TOKEN="$DEMO_SECRET_VALUE" \
-      spin up --listen "127.0.0.1:$PORT" \
+        spin up --listen "127.0.0.1:$PORT" \
         --runtime-config-file runtime-config.toml 2>&1) &
     SERVER_PID=$!
     ;;
@@ -188,7 +188,9 @@ echo "==> Waiting for server at $BASE ..."
 MAX_WAIT=60
 WAITED=0
 until curl -s -o /dev/null "$BASE/" 2>/dev/null; do
-  kill -0 "$SERVER_PID" 2>/dev/null || { echo "Server process exited early" >&2; exit 1; }
+  kill -0 "$SERVER_PID" 2>/dev/null || {
+    echo "Server process exited early" >&2; exit 1
+  }
   sleep 1
   WAITED=$((WAITED + 1))
   if [ "$WAITED" -ge "$MAX_WAIT" ]; then
