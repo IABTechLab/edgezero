@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn cursor_past_last_key_yields_empty_page() {
         let page = paginate_keys(keys(&["a", "b"]), "", Some("zzz"), 10, 100).expect("page");
-        assert!(page.keys.is_empty());
+        assert!(page.keys.is_empty(), "{:?}", page.keys);
         assert_eq!(page.cursor, None);
     }
 }
