@@ -559,6 +559,14 @@ Nothing in this design breaks existing code, commands, output or apps.
 4. `tools sync` keeps comments and app-owned tools, is idempotent, `--dry-run`
    writes nothing, and it never overwrites an existing `mise.toml`.
 5. The deploy-core tests still pass against a synced app's `.tool-versions`.
+5a. Compatibility:
+    - A blueprint test with versioned `tool_pins` entries produces the same
+      `.tool-versions` as before.
+    - `edgezero` with every existing subcommand parses and dispatches as on
+      `main`. A test runs each one's `--help` on both builds and compares.
+    - An app generated from `main`, before this change, runs
+      `tools sync --with-mise` and then `mise run config:check` with no
+      change to its CLI crate.
 5b. Crate check:
     - An app lock with matching versions reports `ok`.
     - A patch-level difference reports `differs`.
@@ -568,14 +576,6 @@ Nothing in this design breaks existing code, commands, output or apps.
     - A missing `Cargo.lock` is skipped with a message.
     - `config:check` runs it, so a `Cargo.lock` change makes the next
       `mise run build` rerun it.
-5a. Compatibility:
-    - A blueprint test with versioned `tool_pins` entries produces the same
-      `.tool-versions` as before.
-    - `edgezero` with every existing subcommand parses and dispatches as on
-      `main`. A test runs each one's `--help` on both builds and compares.
-    - An app generated from `main`, before this change, runs
-      `tools sync --with-mise` and then `mise run config:check` with no
-      change to its CLI crate.
 6. In a generated app, touching `edgezero.toml` makes `mise run build <adapter>`
    rerun `config:check`. A second run with no change skips it. An app-added
    glob triggers the same rerun, and an invalid `edgezero.toml` stops the
