@@ -5,6 +5,10 @@
 Approved 2026-12-18 (revision 5). The per-app `edgezero.toml` opt-out was dropped.
 Revision 6 (2026-12-18) removes every breaking change; see Compatibility.
 Revision 7 (2026-12-18) adds the platform crate check.
+Revision 8 (2026-12-18) adds the mise plugin, inherited tool versions,
+manifest-generated tasks, per-adapter profiles, upgrade and local-link tasks,
+safer deploys, the CI pin check and CI on mise. It is checked against
+trusted-server, a hand-built app.
 
 ## Problem
 
@@ -36,13 +40,19 @@ take different arguments, and nothing lists them.
   from `.tool-versions` instead of hardcoded copies. New apps get a
   `mise.toml`. Existing apps are told when they drift, and can opt in to an
   update.
+- Everything works for **hand-built apps** like trusted-server, not only for
+  apps from `edgezero new`. That means apps with their own CLI, their own
+  tools, a `rust-toolchain.toml`, and an EdgeZero dependency pinned to an
+  older tag.
+- CI runs the same mise tasks contributors run locally.
 - Contributors who don't use mise lose nothing. Tasks wrap existing commands
   and scripts, and don't replace them.
 
 ## Non-goals
 
-- CI workflows keep their own install steps. They don't move to
-  `jdx/mise-action`; a guard job (below) keeps mise and CI in sync.
+- The deploy actions keep resolving a downstream app's toolchain from its
+  `.tool-versions` and `rust-toolchain*` files. Their contract with apps that
+  don't use mise doesn't change.
 - No container runtime management. The AWS emulator contracts still need
   Docker, which mise doesn't install.
 - No changes to the deploy actions' toolchain resolution contract.
@@ -58,7 +68,7 @@ take different arguments, and nothing lists them.
 | docs/scripts | Node 26.15.0     | `.tool-versions`                                         | `core:node`                     |
 | Fastly     | Fastly CLI 17.3.0  | `.tool-versions` (checked against `versions.json`)       | `github:fastly/cli`             |
 | Fastly     | Viceroy 0.23.0     | `.tool-versions`                                         | `github:fastly/Viceroy`         |
-| Fastly     | repaired Viceroy   | `test.yml` env + `patches/viceroy/`                      | task `viceroy-patched`          |
+| Fastly     | repaired Viceroy   | `patches/viceroy/` + revision/hash file (see below)      | plugin tool `viceroy`           |
 | Cloudflare | Wrangler ^4.172.1  | `crates/edgezero-adapter-cloudflare/package.json`        | `npm ci` there, on `PATH`       |
 | Cloudflare | worker-build       | request-fidelity fixture `Cargo.toml` metadata           | `cargo:worker-build`, templated |
 | Cloudflare | wasm-bindgen-cli   | `Cargo.lock` (`wasm-bindgen` version)                    | `cargo:wasm-bindgen-cli`, templated |
@@ -165,7 +175,6 @@ line. Tasks that take an adapter use mise's `usage` spec to accept one of
 
 | Task              | Runs                                                      |
 | ----------------- | --------------------------------------------------------- |
-| `viceroy-patched` | builds the repaired Viceroy through `scripts/ci_viceroy.sh` logic, outside CI paths |
 | `native:aws`      | `node scripts/run_native_aws_integration.mjs` (needs Docker) |
 | `native:celld`    | `node scripts/run_native_celld_integration.mjs`           |
 | `coverage`        | `scripts/run_coverage.sh`                                 |
@@ -178,14 +187,20 @@ look for what's supported.
 
 ### Repaired Viceroy
 
-`scripts/ci_viceroy.sh` requires `GITHUB_WORKSPACE` and `RUNNER_TEMP`. Instead
-of copying the script, `viceroy-patched` sets those two variables to the repo
-root and `${XDG_CACHE_HOME:-~/.cache}/edgezero`. It sets the expected hashes
-by reading them from `test.yml`, then calls the script. If the script relies on
-other CI-only state, the small change to make it run locally is part of this
-work, and the `ci_tooling.test.mjs` tests must still pass. The task then
-prints the binary's path. `full` and `adapter:test fastly` set `VICEROY_BIN`
-to it.
+The EdgeZero mise plugin's `viceroy` tool builds the repaired Viceroy (see
+"EdgeZero mise plugin").
+
+- **Pins:** `VICEROY_REVISION`, `VICEROY_LOCK_SHA256` and
+  `VICEROY_PATCH_SHA256` move from `test.yml`'s `env` into
+  `patches/viceroy/pins.env`. That file is the only copy, read by the plugin
+  and by `scripts/ci_viceroy.sh`.
+- **Build:** `scripts/ci_viceroy.sh` loses its dependence on
+  `GITHUB_WORKSPACE` and `RUNNER_TEMP`. It takes a source root and a work
+  directory as arguments, and the plugin's `PostInstall` calls it. Local and
+  CI builds then run the same script. `ci_tooling.test.mjs` is updated and
+  must pass.
+- **Using it:** `VICEROY_BIN` comes from the tool's `EnvKeys`. `full` and the
+  Fastly tasks need nothing else.
 
 ### Personal overrides
 
@@ -193,17 +208,50 @@ to it.
 contributor can override any task there, for example to route builds through a
 remote builder.
 
-### CI guard
+### CI on mise
 
-A new job in `format.yml` installs mise at a pinned version and checks:
+CI uses mise, so CI and local runs install the same tools and run the same
+tasks.
 
-1. `mise install --dry-run` resolves every tool.
-2. `scripts/mise/pin.sh` agrees with the versions the workflow steps read, so
-   the two can't drift.
-3. `mise tasks` parses, and every task's script path exists.
-
-The job doesn't install tools or run tasks. The existing jobs already cover
-that. Its actions are pinned per `.github/zizmor.yml`.
+- **Setup:**
+  - Every job installs mise with `jdx/mise-action`, pinned to a full commit
+    SHA per `.github/zizmor.yml`, with a pinned mise version.
+  - It sets `MISE_ENV=ci`, and `install_args` names only the tools that job
+    needs. For example, the Spin wasm job installs `rust spin wasmtime`.
+  - `GITHUB_TOKEN` is passed so `github:` backends aren't rate-limited.
+- **`mise.ci.toml`** (committed, loaded through `MISE_ENV=ci`):
+  - It turns off interactive prompts and auto-trust.
+  - It requires `mise.lock`, so `mise install --locked` fails on any tool
+    whose download or checksum isn't in the lockfile.
+  - It points mise's cache at a directory that `actions/cache` saves. The
+    cache key hashes `.tool-versions`, `mise.toml`, `mise.ci.toml` and
+    `mise.lock`.
+- **Steps replaced.** Each hand-written install step becomes `mise install`:
+  - Rust setup (`actions-rust-lang/setup-rust-toolchain`) and Node setup.
+  - The Wasmtime and Spin `curl` installs.
+  - worker-build and wasm-bindgen-cli `cargo install`.
+  - The celld download.
+  - The stock and repaired Viceroy builds (`scripts/ci_viceroy.sh`), which
+    move into the plugin's `viceroy` tool.
+  Each gate step becomes `mise run <task>` with the same command it runs
+  today.
+- **Kept as they are:**
+  - `fastly-installer-check.yml`, which tests the deploy action's own
+    installer.
+  - The deploy actions and their tests, which serve apps that may not use
+    mise.
+  - Docker for the AWS emulator job.
+- **Verifying the swap is safe:** for one PR, each migrated job prints its
+  tool versions (`mise ls --current`) next to the versions the old steps
+  installed, and the gate results are compared. The old steps are deleted
+  only after a green run.
+- **Caching:** cargo's `target/` and registry caches stay as they are. Only
+  the tool-install steps change.
+- **The guard job goes away.** Every job runs `mise install --locked`, so a
+  mapping that stops resolving fails everywhere at once.
+- **Existing CI checks keep working:** `ci_tooling.test.mjs` and
+  `check_ci_gate_docs.sh` are updated to read `mise run` steps, and the CI
+  pin check (idea 8 below) covers the rest.
 
 ### Documentation
 
@@ -268,29 +316,30 @@ repository and in generated apps.
       there isn't one.
     - Values that can't round-trip through dotenv are rejected with the same
       rules the Axum provision writer uses.
-  - **Loading:** `mise.toml` sets `_.file = ".edgezero/mise.env"`. The file
-    sits in the already git-ignored `.edgezero/` directory. mise re-reads it
-    whenever its content changes; this was checked against mise 2026.12.9.
-  - **Refreshing:**
-    - A `[[watch_files]]` hook on `edgezero.toml` runs
-      `edgezero env --output .edgezero/mise.env` in activated shells. That
-      hook may need mise's experimental mode; implementation confirms this,
-      and the docs state it if so.
-    - `config:check` runs the same command. Every `mise run build`, `serve`,
-      `deploy`, `provision` or `config:push` therefore refreshes the file
-      after a manifest change, whether or not the shell hook is active.
-  - **Adapter choice:** `EDGEZERO_ADAPTER`, set in `mise.local.toml`, picks
-    the adapter. When it is unset, the manifest's default adapter is used if
-    there is one, otherwise unscoped entries only.
-  - **Precedence:** values loaded into the shell count as "existing" for
-    `edgezero serve`'s existing-env-wins rule. That is correct only while the
-    file is fresh, which is why `config:check` refreshes it before `serve`.
-    Values a user sets explicitly in the shell or in `mise.local.toml` still
-    win over both the file and `.edgezero/.env`. This is unchanged behavior.
-  - **Edge cases:** if `.edgezero/mise.env` is missing, `_.file` has nothing
-    to load. mise must treat that as empty; if it treats it as an error,
-    `edgezero env` writes an empty file on first `mise install` through the
-    `postinstall` hook.
+  - **Loading:** the EdgeZero mise plugin's env hook (see "EdgeZero mise
+    plugin") runs `edgezero env --format json` and returns the variables
+    through `MiseEnv`, with:
+    - `watch_files`: `edgezero.toml`, the typed `<name>.toml`, and any
+      `watch` globs passed as plugin options. mise runs the hook again when
+      one of them changes, so values in the shell are never stale.
+    - `redact = true` for any name on the plugin's `redact` list.
+    It is configured as
+    `_.edgezero = { tools = true, adapter = "fastly", watch = [...] }`.
+    `tools = true` makes it run after the bundled `edgezero` binary is on
+    `PATH`.
+  - `--format dotenv` stays for people who don't use mise. No file is written
+    for mise, and there's no `_.file` or `[[watch_files]]` hook.
+  - **Adapter choice:** the `adapter` plugin option, or `EDGEZERO_ADAPTER`
+    set in `mise.local.toml`. When neither is set, the manifest's default
+    adapter is used if there is one, otherwise unscoped entries only.
+  - **Precedence:** values set by the hook count as "existing" for
+    `edgezero serve`'s existing-env-wins rule. They always come from the
+    current manifest, so this matches what `serve` would read itself. Values
+    a user sets explicitly in the shell or in `mise.local.toml` still win
+    over both the hook and `.edgezero/.env`. This is unchanged behavior.
+  - **Failure:** if the manifest is invalid, the hook logs the error and
+    returns no variables instead of failing the shell prompt.
+    `config:check` still fails loudly.
 - **Generated apps** get the same `[env]` and `redactions` shape, limited to
   the selected adapters' credential names. `[[environment.variables]]` in
   `edgezero.toml` stays the source of truth for app runtime variables; mise
@@ -504,6 +553,257 @@ the app owner's choice.
 skips the crate part, without failing. `config:check` runs after
 `cargo metadata` has produced one.
 
+## Downstream apps in practice
+
+### What trusted-server shows
+
+trusted-server is a real EdgeZero app, and it wasn't generated by
+`edgezero new`. It is the reference for this section:
+
+- **Dependency:** EdgeZero through a git tag (`tag = "v1.0.0"`) on all eight
+  crates.
+- **Stale tool versions:** its `.tool-versions` has Fastly CLI 16.0.0,
+  Viceroy 0.22.0, Spin 4.1.0 and Rust 1.98.1, against 17.3.0, 0.23.0, 4.3.1
+  and 1.100.1 on EdgeZero main. Nothing reports the difference.
+- **Rust pinned twice:** in `rust-toolchain.toml` and `.tool-versions`. The
+  deploy actions prefer `rust-toolchain.toml`.
+- **Its own tools:** `awscli`, `terraform`, and `wrangler` as a mise tool.
+- **A hand-written `mise.toml`** with about 25 per-adapter tasks, a comment
+  that `spin` resolves to Spinnaker, and cargo aliases (`check-fastly`, …)
+  that repeat what `edgezero.toml` already describes.
+- **Its own CLI (`ts`)** matches exhaustively on
+  `edgezero_cli::args::Command`. This confirms the Compatibility rules.
+- **Its own CI pin check**, `scripts/check-ci-node-pin.mjs`.
+- **Config files:** a typed config (`trusted-server.toml`), a
+  `.fastly.toml.edgezero-lock` file, and local config state in `.edgezero/`.
+
+**Rule:** no feature may assume an app was generated. Every feature takes its
+inputs from `edgezero.toml`, `Cargo.toml`/`Cargo.lock`, and plugin options.
+Template layout is never assumed. A hand-built app turns features on by
+adding the plugin and a few lines of `mise.toml`.
+
+### 1. Inherited tool versions
+
+Apps stop copying EdgeZero's tool versions and inherit them instead.
+
+- **Finding the versions:** the plugin's `edgezero` tool runs
+  `cargo metadata --format-version 1` from the app root. It finds the
+  `edgezero-cli` package and reads `.tool-versions` from that package's
+  checkout, two directories up from its manifest. That is the `.tool-versions`
+  of the EdgeZero version the app builds against. This works the same for a
+  git tag, a branch, a fork and a local path.
+- **Using them:** the plugin's tool hook (`EnvKeys`/`ParseLegacyFile`)
+  exposes them through mise's tool-version resolution. In the app's
+  `mise.toml`, an inherited tool is written as
+  `[tools] fastly = "edgezero"`, `viceroy = "edgezero"` and so on. The
+  plugin's alias layer turns `"edgezero"` into the inherited version.
+  - The exact mechanism (an `exec()` template, the plugin's
+    `ParseLegacyFile`, or a backend's version list) is chosen during
+    implementation, by what mise resolves before install. The behavior is
+    fixed: `"edgezero"` means "the version my EdgeZero tested".
+- **Overrides:**
+  - A literal version in the app's `mise.toml` or `.tool-versions` wins.
+  - `tools check` reports it as `pinned (EdgeZero tests X)`, a deliberate
+    exception, and doesn't warn about it.
+  - App-only tools (`awscli`, `terraform`) are written as normal and never
+    checked.
+- **Rust:**
+  - `rust = "edgezero"` inherits the version as well.
+  - If the app also has a `rust-toolchain.toml`, `tools check` reports when
+    the two disagree (`toolchain-conflict`), because the deploy actions
+    prefer that file.
+  - `tools sync` can rewrite the `channel` in `rust-toolchain.toml` with
+    `--rust-toolchain`, and only then.
+- **Deploy actions:** they still read `.tool-versions`. For an app that
+  inherits, `tools sync --materialize` writes the resolved versions into
+  `.tool-versions` for the deploy actions to read, and
+  `tools check --strict` fails when that file is stale. CI runs the check, so
+  the file can't fall behind.
+- **Result:** moving trusted-server from `v1.0.0` to `v1.1.0` moves its tool
+  versions without any edit to its tool files.
+
+### 2. EdgeZero mise plugin
+
+EdgeZero ships one Lua plugin, in-tree at `mise-plugin/`, with three parts:
+
+- **Env** (`hooks/mise_env.lua`, `hooks/mise_path.lua`): the manifest
+  variables, as described in the Env section.
+- **Tools:**
+  - **`edgezero`:** the bundled CLI binary. `PreInstall` returns no URL.
+    `PostInstall` runs `cargo install --path <checkout>/crates/edgezero-cli`,
+    using the checkout `cargo metadata` found, with `--locked` and the app's
+    toolchain. `MiseInstallSatisfied` reinstalls when the checkout changes.
+    The tool's version is the EdgeZero source revision. The version that
+    `tools check` and `env` report comes from the same checkout.
+  - **`viceroy`:** the repaired build.
+    - `PostInstall` builds Viceroy at `VICEROY_REVISION` with
+      `patches/viceroy/0.23.0-body-readiness.patch`, checking
+      `VICEROY_LOCK_SHA256` and `VICEROY_PATCH_SHA256`. The revision, hashes
+      and patch come from the EdgeZero checkout, not from copies, and the
+      logic is the same as `scripts/ci_viceroy.sh`.
+    - `MiseInstallSatisfied` re-checks the hashes.
+    - `EnvKeys` sets `VICEROY_BIN`.
+    - The version reports as `0.23.0-edgezero.<patch-sha8>`, so it is never
+      mistaken for stock 0.23.0. This keeps the rule in
+      `patches/viceroy/README.md`.
+    - An option, `viceroy = { version = "edgezero", stock = true }`, installs
+      stock Viceroy instead.
+- **Aliases:** mise has no hook for one plugin to define `[tool_alias]` for
+  other tools. The plugin's README gives the four alias lines, and
+  `tools sync --with-mise` writes them. The aliases stay in one table in
+  `edgezero-adapter::tool_versions`, which renders them for both the repo's
+  and apps' `mise.toml`.
+
+**Distribution:**
+- In this repository, `[plugins] edgezero = "./mise-plugin"`.
+- For apps, each EdgeZero release publishes `edgezero-mise-plugin.zip` from
+  `mise-plugin/`, and apps use
+  `[plugins] edgezero = "https://github.com/IABTechLab/edgezero/releases/download/<tag>/edgezero-mise-plugin.zip"`.
+  `tools sync --with-mise` writes the URL for the app's EdgeZero tag. A
+  release job builds the zip and publishes its SHA-256 next to it.
+- Apps on a branch or fork can link the plugin from their checkout with
+  `mise plugins link edgezero <checkout>/mise-plugin`. The upgrade and link
+  tasks do this for them.
+
+**Tests:**
+- Lua hooks are kept thin: they call `edgezero` and parse JSON, and all logic
+  stays in Rust where it is unit-tested.
+- A fixture app in `crates/edgezero-test-harness/fixtures/mise-app/` is used
+  in CI for `mise install --locked`, `mise env`, and `mise run config:check`.
+
+**Trust:** `[plugins]` and `[env]` need `mise trust`. The guide says so, and
+`doctor` reports an untrusted config.
+
+### 3. Tasks generated from `edgezero.toml`
+
+- **Generation:** `config:check` runs `edgezero tools tasks`, which writes
+  `.edgezero/mise-tasks.toml` (git-ignored). The file has one set of tasks
+  per adapter in `[adapters.*]`:
+  - `<adapter>:build`, `<adapter>:serve`, `<adapter>:deploy`: from
+    `[adapters.<id>.commands]` when present (trusted-server and the demo
+    define them), otherwise `edgezero <cmd> --adapter <id>`.
+  - `<adapter>:provision` and `<adapter>:config-push`.
+  - `<adapter>:check`, `<adapter>:clippy`, `<adapter>:test`, with the
+    adapter's target triple and the crate named in
+    `[adapters.<id>.adapter]`/`[adapters.<id>.build]`.
+- **Loading:** the app's `mise.toml` loads it with
+  `[task_config] includes = [".edgezero/mise-tasks.toml"]`.
+  - Adding an adapter to the manifest adds its tasks. Removing one removes
+    them.
+  - App-defined tasks with the same name win, and generated tasks never
+    overwrite them.
+- **Which CLI runs them:** each generated task calls the app's own CLI when
+  it has one (`app_cli = "ts"` plugin option for trusted-server), otherwise
+  the bundled `edgezero`.
+- **trusted-server would keep** its own tasks (`test-build-digest`,
+  `clippy-codegen`, `install-cli`) and drop the repeated per-adapter list.
+  Its cargo aliases keep working, because nothing removes them.
+- **Freshness:** the generated file starts with a header that names
+  `edgezero.toml`'s SHA-256. When the hash doesn't match, `config:check`
+  regenerates it.
+
+### 4. Per-adapter profiles
+
+mise loads `mise.<env>.toml` when `MISE_ENV=<env>` is set.
+
+- **Generated profiles:** `tools sync --with-mise` and `edgezero new` write
+  `mise.fastly.toml`, `mise.cloudflare.toml`, `mise.spin.toml` and
+  `mise.axum.toml`, for the adapters in the manifest.
+  - Each one lists only that adapter's tools, with inherited versions, and
+    sets `EDGEZERO_ADAPTER`.
+  - The base `mise.toml` then holds only `rust` and app-only tools.
+- **Using them:** `MISE_ENV=fastly mise install` installs the Fastly CLI and
+  Viceroy, not Spin, Wasmtime, Wrangler or celld. `MISE_ENV=fastly,spin`
+  combines two.
+- **This repository** has the same profiles plus `ci` (see "CI on mise").
+- **Without `MISE_ENV`,** the base file pulls in every profile's tools
+  through `[tools]` templates. Running without a profile still installs
+  everything, as before.
+
+### 5. Upgrade task
+
+`mise run edgezero:upgrade <tag>`, provided by the plugin as a task file
+that apps include, runs these steps and stops at the first failure:
+
+1. Checks that the working tree is clean and that `<tag>` exists.
+2. Rewrites the `tag`/`rev` of every EdgeZero git dependency in the app's
+   `Cargo.toml` files, using `cargo metadata` to find them.
+   - A `workspace.dependencies` entry is updated once.
+   - A dependency on a path or a fork is reported and left alone.
+3. Runs `cargo update` for each EdgeZero package.
+4. Runs `mise install`. Inherited tool versions follow the new tag.
+   `tools sync --materialize` refreshes `.tool-versions`, and
+   `--rust-toolchain` is offered if the app has that file.
+5. Runs `config:check`, which validates the manifest, runs the tool and crate
+   checks, and regenerates the tasks.
+6. Prints the `CHANGELOG.md` "Breaking" and "Added" entries between the old
+   and new tags, read from the new checkout.
+7. Prints a summary of the changed files. Nothing is committed.
+
+`--dry-run` runs steps 1, 2 and 6 without writing anything.
+
+### 6. Safer deploys
+
+Each generated `<adapter>:deploy` task depends on `deploy:preflight`, which
+runs, in order:
+
+1. `config:check`.
+2. The app CLI's `config diff --adapter <id>` against the live store (the
+   app's typed CLI, `ts config diff` for trusted-server). The diff is printed
+   with credentials masked. If there are changes, the task asks for
+   confirmation, unless `--yes` is passed or `CI=true` is set together with
+   `EDGEZERO_DEPLOY_APPROVED=1`.
+3. A check that the adapter's `.<adapter>.toml.edgezero-lock` matches the
+   current manifest. The lock is the one `edgezero provision` writes.
+4. Printing the deploy target: service, account, environment.
+
+Deploy tasks are still never part of composite tasks.
+
+### 7. Building against a local EdgeZero
+
+- **`mise run edgezero:link <path>`** adds a `[patch."https://github.com/IABTechLab/edgezero"]`
+  entry for each EdgeZero package found by `cargo metadata` to the app's root
+  `.cargo/config.toml`.
+  - The entries go between `# edgezero:link begin` and `# edgezero:link end`
+    marker comments. That file may be tracked, as in trusted-server, and cargo
+    has no separate local config file it loads automatically.
+  - The task runs `git update-index --skip-worktree` on the file while
+    linked, so the patch isn't committed by accident.
+  - It also links the plugin from `<path>/mise-plugin`, so tool versions,
+    `viceroy` and `edgezero` follow the local checkout.
+- **`edgezero:unlink`** removes the marked block, clears `skip-worktree`,
+  unlinks the plugin, and runs `cargo update` for the EdgeZero packages.
+- **CI safety:** `config:check` fails when the marker block is present and
+  `CI=true`.
+- **`doctor`** and every task print a one-line `linked to <path>` notice
+  while a link is active, so nobody deploys a local build by accident.
+  `deploy:preflight` refuses to run while linked, unless `--allow-linked` is
+  passed.
+
+### 8. CI pin check
+
+`edgezero tools check --ci` generalizes trusted-server's
+`check-ci-node-pin.mjs`.
+
+- **What it reports:** a GitHub Actions job that runs one of the following
+  before it has set up the pinned tools:
+  - compiling Rust, or `worker-build`,
+  - `npm` and `node` builds,
+  - a platform CLI (`fastly`, `wrangler`, `spin`, `viceroy`).
+- **What counts as setup:** a `mise install` / `jdx/mise-action` step, or a
+  setup action that reads `.tool-versions`.
+- **How it reads workflows:**
+  - It walks `.github/workflows/*.yml` and inlines local composite actions.
+  - It uses the same rules as trusted-server's script: which cargo
+    subcommands count, and scripts that run cargo.
+  - It is written in Rust, in `edgezero-cli`, with fixtures copied from
+    trusted-server's tests.
+- **Where it runs:**
+  - EdgeZero's own CI runs it.
+  - `config:check` runs it when `.github/workflows` exists.
+  - trusted-server can replace its script once it upgrades.
+
+
 ### Compatibility
 
 Nothing in this design breaks existing code, commands, output or apps.
@@ -526,16 +826,10 @@ Nothing in this design breaks existing code, commands, output or apps.
   `edgezero.toml` and `.tool-versions`, so they need no typed app config,
   the same as `config validate`. mise tasks run them through the bundled
   binary:
-  - The generated `mise.toml` installs it with mise's `cargo:` backend from
-    the EdgeZero git repository.
-  - The commit is the `edgezero-cli` source revision in the app's
-    `Cargo.lock`. An `exec()` template in the generated `mise.toml` reads it
-    with `awk`, because the bundled binary can't be used to find its own
-    revision. The
-    bundled binary therefore always matches the EdgeZero version the app
-    builds against.
-  - Apps on a fork or a path dependency set `EDGEZERO_BIN` in
-    `mise.local.toml`, and the tasks use it instead.
+  - The plugin's `edgezero` tool installs it (see "EdgeZero mise plugin").
+    It finds the source with `cargo metadata`, so the version always matches
+    what the app builds against. That holds for a git tag (trusted-server
+    pins `v1.0.0`), a fork, or a local path, with no extra settings.
 - **`tools sync --with-mise`** therefore works for apps generated before this
   change, with no edits to their `Cmd` enum.
 - **No behavior change in existing commands:** `build`, `serve`, `deploy`,
@@ -545,7 +839,8 @@ Nothing in this design breaks existing code, commands, output or apps.
 - **Costs:**
   - The bundled binary compiles once per EdgeZero revision on first
     `mise install`, which takes a few minutes. mise caches it.
-  - Fork and path users have to set `EDGEZERO_BIN` once.
+  - The first `mise install` in an app needs `cargo metadata` to succeed, so
+    the EdgeZero dependency must already resolve.
 
 ### Downstream verification
 
@@ -589,9 +884,32 @@ Nothing in this design breaks existing code, commands, output or apps.
    - `--output` doesn't touch the file when nothing changed.
    - Unit tests in `edgezero-cli` cover all of this.
 9. In a generated app with mise active:
-   - Editing a value in `edgezero.toml` and running `mise run serve <adapter>`
-     shows the new value in `mise env` and in the served process.
-   - A `secret` entry never appears in `.edgezero/mise.env`.
+   - Editing a value in `edgezero.toml` changes `mise env` on the next
+     prompt, through `watch_files`, and the served process sees it.
+   - A `secret` entry never reaches the environment.
+10. trusted-server, on a branch, used as the reference:
+    - Adding the plugin, `[tools] fastly = "edgezero"`, and the task include
+      gives the right tool versions for its EdgeZero tag. `mise tasks` lists
+      the generated `<adapter>:*` tasks next to its own.
+    - `tools check` reports its stale pins and the conflict between
+      `rust-toolchain.toml` and `.tool-versions`.
+    - `edgezero:upgrade <newer tag> --dry-run` lists the right Cargo.toml
+      edits.
+    - `edgezero:link ../edgezero` builds against the local checkout, and
+      `unlink` restores the tag.
+    - `tools check --ci` reports the same jobs as its
+      `check-ci-node-pin.mjs`.
+11. Plugin:
+    - The `viceroy` tool's hashes and version suffix are correct.
+    - `MiseInstallSatisfied` reinstalls after a patch change.
+    - The `edgezero` tool follows a git tag, a fork and a path dependency.
+12. Deploy preflight:
+    - It stops on a manifest/lock mismatch.
+    - It refuses while linked.
+    - It masks credentials in the diff output.
+    - Tests use fake CLIs, with no network or accounts.
+13. CI: every migrated job reports the same tool versions and gate results
+    as the old steps on the comparison run, then the old steps are deleted.
 
 ## Risks and open questions
 
@@ -605,9 +923,23 @@ Nothing in this design breaks existing code, commands, output or apps.
   install and take minutes. That's acceptable; mise caches them.
 - **Spin fixture pin.** `spin_version_guard.sh` and the fixture's `spin-cli`
   pin must keep matching `.tool-versions`. `doctor` reports a mismatch.
-- **Shell freshness.** Without the watch hook, a shell keeps stale manifest
-  values until the next task run. The docs tell users to run a task, or
-  `edgezero env --output .edgezero/mise.env`, after editing by hand.
+- **Inherited-version mechanism.** mise resolves tool versions before
+  installing, but the inherited versions come from a cargo checkout. If no
+  mise mechanism can resolve `"edgezero"` before the `edgezero` tool is
+  installed, the fallback is `tools sync --materialize` writing
+  `.tool-versions`, run by `config:check`. Apps then keep a written-out copy
+  that is always checked. Implementation spikes this first.
+- **Plugin distribution.** The release zip needs a release job. Until the
+  first release ships it, apps on a tag older than this change link the
+  plugin from a checkout.
+- **Task includes and profiles.** `[task_config] includes` and `MISE_ENV`
+  profiles have to work with the pinned mise version. The spike covers both.
+- **CI migration.** Moving every job at once is the biggest risk. Jobs move
+  in groups (format/lint, then native tests, then wasm, then integration),
+  each with a comparison run.
+- **GitHub rate limits.** The `github:` backends call the GitHub API. CI
+  passes `GITHUB_TOKEN`. Local users without a token may hit the anonymous
+  limit, so the guide shows `MISE_GITHUB_TOKEN`.
 - **Scope.** This touches `edgezero-adapter` (an additive module and entry
   form), all four adapter crates (their `tool_pins` values) and
   `edgezero-cli`. No public API breaks, and there's no `edgezero.toml` schema
@@ -615,9 +947,13 @@ Nothing in this design breaks existing code, commands, output or apps.
 - **Pre-parse dispatch.** `env` and `tools` become reserved first arguments
   of the bundled binary. No existing subcommand uses either name. A test pins
   this down so a later `Command` variant with one of those names fails CI.
-- **Bundled binary revision.** If an app's `Cargo.lock` has no git source for
-  `edgezero-cli`, for example with a path dependency, the task stops and
-  names `EDGEZERO_BIN`, instead of guessing a revision.
+- **Bundled binary source.** The `edgezero` tool needs `cargo metadata` to
+  find `edgezero-cli`. An app that depends on EdgeZero only through adapter
+  crates, without `edgezero-cli`, is reported by `doctor` with the line to
+  add.
+- **Local link.** A forgotten `edgezero:link` would build against local code.
+  That's covered by the notice on every task and by `deploy:preflight`
+  refusing to run.
 - **Crate table upkeep.** A new platform SDK added to an adapter isn't
   checked until it is added to the table. The unit test only catches crates
   that disappear from the lock, not new ones. Reviewers have to look for
@@ -632,7 +968,7 @@ Nothing in this design breaks existing code, commands, output or apps.
 2. `mise run ci` passes.
 3. For each adapter, `adapter:test`, `demo:build` and `demo:serve` run, and a
    request to the served root returns 200.
-4. `mise run viceroy-patched`, then `mise run full`, passes.
+4. `mise install` builds the repaired `viceroy`, `VICEROY_BIN` points at it, and `mise run full` passes.
 5. `integration <adapter> smoke` passes for all four adapters.
 6. These pass unchanged: `ci_tooling.test.mjs`, `fastly-installer-check`,
    `deploy-core/tests/run.sh`, `check_ci_gate_docs.sh`, actionlint and zizmor.
