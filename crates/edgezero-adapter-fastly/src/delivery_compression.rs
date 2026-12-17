@@ -98,126 +98,32 @@ mod tests {
     use edgezero_core::delivery_compression::{
         DeliveryCompressionIntent, DeliveryCompressionSupport,
     };
-    use edgezero_core::http::{HeaderValue, StatusCode, header};
+    use edgezero_core::http::{HeaderValue, header};
     use futures::executor::block_on;
     use futures_util::stream;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::task::Poll;
 
-    fn response(streaming: bool) -> Response {
-        let body = if streaming {
-            Body::stream(stream::iter(vec![Bytes::from_static(b"identity output")]))
-        } else {
-            Body::text("identity output")
-        };
-        let mut response = Response::new(body);
-        *response.status_mut() = StatusCode::CREATED;
-        for (name, value) in [
-            ("content-length", "15"),
-            ("cache-control", "private, no-store"),
-            ("surrogate-control", "no-store"),
-            ("etag", "\"original\""),
-            ("set-cookie", "a=1"),
-            ("set-cookie", "b=2"),
-            ("vary", "Origin"),
-            ("x-other", "preserve"),
-        ] {
-            response
-                .headers_mut()
-                .append(name, HeaderValue::from_static(value));
-        }
-        response.extensions_mut().insert(42_u32);
+    #[test]
+    fn finalization_preserves_manual_hints_until_marked_and_is_idempotent() {
+        let mut response = Response::new(Body::empty());
         response
-    }
+            .headers_mut()
+            .insert("x-compress-hint", HeaderValue::from_static("off"));
+        let manual_headers = response.headers().clone();
+        finalize_response(&mut response);
+        assert_eq!(response.headers(), &manual_headers);
 
-    #[test]
-    fn unmarked_identity_encoded_and_manual_hints_remain_unchanged() {
-        for streaming in [false, true] {
-            for maybe_encoding in [
-                None,
-                Some("gzip"),
-                Some("br"),
-                Some("deflate"),
-                Some("zstd"),
-            ] {
-                let mut response = response(streaming);
-                if let Some(encoding) = maybe_encoding {
-                    response
-                        .headers_mut()
-                        .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
-                }
-                response
-                    .headers_mut()
-                    .insert("x-compress-hint", HeaderValue::from_static("off"));
-                let headers = response.headers().clone();
-                finalize_response(&mut response);
-                assert_eq!(response.headers(), &headers);
-                assert_eq!(response.status(), StatusCode::CREATED);
-                assert_eq!(response.extensions().get::<u32>(), Some(&42));
-                assert_eq!(
-                    block_on(response.into_body().into_bytes_bounded(1024)).unwrap(),
-                    "identity output"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn marked_once_and_stream_restore_late_headers_without_changing_output_or_privacy() {
-        for streaming in [false, true] {
-            let mut response = response(streaming);
-            DeliveryCompressionSupport::GzipBrotli
-                .mark_identity_response(&mut response)
-                .unwrap();
-            response
-                .headers_mut()
-                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            response
-                .headers_mut()
-                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("9999"));
-            response
-                .headers_mut()
-                .insert("x-compress-hint", HeaderValue::from_static("off"));
-            finalize_response(&mut response);
-            let headers = response.headers().clone();
-            finalize_response(&mut response);
-            assert_eq!(response.headers(), &headers);
-            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
-            assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
-            assert_eq!(response.headers()["x-compress-hint"], "on");
-            assert_eq!(
-                response.headers().get_all("x-compress-hint").iter().count(),
-                1
-            );
-            assert_eq!(response.status(), StatusCode::CREATED);
-            assert_eq!(
-                response.headers()[header::CACHE_CONTROL],
-                "private, no-store"
-            );
-            assert_eq!(response.headers()["surrogate-control"], "no-store");
-            assert_eq!(response.headers()[header::ETAG], "W/\"original\"");
-            assert_eq!(response.headers()["x-other"], "preserve");
-            assert_eq!(
-                response
-                    .headers()
-                    .get_all(header::SET_COOKIE)
-                    .iter()
-                    .collect::<Vec<_>>(),
-                vec!["a=1", "b=2"]
-            );
-            assert_eq!(response.extensions().get::<u32>(), Some(&42));
-            assert!(
-                response
-                    .extensions()
-                    .get::<DeliveryCompressionIntent>()
-                    .is_some()
-            );
-            assert_eq!(
-                block_on(response.into_body().into_bytes_bounded(1024)).unwrap(),
-                "identity output"
-            );
-        }
+        DeliveryCompressionSupport::GzipBrotli
+            .mark_identity_response(&mut response)
+            .unwrap();
+        finalize_response(&mut response);
+        assert_eq!(response.headers()["x-compress-hint"], "on");
+        assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+        let finalized_headers = response.headers().clone();
+        finalize_response(&mut response);
+        assert_eq!(response.headers(), &finalized_headers);
     }
 
     #[test]

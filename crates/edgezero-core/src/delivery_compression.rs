@@ -1,7 +1,8 @@
 //! Adapter delivery compression capabilities and explicit identity-output intent.
 
+use crate::compression::{ContentEncoding, classify_content_encoding};
 use crate::error::EdgeError;
-use crate::http::{Request, Response, header::CONTENT_ENCODING};
+use crate::http::{Request, Response};
 
 /// Compression an adapter can apply when delivering identity output to a reader.
 ///
@@ -79,14 +80,7 @@ impl DeliveryCompressionSupport {
                 "adapter delivery compression is unavailable"
             )));
         }
-        let encoding_fields = response.headers().get_all(CONTENT_ENCODING);
-        let mut encodings = encoding_fields.iter();
-        if let Some(encoding) = encodings.next()
-            && (!encoding
-                .to_str()
-                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
-                || encodings.next().is_some())
-        {
+        if classify_content_encoding(response.headers()) != ContentEncoding::Identity {
             return Err(EdgeError::internal(anyhow::anyhow!(
                 "adapter delivery compression requires identity output"
             )));
