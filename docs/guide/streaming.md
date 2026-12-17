@@ -135,7 +135,9 @@ let body = client.send(request).await?.into_body();
 
 Multi-member gzip streams are decoded through every member and drained to transport EOF.
 For Brotli, the stream window is checked before decoder allocation and decoder state is charged
-against the configured policy limit.
+against the configured policy limit. Large-window Brotli (RFC 9841) is not a valid HTTP `br`
+coding, so a stream that uses it fails as `bad_gateway` with reason `Decode(Brotli)` even within
+those limits.
 
 ## Memory Considerations
 

@@ -1508,7 +1508,7 @@ mod tests {
         // own command) behaving exactly as before.
         let ctx = AdapterExecContext::new();
         assert!(ctx.cwd().is_none());
-        assert!(ctx.env().is_empty());
+        assert!(ctx.env().is_empty(), "{:?}", ctx.env());
 
         let mut command = Command::new("true");
         ctx.apply(&mut command);
@@ -1843,7 +1843,11 @@ mod tests {
     #[test]
     fn provision_outcome_default_is_empty() {
         let outcome = ProvisionOutcome::default();
-        assert!(outcome.status_lines.is_empty());
+        assert!(
+            outcome.status_lines.is_empty(),
+            "{:?}",
+            outcome.status_lines
+        );
         assert!(outcome.deployed.is_none());
     }
 
@@ -1871,7 +1875,11 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert!(outcome.status_lines.is_empty());
+        assert!(
+            outcome.status_lines.is_empty(),
+            "{:?}",
+            outcome.status_lines
+        );
         assert!(outcome.deployed.is_none());
     }
 
@@ -1899,8 +1907,16 @@ mod tests {
     fn default_validation_and_kind_methods_are_noops() {
         // `FIRST` overrides only `execute` + `name`, so every other
         // method here exercises the trait's default impl.
-        assert!(FIRST.merged_id_kinds().is_empty());
-        assert!(FIRST.single_store_kinds().is_empty());
+        assert!(
+            FIRST.merged_id_kinds().is_empty(),
+            "{:?}",
+            FIRST.merged_id_kinds()
+        );
+        assert!(
+            FIRST.single_store_kinds().is_empty(),
+            "{:?}",
+            FIRST.single_store_kinds()
+        );
         assert_eq!(
             FIRST.validate_adapter_manifest(Path::new("/tmp"), None, None, false),
             Ok(())
@@ -1945,7 +1961,11 @@ mod tests {
     #[test]
     fn execution_target_retains_ordered_defaults_without_changing_paths() {
         let empty = AdapterExecutionTarget::new(PathBuf::from("/tmp"), None, None);
-        assert!(empty.environment_defaults().is_empty());
+        assert!(
+            empty.environment_defaults().is_empty(),
+            "{:?}",
+            empty.environment_defaults()
+        );
         let defaults = vec![
             ("key".to_owned(), "first".to_owned()),
             ("KEY".to_owned(), "last".to_owned()),

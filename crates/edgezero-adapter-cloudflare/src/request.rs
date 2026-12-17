@@ -300,10 +300,6 @@ pub(crate) struct RegistryInputs<'env> {
 struct DropSignal(Arc<AtomicUsize>);
 
 #[cfg(any(test, feature = "test-utils"))]
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for DropSignal {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -1237,7 +1233,6 @@ mod tests {
     );
 
     struct ScopeSourceDrop(Arc<AtomicUsize>);
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for ScopeSourceDrop {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -1275,10 +1270,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "Drop::pin_drop is unstable and conflicts with drop"
-    )]
     impl Drop for ScopeFetchProbe {
         fn drop(&mut self) {
             self.restore
@@ -2003,13 +1994,7 @@ mod tests {
             response.status_code(),
             StatusCode::SERVICE_UNAVAILABLE.as_u16()
         );
-        assert!(
-            !response
-                .bytes()
-                .await
-                .expect("assembly-error body")
-                .is_empty()
-        );
+        assert_ne!(response.bytes().await.expect("assembly-error body"), b"");
     }
 
     #[wasm_bindgen_test]

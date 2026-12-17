@@ -266,7 +266,9 @@ The table records the historical observations imported from main
 `crates/edgezero-test-harness/fixtures/request-fidelity/observations.json`;
 `./scripts/test_integration.sh --adapter all --suite ingress-fidelity` compares against those expectations
 exactly. The versions below identify that historical record, not a run of the
-merged candidate. Rerun the probes after integration and record the actual
+merged candidate. Three Cloudflare entries (absolute-form target, duplicate and conflicting
+`Content-Length`) were re-observed on `worker` 0.9.0 / workerd 1.20261207.1 when Wrangler
+moved to 4.172.1; workerd now answers 200, 200 and 400 where 1.20260415.1 answered 500. Rerun the probes after integration and record the actual
 dependency sources and runtime identities before citing new evidence. Neither
 the historical record nor a local regression run establishes production-edge
 behavior.

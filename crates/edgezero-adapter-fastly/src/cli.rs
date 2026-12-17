@@ -1,6 +1,6 @@
 #![expect(
-    clippy::mod_module_files,
-    reason = "keep each adapter CLI root and its subcommands together under cli/"
+    clippy::self_named_module_files,
+    reason = "the workspace denies both contradictory module-file conventions; retain its self-named-file convention"
 )]
 #![expect(
     clippy::arbitrary_source_item_ordering,
@@ -60,7 +60,7 @@ static FASTLY_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
         ".*.edgezero-lock",
         ".*.edgezero-*.tmp",
     ],
-    tool_pins: &["fastly 17.2.0", "viceroy 0.22.0"],
+    tool_pins: &["fastly 17.3.0", "viceroy 0.23.0"],
     install_notes: &[],
     id: "fastly",
     display_name: "Fastly Compute@Edge",
@@ -146,15 +146,15 @@ static FASTLY_FILE_SPECS: &[AdapterFileSpec] = &[
 static FASTLY_TEMPLATE_REGISTRATIONS: &[TemplateRegistration] = &[
     TemplateRegistration {
         name: "fastly_Cargo_toml",
-        contents: include_str!("../templates/Cargo.toml.hbs"),
+        contents: include_str!("templates/Cargo.toml.hbs"),
     },
     TemplateRegistration {
         name: "fastly_src_main_rs",
-        contents: include_str!("../templates/src/main.rs.hbs"),
+        contents: include_str!("templates/src/main.rs.hbs"),
     },
     TemplateRegistration {
         name: "fastly_cargo_config_toml",
-        contents: include_str!("../templates/.cargo/config.toml.hbs"),
+        contents: include_str!("templates/.cargo/config.toml.hbs"),
     },
 ];
 
@@ -766,10 +766,6 @@ impl TempFileGuard {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop has a default; this guard uses ordinary drop"
-)]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
