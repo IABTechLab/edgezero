@@ -590,7 +590,7 @@ fn cli_tool_version() -> String {
 
 /// Add what `--with-mise` manages to `mise.toml`, keeping anything already
 /// there. Returns the new text and the keys it left alone.
-fn merged_mise_toml(current: &str) -> Result<(String, Vec<String>), String> {
+pub(crate) fn merged_mise_toml(current: &str) -> Result<(String, Vec<String>), String> {
     let mut doc = current
         .parse::<DocumentMut>()
         .map_err(|err| format!("mise.toml: {err}"))?;

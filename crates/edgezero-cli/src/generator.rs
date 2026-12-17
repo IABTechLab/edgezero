@@ -4,6 +4,7 @@ use crate::scaffold::{
     ResolvedDependency, ScaffoldError, register_templates, resolve_dep_line, sanitize_crate_name,
     write_tmpl,
 };
+use crate::tooling::merged_mise_toml;
 use edgezero_adapter::scaffold;
 use edgezero_adapter::scaffold::AdapterBlueprint;
 use edgezero_adapter::tool_versions;
@@ -17,6 +18,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
+
+/// Header for a generated app's `mise.toml`.
+const MISE_HEADER: &str = "\
+# mise config for this app; see EdgeZero's docs/guide/mise-apps.md.
+# The include and task include follow the edgezero-cli ref in Cargo.toml, so
+# moving that ref moves the tool versions, the edgezero CLI and the shared
+# edgezero:* tasks with it. Pin a tool here to override EdgeZero's version.
+# Add your own languages' gates as tasks such as `lint:js` or `test:sh`.
+";
 
 /// Errors produced by `edgezero new`.
 #[derive(Debug, Error)]
@@ -249,6 +259,9 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
     }
 
     render_templates(&layout, &adapter_artifacts.contexts, &data_value)?;
+    if args.mise {
+        write_mise_config(&layout.out_dir)?;
+    }
     provision_all_selected_adapters(&layout.out_dir, &adapter_artifacts.adapter_ids)?;
     initialize_git_repo(&layout.out_dir);
 
@@ -258,6 +271,15 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
     );
 
     Ok(())
+}
+
+/// Write `mise.toml` for `edgezero new --mise`.
+fn write_mise_config(out_dir: &Path) -> Result<(), GeneratorError> {
+    let path = out_dir.join("mise.toml");
+    let (body, _kept) = merged_mise_toml("").map_err(|err| {
+        GeneratorError::io(&path, io::Error::new(io::ErrorKind::InvalidData, err))
+    })?;
+    fs::write(&path, format!("{MISE_HEADER}\n{body}")).map_err(|err| GeneratorError::io(&path, err))
 }
 
 fn seed_workspace_dependencies() -> BTreeMap<String, String> {
@@ -973,6 +995,7 @@ mod tests {
         );
         let dir = TempDir::new().unwrap();
         let layout = ProjectLayout::new(&NewArgs {
+            mise: false,
             name: "custom-app".to_owned(),
             dir: Some(dir.path().to_string_lossy().into_owned()),
         })
@@ -1657,6 +1680,7 @@ git = "https://example.invalid/spin-sdk-test"
         let _path_guard = PathOverride::new(&bin_dir);
 
         let args = NewArgs {
+            mise: false,
             name: "demo-app".into(),
             dir: Some(temp.path().to_string_lossy().into_owned()),
         };
@@ -1739,6 +1763,7 @@ git = "https://example.invalid/spin-sdk-test"
     fn generated_image_example_matches_fastly_adapter_selection() {
         let temp = TempDir::new().expect("temp dir");
         let layout = ProjectLayout::new(&NewArgs {
+            mise: false,
             name: "demo-app".into(),
             dir: Some(temp.path().to_string_lossy().into_owned()),
         })
@@ -2836,6 +2861,17 @@ git = "https://example.invalid/spin-sdk-test"
     }
 
     #[test]
+    fn mise_config_includes_edgezero_at_the_cli_ref() {
+        let temp = TempDir::new().expect("temp dir");
+        write_mise_config(temp.path()).expect("write mise.toml");
+        let text = fs::read_to_string(temp.path().join("mise.toml")).expect("read mise.toml");
+        assert!(text.starts_with("# mise config for this app"), "{text}");
+        assert!(text.contains("read_toml(path='Cargo.toml')"), "{text}");
+        assert!(text.contains("//mise/tasks?ref="), "{text}");
+        assert!(text.contains("[doctor.checks.edgezero-tools]"), "{text}");
+    }
+
+    #[test]
     fn generate_new_scaffolds_workspace_layout() {
         // Serialise PATH mutation against config.rs's push-shim tests
         // (both run in the same edgezero-cli test binary and mutate
@@ -2859,6 +2895,7 @@ git = "https://example.invalid/spin-sdk-test"
         let _path_guard = PathOverride::new(&bin_dir);
 
         let args = NewArgs {
+            mise: false,
             name: "demo-app".into(),
             dir: Some(temp.path().to_string_lossy().into_owned()),
         };
@@ -3014,6 +3051,7 @@ git = "https://example.invalid/spin-sdk-test"
         let temp = TempDir::new().expect("temp dir");
 
         let args = NewArgs {
+            mise: false,
             name: "demo-app".into(),
             dir: Some(temp.path().to_string_lossy().into_owned()),
         };
@@ -3211,6 +3249,7 @@ git = "https://example.invalid/spin-sdk-test"
         let temp = TempDir::new().expect("temp dir");
 
         let args = NewArgs {
+            mise: false,
             name: "demo-app".into(),
             dir: Some(temp.path().to_string_lossy().into_owned()),
         };
