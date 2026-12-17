@@ -149,6 +149,7 @@ impl Hooks for FixtureApp {
             .get("/declared-kv/free", declared_kv_free)
             .get("/declared-kv/{store}/{operation}", declared_kv)
             .get("/cookies", cookies)
+            .get("/delivery-compression/{kind}", delivery_compression)
             .get("/rendered-error", rendered_error)
             .get("/stream", backend)
             .get("/stream-error", backend)
@@ -240,6 +241,32 @@ async fn record(ctx: &RequestContext) -> Result<serde_json::Value, EdgeError> {
 #[action]
 async fn probe(ctx: RequestContext) -> Result<String, EdgeError> {
     Ok(record(&ctx).await?.to_string())
+}
+
+#[action]
+async fn delivery_compression(ctx: RequestContext) -> Result<Response, EdgeError> {
+    use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+    let body = match ctx.path_params().get("kind") {
+        Some("buffered") => Body::from("firstsecond"),
+        Some("stream") => Body::stream(futures::stream::iter([
+            bytes::Bytes::from_static(b"first"),
+            bytes::Bytes::from_static(b"second"),
+        ])),
+        _ => return Err(EdgeError::bad_request("unknown delivery fixture")),
+    };
+    let mut response = response_builder()
+        .header("etag", "\"fixture\"")
+        .header("vary", "Origin")
+        .body(body)
+        .map_err(EdgeError::internal)?;
+    DeliveryCompressionSupport::from_request(&ctx.into_request()?)
+        .mark_identity_response(&mut response)?;
+    // A stale length must neither reject the buffer nor truncate the stream.
+    response
+        .headers_mut()
+        .insert("content-length", "2".parse().unwrap());
+    Ok(response)
 }
 
 #[action]

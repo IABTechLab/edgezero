@@ -188,6 +188,76 @@ adapter's `run_app` honors it. The app must install its backend **before** enter
 apply its chosen logging policy, and set both backend and facade filters. Raising only
 `log::set_max_level` does not override `log_fastly`'s internal filter.
 
+## Delivery compression
+
+The Fastly request converter advertises
+`edgezero_core::delivery_compression::DeliveryCompressionSupport::GzipBrotli`
+through a typed request extension. Read it with
+`DeliveryCompressionSupport::from_request(&request)` before choosing an output
+encoder. Missing support defaults to `Unavailable`; the other adapters do not
+advertise this facility.
+
+An application that has selected compatible adapter delivery can install identity
+bytes or its final identity-producing stream, then mark that response:
+
+```rust
+use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+let support = DeliveryCompressionSupport::from_request(&request);
+// Consult support and the reader's preferences before choosing your encoder.
+// Only after installing the selected identity output:
+support.mark_identity_response(&mut response)?;
+```
+
+Marking does not decode or inspect the body. It rejects unavailable support and
+non-identity, stacked, repeated, or malformed `Content-Encoding` fields without
+changing the response. A later component that re-encodes the body must first
+remove `DeliveryCompressionIntent` from the response extensions.
+
+Standard runners and custom callbacks using `send_request_with_registries_and_hooks`
+or `FastlyService::send_request_with_hooks` honor the intent automatically. After the
+routed finalization hook, the adapter clears stale `Content-Encoding` and
+`Content-Length` before framing can reject a buffer or limit a stream. Just before
+sending, it sets [`X-Compress-Hint: on`](https://www.fastly.com/documentation/reference/http/http-headers/X-Compress-Hint/)
+and adds `Vary: Accept-Encoding` unless existing fields already cover it or contain
+`*`. It preserves repeated end-to-end fields. Unmarked responses, including
+encoded bytes and manual hints, keep their existing behavior.
+
+Fastly chooses gzip, Brotli, or identity using the original client request.
+Applications own eligibility, negotiation and fallback (including deflate),
+privacy, cache policy, and range handling. Do not offload a partial response
+whose byte offsets describe the identity representation.
+
+Fastly preserves `ETag` when it compresses. A strong validator must not identify
+different coded bytes ([RFC 9110 §8.8.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3.3)).
+On marked responses only, the adapter changes `"v1"` to `W/"v1"` even if Fastly
+ultimately chooses identity. It preserves a single valid weak tag, drops malformed
+or repeated tags, and never creates a tag if absent. This permits weak
+`If-None-Match` revalidation, not strong `If-Match` or entity-tag `If-Range`.
+Opt out if strong validators are required. After rewriting content, remove or
+regenerate stale origin validators **before** marking; weakening cannot fix them.
+Keep corresponding HEAD and 304 metadata consistent with GET.
+
+Only applications that send their own native response need to call the helper
+directly. Do so after all late header and privacy effects and before splitting
+the response or committing headers:
+
+```rust
+edgezero_adapter_fastly::delivery_compression::finalize_response(&mut response);
+let (parts, body) = response.into_parts();
+// Continue with the application's existing buffered or streaming sender.
+```
+
+The finalizer is idempotent and does not poll or collect the body. Adapter-owned
+delivery also preserves streams. When using a managed send helper, follow its
+[commitment and replacement rules](#custom-dispatch-and-streaming).
+
+Viceroy tests establish guest-body and header behavior, not actual CDN compression
+or performance. Verify delivery encoding, reader negotiation, and transfer/vCPU
+measurements on real Fastly before making those claims. With shielding or service
+chaining, the matching client may itself be Fastly; final-hop policy remains with
+the application.
+
 ## Building
 
 Build for Fastly's Wasm target:

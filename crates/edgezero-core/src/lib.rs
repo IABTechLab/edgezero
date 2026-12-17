@@ -24,6 +24,7 @@ pub mod client_info;
 pub mod compression;
 pub mod config_store;
 pub mod context;
+pub mod delivery_compression;
 pub mod env_config;
 pub mod error;
 pub mod error_detail;
