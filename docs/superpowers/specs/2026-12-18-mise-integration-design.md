@@ -9,6 +9,8 @@ Revision 8 (2026-12-18) adds the mise plugin, inherited tool versions,
 manifest-generated tasks, per-adapter profiles, upgrade and local-link tasks,
 safer deploys, the CI pin check and CI on mise. It is checked against
 trusted-server, a hand-built app.
+Revision 9 (2026-12-18) splits the plugin in three, reads the EdgeZero
+version from `Cargo.toml`, and adds version-comparison rules.
 
 ## Problem
 
@@ -586,21 +588,32 @@ adding the plugin and a few lines of `mise.toml`.
 
 Apps stop copying EdgeZero's tool versions and inherit them instead.
 
-- **Finding the versions:** the plugin's `edgezero` tool runs
-  `cargo metadata --format-version 1` from the app root. It finds the
-  `edgezero-cli` package and reads `.tool-versions` from that package's
-  checkout, two directories up from its manifest. That is the `.tool-versions`
-  of the EdgeZero version the app builds against. This works the same for a
-  git tag, a branch, a fork and a local path.
-- **Using them:** the plugin's tool hook (`EnvKeys`/`ParseLegacyFile`)
-  exposes them through mise's tool-version resolution. In the app's
-  `mise.toml`, an inherited tool is written as
-  `[tools] fastly = "edgezero"`, `viceroy = "edgezero"` and so on. The
-  plugin's alias layer turns `"edgezero"` into the inherited version.
-  - The exact mechanism (an `exec()` template, the plugin's
-    `ParseLegacyFile`, or a backend's version list) is chosen during
-    implementation, by what mise resolves before install. The behavior is
-    fixed: `"edgezero"` means "the version my EdgeZero tested".
+- **Which EdgeZero:** the `edgezero` tool plugin reads it from `Cargo.toml`
+  (see "Version from `Cargo.toml`"). mise works out that version before it
+  installs anything.
+- **Finding the versions:** the inherited versions are the `.tool-versions`
+  in that EdgeZero source. The source is located with `cargo metadata`, from
+  the `edgezero-cli` package's manifest path, two directories up. This works
+  the same for a git tag, a rev, a branch, a fork and a local path. The first
+  run may fetch the git dependency, the same fetch `cargo build` would do.
+- **Using them:**
+  - In the app's `mise.toml`, an inherited tool is a template:
+    `fastly = "{{exec(command='edgezero-pin fastly')}}"`.
+  - `edgezero-pin` is a POSIX `sh` script shipped in the `edgezero` plugin
+    (`bin/edgezero-pin`). It needs only `cargo`, `sed` and `awk`, not the
+    `edgezero` binary, so there is no ordering problem. It prints the version,
+    or fails with a message that names the tool and the source it read.
+  - `tools sync --with-mise` writes these lines.
+- **Spike first:** implementation starts by confirming how `exec()` finds the
+  script before tools are installed: the plugin directory under
+  `MISE_DATA_DIR`, or `mise where`.
+  - If templates can't reach it, the fallback is a two-step install. The
+    `edgezero` tool installs first; its `PostInstall` writes the inherited
+    versions to `.edgezero/inherited.tool-versions`; and the app's
+    `mise.toml` reads them through `exec(command='cat ...')`. A second
+    `mise install` then completes.
+  - The behavior is the same either way: an inherited tool means "the version
+    my EdgeZero tested".
 - **Overrides:**
   - A literal version in the app's `mise.toml` or `.tool-versions` wins.
   - `tools check` reports it as `pinned (EdgeZero tests X)`, a deliberate
@@ -622,57 +635,149 @@ Apps stop copying EdgeZero's tool versions and inherit them instead.
 - **Result:** moving trusted-server from `v1.0.0` to `v1.1.0` moves its tool
   versions without any edit to its tool files.
 
-### 2. EdgeZero mise plugin
+### 2. EdgeZero mise plugins
 
-EdgeZero ships one Lua plugin, in-tree at `mise-plugin/`, with three parts:
+A mise tool plugin provides exactly one tool, and a backend plugin (several
+tools under one prefix) gets no `mise.lock` checksums. So EdgeZero ships
+three plugins, each in `mise-plugin/<name>/`:
 
-- **Env** (`hooks/mise_env.lua`, `hooks/mise_path.lua`): the manifest
-  variables, as described in the Env section.
-- **Tools:**
-  - **`edgezero`:** the bundled CLI binary. `PreInstall` returns no URL.
-    `PostInstall` runs `cargo install --path <checkout>/crates/edgezero-cli`,
-    using the checkout `cargo metadata` found, with `--locked` and the app's
-    toolchain. `MiseInstallSatisfied` reinstalls when the checkout changes.
-    The tool's version is the EdgeZero source revision. The version that
-    `tools check` and `env` report comes from the same checkout.
-  - **`viceroy`:** the repaired build.
-    - `PostInstall` builds Viceroy at `VICEROY_REVISION` with
-      `patches/viceroy/0.23.0-body-readiness.patch`, checking
-      `VICEROY_LOCK_SHA256` and `VICEROY_PATCH_SHA256`. The revision, hashes
-      and patch come from the EdgeZero checkout, not from copies, and the
-      logic is the same as `scripts/ci_viceroy.sh`.
-    - `MiseInstallSatisfied` re-checks the hashes.
-    - `EnvKeys` sets `VICEROY_BIN`.
-    - The version reports as `0.23.0-edgezero.<patch-sha8>`, so it is never
-      mistaken for stock 0.23.0. This keeps the rule in
-      `patches/viceroy/README.md`.
-    - An option, `viceroy = { version = "edgezero", stock = true }`, installs
-      stock Viceroy instead.
-- **Aliases:** mise has no hook for one plugin to define `[tool_alias]` for
-  other tools. The plugin's README gives the four alias lines, and
-  `tools sync --with-mise` writes them. The aliases stay in one table in
-  `edgezero-adapter::tool_versions`, which renders them for both the repo's
-  and apps' `mise.toml`.
+| Plugin             | Kind | Job                                                                                   |
+| ------------------ | ---- | ------------------------------------------------------------------------------------- |
+| `edgezero`         | tool | Version from `Cargo.toml`. Installs the bundled CLI from the matching source. Ships `bin/edgezero-pin`. |
+| `edgezero-viceroy` | tool | The repaired Viceroy, from the same EdgeZero source.                                  |
+| `edgezero-env`     | env  | Manifest variables, watched files and masking.                                       |
+
+#### `edgezero` (tool)
+
+- **Version from `Cargo.toml`.** `metadata.lua` declares
+  `legacyFilenames = { "Cargo.toml" }`. The generated `mise.toml` turns this
+  on with `idiomatic_version_file_enable_tools = ["edgezero"]`, because mise
+  only reads idiomatic version files for tools it's told to.
+  `ParseLegacyFile` then does the following:
+  1. It runs `cargo metadata --no-deps --format-version 1 --offline` in the
+     file's directory. The Lua modules have no TOML parser, and `--no-deps`
+     reads only local manifests, with no fetch.
+  2. It finds the dependency named `edgezero-cli` in any workspace member,
+     with `workspace.dependencies` inheritance already resolved by cargo.
+  3. It returns its source, as follows:
+
+     | Source                                   | Version returned                          |
+     | ---------------------------------------- | ----------------------------------------- |
+     | `git+<url>?tag=v1.0.0`                   | `1.0.0`; the leading `v` is stripped, nothing else changes |
+     | `git+<url>?rev=<sha>`                    | `ref:<sha>`                               |
+     | `git+<url>?branch=<b>`                   | `ref:<b>`; `doctor` warns that a branch moves |
+     | `path = "..."`                           | `path:<absolute dir>`                     |
+     | a non-default `<url>` (a fork)           | the same forms, plus `EDGEZERO_SOURCE_URL` set from `EnvKeys` |
+     | no `edgezero-cli` dependency             | error naming the `[workspace.dependencies]` line to add |
+
+     The tag is passed through as an exact string, so `v0.0.12-rc-records.202611.2`
+     becomes `0.0.12-rc-records.202611.2`. Nothing is compared or sorted in
+     Lua (see "Version comparison").
+- **`Available`** returns only the version `ParseLegacyFile` found, so there's
+  nothing to sort. Choosing a newer EdgeZero is the upgrade task's job.
+- **Install:** `PreInstall` returns no URL. `PostInstall` runs
+  `cargo install --locked --root <install path>` with `--git <url> --tag/--rev`,
+  or `--path` for a path source, with the app's Rust toolchain.
+  `MiseInstallSatisfied` reinstalls when a path source's `edgezero-cli`
+  sources are newer than the install.
+- **Following edits:** changing the tag in `Cargo.toml` changes the resolved
+  version, so `mise install` builds the matching CLI. Upgrading becomes "edit
+  the tag, then `mise install`".
+
+#### `edgezero-viceroy` (tool)
+
+- **Version:** `0.23.0-edgezero.N`, read from `patches/viceroy/pins.env` in
+  the EdgeZero source.
+  - `N` is a counter in that file, bumped with every patch change.
+  - There's no hash in the version. Hex digits would confuse mise's
+    number-only version reading, and two builds could compare out of order
+    or equal to stock 0.23.0.
+  - The version is never equal to stock `0.23.0`, which keeps the rule in
+    `patches/viceroy/README.md`.
+- **Build:**
+  - `PostInstall` calls `scripts/ci_viceroy.sh <source root> <work dir>`.
+  - The patch, `VICEROY_REVISION`, `VICEROY_LOCK_SHA256` and
+    `VICEROY_PATCH_SHA256` come from the source, not copies.
+- **Checks:**
+  - `MiseInstallSatisfied` re-checks the patch and lock hashes and reinstalls
+    when they don't match.
+  - Its `PreInstall` checksum lands in `mise.lock`.
+- **Env:** `EnvKeys` sets `VICEROY_BIN` and puts the binary on `PATH` as
+  `viceroy`.
+- **Use:** apps write `[tools] edgezero-viceroy = "{{exec(command='edgezero-pin edgezero-viceroy')}}"`.
+  Apps that want stock Viceroy use the `viceroy` alias instead.
+
+#### `edgezero-env` (env)
+
+- The manifest variables, as described in the Env section, configured as
+  `_.edgezero-env = { tools = true, adapter = "...", watch = [...], redact = [...] }`.
+- `watch_files` also includes `Cargo.toml` and `Cargo.lock`, so a tag change
+  refreshes the variables along with the CLI.
+
+#### Aliases
+
+A plugin can't define `[tool_alias]` entries for other tools. The four alias
+lines live in one table in `edgezero-adapter::tool_versions`, rendered into
+the repository's and apps' `mise.toml` by `tools sync --with-mise`. A test
+compares the two.
 
 **Distribution:**
-- In this repository, `[plugins] edgezero = "./mise-plugin"`.
-- For apps, each EdgeZero release publishes `edgezero-mise-plugin.zip` from
-  `mise-plugin/`, and apps use
-  `[plugins] edgezero = "https://github.com/IABTechLab/edgezero/releases/download/<tag>/edgezero-mise-plugin.zip"`.
-  `tools sync --with-mise` writes the URL for the app's EdgeZero tag. A
-  release job builds the zip and publishes its SHA-256 next to it.
-- Apps on a branch or fork can link the plugin from their checkout with
-  `mise plugins link edgezero <checkout>/mise-plugin`. The upgrade and link
-  tasks do this for them.
+- **In this repository:** `[plugins]` points each name at
+  `./mise-plugin/<name>`.
+- **Release zips:** each EdgeZero release publishes one zip per plugin
+  (`edgezero-mise-<name>.zip`), each with a SHA-256 file. Apps reference
+  them in `[plugins]` by release URL, and `tools sync --with-mise` writes the
+  URLs for the app's EdgeZero tag.
+- **Branches and forks** link the plugins from their source checkout with
+  `mise plugins link`. The upgrade and link tasks install or link all three
+  together.
 
 **Tests:**
-- Lua hooks are kept thin: they call `edgezero` and parse JSON, and all logic
-  stays in Rust where it is unit-tested.
-- A fixture app in `crates/edgezero-test-harness/fixtures/mise-app/` is used
-  in CI for `mise install --locked`, `mise env`, and `mise run config:check`.
+- **Thin Lua:** hooks call `cargo`, `edgezero` or the build script and parse
+  JSON. All logic stays in Rust or in the existing script, where it's
+  tested.
+- **`ParseLegacyFile` fixtures:** manifests for tag, rev, branch, path, fork,
+  `workspace.dependencies` (trusted-server's layout) and a missing
+  dependency. They run through `mise` in CI, against a fixture app in
+  `crates/edgezero-test-harness/fixtures/mise-app/`.
+- **No network:** a test runs `ParseLegacyFile` with networking blocked, to
+  prove `cargo metadata --no-deps --offline` never fetches.
+- **Fixture app in CI:** `mise install --locked`, `mise env` and
+  `mise run config:check`.
 
 **Trust:** `[plugins]` and `[env]` need `mise trust`. The guide says so, and
 `doctor` reports an untrusted config.
+
+#### Version comparison
+
+mise's Lua `semver` module compares only the numbers in a version string.
+Its docs say "This is not SemVer precedence". It treats `1.0.0-beta` as
+equal to `1.0.0` and `1.0.0-beta.1` as greater. So:
+
+- **No ordering in Lua.** No plugin calls `semver.compare`, `sort` or
+  `sort_by`. Each `Available` returns a single version.
+- **All comparisons in Rust**, using the `semver` crate as a direct
+  dependency of `edgezero-cli`. That covers `tools check` older/newer, the
+  crate check, and the upgrade task's tag selection.
+- **Rules:**
+  - A leading `v` is ignored.
+  - SemVer precedence applies: `1.0.0-rc.1` is older than `1.0.0`.
+  - A version that isn't SemVer (`0.23`, date tags, `ref:`/`path:`
+    sources) is reported as `unknown`, never guessed as older or newer.
+  - The `edgezero-viceroy` version compares as SemVer pre-release
+    `0.23.0-edgezero.N`, and the check reads it as "repaired build N".
+- **EdgeZero is identified by its tag or commit, never by crate version.**
+  The crates are `0.1.0` while releases are tagged `v1.0.x`, so crate
+  versions can't tell releases apart. Aligning them is noted as separate
+  work and isn't done here.
+- **Upgrade tag selection:**
+  - Lists the remote's tags and keeps those that parse as SemVer after the
+    `v` is stripped.
+  - Skips pre-releases (`-rc-*` and others) unless `--pre` is passed.
+  - Picks the highest by SemVer precedence when no tag is given.
+- **Tests** cover the cases mise's module gets wrong: pre-release versus
+  release, `v` prefixes, differing segment counts, and EdgeZero's
+  `-rc-<area>.<yyyymm>.<n>` tags.
 
 ### 3. Tasks generated from `edgezero.toml`
 
@@ -722,8 +827,9 @@ mise loads `mise.<env>.toml` when `MISE_ENV=<env>` is set.
 
 ### 5. Upgrade task
 
-`mise run edgezero:upgrade <tag>`, provided by the plugin as a task file
-that apps include, runs these steps and stops at the first failure:
+`mise run edgezero:upgrade [<tag>]`, provided by the `edgezero` plugin as a
+task file that apps include, runs these steps and stops at the first failure.
+With no tag, it picks one using the rules in "Version comparison":
 
 1. Checks that the working tree is clean and that `<tag>` exists.
 2. Rewrites the `tag`/`rev` of every EdgeZero git dependency in the app's
@@ -731,7 +837,8 @@ that apps include, runs these steps and stops at the first failure:
    - A `workspace.dependencies` entry is updated once.
    - A dependency on a path or a fork is reported and left alone.
 3. Runs `cargo update` for each EdgeZero package.
-4. Runs `mise install`. Inherited tool versions follow the new tag.
+4. Runs `mise install`. The `edgezero` tool's version follows the
+   `Cargo.toml` edit, and inherited tool versions follow the new source.
    `tools sync --materialize` refreshes `.tool-versions`, and
    `--rust-toolchain` is offered if the app has that file.
 5. Runs `config:check`, which validates the manifest, runs the tool and crate
@@ -923,13 +1030,18 @@ Nothing in this design breaks existing code, commands, output or apps.
   install and take minutes. That's acceptable; mise caches them.
 - **Spin fixture pin.** `spin_version_guard.sh` and the fixture's `spin-cli`
   pin must keep matching `.tool-versions`. `doctor` reports a mismatch.
-- **Inherited-version mechanism.** mise resolves tool versions before
-  installing, but the inherited versions come from a cargo checkout. If no
-  mise mechanism can resolve `"edgezero"` before the `edgezero` tool is
-  installed, the fallback is `tools sync --materialize` writing
-  `.tool-versions`, run by `config:check`. Apps then keep a written-out copy
-  that is always checked. Implementation spikes this first.
-- **Plugin distribution.** The release zip needs a release job. Until the
+- **Inherited-version mechanism.** The `edgezero` version itself is solved:
+  it comes from `Cargo.toml` as an idiomatic version file. What's still open
+  is how `exec()` templates find `edgezero-pin` before tools install.
+  Implementation spikes this first. The two-step install described in
+  "Inherited tool versions" is the fallback.
+- **Idiomatic version file setting.** Apps must set
+  `idiomatic_version_file_enable_tools = ["edgezero"]`. Without it, mise
+  ignores `Cargo.toml` and `edgezero` has no version. `doctor` and
+  `tools check` report the missing setting.
+- **Branch dependencies** move without a version change. `doctor` warns, and
+  `edgezero:upgrade` offers to switch to a tag.
+- **Plugin distribution.** The three release zips need a release job. Until the
   first release ships it, apps on a tag older than this change link the
   plugin from a checkout.
 - **Task includes and profiles.** `[task_config] includes` and `MISE_ENV`
