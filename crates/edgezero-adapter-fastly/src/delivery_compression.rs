@@ -1,11 +1,24 @@
 //! Final delivery-compression headers shared by standard and custom senders.
 
 use edgezero_core::delivery_compression::DeliveryCompressionIntent;
-use edgezero_core::http::{HeaderValue, Response, header};
+use edgezero_core::http::{HeaderMap, HeaderValue, Response, header};
+
+// A stale length must not reject a buffer or impose a byte limit on a stream.
+// Synthesized response headers cannot add either of these two fields back.
+#[cfg(any(test, feature = "fastly"))]
+pub(crate) fn clear_stale_framing(response: &mut Response) {
+    if response
+        .extensions()
+        .get::<DeliveryCompressionIntent>()
+        .is_some()
+    {
+        remove_coding_and_length(response.headers_mut());
+    }
+}
 
 /// Restore the delivery contract of an explicitly marked identity response.
 ///
-/// Standard conversion calls this automatically. Custom senders must call it
+/// Adapter-owned delivery calls this automatically. Native senders must call it
 /// after their last header effects and before consuming response parts or
 /// committing headers. It never polls or modifies the body. Unmarked responses
 /// are unchanged, including already encoded output and manually supplied hints.
@@ -13,6 +26,8 @@ use edgezero_core::http::{HeaderValue, Response, header};
 /// The intent asserts that the installed body produces identity bytes. A body
 /// transformer must remove it before replacing or re-encoding that representation.
 /// This function only corrects stale headers; it cannot decode an encoded body.
+/// Fastly preserves validators across codings, so a valid strong `ETag` becomes
+/// weak. The caller must invalidate validators made stale by content changes.
 #[inline]
 pub fn finalize_response(response: &mut Response) {
     if response
@@ -22,8 +37,8 @@ pub fn finalize_response(response: &mut Response) {
     {
         return;
     }
-    response.headers_mut().remove(header::CONTENT_ENCODING);
-    response.headers_mut().remove(header::CONTENT_LENGTH);
+    remove_coding_and_length(response.headers_mut());
+    weaken_etag(response.headers_mut());
     response
         .headers_mut()
         .insert("x-compress-hint", HeaderValue::from_static("on"));
@@ -42,6 +57,36 @@ pub fn finalize_response(response: &mut Response) {
         response
             .headers_mut()
             .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
+fn remove_coding_and_length(headers: &mut HeaderMap) {
+    headers.remove(header::CONTENT_ENCODING);
+    headers.remove(header::CONTENT_LENGTH);
+}
+
+// RFC 9110 §§8.8.1, 8.8.3: one opaque validator shared by different
+// content codings can only be weak. ETag is a singleton, not a list.
+fn weaken_etag(headers: &mut HeaderMap) {
+    let mut values = headers.get_all(header::ETAG).iter();
+    let Some(value) = values.next() else {
+        return;
+    };
+    let tag = value.as_bytes().trim_ascii();
+    let opaque = tag.strip_prefix(b"W/").unwrap_or(tag);
+    let valid = matches!(opaque, [b'"', bytes @ .., b'"']
+        if bytes.iter().all(|byte| matches!(*byte, 0x21 | 0x23..=0x7e | 0x80..=0xff)));
+    if !valid || values.next().is_some() {
+        headers.remove(header::ETAG);
+        return;
+    }
+    if !tag.starts_with(b"W/") {
+        let Ok(mut weak) = HeaderValue::from_bytes(&[b"W/", tag].concat()) else {
+            headers.remove(header::ETAG);
+            return;
+        };
+        weak.set_sensitive(value.is_sensitive());
+        headers.insert(header::ETAG, weak);
     }
 }
 
@@ -151,7 +196,7 @@ mod tests {
                 "private, no-store"
             );
             assert_eq!(response.headers()["surrogate-control"], "no-store");
-            assert_eq!(response.headers()[header::ETAG], "\"original\"");
+            assert_eq!(response.headers()[header::ETAG], "W/\"original\"");
             assert_eq!(response.headers()["x-other"], "preserve");
             assert_eq!(
                 response
@@ -172,6 +217,48 @@ mod tests {
                 block_on(response.into_body().into_bytes_bounded(1024)).unwrap(),
                 "identity output"
             );
+        }
+    }
+
+    #[test]
+    fn only_one_valid_weak_validator_can_survive_offload() {
+        for (input, expected) in [
+            (vec![], None),
+            (
+                vec![b"\"version\"".as_slice()],
+                Some(b"W/\"version\"".as_slice()),
+            ),
+            (vec![b"\"\""], Some(b"W/\"\"")),
+            (vec![b"\"a,b\\\xff\""], Some(b"W/\"a,b\\\xff\"")),
+            (vec![b"W/\"opaque\x80\""], Some(b"W/\"opaque\x80\"")),
+            (vec![b" \t\"v\"\t"], Some(b"W/\"v\"")),
+            (vec![b""], None),
+            (vec![b"*"], None),
+            (vec![b"w/\"lowercase\""], None),
+            (vec![b"\"space inside\""], None),
+            (vec![b"W/\"tab\there\""], None),
+            (vec![b"\"missing"], None),
+            (vec![b"\"one\", \"two\""], None),
+            (vec![b"W/\"one\"", b"W/\"one\""], None),
+            (vec![b"\"one\"", b"W/\"two\""], None),
+        ] {
+            let mut response = Response::new(Body::empty());
+            DeliveryCompressionSupport::GzipBrotli
+                .mark_identity_response(&mut response)
+                .unwrap();
+            for value in &input {
+                let mut tag = HeaderValue::from_bytes(value).unwrap();
+                tag.set_sensitive(true);
+                response.headers_mut().append(header::ETAG, tag);
+            }
+            for _ in 0_u8..2 {
+                finalize_response(&mut response);
+                let mut tags = response.headers().get_all(header::ETAG).iter();
+                let actual = tags.next();
+                assert_eq!(actual.map(HeaderValue::as_bytes), expected, "{input:?}");
+                assert!(actual.is_none_or(HeaderValue::is_sensitive));
+                assert!(tags.next().is_none());
+            }
         }
     }
 

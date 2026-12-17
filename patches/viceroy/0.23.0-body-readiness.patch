@@ -1,0 +1,707 @@
+diff --git a/src/body.rs b/src/body.rs
+index 3ffe256..38b1fb9 100644
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -450,7 +450,8 @@ impl Body {
+                 }
+             };
+ 
+-            if !body_poll.finished {
++            let finished = body_poll.finished;
++            if !finished {
+                 // put the body back, so we can poll it again next time
+                 self.chunks.push_front(chunk);
+             }
+@@ -459,7 +460,14 @@ impl Body {
+                 // (which may be the same chunk if it was re-pushed above)
+                 Poll::Ready(None) => continue,
+                 // skip empty frames
+-                Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() => continue,
++                Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() && finished => continue,
++                // Yield after an empty frame from a live source, so a source that only produces
++                // empty frames (or gzip input with no output yet) cannot monopolize the poll and
++                // starve selection deadlines or siblings.
++                Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() => {
++                    cx.waker().wake_by_ref();
++                    return Pin::new(self).check_timeout_on_pending(cx);
++                }
+                 result => return result,
+             }
+         }
+@@ -580,6 +588,250 @@ mod tests {
+     };
+     use proptest::prelude::*;
+ 
++    fn readiness_source(
++        chunks: Vec<Result<Bytes, std::io::Error>>,
++        pending: bool,
++    ) -> (Body, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
++        let mut chunks = std::collections::VecDeque::from(chunks);
++        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let observed = polls.clone();
++        let stream = futures::stream::poll_fn(move |_| {
++            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            match chunks.pop_front() {
++                Some(chunk) => std::task::Poll::Ready(Some(chunk.map(http_body::Frame::data))),
++                None if pending => std::task::Poll::Pending,
++                None => std::task::Poll::Ready(None),
++            }
++        });
++        (
++            Body::http_body(http_body_util::StreamBody::new(stream)),
++            polls,
++        )
++    }
++
++    #[tokio::test]
++    async fn readiness_preserves_bytes_without_polling_the_source_again() {
++        use futures::FutureExt;
++        use std::sync::atomic::Ordering;
++        let (mut body, polls) = readiness_source(vec![Ok(Bytes::from_static(b"abc"))], true);
++        body.await_ready().await;
++        let ready_polls = polls.load(Ordering::Relaxed);
++        let mut one = [0; 1];
++        assert!(matches!(body.read(&mut one).now_or_never(), Some(Ok(1))));
++        assert_eq!(&one, b"a");
++        body.await_ready().await;
++        let mut remaining = [0; 16 * 1024];
++        assert!(matches!(
++            body.read(&mut remaining).now_or_never(),
++            Some(Ok(2))
++        ));
++        assert_eq!(&remaining[..2], b"bc");
++        assert_eq!(polls.load(Ordering::Relaxed), ready_polls);
++        assert!(body.await_ready().now_or_never().is_none());
++    }
++
++    #[tokio::test]
++    async fn readiness_empty_frame_does_not_authorize_a_pending_read() {
++        use futures::FutureExt;
++        let (mut body, _) = readiness_source(vec![Ok(Bytes::new())], true);
++        assert!(body.await_ready().now_or_never().is_none());
++    }
++
++    #[tokio::test]
++    async fn readiness_skips_empty_frames_before_data_and_eof() {
++        use futures::FutureExt;
++        use std::sync::atomic::Ordering;
++        let (mut body, polls) = readiness_source(
++            vec![
++                Ok(Bytes::new()),
++                Ok(Bytes::from_static(b"x")),
++                Ok(Bytes::new()),
++            ],
++            false,
++        );
++        body.await_ready().await;
++        let mut byte = [0; 1];
++        let ready_polls = polls.load(Ordering::Relaxed);
++        assert!(matches!(body.read(&mut byte).now_or_never(), Some(Ok(1))));
++        assert_eq!(polls.load(Ordering::Relaxed), ready_polls);
++        body.await_ready().await;
++        let eof_polls = polls.load(Ordering::Relaxed);
++        assert!(matches!(body.read(&mut byte).now_or_never(), Some(Ok(0))));
++        assert_eq!(polls.load(Ordering::Relaxed), eof_polls);
++    }
++
++    #[tokio::test]
++    async fn readiness_repeated_observation_retains_the_original_error() {
++        use futures::FutureExt;
++        use std::sync::atomic::Ordering;
++        // A typed source error, so the test can check identity without HyperError's wrapping.
++        let identity = std::sync::Arc::new(std::io::Error::other("readiness sentinel"));
++        let mut chunks = std::collections::VecDeque::from([
++            Ok(http_body::Frame::data(Bytes::new())),
++            Err(crate::Error::IoError(std::io::Error::other(
++                identity.clone(),
++            ))),
++        ]);
++        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let observed = polls.clone();
++        let stream = futures::stream::poll_fn(move |_| {
++            observed.fetch_add(1, Ordering::Relaxed);
++            std::task::Poll::Ready(chunks.pop_front())
++        });
++        let mut body = Body::from(super::Chunk::HttpBody(
++            http_body_util::StreamBody::new(stream).boxed(),
++        ));
++        body.await_ready().await;
++        let ready_polls = polls.load(Ordering::Relaxed);
++        body.await_ready().await;
++        body.await_ready().await;
++        let Some(Some(Err(crate::Error::IoError(error)))) = body.frame().now_or_never() else {
++            panic!("readiness lost the typed source error");
++        };
++        assert!(
++            error
++                .get_ref()
++                .and_then(|error| error.downcast_ref::<std::sync::Arc<std::io::Error>>())
++                .is_some_and(|error| std::sync::Arc::ptr_eq(error, &identity))
++        );
++        assert_eq!(polls.load(Ordering::Relaxed), ready_polls);
++        assert!(body.frame().await.is_none());
++    }
++
++    #[tokio::test]
++    async fn readiness_retained_error_survives_append() {
++        use futures::FutureExt;
++        let (sender, receiver) = tokio::sync::mpsc::channel(1);
++        drop(sender);
++        let mut source: Body = receiver.into();
++        source.await_ready().await;
++        let mut body = Body::empty();
++        body.append(source);
++        assert_eq!(body.len(), None);
++        let mut byte = [0; 1];
++        assert!(matches!(
++            body.read(&mut byte).now_or_never(),
++            Some(Err(crate::Error::UnfinishedStreamingBody))
++        ));
++        assert!(matches!(body.read(&mut byte).now_or_never(), Some(Ok(0))));
++    }
++
++    #[tokio::test]
++    async fn readiness_cancellation_keeps_a_later_source_error() {
++        use futures::{FutureExt, StreamExt};
++        let (sender, receiver) = futures::channel::mpsc::unbounded();
++        let frames =
++            receiver.map(|item: Result<Bytes, std::io::Error>| item.map(http_body::Frame::data));
++        let mut body = Body::http_body(http_body_util::StreamBody::new(frames));
++        assert!(body.await_ready().now_or_never().is_none());
++        sender
++            .unbounded_send(Err(std::io::Error::other("later error")))
++            .unwrap();
++        body.await_ready().await;
++        let mut byte = [0; 1];
++        assert!(matches!(
++            body.read(&mut byte).now_or_never(),
++            Some(Err(crate::Error::HyperError(_)))
++        ));
++    }
++
++    #[tokio::test]
++    async fn readiness_empty_source_does_not_hide_a_ready_sibling() {
++        use futures::{
++            FutureExt,
++            future::{Either, select},
++        };
++        let (mut pending, _) = readiness_source(vec![Ok(Bytes::new())], true);
++        let (mut ready, _) = readiness_source(vec![Ok(Bytes::from_static(b"x"))], true);
++        let selected = select(pending.await_ready().boxed(), ready.await_ready().boxed()).await;
++        assert!(matches!(selected, Either::Right(_)));
++    }
++
++    #[tokio::test]
++    async fn readiness_empty_frames_yield_to_the_selection_timer() {
++        use futures::FutureExt;
++        use std::task::Poll;
++        let mut polls = 0;
++        let empty = futures::stream::poll_fn(move |_| {
++            polls += 1;
++            assert!(polls < 1024, "empty frames monopolized a readiness poll");
++            Poll::Ready(Some(Ok::<_, std::io::Error>(http_body::Frame::data(
++                Bytes::new(),
++            ))))
++        });
++        let mut body = Body::http_body(http_body_util::StreamBody::new(empty));
++        assert!(body.await_ready().now_or_never().is_none());
++        drop(body);
++        let empty = futures::stream::repeat_with(|| {
++            Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::new()))
++        });
++        let mut body = Body::http_body(http_body_util::StreamBody::new(empty));
++        assert!(
++            tokio::time::timeout(std::time::Duration::from_millis(5), body.await_ready())
++                .await
++                .is_err()
++        );
++    }
++
++    #[tokio::test]
++    async fn readiness_decoder_no_output_yields_to_the_selection_timer() {
++        use futures::FutureExt;
++        use std::task::Poll;
++        let mut polls = 0;
++        let empty = futures::stream::poll_fn(move |_| {
++            polls += 1;
++            assert!(
++                polls < 1024,
++                "empty compressed frames monopolized a readiness poll"
++            );
++            Poll::Ready(Some(Ok::<_, std::io::Error>(http_body::Frame::data(
++                Bytes::new(),
++            ))))
++        });
++        let mut body = Body::compressed_body(http_body_util::StreamBody::new(empty));
++        assert!(body.await_ready().now_or_never().is_none());
++        drop(body);
++        let empty = futures::stream::repeat_with(|| {
++            Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::new()))
++        });
++        let mut body = Body::compressed_body(http_body_util::StreamBody::new(empty));
++        assert!(
++            tokio::time::timeout(std::time::Duration::from_millis(5), body.await_ready())
++                .await
++                .is_err()
++        );
++    }
++
++    #[tokio::test]
++    async fn readiness_preserves_decoder_error() {
++        use futures::FutureExt;
++        let mut body = Body::compressed_body(http_body_util::Full::new(Bytes::from_static(
++            b"invalid gzip",
++        )));
++        body.await_ready().await;
++        let mut byte = [0; 1];
++        assert!(matches!(
++            body.read(&mut byte).now_or_never(),
++            Some(Err(crate::Error::IoError(_)))
++        ));
++    }
++
++    #[tokio::test]
++    async fn readiness_preserves_between_bytes_timeout_without_repolling_source() {
++        use futures::FutureExt;
++        use std::sync::atomic::Ordering;
++        let (mut body, polls) = readiness_source(Vec::new(), true);
++        body.set_between_bytes_timeout(std::time::Duration::from_millis(1));
++        body.await_ready().await;
++        let ready_polls = polls.load(Ordering::Relaxed);
++        let mut byte = [0; 1];
++        assert!(matches!(
++            body.read(&mut byte).now_or_never(),
++            Some(Err(crate::Error::BetweenBytesTimeout))
++        ));
++        assert_eq!(polls.load(Ordering::Relaxed), ready_polls);
++    }
++
+     /// Proptest strategy: get a set of Bytes.
+     fn some_bytes() -> impl Strategy<Value = Bytes> {
+         proptest::collection::vec(any::<u8>(), 0..16).prop_map(|v| v.into())
+diff --git a/src/component/backend.rs b/src/component/backend.rs
+index a83ee07..95f5846 100644
+--- a/src/component/backend.rs
++++ b/src/component/backend.rs
+@@ -127,6 +127,9 @@ pub(crate) async fn register_dynamic_backend(
+ 
+     let grpc = options.grpc;
+ 
++    let connect_timeout = (options.connect_timeout != 0)
++        .then(|| Duration::from_millis(u64::from(options.connect_timeout)));
++
+     let first_byte_timeout = if options.first_byte_timeout != 0 {
+         Some(Duration::from_millis(options.first_byte_timeout as u64))
+     } else {
+@@ -152,6 +155,7 @@ pub(crate) async fn register_dynamic_backend(
+         cert_host,
+         use_sni,
+         grpc,
++        connect_timeout,
+         first_byte_timeout,
+         between_bytes_timeout,
+         client_cert,
+@@ -248,36 +252,24 @@ pub(crate) fn get_connect_timeout_ms(
+     sandbox: &mut Sandbox,
+     backend: &str,
+ ) -> Result<u32, types::Error> {
+-    // just doing this to get a different error if the backend doesn't exist
+-    let _ = sandbox.backend(backend).ok_or(Error::InvalidArgument)?;
+-    Err(Error::Unsupported {
+-        msg: "connection timing is not actually supported in Viceroy",
+-    }
+-    .into())
++    let backend = sandbox.backend(backend).ok_or(Error::InvalidArgument)?;
++    crate::config::configured_timeout_ms(backend.connect_timeout).map_err(Into::into)
+ }
+ 
+ pub(crate) fn get_first_byte_timeout_ms(
+     sandbox: &mut Sandbox,
+     backend: &str,
+ ) -> Result<u32, types::Error> {
+-    // just doing this to get a different error if the backend doesn't exist
+-    let _ = sandbox.backend(backend).ok_or(Error::InvalidArgument)?;
+-    Err(Error::Unsupported {
+-        msg: "connection timing is not actually supported in Viceroy",
+-    }
+-    .into())
++    let backend = sandbox.backend(backend).ok_or(Error::InvalidArgument)?;
++    crate::config::configured_timeout_ms(backend.first_byte_timeout).map_err(Into::into)
+ }
+ 
+ pub(crate) fn get_between_bytes_timeout_ms(
+     sandbox: &mut Sandbox,
+     backend: &str,
+ ) -> Result<u32, types::Error> {
+-    // just doing this to get a different error if the backend doesn't exist
+-    let _ = sandbox.backend(backend).ok_or(Error::InvalidArgument)?;
+-    Err(Error::Unsupported {
+-        msg: "connection timing is not actually supported in Viceroy",
+-    }
+-    .into())
++    let backend = sandbox.backend(backend).ok_or(Error::InvalidArgument)?;
++    crate::config::configured_timeout_ms(backend.between_bytes_timeout).map_err(Into::into)
+ }
+ 
+ pub(crate) fn is_tls(sandbox: &mut Sandbox, backend: &str) -> Result<bool, types::Error> {
+diff --git a/src/component/shielding.rs b/src/component/shielding.rs
+index 24d4fe1..d2fedb4 100644
+--- a/src/component/shielding.rs
++++ b/src/component/shielding.rs
+@@ -37,6 +37,7 @@ pub(crate) fn backend_for_shield(
+         cert_host: None,
+         use_sni: false,
+         grpc: false,
++        connect_timeout: None,
+         first_byte_timeout,
+         between_bytes_timeout,
+         client_cert: None,
+diff --git a/src/config.rs b/src/config.rs
+index 4ae6b2d..25a0201 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -39,6 +39,7 @@ pub use crate::acl::Acls;
+ /// Types and deserializers for backend configuration settings.
+ mod backends;
+ 
++pub(crate) use self::backends::configured_timeout_ms;
+ pub use self::backends::{Backend, BackendHealth, ClientCertError, ClientCertInfo};
+ 
+ pub type Backends = HashMap<String, Arc<Backend>>;
+diff --git a/src/config/backends.rs b/src/config/backends.rs
+index d8e4af8..604e8d8 100644
+--- a/src/config/backends.rs
++++ b/src/config/backends.rs
+@@ -28,6 +28,7 @@ pub struct Backend {
+     pub cert_host: Option<String>,
+     pub use_sni: bool,
+     pub grpc: bool,
++    pub connect_timeout: Option<Duration>,
+     pub first_byte_timeout: Option<Duration>,
+     pub between_bytes_timeout: Option<Duration>,
+     pub client_cert: Option<ClientCertInfo>,
+@@ -39,6 +40,35 @@ pub struct Backend {
+ #[derive(Clone, Debug, Default)]
+ pub struct BackendsConfig(pub HashMap<String, Arc<Backend>>);
+ 
++pub(crate) fn configured_timeout_ms(timeout: Option<Duration>) -> Result<u32, crate::error::Error> {
++    let timeout = timeout.ok_or(crate::error::Error::NotAvailable("Connection timing"))?;
++    u32::try_from(timeout.as_millis()).map_err(|_| crate::error::Error::InvalidArgument)
++}
++
++#[cfg(test)]
++mod timeout_tests {
++    use super::*;
++    use crate::error::Error;
++
++    #[test]
++    fn configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow() {
++        for value in [0, 711, 812, 913, u32::MAX] {
++            assert_eq!(
++                configured_timeout_ms(Some(Duration::from_millis(u64::from(value)))).unwrap(),
++                value
++            );
++        }
++        assert!(matches!(
++            configured_timeout_ms(None),
++            Err(Error::NotAvailable(_))
++        ));
++        assert!(matches!(
++            configured_timeout_ms(Some(Duration::from_millis(u64::from(u32::MAX) + 1))),
++            Err(Error::InvalidArgument)
++        ));
++    }
++}
++
+ /// This module contains [`TryFrom`] implementations used when deserializing a `fastly.toml`.
+ ///
+ /// These implementations are called indirectly by [`FastlyConfig::from_file`][super::FastlyConfig],
+@@ -218,6 +248,7 @@ mod deserialization {
+                 use_sni,
+                 client_cert,
+                 grpc,
++                connect_timeout: None,
+                 first_byte_timeout,
+                 between_bytes_timeout,
+                 ca_certs,
+diff --git a/src/object_store.rs b/src/object_store.rs
+index 80e4720..02ef09d 100644
+--- a/src/object_store.rs
++++ b/src/object_store.rs
+@@ -95,14 +95,27 @@ impl ObjectStores {
+         metadata: Option<String>,
+         ttl: Option<std::time::Duration>,
+     ) -> Result<(), KvStoreError> {
+-        // manages ttl
+-        let existing = self
+-            .lookup(obj_store_key.clone(), obj_key.clone())
++        // Check the precondition and write under one lock, so concurrent conditional inserts
++        // cannot both observe the same prior state and both succeed.
++        let mut stores = self
++            .stores
++            .write()
+             .map_err(|_| KvStoreError::InternalError)?;
++        let store = stores.entry(obj_store_key).or_default();
++        // manages ttl
++        let existing = match store.get(&obj_key) {
++            Some(val) if val.expiration.is_some_and(|exp| SystemTime::now() >= exp) => {
++                store.remove(&obj_key);
++                None
++            }
++            Some(val) => Some(val.clone()),
++            None => None,
++        };
+ 
++        // A generation names one stored version. With no live item (never written, deleted or
++        // expired) nothing can match it, so the insert must fail rather than recreate the key.
+         if let Some(g) = generation
+-            && let Some(val) = &existing
+-            && val.generation != g
++            && existing.as_ref().is_none_or(|val| val.generation != g)
+         {
+             return Err(KvStoreError::PreconditionFailed);
+         }
+@@ -167,18 +180,7 @@ impl ObjectStores {
+             obj_val.metadata = m;
+         }
+ 
+-        self.stores
+-            .write()
+-            .map_err(|_| KvStoreError::InternalError)?
+-            .entry(obj_store_key)
+-            .and_modify(|store| {
+-                store.insert(obj_key.clone(), obj_val.clone());
+-            })
+-            .or_insert_with(|| {
+-                let mut store = BTreeMap::new();
+-                store.insert(obj_key, obj_val);
+-                store
+-            });
++        store.insert(obj_key, obj_val);
+ 
+         Ok(())
+     }
+@@ -941,4 +943,143 @@ mod tests {
+             Err(e) => panic!("should not have been Err({:?})", e),
+         }
+     }
++
++    #[test]
++    fn test_kv_store_concurrent_conditional_inserts_have_one_winner() {
++        use std::sync::{Arc, Barrier};
++
++        // Two writers race one Add, then one if-generation-match on the stored generation.
++        fn race(
++            stores: &ObjectStores,
++            key: &str,
++            mode: KvInsertMode,
++            generation: Option<u64>,
++        ) -> usize {
++            let barrier = Arc::new(Barrier::new(2));
++            let writers: Vec<_> = (0..2_u8)
++                .map(|writer| {
++                    let (stores, barrier, key) =
++                        (stores.clone(), Arc::clone(&barrier), key.to_string());
++                    std::thread::spawn(move || {
++                        barrier.wait();
++                        stores
++                            .insert(
++                                ObjectStoreKey(STORE_NAME.to_string()),
++                                ObjectKey(key),
++                                vec![writer],
++                                mode,
++                                generation,
++                                None,
++                                None,
++                            )
++                            .is_ok()
++                    })
++                })
++                .collect();
++            writers
++                .into_iter()
++                .map(|writer| writer.join().unwrap())
++                .filter(|written| *written)
++                .count()
++        }
++
++        let stores = ObjectStores::default();
++        stores
++            .insert_empty_store(ObjectStoreKey(STORE_NAME.to_string()))
++            .unwrap();
++        for round in 0..1000 {
++            let key = format!("race_{round}");
++            assert_eq!(
++                race(&stores, &key, KvInsertMode::Add, None),
++                1,
++                "add round {round}"
++            );
++            let generation = stores
++                .lookup(
++                    ObjectStoreKey(STORE_NAME.to_string()),
++                    ObjectKey(key.clone()),
++                )
++                .unwrap()
++                .map(|value| value.generation);
++            assert_eq!(
++                race(&stores, &key, KvInsertMode::Overwrite, generation),
++                1,
++                "generation round {round}"
++            );
++        }
++    }
++
++    #[test]
++    fn test_kv_store_generation_match_requires_live_item() {
++        let store = || ObjectStoreKey(STORE_NAME.to_string());
++        let key = || ObjectKey("generation_key".to_string());
++        let stores = ObjectStores::default();
++        stores.insert_empty_store(store()).unwrap();
++        let conditional = |generation: u64| {
++            stores.insert(
++                store(),
++                key(),
++                b"conditional".to_vec(),
++                KvInsertMode::Overwrite,
++                Some(generation),
++                None,
++                None,
++            )
++        };
++        let write = || {
++            stores
++                .insert(
++                    store(),
++                    key(),
++                    b"live".to_vec(),
++                    KvInsertMode::Overwrite,
++                    None,
++                    None,
++                    None,
++                )
++                .unwrap();
++            stores.lookup(store(), key()).unwrap().unwrap().generation
++        };
++
++        // Never written.
++        assert!(matches!(
++            conditional(1),
++            Err(KvStoreError::PreconditionFailed)
++        ));
++        assert!(stores.lookup(store(), key()).unwrap().is_none());
++
++        // Deleted: the pre-delete generation must not recreate the key.
++        let deleted = write();
++        assert!(stores.delete(store(), key()).unwrap());
++        assert!(matches!(
++            conditional(deleted),
++            Err(KvStoreError::PreconditionFailed)
++        ));
++        assert!(stores.lookup(store(), key()).unwrap().is_none());
++
++        // Expired: the generation it had while live must not recreate the key.
++        let expired = write();
++        stores
++            .stores
++            .write()
++            .unwrap()
++            .get_mut(&store())
++            .unwrap()
++            .get_mut(&key())
++            .unwrap()
++            .expiration = Some(SystemTime::UNIX_EPOCH);
++        assert!(matches!(
++            conditional(expired),
++            Err(KvStoreError::PreconditionFailed)
++        ));
++        assert!(stores.lookup(store(), key()).unwrap().is_none());
++
++        // A live item's own generation still writes.
++        let live = write();
++        assert!(conditional(live).is_ok());
++        assert_eq!(
++            stores.lookup(store(), key()).unwrap().unwrap().body,
++            b"conditional".to_vec()
++        );
++    }
+ }
+diff --git a/src/wiggle_abi/backend_impl.rs b/src/wiggle_abi/backend_impl.rs
+index dc791ec..824df87 100644
+--- a/src/wiggle_abi/backend_impl.rs
++++ b/src/wiggle_abi/backend_impl.rs
+@@ -130,10 +130,8 @@ impl FastlyBackend for Sandbox {
+         memory: &mut wiggle::GuestMemory<'_>,
+         backend: wiggle::GuestPtr<str>,
+     ) -> Result<super::types::TimeoutMs, Error> {
+-        // just doing this to get a different error if the backend doesn't exist
+-        let _ = lookup_backend_definition(self, memory, backend)?;
+-        // health checks are not enabled in Viceroy :(
+-        Err(Error::NotAvailable("Connection timing"))
++        let backend = lookup_backend_definition(self, memory, backend)?;
++        crate::config::configured_timeout_ms(backend.connect_timeout)
+     }
+ 
+     fn get_first_byte_timeout_ms(
+@@ -141,10 +139,8 @@ impl FastlyBackend for Sandbox {
+         memory: &mut wiggle::GuestMemory<'_>,
+         backend: wiggle::GuestPtr<str>,
+     ) -> Result<super::types::TimeoutMs, Error> {
+-        // just doing this to get a different error if the backend doesn't exist
+-        let _ = lookup_backend_definition(self, memory, backend)?;
+-        // health checks are not enabled in Viceroy :(
+-        Err(Error::NotAvailable("Connection timing"))
++        let backend = lookup_backend_definition(self, memory, backend)?;
++        crate::config::configured_timeout_ms(backend.first_byte_timeout)
+     }
+ 
+     fn get_between_bytes_timeout_ms(
+@@ -152,10 +148,8 @@ impl FastlyBackend for Sandbox {
+         memory: &mut wiggle::GuestMemory<'_>,
+         backend: wiggle::GuestPtr<str>,
+     ) -> Result<super::types::TimeoutMs, Error> {
+-        // just doing this to get a different error if the backend doesn't exist
+-        let _ = lookup_backend_definition(self, memory, backend)?;
+-        // health checks are not enabled in Viceroy :(
+-        Err(Error::NotAvailable("Connection timing"))
++        let backend = lookup_backend_definition(self, memory, backend)?;
++        crate::config::configured_timeout_ms(backend.between_bytes_timeout)
+     }
+ 
+     fn get_ssl_min_version(
+diff --git a/src/wiggle_abi/req_impl.rs b/src/wiggle_abi/req_impl.rs
+index 97f4888..01da50c 100644
+--- a/src/wiggle_abi/req_impl.rs
++++ b/src/wiggle_abi/req_impl.rs
+@@ -611,6 +611,12 @@ impl FastlyHttpReq for Sandbox {
+ 
+         let grpc = backend_info_mask.contains(BackendConfigOptions::GRPC);
+ 
++        let connect_timeout = if backend_info_mask.contains(BackendConfigOptions::CONNECT_TIMEOUT) {
++            Some(Duration::from_millis(u64::from(config.connect_timeout_ms)))
++        } else {
++            None
++        };
++
+         let first_byte_timeout =
+             if backend_info_mask.contains(BackendConfigOptions::FIRST_BYTE_TIMEOUT) {
+                 Some(Duration::from_millis(config.first_byte_timeout_ms as u64))
+@@ -637,6 +643,7 @@ impl FastlyHttpReq for Sandbox {
+             cert_host,
+             use_sni,
+             grpc,
++            connect_timeout,
+             first_byte_timeout,
+             between_bytes_timeout,
+             client_cert,
+diff --git a/src/wiggle_abi/shielding.rs b/src/wiggle_abi/shielding.rs
+index 6924661..6839182 100644
+--- a/src/wiggle_abi/shielding.rs
++++ b/src/wiggle_abi/shielding.rs
+@@ -111,6 +111,7 @@ impl fastly_shielding::FastlyShielding for Sandbox {
+             cert_host: None,
+             use_sni: false,
+             grpc: false,
++            connect_timeout: None,
+             first_byte_timeout,
+             between_bytes_timeout,
+             client_cert: None,
