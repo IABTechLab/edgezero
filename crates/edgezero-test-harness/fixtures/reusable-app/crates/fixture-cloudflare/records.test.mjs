@@ -27,12 +27,12 @@ test("SQLite Durable Object record store", async (t) => {
 
   assert.equal(await request("/records/contract"), "contract-ok");
   assert.equal(await request("/records/faults"), "faults-ok");
-  for (const path of ["/records/drift", "/records/drift-retained"]) {
+  for (const path of ["/records/undeclared", "/records/undeclared-retained"]) {
     const res = await worker.fetch(path);
     assert.equal(
       res.status,
       500,
-      path + ": manifest mismatch must fail assembly",
+      path + ": undeclared record ID must fail assembly",
     );
     await res.text();
   }

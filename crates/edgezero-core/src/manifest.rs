@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::{env, fs, io};
 use validator::{Validate, ValidationError};
 
-/// Default Cloudflare Durable Object namespace binding name for `EdgeZero`
-/// record-capable KV stores.
-pub const DEFAULT_CLOUDFLARE_RECORD_BINDING: &str = "EDGEZERO_RECORD_SHARDS";
+/// Shared Wrangler Durable Object binding reserved when application KV is declared.
+pub const CLOUDFLARE_KV_SHARDS: &str = "EDGEZERO_RECORD_SHARDS";
 
 /// Longest accepted client identity name.
 pub const MAX_CLIENT_IDENTITY_NAME_LEN: usize = 64;
@@ -384,8 +383,8 @@ impl ManifestLoader {
 #[validate(schema(function = "validate_manifest_adapter_keys_case_unique"))]
 #[validate(schema(function = "validate_manifest_adapter_geo_placement"))]
 #[validate(schema(function = "validate_manifest_adapter_client_metadata_placement"))]
-#[validate(schema(function = "validate_manifest_adapter_records"))]
 #[validate(schema(function = "validate_manifest_client_identity_stores"))]
+#[validate(schema(function = "validate_cloudflare_kv_binding"))]
 #[validate(schema(
     function = "validate_manifest_fastly_logging",
     skip_on_field_errors = false
@@ -529,27 +528,6 @@ impl Manifest {
         self.adapter_entry(adapter)
             .and_then(|(_, config)| config.client_info)
             .is_some_and(ManifestAdapterClientInfo::direct_ingress)
-    }
-
-    /// The Durable Object namespace binding name for Cloudflare record stores.
-    ///
-    /// Returns `[adapters.cloudflare.records].binding` when configured, or
-    /// [`DEFAULT_CLOUDFLARE_RECORD_BINDING`] otherwise.
-    #[must_use]
-    #[inline]
-    pub fn cloudflare_record_binding(&self) -> &str {
-        self.cloudflare_records()
-            .map_or(DEFAULT_CLOUDFLARE_RECORD_BINDING, |records| {
-                records.resolved_binding()
-            })
-    }
-
-    /// `[adapters.cloudflare.records]` declaration when present.
-    #[must_use]
-    #[inline]
-    pub fn cloudflare_records(&self) -> Option<&ManifestAdapterRecords> {
-        let (_, config) = self.adapter_entry("cloudflare")?;
-        config.records.as_ref()
     }
 
     #[must_use]
@@ -828,7 +806,7 @@ pub struct ManifestAdapter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ja4: Option<ManifestAdapterJa4>,
     /// Catch-all for any sub-table other than the canonical ones
-    /// (`adapter`, `build`, `client_info`, `commands`, `deployed`, `geo`, `ja4`, `logging`, `records`). The pre-rewrite
+    /// (`adapter`, `build`, `client_info`, `commands`, `deployed`, `geo`, `ja4`, `logging`). The pre-rewrite
     /// `[adapters.<name>.stores.*]` tables land here and are rejected by
     /// `validate_manifest_adapter` with the migration-guide message.
     #[serde(flatten)]
@@ -836,36 +814,6 @@ pub struct ManifestAdapter {
     #[serde(default)]
     #[validate(nested)]
     pub logging: ManifestLoggingConfig,
-    /// Cloudflare Durable Object record-store declarations (`[adapters.cloudflare.records]`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub records: Option<ManifestAdapterRecords>,
-}
-
-/// `[adapters.cloudflare.records]`.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct ManifestAdapterRecords {
-    /// Optional Durable Object namespace binding name in `wrangler.toml`.
-    /// Defaults to [`DEFAULT_CLOUDFLARE_RECORD_BINDING`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding: Option<String>,
-    /// Logical `[stores.kv]` IDs backed by Cloudflare SQLite Durable Object
-    /// shards rather than Workers KV.
-    #[serde(default)]
-    pub ids: Vec<String>,
-}
-
-impl ManifestAdapterRecords {
-    /// Returns the configured Durable Object binding name, or
-    /// [`DEFAULT_CLOUDFLARE_RECORD_BINDING`] when omitted.
-    #[must_use]
-    #[inline]
-    pub fn resolved_binding(&self) -> &str {
-        self.binding
-            .as_deref()
-            .unwrap_or(DEFAULT_CLOUDFLARE_RECORD_BINDING)
-    }
 }
 
 /// Deploy-time identifiers returned by cloud CLIs and persisted
@@ -877,7 +825,7 @@ impl ManifestAdapterRecords {
 #[non_exhaustive]
 pub struct ManifestAdapterDeployed {
     /// Primary namespace ids, keyed by logical
-    /// `[stores.kv]` / `[stores.config]` id (Cloudflare only).
+    /// `[stores.config]` id (Cloudflare only).
     #[serde(default)]
     pub kv_namespaces: BTreeMap<String, String>,
     /// Preview-namespace ids, keyed by the SAME logical id.
@@ -1970,102 +1918,19 @@ fn validate_manifest_adapter_geo_placement(manifest: &Manifest) -> Result<(), Va
     Ok(())
 }
 
-fn is_valid_wrangler_binding_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
-fn validate_manifest_adapter_records(manifest: &Manifest) -> Result<(), ValidationError> {
-    for (name, adapter) in &manifest.adapters {
-        let Some(records) = adapter.records.as_ref() else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case("cloudflare") {
-            let mut error = ValidationError::new("records_adapter_unsupported");
-            error.message = Some(
-                format!(
-                    "`[adapters.{name}.records]` is not supported; only Cloudflare declares Durable Object record bindings"
-                )
-                .into(),
-            );
-            return Err(error);
-        }
-        if records.ids.is_empty() {
-            let mut error = ValidationError::new("records_ids_empty");
-            error.message = Some(
-                "`[adapters.cloudflare.records].ids` must list at least one logical `[stores.kv]` id"
-                    .into(),
-            );
-            return Err(error);
-        }
-        let declared_kv = manifest
-            .stores
-            .kv
-            .as_ref()
-            .map(|decl| decl.ids.as_slice())
-            .unwrap_or_default();
-        let mut seen = BTreeSet::new();
-        for id in &records.ids {
-            if !seen.insert(id.as_str()) {
-                let mut error = ValidationError::new("records_ids_duplicate");
-                error.message = Some(
-                    format!("`[adapters.cloudflare.records].ids` lists `{id}` more than once")
-                        .into(),
-                );
-                return Err(error);
-            }
-            if !declared_kv.iter().any(|kv_id| kv_id == id) {
-                let mut error = ValidationError::new("records_id_undeclared");
-                error.message = Some(
-                    format!(
-                        "`[adapters.cloudflare.records].ids` references `{id}`, which is not declared in `[stores.kv].ids`"
-                    )
-                    .into(),
-                );
-                return Err(error);
-            }
-        }
-        if let Some(binding) = records.binding.as_deref()
-            && !is_valid_wrangler_binding_name(binding)
-        {
-            let mut error = ValidationError::new("records_binding_invalid");
-            error.message = Some(
-                format!(
-                    "`[adapters.cloudflare.records].binding` (`{binding}`) must be a non-empty ASCII Wrangler binding identifier (letters, digits, underscores; cannot start with a digit)"
-                )
-                .into(),
-            );
-            return Err(error);
-        }
-        let resolved_binding = records.resolved_binding();
-        let collides_with_store = manifest
-            .stores
-            .kv
-            .iter()
-            .chain(manifest.stores.config.iter())
-            .chain(manifest.stores.secrets.iter())
-            .flat_map(|decl| decl.ids.iter())
-            .any(|store_id| store_id == resolved_binding);
-        let collides_with_env = manifest
-            .environment
+fn validate_cloudflare_kv_binding(manifest: &Manifest) -> Result<(), ValidationError> {
+    if manifest.stores.kv.is_some() && manifest.adapter_entry("cloudflare").is_some() {
+        let environment = manifest.environment_for("cloudflare");
+        if environment
             .secrets
             .iter()
-            .chain(&manifest.environment.variables)
-            .any(|entry| {
-                entry.applies_to_adapter(name)
-                    && entry.env.as_deref().unwrap_or(&entry.name) == resolved_binding
-            });
-        if collides_with_store || collides_with_env {
-            let mut error = ValidationError::new("records_binding_collision");
+            .chain(&environment.variables)
+            .any(|entry| entry.env == CLOUDFLARE_KV_SHARDS)
+        {
+            let mut error = ValidationError::new("kv_binding_collision");
             error.message = Some(
-                format!(
-                    "`[adapters.cloudflare.records]` binding `{resolved_binding}` collides with a declared store id or environment binding"
-                )
-                .into(),
+                format!("`{CLOUDFLARE_KV_SHARDS}` is reserved for Cloudflare application KV")
+                    .into(),
             );
             return Err(error);
         }
@@ -3366,6 +3231,21 @@ ids = []
     }
 
     #[test]
+    fn cloudflare_kv_reserves_the_shard_binding_only_with_application_stores() {
+        let base = "[adapters.cloudflare.adapter]\ncrate = 'worker'\n[[environment.secrets]]\nname = 'token'\nenv = 'EDGEZERO_RECORD_SHARDS'\n";
+        ManifestLoader::try_load_from_str(base).expect("config-only Worker");
+        let error =
+            ManifestLoader::try_load_from_str(&format!("{base}[stores.kv]\nids = ['cache']"))
+                .err()
+                .expect("secret collision");
+        assert!(
+            error
+                .to_string()
+                .contains("reserved for Cloudflare application KV")
+        );
+    }
+
+    #[test]
     fn environment_resolves_for_adapters() {
         let loader = ManifestLoader::load_from_str(SAMPLE);
         let manifest = loader.manifest();
@@ -4527,88 +4407,6 @@ ids = ["default"]
                 "unknown variant",
             ),
             ("[adapters.axum.ja4]\nheader = \"x-ja4\"\n", "unknown field"),
-        ] {
-            let err = ManifestLoader::try_load_from_str(manifest)
-                .err()
-                .unwrap_or_else(|| panic!("must reject: {manifest}"));
-            assert!(err.to_string().contains(expected), "{manifest}: {err}");
-        }
-    }
-
-    #[test]
-    fn cloudflare_records_table_loads_and_survives_baking() {
-        let loaded = ManifestLoader::try_load_from_str(
-            "[stores.kv]\nids = [\"identity\", \"cache\"]\ndefault = \"cache\"\n\n[adapters.cloudflare.records]\nids = [\"identity\"]\n",
-        )
-        .expect("cloudflare records table");
-        let manifest = loaded.manifest();
-        assert_eq!(
-            manifest.cloudflare_records().map(|rec| rec.ids.as_slice()),
-            Some(&["identity".to_owned()][..])
-        );
-        assert_eq!(
-            manifest.cloudflare_record_binding(),
-            DEFAULT_CLOUDFLARE_RECORD_BINDING
-        );
-
-        let custom = ManifestLoader::try_load_from_str(
-            "[stores.kv]\nids = [\"identity\"]\n\n[adapters.cloudflare.records]\nids = [\"identity\"]\nbinding = \"CUSTOM_RECORDS_DO\"\n",
-        )
-        .expect("custom binding");
-        let json: &'static str = Box::leak(
-            serde_json::to_string(custom.manifest())
-                .expect("serialize")
-                .into_boxed_str(),
-        );
-        let BakedManifest::Present(baked) = Manifest::from_baked_json(json) else {
-            panic!("baked manifest with cloudflare records must load: {json}");
-        };
-        assert_eq!(baked.cloudflare_record_binding(), "CUSTOM_RECORDS_DO");
-        assert_eq!(
-            baked.cloudflare_records().map(|rec| rec.ids.as_slice()),
-            Some(&["identity".to_owned()][..])
-        );
-    }
-
-    #[test]
-    fn cloudflare_records_table_rejects_invalid_configs() {
-        for (manifest, expected) in [
-            (
-                "[stores.kv]\nids = [\"identity\"]\n\n[adapters.spin.records]\nids = [\"identity\"]\n",
-                "only Cloudflare declares Durable Object record bindings",
-            ),
-            (
-                "[stores.kv]\nids = [\"identity\"]\n\n[adapters.cloudflare.records]\nids = []\n",
-                "must list at least one logical `[stores.kv]` id",
-            ),
-            (
-                "[stores.kv]\nids = [\"identity\"]\n\n[adapters.cloudflare.records]\nids = [\"identity\", \"identity\"]\n",
-                "more than once",
-            ),
-            (
-                "[stores.kv]\nids = [\"cache\"]\n\n[adapters.cloudflare.records]\nids = [\"identity\"]\n",
-                "not declared in `[stores.kv].ids`",
-            ),
-            (
-                "[stores.kv]\nids = [\"identity\"]\n\n[[environment.secrets]]\nname = \"api_key\"\nenv = \"EDGEZERO_RECORD_SHARDS\"\n\n[adapters.cloudflare.records]\nids = [\"identity\"]\n",
-                "or environment binding",
-            ),
-            (
-                "[adapters.cloudflare.records]\nids = [\"identity\"]\n",
-                "not declared in `[stores.kv].ids`",
-            ),
-            (
-                "[stores.kv]\nids = [\"identity\"]\n\n[adapters.cloudflare.records]\nids = [\"identity\"]\nbinding = \"9BAD\"\n",
-                "ASCII Wrangler binding identifier",
-            ),
-            (
-                "[stores.kv]\nids = [\"identity\", \"cache\"]\ndefault = \"cache\"\n\n[adapters.cloudflare.records]\nids = [\"identity\"]\nbinding = \"cache\"\n",
-                "collides with a declared store id",
-            ),
-            (
-                "[stores.kv]\nids = [\"identity\"]\n\n[adapters.cloudflare.records]\nids = [\"identity\"]\nshards = 64\n",
-                "unknown field",
-            ),
         ] {
             let err = ManifestLoader::try_load_from_str(manifest)
                 .err()

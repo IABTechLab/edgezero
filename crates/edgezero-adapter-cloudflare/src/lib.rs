@@ -19,8 +19,7 @@ mod after_response;
 pub mod config_store;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 pub mod context;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub mod key_value_store;
+
 mod logger;
 #[cfg(any(
     test,
@@ -52,10 +51,10 @@ use edgezero_core::env_config::EnvConfig;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
 use edgezero_core::error::EdgeError;
 use edgezero_core::logging::ManagedLoggerError;
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+use edgezero_core::manifest::BakedManifest;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
 use edgezero_core::manifest::ResolvedEnvironmentBinding;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-use edgezero_core::manifest::{BakedManifest, DEFAULT_CLOUDFLARE_RECORD_BINDING};
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use edgezero_core::time::MonotonicClock;
 use log::LevelFilter;
@@ -86,11 +85,7 @@ pub const CLOUDFLARE_PLATFORM: edgezero_core::PlatformMetadata =
     );
 
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
-fn validate_record_stores(
-    app: &App,
-    metadata: Option<StoreMetadata>,
-    provisioned: Option<&[String]>,
-) -> Result<(), EdgeError> {
+fn validate_record_stores(app: &App, metadata: Option<StoreMetadata>) -> Result<(), EdgeError> {
     let required = app.record_store_requirements();
     if required
         .keys()
@@ -100,15 +95,7 @@ fn validate_record_stores(
             "record declaration uses an undeclared ID"
         )));
     }
-    // Manifest validation already guarantees unique IDs. A manual Worker
-    // without a baked manifest owns its bindings and has no list to compare.
-    if let Some(ids) = provisioned
-        && (required.len() != ids.len() || ids.iter().any(|id| !required.contains_key(id)))
-    {
-        return Err(EdgeError::internal(anyhow::anyhow!(
-            "[adapters.cloudflare.records].ids must match app.require_record_store declarations"
-        )));
-    }
+
     Ok(())
 }
 
@@ -248,20 +235,10 @@ where
 {
     let stores = A::stores();
     let mut direct_ingress = false;
-    let mut record_binding = DEFAULT_CLOUDFLARE_RECORD_BINDING.to_owned();
-    let mut provisioned = None;
     let runtime_variables = match A::manifest() {
         BakedManifest::Absent => RuntimeVariables::default(),
         BakedManifest::Present(manifest) => {
-            provisioned = Some(
-                manifest
-                    .cloudflare_records()
-                    .map_or(&[][..], |records| records.ids.as_slice()),
-            );
             direct_ingress = manifest.client_info_direct_ingress("cloudflare");
-            manifest
-                .cloudflare_record_binding()
-                .clone_into(&mut record_binding);
             let resolved = manifest.environment_for("cloudflare");
             collect_worker_variables(&resolved.variables, |key| {
                 env.var(key).ok().map(|value| value.to_string())
@@ -273,7 +250,7 @@ where
             ));
         }
     };
-    if let Err(error) = validate_record_stores(app, stores.kv, provisioned) {
+    if let Err(error) = validate_record_stores(app, stores.kv) {
         drop(env);
         return request::send_assembly_error(
             req,
@@ -283,12 +260,7 @@ where
             app.monotonic_clock(),
         );
     }
-    if let Ok(override_binding) = env.var("EDGEZERO__ADAPTER__RECORD_BINDING") {
-        let candidate = override_binding.to_string();
-        if !candidate.is_empty() {
-            record_binding = candidate;
-        }
-    }
+
     request::dispatch_with_registries(
         app,
         req,
@@ -298,7 +270,7 @@ where
             config_meta: stores.config,
             direct_ingress,
             kv_meta: stores.kv,
-            record_binding: &record_binding,
+
             secret_meta: stores.secrets,
             env_config: &env_config,
             runtime_variables,
@@ -370,8 +342,8 @@ mod record_requirement_tests {
     fn record_requirement_admits_declared_store_and_rejects_undeclared_id() {
         let app = App::build::<Required<true>>(crate::CLOUDFLARE_PLATFORM).unwrap();
         let metadata = Required::<true>::stores().kv;
-        super::validate_record_stores(&app, metadata, None).unwrap();
-        let undeclared = super::validate_record_stores(&app, Required::<false>::stores().kv, None)
+        super::validate_record_stores(&app, metadata).unwrap();
+        let undeclared = super::validate_record_stores(&app, Required::<false>::stores().kv)
             .expect_err("undeclared record ID");
         assert_eq!(undeclared.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(
@@ -379,20 +351,6 @@ mod record_requirement_tests {
                 .message()
                 .contains("record declaration uses an undeclared ID")
         );
-    }
-
-    #[test]
-    fn baked_records_must_match_hooks_in_both_directions() {
-        let app = App::build::<Required<true>>(crate::CLOUDFLARE_PLATFORM).unwrap();
-        let metadata = Some(StoreMetadata {
-            ids: &["identity", "cache"],
-            default: "cache",
-        });
-        let check = |ids: &[String]| super::validate_record_stores(&app, metadata, Some(ids));
-        check(&["identity".to_owned()]).unwrap();
-        assert!(check(&[]).is_err());
-        assert!(check(&["cache".to_owned()]).is_err());
-        assert!(check(&["identity".to_owned(), "cache".to_owned()]).is_err());
     }
 }
 

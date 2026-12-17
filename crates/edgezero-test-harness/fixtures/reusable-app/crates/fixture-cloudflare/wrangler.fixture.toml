@@ -11,6 +11,11 @@ fixture_marker = "fixture-only-value"
 [[kv_namespaces]]
 binding = "fixture_config"
 id = "00000000000000000000000000000001"
-[[kv_namespaces]]
-binding = "fixture_kv"
-id = "00000000000000000000000000000002"
+
+[[durable_objects.bindings]]
+name = "EDGEZERO_RECORD_SHARDS"
+class_name = "EdgeZeroRecordShard"
+
+[[migrations]]
+tag = "edgezero-records-v1"
+new_sqlite_classes = ["EdgeZeroRecordShard"]

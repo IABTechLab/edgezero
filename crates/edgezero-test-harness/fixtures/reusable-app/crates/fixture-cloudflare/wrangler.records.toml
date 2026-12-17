@@ -4,7 +4,7 @@ compatibility_date = "2026-04-15"
 compatibility_flags = ["enable_request_signal"]
 
 [[kv_namespaces]]
-binding = "cache"
+binding = "fixture_config"
 id = "00000000000000000000000000000001"
 
 [[durable_objects.bindings]]

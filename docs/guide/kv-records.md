@@ -6,8 +6,7 @@ ordinary `KvHandle` operations. It is not a second store or registry.
 
 Built-in implementations are Fastly KV, Cloudflare SQLite Durable Object shards
 (`cf-rows-v1`), and Axum's persistent redb, DynamoDB and celld record modes.
-Workers KV (`CloudflareKvStore`) and Spin remain ordinary-only and reject record
-requirements. Ordinary-only KV bindings keep their existing behavior.
+Spin remains ordinary-only and rejects record requirements.
 
 ## Declare grouping before preparation
 
@@ -320,41 +319,23 @@ requires records. The standalone provider features are `dynamodb-records` and
 on this line. Settings-only,
 ordinary-only and WASM builds do not gain native SDK/runtime dependencies.
 
-For Cloudflare Workers, declare record-backed logical KV IDs under
-`[adapters.cloudflare.records]` in `edgezero.toml`:
+On Cloudflare Workers, [all application KV stores](./adapters/cloudflare#kv-storage)
+use a single `EDGEZERO_RECORD_SHARDS` namespace. Provisioning reads
+`[stores.kv]` directly. There is no second list of record IDs.
 
-```toml
-[stores.kv]
-ids = ["sessions", "cache"]
-default = "cache"
+Without a layout, point operations hash the full key and `require_records()`
+returns `Unsupported`. Calling `app.require_record_store` for a declared ID
+selects partition-prefix hashing for both ordinary and record operations.
+Record stores validate the namespace at assembly; ordinary stores open lazily.
+Neither falls back to Workers KV. If a migration renames or transfers the shard
+class, verify the class history before provisioning.
 
-[adapters.cloudflare.records]
-ids = ["sessions"]
-# Optional; defaults to "EDGEZERO_RECORD_SHARDS"
-# binding = "EDGEZERO_RECORD_SHARDS"
-```
-
-`edgezero provision` skips Workers KV namespace creation for listed record IDs
-and upserts the `EdgeZeroRecordShard` Durable Object binding and SQLite
-migration (`new_sqlite_classes`) into `wrangler.toml`. If a migration renames
-the shard class or transfers another class into it, verify the class history
-and provision manually. EdgeZero does not create a second class over existing data.
-
-When a manifest is baked in, the listed IDs must exactly match the IDs passed
-to `app.require_record_store`. A mismatch, missing namespace, or Workers KV
-binding in its place fails request assembly. Manual Workers without a baked
-manifest supply their own bindings. If you override the binding with
-`EDGEZERO__ADAPTER__RECORD_BINDING`, point it at the provisioned namespace.
-An unrelated Durable Object's HTTP status alone cannot confirm a write or a miss.
-
-Each store hashes the partition prefix to one of 64 SQLite Durable Objects
-(`cf-rows-v1`). Point operations and strong partition pages need one object
-call. Global listings visit every shard, including empty ones. The shard count
-is part of the storage format: changing it requires a data cutover.
+Point operations and strong partition pages need one object call. Ordinary
+listings visit all 64 shards, including empty ones. Changing the layout or
+shard count selects different objects and requires a data cutover.
 
 SQLite Durable Objects are available on both [Workers Free and Paid](https://developers.cloudflare.com/durable-objects/platform/limits/).
-Check per-object storage and account quotas before sizing a deployment. Ordinary
-Workers KV stores do not require a Durable Object binding.
+Check per-object storage and account quotas before sizing a deployment.
 
 ## Binding limits
 

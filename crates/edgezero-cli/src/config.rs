@@ -2112,7 +2112,7 @@ pub(crate) fn reject_merged_id_collisions(
     env_config: &EnvConfig,
 ) -> Result<(), String> {
     let merged = adapter.merged_id_kinds();
-    if merged.len() < 2 {
+    if merged.is_empty() {
         return Ok(());
     }
     // (id -> first-seen-kind) tracks logical-id collisions.
@@ -2149,7 +2149,7 @@ pub(crate) fn reject_merged_id_collisions(
                 && (prior_kind != *kind || prior_id != *id)
             {
                 return Err(format!(
-                    "stores `[stores.{prior_kind}].{prior_id}` and `[stores.{kind}].{id}` both resolve to platform label `{platform}` (via the `EDGEZERO__STORES__<KIND>__<ID>__NAME` overlay or matching logical-id default), but adapter `{adapter_name}` backs those kinds with the same runtime store. Renaming one of the env overrides (or removing them so the logical ids stay distinct) fixes this -- both writes currently land on the same `key_value_stores` label.",
+                    "stores `[stores.{prior_kind}].{prior_id}` and `[stores.{kind}].{id}` both resolve to platform label `{platform}` (via the `EDGEZERO__STORES__<KIND>__<ID>__NAME` overlay or matching logical-id default), but adapter `{adapter_name}` backs those kinds with the same runtime store. Renaming one of the env overrides (or removing them so the logical ids stay distinct) fixes this -- both writes currently land on the same storage binding.",
                 ));
             }
         }

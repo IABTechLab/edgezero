@@ -47,13 +47,14 @@ impl RecordKeyLayout for FixtureLayout {
     }
 }
 
-struct RecordsApp<const DRIFT: bool>;
+struct RecordsApp<const UNDECLARED: bool>;
 
-impl<const DRIFT: bool> Hooks for RecordsApp<DRIFT> {
+impl<const UNDECLARED: bool> Hooks for RecordsApp<UNDECLARED> {
     fn configure(app: &mut App) -> Result<(), EdgeError> {
-        if !DRIFT {
-            app.require_record_store("identity", FixtureLayout)?;
-        }
+        app.require_record_store(
+            if UNDECLARED { "undeclared" } else { "identity" },
+            FixtureLayout,
+        )?;
         Ok(())
     }
 
@@ -62,8 +63,7 @@ impl<const DRIFT: bool> Hooks for RecordsApp<DRIFT> {
         *MANIFEST.get_or_init(|| {
             Manifest::from_baked_json(
                 r#"{
-            "stores":{"kv":{"ids":["identity","cache"],"default":"cache"}},
-            "adapters":{"cloudflare":{"records":{"ids":["identity"]}}}
+            "stores":{"kv":{"ids":["identity","cache"],"default":"cache"}}
         }"#,
             )
         })
@@ -101,8 +101,34 @@ fn write(mode: RecordWriteMode) -> RecordWrite<'static> {
 async fn contract(ctx: RequestContext) -> Result<String, EdgeError> {
     let kv = ctx.kv_store("identity").unwrap();
     assert_record_contract(&kv, "group/").await;
+    let cache = ctx.kv_store("cache").unwrap();
+    let keys = ["key", "keys", "key/文"];
+    for key in keys {
+        cache
+            .put_with_ttl(key, &key, Duration::from_secs(60))
+            .await?;
+        assert!(cache.exists(key).await?);
+        assert_eq!(cache.get::<String>(key).await?.as_deref(), Some(key));
+    }
+    let mut listed = BTreeSet::new();
+    let mut next = None;
+    loop {
+        let page = cache.list_keys_page("key", next.as_deref(), 1).await?;
+        for key in page.keys {
+            assert!(listed.insert(key));
+        }
+        next = page.cursor;
+        if next.is_none() {
+            break;
+        }
+    }
+    assert_eq!(listed, BTreeSet::from(keys.map(str::to_owned)));
+    for key in keys {
+        cache.delete(key).await?;
+        assert!(!cache.exists(key).await?);
+    }
     assert!(matches!(
-        ctx.kv_store("cache").unwrap().require_records(),
+        cache.require_records(),
         Err(KvError::Unsupported { .. })
     ));
     let records = kv.require_records()?;
@@ -179,9 +205,10 @@ async fn race(ctx: RequestContext) -> Result<String, EdgeError> {
 
 async fn faults(env: &Env) -> Result<(), KvError> {
     let layout = RecordLayout::new(FixtureLayout)?;
-    let open =
-        |binding| CloudflareRecordStore::from_env(env, binding, "faults".into(), layout.clone());
-    for binding in ["missing", "cache"] {
+    let open = |binding| {
+        CloudflareRecordStore::from_env(env, binding, "faults".into(), Some(layout.clone()))
+    };
+    for binding in ["missing", "fixture_config"] {
         assert!(matches!(open(binding), Err(KvError::OpenFailed { .. })));
     }
     let part = layout.partition("fault/")?;
@@ -288,10 +315,10 @@ pub async fn dispatch(req: Request, env: Env, ctx: Context) -> worker::Result<Re
             faults(&env).await.unwrap();
             Response::ok("faults-ok")
         }
-        "/records/drift" => {
+        "/records/undeclared" => {
             edgezero_adapter_cloudflare::run_app::<RecordsApp<true>>(req, env, ctx).await
         }
-        "/records/drift-retained" => {
+        "/records/undeclared-retained" => {
             let app =
                 App::build::<RecordsApp<true>>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
                     .unwrap();

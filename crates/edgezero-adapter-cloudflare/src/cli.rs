@@ -7,6 +7,7 @@
     reason = "group adapter CLI lifecycle methods and their helpers by responsibility"
 )]
 
+use edgezero_core::manifest::CLOUDFLARE_KV_SHARDS as SHARD_BINDING;
 use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 use std::path::{Path, PathBuf};
 
@@ -18,8 +19,7 @@ use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArti
 use edgezero_adapter::registry::{
     Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
     AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
-    ProvisionStores, ReadConfigEntry, RecordProvisionConfig, ResolvedStoreId, TypedSecretEntry,
-    register_adapter,
+    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -306,21 +306,8 @@ impl Adapter for CloudflareCliAdapter {
     }
 
     fn merged_id_kinds(&self) -> &'static [&'static str] {
-        // Both KV and Config back to Worker KV namespaces via the
-        // same `[[kv_namespaces]] binding = <platform-name>`
-        // wrangler.toml entry. Declaring the same logical id under
-        // both kinds (e.g. `[stores.kv].ids = ["x"]` AND
-        // `[stores.config].ids = ["x"]`) resolves to a SINGLE
-        // underlying KV namespace at runtime — KV writes from the
-        // app silently clobber config-shaped entries (and vice
-        // versa). Provision compounds the hazard: the second
-        // binding would already be present from the first kind's
-        // `upsert_kv_namespace` and get reported as "already
-        // provisioned" instead of failing the collision.
-        //
-        // CLI `config validate` rejects this collision before any
-        // wrangler shell-out happens.
-        &["kv", "config"]
+        // Only config IDs must resolve to distinct Wrangler KV bindings.
+        &["config"]
     }
 
     fn local_layout(
@@ -395,6 +382,8 @@ impl Adapter for CloudflareCliAdapter {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
             {
                 Some("contains characters outside the dotenv key alphabet [A-Za-z0-9_.-]")
+            } else if key == SHARD_BINDING {
+                Some("is reserved for the application KV Durable Object binding")
             } else if key.to_ascii_uppercase().starts_with(RESERVED_PREFIX) {
                 Some(
                     "is in the reserved `EDGEZERO__` namespace used for runtime configuration \
@@ -421,49 +410,24 @@ impl Adapter for CloudflareCliAdapter {
         &self,
         manifest_root: &Path,
         adapter_manifest_path: Option<&str>,
-        component_selector: Option<&str>,
-        stores: &ProvisionStores<'_>,
-        deployed: Option<&AdapterDeployedState>,
-        mode: ProvisionMode,
-        dry_run: bool,
-    ) -> Result<ProvisionOutcome, String> {
-        self.provision_with_records(
-            manifest_root,
-            adapter_manifest_path,
-            component_selector,
-            stores,
-            None,
-            deployed,
-            mode,
-            dry_run,
-        )
-    }
-
-    fn provision_with_records(
-        &self,
-        manifest_root: &Path,
-        adapter_manifest_path: Option<&str>,
         _component_selector: Option<&str>,
         stores: &ProvisionStores<'_>,
-        records: Option<&RecordProvisionConfig<'_>>,
         deployed: Option<&AdapterDeployedState>,
         mode: ProvisionMode,
         dry_run: bool,
     ) -> Result<ProvisionOutcome, String> {
         match mode {
-            ProvisionMode::Local => provision_local::provision_with_records(
+            ProvisionMode::Local => provision_local::provision(
                 manifest_root,
                 adapter_manifest_path,
                 stores,
-                records,
                 deployed,
                 dry_run,
             ),
-            ProvisionMode::Cloud => provision_cloud::provision_with_records(
+            ProvisionMode::Cloud => provision_cloud::provision(
                 manifest_root,
                 adapter_manifest_path,
                 stores,
-                records,
                 deployed,
                 dry_run,
             ),
@@ -830,6 +794,7 @@ mod tests {
         // embedded newline, and leading/trailing whitespace.
         for bad in [
             "",
+            "EDGEZERO_RECORD_SHARDS",
             "partner=token",
             "#commented",
             "with\nnewline",

@@ -445,13 +445,6 @@ where
 
     // 7. Build the TypedSecretEntry slice.
     let entries = build_typed_secret_entries::<C>(&ctx)?;
-    if let Some(records) = &adapter_cfg.records
-        && entries
-            .iter()
-            .any(|entry| entry.key_value == records.resolved_binding())
-    {
-        return Err("Cloudflare record binding collides with a typed secret key".to_owned());
-    }
 
     // 8. Dispatch.
     let adapter = adapter_registry::get_adapter(&canonical_adapter_name).ok_or_else(|| {
@@ -1082,20 +1075,11 @@ fn validate_and_dispatch(
         kv: &kv_ids,
         secrets: &secret_ids,
     };
-    let records =
-        ctx.adapter_cfg
-            .records
-            .as_ref()
-            .map(|rec| adapter_registry::RecordProvisionConfig {
-                binding: rec.resolved_binding(),
-                kv_ids: rec.ids.as_slice(),
-            });
-    ctx.adapter.provision_with_records(
+    ctx.adapter.provision(
         ctx.manifest_root,
         ctx.adapter_cfg.adapter.manifest.as_deref(),
         ctx.adapter_cfg.adapter.component.as_deref(),
         &stores,
-        records.as_ref(),
         deployed,
         mode,
         dry_run,
@@ -2355,6 +2339,42 @@ ids = ["default"]
             manifest: manifest_path.clone(),
         })
         .expect("multi-config dispatch must succeed under KV-backed config");
+    }
+
+    #[cfg(feature = "edgezero-adapter-cloudflare")]
+    #[test]
+    fn cloudflare_only_config_ids_share_the_workers_kv_binding_space() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().unwrap();
+        let args = ProvisionArgs {
+            adapter: "cloudflare".to_owned(),
+            dry_run: true,
+            local: false,
+            manifest: temp.path().join("edgezero.toml"),
+        };
+        fs::write(
+            &args.manifest,
+            r#"
+[app]
+name = "demo-app"
+[adapters.cloudflare.adapter]
+crate = "crates/demo-cloudflare"
+manifest = "wrangler.toml"
+[stores.kv]
+ids = ["shared"]
+[stores.config]
+ids = ["shared", "other"]
+default = "shared"
+"#,
+        )
+        .unwrap();
+        fs::write(temp.path().join("wrangler.toml"), "name = 'demo'\n").unwrap();
+        run_provision(&args).expect("application and config names are independent");
+        let _alias = EnvOverride::set("EDGEZERO__STORES__CONFIG__OTHER__NAME", "shared");
+        let error = run_provision(&args).expect_err("two config bindings would collide");
+        assert!(
+            error.contains("[stores.config].other") && error.contains("[stores.config].shared")
+        );
     }
 
     #[test]
@@ -4822,52 +4842,6 @@ serve = "echo"
 [stores.secrets]
 ids = ["default"]
 "#;
-
-    #[cfg(feature = "edgezero-adapter-cloudflare")]
-    #[test]
-    fn cloudflare_records_preflight_typed_secrets_and_provision_selected_ids() {
-        let _lock = manifest_guard().lock().unwrap();
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname='demo-cf'\nversion='0.1.0'\n",
-        )
-        .unwrap();
-        fs::write(root.join("demo-app.toml"), TYPED_APP_CONFIG).unwrap();
-        let mut args = ProvisionArgs {
-            adapter: "cloudflare".to_owned(),
-            local: true,
-            dry_run: true,
-            manifest: root.join("edgezero.toml"),
-        };
-        let manifest = "[app]\nname='demo-app'\n[adapters.cloudflare.adapter]\ncrate='.'\nmanifest='wrangler.toml'\n[stores.secrets]\nids=['default']\n[stores.kv]\nids=['identity','cache']\ndefault='cache'\n[adapters.cloudflare.records]\nids=['identity']\nbinding='demo_api_token'\n";
-        fs::write(&args.manifest, manifest).unwrap();
-        let error = run_provision_typed::<TypedTestConfig>(&args).unwrap_err();
-        assert!(
-            error.contains("typed secret key"),
-            "expected a typed secret key collision"
-        );
-        assert!(!root.join("wrangler.toml").exists());
-
-        fs::write(
-            &args.manifest,
-            manifest.replace("demo_api_token", "MY_SHARDS"),
-        )
-        .unwrap();
-        run_provision_typed::<TypedTestConfig>(&args).unwrap();
-        assert!(!root.join("wrangler.toml").exists());
-        args.dry_run = false;
-        run_provision_typed::<TypedTestConfig>(&args).unwrap();
-        let body = fs::read_to_string(root.join("wrangler.toml")).unwrap();
-        let doc: toml::Value = toml::from_str(&body).unwrap();
-        assert_eq!(
-            doc["durable_objects"]["bindings"][0]["name"].as_str(),
-            Some("MY_SHARDS")
-        );
-        assert_eq!(doc["kv_namespaces"].as_array().unwrap().len(), 1);
-        assert_eq!(doc["kv_namespaces"][0]["binding"].as_str(), Some("cache"));
-    }
 
     #[cfg(feature = "edgezero-adapter-cloudflare")]
     #[test]

@@ -61,8 +61,7 @@ cargo run -p my-app-cli -- provision --adapter cloudflare --local
 ```
 
 `provision --local` synthesises `wrangler.toml` if it's missing and
-upserts `[[kv_namespaces]]` bindings from `edgezero.toml`'s
-`[stores.*]` declarations. Any operator edits (custom
+adds a shared SQLite Durable Object binding for `[stores.kv]` and a Workers KV namespace for each `[stores.config]` ID. Any operator edits (custom
 `compatibility_flags`, extra `[[services]]` bindings, etc.) stay
 local until you hand-share them. All adapter manifests follow the
 same gitignored-generated model — `axum.toml`, `wrangler.toml`,
@@ -118,7 +117,7 @@ write deadline starts before assembly; see [application assembly](/guide/handler
 
 For fully manual wiring, `CloudflareService::new(&app)` builds a dispatcher one
 store at a time: `.with_config(binding)` (a KV binding name),
-`.with_config_handle(handle)`, `.with_kv(binding)`, `.with_secrets()`, the
+`.with_config_handle(handle)`, `.with_kv(binding)` (a Durable Object namespace for the `default` store), `.with_secrets()`, the
 matching `.require_kv()` / `.require_secrets()` flags, and finally
 `.dispatch(req, env, ctx).await`, which needs the worker `Env` and `Context`
 to open bindings:
@@ -142,7 +141,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     CloudflareService::new(&app)
         .with_config("app_config")
-        .with_kv("sessions")
+        .with_kv("EDGEZERO_RECORD_SHARDS")
         .dispatch(req, env, ctx)
         .await
 }
@@ -391,11 +390,6 @@ warning; the declared id retains a failing handle whose reads return
 [the migration guide](../manifest-store-migration.md) if you are coming
 from the pre-rewrite `[vars]`-backed JSON-string form.
 
-KV and config share the same `[[kv_namespaces]]` binding space on Cloudflare,
-so the same logical id must not appear under both `[stores.kv]` and
-`[stores.config]`; both would resolve to a single underlying namespace at
-runtime. `edgezero config validate` rejects the collision.
-
 ## Secret Store
 
 Worker Secrets is a single flat bag with no namespace concept, so exactly one
@@ -419,33 +413,40 @@ wrangler secret put API_KEY
 
 ## KV Storage
 
-Each declared `[stores.kv]` id maps to a KV namespace binding, exactly like a
-config id:
+All application KV uses sharded SQLite Durable Objects. Declare stores as usual:
 
 ```toml
-# edgezero.toml
 [stores.kv]
-ids = ["sessions"]
+ids = ["sessions", "cache"]
+default = "sessions"
 ```
+
+Both local and cloud provision write one binding and one migration to `wrangler.toml`:
 
 ```toml
-# wrangler.toml
-[[kv_namespaces]]
-binding = "sessions"
-id      = "abc123…"
+[[durable_objects.bindings]]
+name = "EDGEZERO_RECORD_SHARDS"
+class_name = "EdgeZeroRecordShard"
+
+[[migrations]]
+tag = "edgezero-records-v1"
+new_sqlite_classes = ["EdgeZeroRecordShard"]
 ```
 
-The binding name comes from `EDGEZERO__STORES__KV__SESSIONS__NAME`, defaulting
-to the logical id. For a new store, `edgezero provision --adapter cloudflare`
-creates the namespace and appends the binding for you. Existing namespaces need
-the tracked ID migration below. Handlers reach the store through the
-portable `Kv` extractor or `ctx.kv_store(id)`; a hand-picked binding that is not
-declared under `[stores.kv]` is never opened. See [KV Storage](/guide/kv) for
-the API.
+Use `ctx.kv_store("sessions")` as on other platforms. The resolved name
+(`EDGEZERO__STORES__KV__SESSIONS__NAME`, default `sessions`) selects a set of
+objects, not a Wrangler binding. Only config stores use Workers KV. Neither
+provision mode migrates old application data or removes operator bindings.
+
+Ordinary stores hash the full key. To group related keys on one shard and use
+conditional writes, [declare a record layout](/guide/kv-records). Changing the
+store name or layout selects different objects. Values are limited to 1 MiB.
+Follow listing cursors even through empty pages: a complete ordinary listing
+visits all 64 shards.
 
 ### Migrating existing namespace IDs
 
-Complete this procedure **before removing a tracked `wrangler.toml`, committing
+This procedure applies to configuration only. Complete it **before removing a tracked `wrangler.toml`, committing
 its removal, or asking teammates to pull that commit**. Back up the current
 config, including environment-specific namespace bindings. Provisioning skips
 promotion of an unverified ID found only in the local Wrangler file; it reports
@@ -459,17 +460,17 @@ IDs can create duplicate namespaces on its next cloud provision.
 2. Read the existing top-level `[[kv_namespaces]]` entries, or
    inspect the deployed Worker's binding settings. Match each `binding`, `id`,
    and optional `preview_id` against the verified account resources. Translate
-   the binding to the logical ID declared in `[stores.kv]` or `[stores.config]`,
+   the binding to the logical ID declared in `[stores.config]`,
    accounting for any `EDGEZERO__STORES__*__NAME` override.
 3. Copy the verified IDs into tracked `edgezero.toml`. Keep production and
    preview IDs in separate maps, both keyed by the logical store ID:
 
    ```toml
    [adapters.cloudflare.deployed.kv_namespaces]
-   sessions = "REPLACE_WITH_VERIFIED_PRIMARY_NAMESPACE_ID"
+   app_config = "REPLACE_WITH_VERIFIED_PRIMARY_NAMESPACE_ID"
 
    [adapters.cloudflare.deployed.preview_kv_namespaces]
-   sessions = "REPLACE_WITH_VERIFIED_PREVIEW_NAMESPACE_ID"
+   app_config = "REPLACE_WITH_VERIFIED_PREVIEW_NAMESPACE_ID"
    ```
 
    Replace the example values with verified IDs. Omit the preview entry if the

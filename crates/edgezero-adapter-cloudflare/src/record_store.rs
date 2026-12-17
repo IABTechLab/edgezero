@@ -6,15 +6,12 @@
 //! `KvStore` implementation (`CloudflareRecordStore`) compile under
 //! `#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]`.
 
-#![expect(
-    clippy::mod_module_files,
-    reason = "keep the Cloudflare record store root and its wasm32 shard/store submodules together under record_store/"
-)]
 #![cfg_attr(
     all(feature = "cloudflare", target_arch = "wasm32"),
     expect(
         clippy::pub_use,
-        reason = "expose Durable Object shard and record store at the record_store module root"
+        clippy::self_named_module_files,
+        reason = "expose the shard and store from the self-named module, like other adapter modules"
     )
 )]
 

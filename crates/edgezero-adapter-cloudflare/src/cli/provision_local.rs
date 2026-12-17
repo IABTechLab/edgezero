@@ -1,4 +1,5 @@
 use edgezero_adapter::env_records::encode_value;
+use edgezero_core::manifest::CLOUDFLARE_KV_SHARDS as SHARD_BINDING;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -6,9 +7,7 @@ use std::path::Path;
 use edgezero_adapter::env_file::{
     EDGEZERO_PROVISION_HEADER, append_lines_dedup_with_header, preserved_name_conflicts,
 };
-use edgezero_adapter::registry::{
-    AdapterDeployedState, ProvisionOutcome, ProvisionStores, RecordProvisionConfig,
-};
+use edgezero_adapter::registry::{AdapterDeployedState, ProvisionOutcome, ProvisionStores};
 
 use super::provision_cloud::is_real_namespace_id;
 
@@ -244,37 +243,38 @@ pub(super) fn upsert_kv_namespace(path: &Path, binding: &str, id: &str) -> Resul
 fn validate_record_binding(
     doc: &toml_edit::DocumentMut,
     stores: &ProvisionStores<'_>,
-    binding: &str,
 ) -> Result<(), String> {
     use toml_edit::Item;
 
     let resolved_collision = stores
-        .kv
+        .config
         .iter()
-        .chain(stores.config)
         .chain(stores.secrets)
-        .any(|store| store.platform == binding);
+        .any(|store| store.platform == SHARD_BINDING);
     let existing_kv = doc.get("kv_namespaces").is_some_and(|item| {
         item.as_array_of_tables().is_some_and(|entries| {
             entries
                 .iter()
-                .any(|table| table.get("binding").and_then(Item::as_str) == Some(binding))
+                .any(|table| table.get("binding").and_then(Item::as_str) == Some(SHARD_BINDING))
         }) || item.as_array().is_some_and(|entries| {
             entries.iter().any(|table| {
                 table
                     .as_inline_table()
                     .and_then(|entry| entry.get("binding"))
                     .and_then(toml_edit::Value::as_str)
-                    == Some(binding)
+                    == Some(SHARD_BINDING)
             })
         })
     });
     if resolved_collision
         || existing_kv
-        || doc.get("vars").and_then(|vars| vars.get(binding)).is_some()
+        || doc
+            .get("vars")
+            .and_then(|vars| vars.get(SHARD_BINDING))
+            .is_some()
     {
         return Err(format!(
-            "Cloudflare record binding `{binding}` collides with a store or Wrangler variable"
+            "Cloudflare record binding `{SHARD_BINDING}` collides with a store or Wrangler variable"
         ));
     }
     Ok(())
@@ -309,11 +309,10 @@ fn upsert_record_durable_object_in_doc(
     doc: &mut toml_edit::DocumentMut,
     wrangler_path: &Path,
     stores: &ProvisionStores<'_>,
-    binding: &str,
 ) -> Result<(), String> {
     use toml_edit::{Array, ArrayOfTables, Item, Table, value};
 
-    validate_record_binding(doc, stores, binding)?;
+    validate_record_binding(doc, stores)?;
     let do_item = doc.entry("durable_objects").or_insert_with(|| {
         let mut tbl = Table::new();
         tbl.set_implicit(true);
@@ -338,14 +337,14 @@ fn upsert_record_durable_object_in_doc(
     let mut bound = false;
     for existing in bindings
         .iter()
-        .filter(|table| table.get("name").and_then(Item::as_str) == Some(binding))
+        .filter(|table| table.get("name").and_then(Item::as_str) == Some(SHARD_BINDING))
     {
         if bound
             || existing.get("class_name").and_then(Item::as_str) != Some(RECORD_SHARD_CLASS_NAME)
             || existing.contains_key("script_name")
         {
             return Err(format!(
-                "{}: Durable Object binding `{binding}` already exists and does not uniquely bind the local `{RECORD_SHARD_CLASS_NAME}` class",
+                "{}: Durable Object binding `{SHARD_BINDING}` already exists and does not uniquely bind the local `{RECORD_SHARD_CLASS_NAME}` class",
                 wrangler_path.display()
             ));
         }
@@ -353,7 +352,7 @@ fn upsert_record_durable_object_in_doc(
     }
     if !bound {
         let mut entry = Table::new();
-        entry.insert("name", value(binding));
+        entry.insert("name", value(SHARD_BINDING));
         entry.insert("class_name", value(RECORD_SHARD_CLASS_NAME));
         bindings.push(entry);
     }
@@ -415,7 +414,6 @@ fn upsert_record_durable_object_in_doc(
 pub(super) fn upsert_record_durable_object_file(
     wrangler_path: &Path,
     stores: &ProvisionStores<'_>,
-    binding: &str,
     dry_run: bool,
 ) -> Result<(), String> {
     use toml_edit::DocumentMut;
@@ -428,7 +426,7 @@ pub(super) fn upsert_record_durable_object_file(
             wrangler_path.display()
         )
     })?;
-    upsert_record_durable_object_in_doc(&mut doc, wrangler_path, stores, binding)?;
+    upsert_record_durable_object_in_doc(&mut doc, wrangler_path, stores)?;
     if dry_run {
         return Ok(());
     }
@@ -438,7 +436,7 @@ pub(super) fn upsert_record_durable_object_file(
 }
 
 /// Local-mode provision arm: rewrite `[[kv_namespaces]]` entries in
-/// the adapter's `wrangler.toml` for every declared KV / config
+/// the adapter's `wrangler.toml` for each config
 /// store, applying the deployed-precedence rule.
 ///
 /// Precedence for the `id` cell of each entry:
@@ -464,29 +462,10 @@ pub(super) fn upsert_record_durable_object_file(
 /// is missing, returns an error naming the path rather than silently
 /// re-synthesising, since the adapter trait does not receive an
 /// `app_name` to synthesise with.
-#[cfg(test)]
-fn provision(
+pub(super) fn provision(
     manifest_root: &Path,
     adapter_manifest_path: Option<&str>,
     stores: &ProvisionStores<'_>,
-    deployed: Option<&AdapterDeployedState>,
-    dry_run: bool,
-) -> Result<ProvisionOutcome, String> {
-    provision_with_records(
-        manifest_root,
-        adapter_manifest_path,
-        stores,
-        None,
-        deployed,
-        dry_run,
-    )
-}
-
-pub(super) fn provision_with_records(
-    manifest_root: &Path,
-    adapter_manifest_path: Option<&str>,
-    stores: &ProvisionStores<'_>,
-    records: Option<&RecordProvisionConfig<'_>>,
     deployed: Option<&AdapterDeployedState>,
     dry_run: bool,
 ) -> Result<ProvisionOutcome, String> {
@@ -516,7 +495,7 @@ pub(super) fn provision_with_records(
     })?;
 
     let mut status_lines =
-        provision_local_wrangler_entries(&mut doc, &wrangler_path, stores, records, deployed)?;
+        provision_local_wrangler_entries(&mut doc, &wrangler_path, stores, deployed)?;
 
     if !dry_run {
         fs::write(&wrangler_path, doc.to_string())
@@ -567,29 +546,10 @@ fn provision_local_wrangler_entries(
     doc: &mut toml_edit::DocumentMut,
     wrangler_path: &Path,
     stores: &ProvisionStores<'_>,
-    records: Option<&RecordProvisionConfig<'_>>,
     deployed: Option<&AdapterDeployedState>,
 ) -> Result<Vec<String>, String> {
     let mut status_lines = Vec::new();
-    let entries = stores
-        .kv
-        .iter()
-        .map(|store| (store, true))
-        .chain(stores.config.iter().map(|store| (store, false)));
-    for (store, is_kv) in entries {
-        if is_kv
-            && let Some(rec) = records
-            && rec.contains_kv_id(&store.logical)
-        {
-            status_lines.push(format!(
-                "cloudflare: record kv `{}` (logical id `{}`) uses Durable Object binding `{}` in {}",
-                store.platform,
-                store.logical,
-                rec.binding,
-                wrangler_path.display(),
-            ));
-            continue;
-        }
+    for store in stores.config {
         // Lookups use LOGICAL id.
         let deployed_id = deployed
             .and_then(|state| state.sub_tables.get("kv_namespaces"))
@@ -630,13 +590,11 @@ fn provision_local_wrangler_entries(
             wrangler_path.display(),
         ));
     }
-    if let Some(rec) = records
-        && !rec.kv_ids.is_empty()
-    {
-        upsert_record_durable_object_in_doc(doc, wrangler_path, stores, rec.binding)?;
+    if !stores.kv.is_empty() {
+        upsert_record_durable_object_in_doc(doc, wrangler_path, stores)?;
         status_lines.push(format!(
             "cloudflare: durable object binding `{}` -> class `{RECORD_SHARD_CLASS_NAME}` (SQLite migration `{RECORD_MIGRATION_TAG}`) in {}",
-            rec.binding,
+            SHARD_BINDING,
             wrangler_path.display(),
         ));
     }
@@ -772,8 +730,7 @@ mod tests {
 
     use edgezero_adapter::env_file::EDGEZERO_PROVISION_HEADER;
     use edgezero_adapter::registry::{
-        Adapter as _, AdapterDeployedState, ProvisionMode, ProvisionStores, RecordProvisionConfig,
-        ResolvedStoreId,
+        Adapter as _, AdapterDeployedState, ProvisionMode, ProvisionStores, ResolvedStoreId,
     };
     use edgezero_core::test_env::PathPrepend;
     use std::collections::BTreeMap;
@@ -1095,7 +1052,7 @@ mod tests {
 
     #[test]
     fn cloudflare_local_provision_emits_bindings_with_placeholders_when_no_deployed() {
-        // [stores.kv].ids = ["sessions"], no deployed block.
+        // [stores.config].ids = ["sessions"], no deployed block.
         // Expect the freshly-written entry to carry the placeholder id,
         // and NOT emit a preview_id at all (deployed lookup only).
         let dir = tempdir().expect("tempdir");
@@ -1103,10 +1060,10 @@ mod tests {
             dir.path(),
             &synthesise_wrangler_toml("demo", "build/worker/shim.mjs"),
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let out = CloudflareCliAdapter
@@ -1154,10 +1111,10 @@ mod tests {
             dir.path(),
             &synthesise_wrangler_toml("demo", "build/worker/shim.mjs"),
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let state = deployed_kv(TEST_KV_ID, REAL_ID);
@@ -1194,10 +1151,10 @@ mod tests {
             dir.path(),
             &synthesise_wrangler_toml("demo", "build/worker/shim.mjs"),
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let state = deployed_kv(TEST_KV_ID, "abc123");
@@ -1228,10 +1185,10 @@ mod tests {
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"operator-set\"\nusage_model = \"bundled\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let state = deployed_kv(TEST_KV_ID, "0123456789abcdef0123456789abcd01");
@@ -1271,10 +1228,10 @@ mod tests {
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"operator-set\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         CloudflareCliAdapter
@@ -1315,10 +1272,10 @@ mod tests {
             synthesise_wrangler_toml("demo", "build/worker/shim.mjs"),
         )
         .expect("seed nested");
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         CloudflareCliAdapter
@@ -1356,10 +1313,10 @@ mod tests {
         // doesn't receive app_name -- provision cannot synthesise
         // the manifest itself; that's the job.
         let dir = tempdir().expect("tempdir");
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let err = CloudflareCliAdapter
@@ -1855,14 +1812,8 @@ mod tests {
             wrangler.starts_with(EDGEZERO_PROVISION_HEADER),
             "wrangler.toml starts with schema header: {wrangler}"
         );
-        assert!(
-            wrangler.contains("[[kv_namespaces]]"),
-            "wrangler.toml has [[kv_namespaces]]: {wrangler}"
-        );
-        assert!(
-            wrangler.contains("binding = \"sessions\""),
-            "wrangler.toml binds `sessions`: {wrangler}"
-        );
+        assert!(wrangler.contains("EDGEZERO_RECORD_SHARDS"));
+        assert!(!wrangler.contains("[[kv_namespaces]]"));
         let dev_vars = fs::read_to_string(&dev_vars_path).expect("read .dev.vars");
         assert!(
             dev_vars.starts_with(EDGEZERO_PROVISION_HEADER),
@@ -2046,19 +1997,13 @@ mod tests {
             kv: &kv_ids,
             secrets: &[],
         };
-        let record_ids = vec!["identity".to_owned()];
-        let records = RecordProvisionConfig {
-            binding: "EDGEZERO_RECORD_SHARDS",
-            kv_ids: &record_ids,
-        };
 
         CloudflareCliAdapter
-            .provision_with_records(
+            .provision(
                 dir.path(),
                 Some("wrangler.toml"),
                 None,
                 &stores,
-                Some(&records),
                 None,
                 ProvisionMode::Local,
                 false,
@@ -2066,12 +2011,11 @@ mod tests {
             .expect("first local record provision");
         // Second run must be idempotent (no duplicate binding or migration).
         CloudflareCliAdapter
-            .provision_with_records(
+            .provision(
                 dir.path(),
                 Some("wrangler.toml"),
                 None,
                 &stores,
-                Some(&records),
                 None,
                 ProvisionMode::Local,
                 false,
@@ -2079,7 +2023,7 @@ mod tests {
             .expect("idempotent second local record provision");
 
         let rendered = fs::read_to_string(&wrangler_path).expect("read wrangler.toml");
-        assert!(rendered.contains("binding = \"cache\""), "{rendered}");
+        assert!(!rendered.contains("[[kv_namespaces]]"), "{rendered}");
         assert!(!rendered.contains("binding = \"identity\""), "{rendered}");
         assert_eq!(rendered.matches("[[durable_objects.bindings]]").count(), 1);
         assert!(

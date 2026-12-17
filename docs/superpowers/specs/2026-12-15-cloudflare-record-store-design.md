@@ -1,21 +1,21 @@
 # Cloudflare native record store over sharded SQLite Durable Objects
 
 Issue: #479 (DEC-8: native Cloudflare record store).
-Base: `origin/main` (`4a8f9d39`).
+Revised 2026-12-17: one backend for all Cloudflare application KV.
 Depends on: [Portable KV record contract](2026-11-13-kv-record-contract-design.md), [Stock celld record contract](2026-11-16-stock-celld-record-contract-design.md).
 
 ## Goal and scope
 
 Enable EdgeZero's `KvStore` record contract (`RecordHandle`: generation-bearing lookup, atomic `Add` / `IfGenerationMatch` / `Overwrite`, authoritative exact existence, and strongly consistent partition listing) natively on Cloudflare Workers using **SQLite-backed Durable Objects** (`new_sqlite_classes`).
 
-- Preserve ordinary-only Workers KV bindings (`CloudflareKvStore`) unchanged, including free-tier compatibility.
+- Route every `[stores.kv]` ID through the same sharded SQLite implementation. Workers KV remains only for `[stores.config]`. No application data migration or compatibility adapter is required.
 - Reuse the proven SQLite row/generation storage model from `services/celld-store`, adapted for direct in-Worker Durable Object bindings and horizontal partition sharding.
 - Keep Spin's record store status unchanged (separate DEC-8 track, #484).
 - Out of scope: Workers KV migration tools, hosted Cloudflare production capacity/load certification, multi-region active-active replication, Trusted Server integration (#1588/#1596), and Spin records.
 
 ## Architecture decision: sharding and storage backend
 
-Workers KV is eventually consistent and lacks compare-and-swap, so it stays ordinary-only and continues returning `KvError::Unsupported` for all record operations.
+Workers KV cannot implement atomic conditional writes. Maintaining a second application backend would duplicate provisioning and failure handling before any external Cloudflare adoption. Ordinary KV accepts arbitrary valid keys and hashes the whole key; a record declaration changes placement to the application partition, not the backend. Both use the same 1 MiB body limit and cursor walk.
 
 For a native Cloudflare record store, the following designs were evaluated against EdgeZero's record contract (specifically R3 ordinary/record coherence, R4 atomic Add/CAS, R8 strong partition listing, and R13 ordinary empty-prefix `list_keys_page("", ...)` verified by `assert_record_contract`) and Trusted Server's `EcRecordLayout` (millions of tiny partitions keyed by 64-hex IP hashes and per-EC withdrawal marker prefixes):
 
@@ -34,7 +34,7 @@ Every record operation already resolves a key's partition via the application-de
 ```mermaid
 flowchart TD
     Req["Worker request<br/>(KvHandle / RecordHandle)"] --> Mode{"Operation"}
-    Mode -->|"Point op or list_partition"| Layout["Resolve partition via RecordKeyLayout"]
+    Mode -->|"Point op or list_partition"| Layout["Use full key or declared partition prefix"]
     Layout --> Hash["shard = u64_be(SHA-256(partition)[..8]) % 64"]
     Hash --> Stub["Single DO stub:<br/>edgezero-record/v1/{store}/{layout_id}/v{ver}/s64/{shard:02}"]
     Stub --> Txn["1 synchronous SQLite transaction<br/>(edgezero_meta + edgezero_rows)"]
@@ -58,28 +58,21 @@ flowchart TD
 
 `edgezero-adapter-cloudflare` exports one Rust SQLite Durable Object class, `EdgeZeroRecordShard`, through `wasm_bindgen`. It uses the object’s `storage.sql` and `storage.transaction` APIs.
 
-- One Durable Object namespace binding (default name `EDGEZERO_RECORD_SHARDS`, class `EdgeZeroRecordShard`) serves **all** record-capable logical KV stores in a Worker.
+- One Durable Object namespace binding (default name `EDGEZERO_RECORD_SHARDS`, class `EdgeZeroRecordShard`) serves **all** logical KV stores in a Worker.
 - Store isolation comes from the deterministic DO instance name:
   `edgezero-record/v1/<store_name>/<layout_id>/v<layout_version>/s64/<shard:02>`
   where `<store_name>` is resolved via the existing `env_config.store_name("kv", id)` (`EDGEZERO__STORES__KV__<ID>__NAME`), preserving environment overrides and aliasing semantics.
-- The Cloudflare Worker template (`crates/edgezero-adapter-cloudflare/src/templates/src/lib.rs.hbs`) re-exports `EdgeZeroRecordShard` when targeting `wasm32`:
-  ```rust
-  #[cfg(target_arch = "wasm32")]
-  pub use edgezero_adapter_cloudflare::EdgeZeroRecordShard;
-  ```
-  Exporting the class has no runtime or billing effect unless `wrangler.toml` binds and migrates it.
+- The Worker build exports the class through the generated wasm-bindgen shim. The Worker template needs no Rust re-export.
 
 ### Routing and construction invariants
 
-1. **Assembly**: Both `run_app` and caller-owned `dispatch_app` check the configured record requirements against `A::stores().kv` before constructing the KV registry. If a manifest is baked in, the requirements must exactly match `[adapters.cloudflare.records].ids` (empty when omitted). Manual Workers without a baked manifest supply bindings themselves.
-2. **Per-ID binding selection in `build_kv_registry`**:
-   - Ordinary-only KV IDs (absent from `app.record_store_requirements()`) continue binding `CloudflareKvStore` (Workers KV).
-   - Record-required KV IDs bind `CloudflareRecordStore` using the Durable Object namespace binding (`EDGEZERO_RECORD_SHARDS`, or configured binding name from manifest/env).
+1. Both dispatch paths reject record requirements for undeclared KV IDs. No record ID list is duplicated in the manifest.
+2. Each declared KV store opens the same namespace. By default the full key determines placement, even for keys that are prefixes of each other. This is not an enumerable record partition; only an explicit `app.require_record_store` exposes records. Ordinary and declared layouts have disjoint object names. Changing layout requires a cutover.
 3. **Aliasing safety**: If two logical KV IDs resolve to the same `<store_name>`:
    - Both must either be ordinary-only, or both must declare the exact same `(layout_id, layout_version)`.
    - An ordinary alias sharing a backing `<store_name>` with a record-required ID fails construction loudly (`KvError::Validation`), matching `docs/guide/kv-records.md`.
-4. **Probe-free binding validation (R11)**: Opening `CloudflareRecordStore` validates that the DO namespace binding exists on `env` and exposes callable `idFromName` and `get` methods, without issuing a mutating probe or instantiating a DO. A missing binding or a Workers KV namespace bound in its place fails with `KvError::OpenFailed` (surfaced as a startup/assembly error during registry validation, never silently downgraded to Workers KV).
-5. **Direct `CloudflareKvStore` stays `Unsupported`**: Any direct caller using `CloudflareKvStore::from_env` continues to get `record_binding() -> None` and `KvError::Unsupported` on all `record_*` methods.
+4. **Probe-free binding validation (R11)**: A declared ordinary store opens on first use and caches the result only for this request. Record requirements open during assembly. Opening `CloudflareRecordStore` validates that the DO namespace binding exists on `env` and exposes callable `idFromName` and `get` methods, without issuing a mutating probe or instantiating a DO. A missing binding or a Workers KV namespace bound in its place fails with `KvError::OpenFailed` (never downgraded to Workers KV).
+5. Manual `with_kv(binding)` opens a Durable Object namespace for the default store and respects required vs optional binding errors.
 
 ## Storage schema and shard behavior (`cf-rows-v1`)
 
@@ -117,7 +110,7 @@ CREATE INDEX edgezero_rows_expiry
 - **Lazy initialization**: Read-only operations check `sqlite_master` for `edgezero_meta`; if neither table exists, they return `None` / `false` / empty page without creating tables. Mutations create both tables and seed `edgezero_meta` (`schema_version = 1`, random hex `instance`, `allocator = "0"`) inside the mutation transaction.
 - **Transactions**: `storage.transaction` encloses the SQL precondition, generation allocation and row mutation, plus any required `txn.setAlarm` call. Rejecting the callback rolls back both SQL and alarm state. Only a resolved outer transaction acknowledges a commit.
 - **Ordinary vs. record coherence (R3)**:
-  - Ordinary `get_bytes` / `exists` / `put_bytes` / `put_bytes_with_ttl` / `delete` resolve the key through `RecordBinding::partition_for_key(key)` first; keys outside the declared layout are rejected with `KvError::Validation`.
+  - Ordinary `get_bytes` / `exists` / `put_bytes` / `put_bytes_with_ttl` / `delete` on a record store resolve the key through `RecordLayout::resolve` first; keys outside the declared layout are rejected with `KvError::Validation`. Without a layout the shard input is the entire key, with the empty layout ID and version 0 reserved for that placement.
   - Ordinary `put_bytes` / `put_bytes_with_ttl` act as unconditional `Overwrite` with `metadata = NULL` and a fresh generation. No-TTL `put_bytes` sets `expires_at_ms = NULL`, clearing any prior expiry.
 - **TTL and physical existence (R10)**:
   - `record_lookup`, `get_bytes`, `exists`, `record_list_partition`, and `list_keys_page` filter expired rows (`expires_at_ms IS NULL OR expires_at_ms > now_ms`).
@@ -165,48 +158,31 @@ Every reply carries `x-ez-record-protocol: cf-rows-v1`. The client checks this b
   - Accepts arbitrary or empty `prefix`.
   - Opaque cursor encodes `{ v: 1, mode: "ordinary", store, layout_id, layout_ver, shard_count: 64, prefix, shard, instance, after_key }`.
   - Starts at `shard = 0`, `after_key = None`. When shard `s` finishes (`next_after_key = None`), returns the keys collected from `s` with cursor pointing to `(shard = s + 1, after_key = None)` if `s + 1 < 64`, or `cursor = None` when `s == 63`.
-  - Every returned key is verified against `RecordBinding::partition_for_key` (rejecting foreign keys rather than skipping them, per `docs/guide/kv-records.md`).
+  - Every returned key must route back to the shard that returned it, using the same full-key or partition hash as point operations.
   - Partition cursors and ordinary cursors are never interchangeable (`mode` is checked strictly).
 
 ## Manifest, CLI, and Wrangler provisioning
 
-Wrangler provisioning (`edgezero provision --local` / `--cloud`) reads `edgezero.toml` without compiling the application's Rust `Hooks::configure`, so Cloudflare provisioning needs an explicit declaration of which KV store IDs are backed by Durable Object records rather than Workers KV.
+Provisioning reads only the existing `[stores.kv]` declaration. Local and cloud modes reserve `EDGEZERO_RECORD_SHARDS` when at least one application KV ID exists. No selector, extra CLI trait or per-ID namespace is required. Only configuration stores use `wrangler kv namespace create`, `[[kv_namespaces]]` and tracked namespace IDs.
 
-### `edgezero.toml` extension (approved shape)
+### Implementation sequence
 
-Add an optional Cloudflare-only sub-table on `ManifestAdapter` (following the existing `[adapters.cloudflare.client_info]` / `[adapters.axum.geo]` pattern):
+1. Remove the selector and the Workers KV application adapter. Use one store for manual and registry dispatch.
+2. Provision the following binding and migration once when application KV is declared. Check collisions before creating configuration namespaces.
 
-```toml
-[stores.kv]
-ids = ["identity", "cache"]
-default = "cache"
+   ```toml
+   [[durable_objects.bindings]]
+   name = "EDGEZERO_RECORD_SHARDS"
+   class_name = "EdgeZeroRecordShard"
 
-[adapters.cloudflare.records]
-ids = ["identity"]
-# Optional; defaults to "EDGEZERO_RECORD_SHARDS"
-# binding = "EDGEZERO_RECORD_SHARDS"
-```
+   [[migrations]]
+   tag = "edgezero-records-v1"
+   new_sqlite_classes = ["EdgeZeroRecordShard"]
+   ```
+3. Exercise full-key and partition routing in the same Worker, including lazy ordinary opens, namespace failures, one-winner conditional writes and cursor traversal.
 
-Validation rules in `edgezero-core/src/manifest.rs`:
-- Allowed only under `[adapters.cloudflare]`; rejected on other adapters.
-- Every ID in `records.ids` must exist in `[stores.kv].ids`, with no duplicates.
-- `records.binding` (when specified) must be a valid Wrangler binding identifier and must not collide with any KV/config/secret binding name.
-
-### Provisioning behavior (`cli/provision_local.rs` & `cli/provision_cloud.rs`)
-
-- KV IDs listed in `[adapters.cloudflare.records].ids` are **skipped** during Workers KV namespace creation (`wrangler kv namespace create`) and are **not** written to `[[kv_namespaces]]` or `[adapters.cloudflare.deployed].kv_namespaces`.
-- When `[adapters.cloudflare.records].ids` is non-empty, provisioning upserts into `wrangler.toml`:
-  ```toml
-  [[durable_objects.bindings]]
-  name = "EDGEZERO_RECORD_SHARDS"
-  class_name = "EdgeZeroRecordShard"
-
-  [[migrations]]
-  tag = "edgezero-records-v1"
-  new_sqlite_classes = ["EdgeZeroRecordShard"]
-  ```
-- Existing operator migrations are preserved. If a rename involves the local shard class, or a transfer targets it, preflight stops before provisioning. The operator must verify the class history manually rather than risk a duplicate creation or a new empty store.
-- Missing namespaces or Workers KV in place of a DO binding fail assembly; a foreign DO protocol fails the operation.
+Existing operator migrations are preserved. If a rename involves the local shard class, or a transfer targets it, preflight stops before provisioning. The operator must verify the class history manually rather than risk a duplicate creation or a new empty store.
+- Missing namespaces or Workers KV in place of a DO binding fail record assembly or the first ordinary operation; a foreign DO protocol fails the operation.
 - SQLite Durable Objects are available on [Workers Free and Paid](https://developers.cloudflare.com/durable-objects/platform/limits/). Plan quotas and per-object limits apply.
 
 ## Acceptance criteria and verification plan
@@ -215,10 +191,10 @@ Validation rules in `edgezero-core/src/manifest.rs`:
 
 | Layer | What it proves |
 | --- | --- |
-| **Pure host unit tests** (`edgezero-adapter-cloudflare`) | Deterministic `SHA-256(partition) % 64` shard routing, DO name formatting, cursor encode/decode/tamper/mode/instance/layout rejection, aliasing conflict rejection, manifest validation for `[adapters.cloudflare.records]` |
-| **CLI provisioning tests** (`provision_local` / `provision_cloud`) | Record IDs skip Workers KV creation; `[[durable_objects.bindings]]` and `[[migrations]]` (`new_sqlite_classes`) upsert idempotently without disturbing ordinary `[[kv_namespaces]]` or existing migrations |
+| **Pure host unit tests** (`edgezero-adapter-cloudflare`) | Deterministic `SHA-256(partition) % 64` shard routing, DO name formatting, cursor encode/decode/tamper/mode/instance/layout rejection, aliasing conflict rejection, ordinary and record placement |
+| **CLI provisioning tests** (`provision_local` / `provision_cloud`) | All application IDs skip Workers KV creation; `[[durable_objects.bindings]]` and `[[migrations]]` (`new_sqlite_classes`) upsert idempotently without disturbing config `[[kv_namespaces]]` or existing migrations |
 | **Local `workerd` / Wrangler acceptance suite** (real Worker + real SQLite DO) | Runs `edgezero_core::record_store::contract::assert_record_contract` end-to-end against `EdgeZeroRecordShard` in local `wrangler dev` / Miniflare: `Add`, `IfGenerationMatch`, `Overwrite`, generation non-reuse after delete, ordinary/record coherence, Unicode keys & UTF-8 metadata, strong `exists_strong`, complete `list_partition` pagination, and complete cross-shard ordinary `list_keys_page("")` |
-| **Provider-specific `workerd` tests** | Concurrent competing `Add` / CAS requests against the same key inside one shard DO (verifying exactly one winner and `PreconditionFailed` for losers), expiry hiding on lookup/list vs. physical presence on `exists_strong`/Add/CAS before sweep, alarm sweep cleanup preserving generation allocator, empty-shard ordinary scan without creating tables, missing/wrong DO binding failing loudly without mutating probe, ordinary-only KV store staying on Workers KV and returning `Unsupported` for record ops |
+| **Provider-specific `workerd` tests** | Concurrent competing `Add` / CAS requests against the same key inside one shard DO (verifying exactly one winner and `PreconditionFailed` for losers), expiry hiding on lookup/list vs. physical presence on `exists_strong`/Add/CAS before sweep, alarm sweep cleanup preserving generation allocator, empty-shard ordinary scan without creating tables, missing/wrong DO binding failing loudly without mutating probe, ordinary KV round trips on the same DO namespace without exposing record operations |
 
 ### Evidence boundaries
 

@@ -57,7 +57,6 @@ use worker::{
 use crate::after_response;
 use crate::config_store::CloudflareConfigStore;
 use crate::context::CloudflareRequestContext;
-use crate::key_value_store::CloudflareKvStore;
 use crate::outbound::{CloudflareOutboundClient, native_time};
 use crate::record_store::{CloudflareRecordStore, validate_store_aliases};
 use crate::response::{CloudflareEgressRuntime, from_egress_response};
@@ -252,7 +251,7 @@ impl<'app> CloudflareService<'app> {
         self
     }
 
-    /// Open the KV namespace bound as `binding` and inject its
+    /// Open the shard Durable Object namespace `binding` for the default store and inject its
     /// handle. Non-required by default: an absent binding logs
     /// once and dispatch continues. Pair with `require_kv()` when
     /// the manifest declares `[stores.kv]`.
@@ -291,7 +290,6 @@ pub(crate) struct RegistryInputs<'env> {
     pub direct_ingress: bool,
     pub env_config: &'env EnvConfig,
     pub kv_meta: Option<StoreMetadata>,
-    pub record_binding: &'env str,
     pub runtime_variables: RuntimeVariables,
     pub secret_meta: Option<StoreMetadata>,
 }
@@ -803,9 +801,7 @@ fn request_geo(req: &CfRequest, direct_ingress: bool) -> GeoOutcome {
 /// Dispatch with per-id store registries built from baked metadata.
 ///
 /// Cloudflare capability map:
-/// - KV (Multi): each declared id binds its KV namespace lazily via
-///   `EDGEZERO__STORES__KV__<ID>__NAME` (default = id). Opening occurs on
-///   first use, with a typed failure retained for that request only.
+/// - KV (Multi): store names select isolated shards in one Durable Object namespace.
 /// - Config (Multi): each declared id opens its own KV namespace via
 ///   `EDGEZERO__STORES__CONFIG__<ID>__NAME`, read asynchronously.
 /// - Secrets (Single): one shared [`CloudflareSecretStore`] is registered
@@ -823,7 +819,6 @@ pub(crate) async fn dispatch_with_registries(
         inputs.kv_meta,
         inputs.env_config,
         app.record_store_requirements(),
-        inputs.record_binding,
     ) {
         Ok(registry) => registry,
         Err(error) => {
@@ -833,7 +828,7 @@ pub(crate) async fn dispatch_with_registries(
                 EdgeError::internal(error),
                 ctx,
                 request_start,
-                MonotonicClock::default(),
+                app.monotonic_clock(),
             );
         }
     };
@@ -862,7 +857,7 @@ pub(crate) fn resolve_kv_handle(
     kv_binding: &str,
     kv_required: bool,
 ) -> Result<Option<KvHandle>, WorkerError> {
-    match CloudflareKvStore::from_env(env, kv_binding) {
+    match CloudflareRecordStore::from_env(env, kv_binding, "default".to_owned(), None) {
         Ok(store) => Ok(Some(KvHandle::new(Arc::new(store)))),
         Err(err) => {
             if kv_required {
@@ -919,7 +914,6 @@ fn build_kv_registry(
     kv_meta: Option<StoreMetadata>,
     env_config: &EnvConfig,
     record_requirements: &RecordStoreRequirements,
-    record_do_binding: &str,
 ) -> Result<Option<KvRegistry>, KvError> {
     let Some(meta) = kv_meta else {
         return Ok(None);
@@ -935,18 +929,13 @@ fn build_kv_registry(
     )?;
     let mut by_id: BTreeMap<String, KvHandle> = BTreeMap::new();
     for (id, binding) in resolved {
-        let handle = if let Some(layout) = record_requirements.get(id) {
-            let store =
-                CloudflareRecordStore::from_env(env, record_do_binding, binding, layout.clone())?;
-            KvHandle::new(Arc::new(store))
-        } else {
-            KvHandle::new(Arc::new(CloudflareKvStore::declared(
-                env.clone(),
-                id,
-                binding,
-            )))
-        };
-        by_id.insert(id.to_owned(), handle);
+        let store = CloudflareRecordStore::declared(
+            env,
+            id,
+            binding,
+            record_requirements.get(id).cloned(),
+        )?;
+        by_id.insert(id.to_owned(), KvHandle::new(Arc::new(store)));
     }
     Ok(StoreRegistry::from_parts(by_id, meta.default.to_owned()))
 }
