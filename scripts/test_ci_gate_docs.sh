@@ -92,3 +92,9 @@ check_case 'missing command table row' 1 'CLAUDE.md /check-ci row must say'
 reset_fixture
 replace CLAUDE.md '## Commands' '## CI Gates follow-up'
 check_case 'section stops at next level-two heading' 0 '2 gate commands agree'
+
+reset_fixture
+printf '%s\n' 'run = "cargo fmt --all -- --check"' > "$WORK_DIR/repo/mise.toml"
+check_case 'mise.toml missing a documented gate' 1 'mise.toml has no task running: cargo test --workspace --all-targets'
+printf '%s\n' 'run = "cargo test --workspace --all-targets"' >> "$WORK_DIR/repo/mise.toml"
+check_case 'mise.toml covering every documented gate' 0 '2 gate commands agree'

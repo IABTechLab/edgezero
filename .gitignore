@@ -88,3 +88,7 @@ axum.toml
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
+
+# --- mise ---
+# Personal mise overrides; the committed config is mise.toml.
+mise.local.toml
