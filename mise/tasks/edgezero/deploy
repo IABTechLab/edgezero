@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Deploy one adapter after edgezero:preflight"
+#USAGE arg "<adapter>" help="An adapter declared in edgezero.toml"
+#USAGE flag "--yes" help="Skip the config-change confirmation"
+#USAGE flag "--allow-linked" help="Deploy even while edgezero:link is active"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+preflight=(mise run edgezero:preflight "$usage_adapter")
+[[ "${usage_yes:-false}" == true ]] && preflight+=(--yes)
+[[ "${usage_allow_linked:-false}" == true ]] && preflight+=(--allow-linked)
+"${preflight[@]}"
+exec "$EDGEZERO_CLI" deploy --adapter "$usage_adapter"

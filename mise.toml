@@ -57,7 +57,7 @@ hint = "start Docker (systemctl --user start docker on rootless Linux)"
 # Tracked files only, so build output and node_modules never count.
 
 [vars]
-sh_files = "git ls-files -z '*.sh' '*.bash' | xargs -0"
+sh_files = "git ls-files -z '*.sh' '*.bash' 'mise/tasks/edgezero/*' | xargs -0"
 js_files = "git ls-files -z '*.js' '*.mjs' ':!:docs/**' | xargs -0"
 fmt_files = "git ls-files -z '*.js' '*.mjs' '*.md' ':!:docs/**' | xargs -0"
 
@@ -255,14 +255,20 @@ description = "Workspace tests, core doctests and the harness"
 run = "cargo test --workspace --all-targets"
 depends_post = ["test:doc", "test:harness"]
 
+[tasks."cli:build"]
+description = "Build the bundled edgezero CLI (target/debug/edgezero)"
+run = "cargo build -p edgezero-cli"
+
 [tasks."test:sh"]
 description = "The shell test suites"
+depends = ["cli:build"]
 # The action tests compare sorted output; CI runs in the C locale.
 env = { LC_ALL = "C.UTF-8" }
 run = [
   "for t in .github/actions/*/tests/run.sh; do echo \"==> $t\"; bash \"$t\" || exit 1; done",
   "bash scripts/test_ci_gate_docs.sh",
   "bash scripts/lib/smoke_backup_test.sh",
+  "bash scripts/test_mise_app.sh",
 ]
 
 [tasks."test:js"]

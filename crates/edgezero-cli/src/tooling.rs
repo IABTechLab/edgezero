@@ -574,12 +574,12 @@ fn synced_tool_versions(current: &str, adapters: &[String]) -> String {
 }
 
 /// The include line every app's `mise.toml` carries; see the app guide.
-pub const INCLUDE_TEMPLATE: &str = "{% set c = read_toml(path='Cargo.toml') %}{% set d = c.workspace.dependencies['edgezero-cli'] %}{% if d.path is defined %}{{ d.path }}/mise/edgezero.toml{% else %}{% if d.tag is defined %}{% set r = d.tag %}{% elif d.rev is defined %}{% set r = d.rev %}{% elif d.branch is defined %}{% set r = d.branch %}{% else %}{% set r = 'main' %}{% endif %}git::{{ d.git | trim_end(pat='.git') }}.git//mise/edgezero.toml?ref={{ r }}{% endif %}";
+pub const INCLUDE_TEMPLATE: &str = "{% set c = read_toml(path='Cargo.toml') %}{% set d = c.workspace.dependencies['edgezero-cli'] %}{% if d.path is defined %}{{ d.path }}/../../mise/edgezero.toml{% else %}{% if d.tag is defined %}{% set r = d.tag %}{% elif d.rev is defined %}{% set r = d.rev %}{% elif d.branch is defined %}{% set r = d.branch %}{% else %}{% set r = 'main' %}{% endif %}git::{{ d.git | trim_end(pat='.git') }}.git//mise/edgezero.toml?ref={{ r }}{% endif %}";
 
 /// The same template, for the shared task directory.
 fn task_include() -> String {
     INCLUDE_TEMPLATE
-        .replace("}}/mise/edgezero.toml", "}}/mise/tasks")
+        .replace("}}/../../mise/edgezero.toml", "}}/../../mise/tasks")
         .replace("//mise/edgezero.toml?ref=", "//mise/tasks?ref=")
 }
 
@@ -874,6 +874,8 @@ fn run_link(args: &LinkArgs) -> Result<(), String> {
         .args([
             "-p",
             "edgezero-cli",
+            "--bin",
+            "edgezero",
             "--",
             "tools",
             "sync",

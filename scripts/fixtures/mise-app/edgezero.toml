@@ -1,0 +1,8 @@
+[app]
+name = "mise-app"
+
+[adapters.axum]
+
+[[environment.variables]]
+name = "GREETING"
+value = "hello"

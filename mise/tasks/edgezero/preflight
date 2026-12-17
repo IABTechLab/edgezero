@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Checks before a deploy: config, config diff, link state, target"
+#MISE depends=["edgezero:check"]
+#USAGE arg "<adapter>" help="An adapter declared in edgezero.toml"
+#USAGE flag "--yes" help="Skip the config-change confirmation"
+#USAGE flag "--allow-linked" help="Allow while edgezero:link is active"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+adapter="$usage_adapter"
+require_adapter "$adapter"
+
+if linked && [[ "${usage_allow_linked:-false}" != true ]]; then
+  die "edgezero:link is active; run edgezero:unlink, or pass --allow-linked"
+fi
+
+lock=".$adapter.toml.edgezero-lock"
+if [[ -f "$lock" ]] && ! "$EDGEZERO_CLI" config validate --manifest "$EDGEZERO_MANIFEST" --adapter "$adapter" >/dev/null; then
+  die "$lock does not match $EDGEZERO_MANIFEST; run edgezero:provision $adapter"
+fi
+
+if [[ "$EDGEZERO_APP_CLI" != "$EDGEZERO_CLI" ]]; then
+  diff_out="$("$EDGEZERO_APP_CLI" config diff --adapter "$adapter" 2>&1)" ||
+    die "config diff failed: $diff_out"
+  if [[ -n "$diff_out" ]] && ! grep -Ei 'no (changes|differences)' >/dev/null <<<"$diff_out"; then
+    printf '%s\n' "$diff_out"
+    if [[ "${usage_yes:-false}" == true ]]; then
+      :
+    elif [[ "${CI:-}" == true ]]; then
+      [[ "${EDGEZERO_DEPLOY_APPROVED:-}" == 1 ]] ||
+        die "config changes need EDGEZERO_DEPLOY_APPROVED=1 in CI"
+    else
+      read -r -p "Deploy with these config changes? [y/N] " answer
+      [[ "$answer" == [yY]* ]] || die "deploy cancelled"
+    fi
+  fi
+fi
+
+printf 'edgezero: deploying adapter %s from %s\n' "$adapter" "$EDGEZERO_MANIFEST"
+sed -n "/^\[adapters\.$adapter\]/,/^\[/{/^\(service\|account\|environment\|name\)\s*=/p}" "$EDGEZERO_MANIFEST" | sed 's/^/  /'

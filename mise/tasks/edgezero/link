@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Build and run against a local EdgeZero checkout"
+#USAGE arg "<path>" help="The local EdgeZero checkout"
+#USAGE flag "--allow-dirty" help="Link with uncommitted changes"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+args=(tools link "$usage_path")
+[[ "${usage_allow_dirty:-false}" == true ]] && args+=(--allow-dirty)
+"$EDGEZERO_CLI" "${args[@]}"
+mise install
+mise run edgezero:check || echo "edgezero: check failed against the linked checkout (still linked)" >&2
+echo "edgezero: linked; changed files:"
+git status --short
