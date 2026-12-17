@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft (revision 13), 2026-12-18. Awaiting approval before implementation.
+Approved 2026-12-18 (revision 14).
 
 Revision 10 rebuilds the design around mise's built-in features: config
 `include`, shared task includes, the `cargo:` backend, `[doctor.checks]`, Rust
@@ -14,6 +14,8 @@ Revision 12 applies the same idea to every gate: `fmt`, `lint`, `check` and
 `test` each cover every language, with one subtask per language.
 Revision 13 adds `ci-gates`, which runs the real CI workflows locally with
 `act`.
+Revision 14 makes `edgezero:link` sync the app's tool versions to the linked
+EdgeZero, and specifies the app guide.
 
 Facts checked locally against mise 2026.12.9, and against the mise
 documentation of the same date:
@@ -417,7 +419,20 @@ credentials and personal task overrides (for example remote builders).
   the repaired Viceroy, `mise.local.toml`, `mise doctor project`, profiles,
   and the minimum mise version.
 - A second page, `docs/guide/mise-apps.md`, is the app integration guide
-  (Part B).
+  (Part B), with sections:
+  - Prerequisites: mise version, Docker for `ci-gates`, and trust.
+  - Adding mise to an app with `tools sync --with-mise`, and what it writes.
+  - Tool versions: inheriting, overriding, `rust-toolchain.toml`.
+  - Shared tasks and config tracking.
+  - Upgrading EdgeZero, and building against a local EdgeZero
+    (link/unlink).
+  - Deploying with preflight.
+  - Troubleshooting.
+  - A worked trusted-server example, with before/after `mise.toml` and
+    `.tool-versions`.
+
+  It's linked from the VitePress sidebar and `README.md`, and passes
+  `lint:docs` and `fmt:check`.
 - `README.md` gets a pointer. `CLAUDE.md` and `AGENTS.md` get one line under
   Build & Test Commands.
 
@@ -666,18 +681,43 @@ runs, in order:
 
 ### Building against a local EdgeZero
 
-`edgezero:link <path>` and `unlink` change the app's `Cargo.toml` entries
-from `git`/`tag` to `path = "<path>"` and back.
+**`edgezero:link <path>`** makes the app build and run against a local
+EdgeZero checkout:
 
-- **Marking:** the old value is kept in a trailing `# edgezero:link was …`
-  comment, so `unlink` restores it exactly.
-- **What follows the link:** the include template sees `path` and switches to
-  the local `mise/edgezero.toml`, so tools, tasks and the env plugin follow
-  the checkout without extra steps.
-- **Safety:**
-  - Every shared task prints `linked to <path>` while a link is active.
-  - Preflight refuses to deploy.
-  - `edgezero:check` fails when `CI=true`.
+1. Refuses on a dirty working tree unless `--allow-dirty` is passed. Linking
+   the same path again does nothing; linking a different path asks for
+   `unlink` first.
+2. Saves the app's `.tool-versions` and `rust-toolchain.toml` (when present)
+   to `.edgezero/link-backup/`, in the git-ignored `.edgezero/` directory.
+3. Rewrites every `edgezero-*` entry in `[workspace.dependencies]` from
+   `git`/`tag` to `path = "<path>/crates/<crate>"` with `toml_edit`, keeping
+   formatting. Each old value stays in a trailing `# edgezero:link was …`
+   comment.
+4. Rewrites the app's `.tool-versions` to match `<path>/.tool-versions` for
+   every tool EdgeZero pins. App-only tools (`awscli`, `terraform`), their
+   order and comments stay.
+5. Sets `rust-toolchain.toml`'s `channel` to the linked Rust version, when the
+   app has that file.
+6. Runs `mise install`, then `edgezero:check`.
+7. Prints every file and line it changed.
+
+The include template sees `path` and switches to the local
+`mise/edgezero.toml`, so tools, tasks and the env plugin follow the checkout.
+
+**`edgezero:unlink`** reverses it:
+
+- **Restores:** `Cargo.toml` from the trailing comments, then
+  `.tool-versions` and `rust-toolchain.toml` from the backup, which it then
+  deletes.
+- **Refreshes:** runs `cargo update` for the EdgeZero packages and
+  `mise install`.
+- **Refuses** when the backup is missing or the files changed since linking.
+  `--force` restores anyway.
+
+**Safety:**
+- Every shared task prints `linked to <path>` while a link is active.
+- Preflight refuses to deploy.
+- `edgezero:check` fails when `CI=true`.
 
 ### Generated apps
 
@@ -797,8 +837,10 @@ Nothing in this design breaks existing code, commands, output or apps.
      `rust-toolchain.toml` its only Rust pin.
    - `mise tasks ls` shows the `edgezero:*` tasks next to its own.
    - `edgezero:upgrade --dry-run` lists the right `Cargo.toml` edit, and
-     `edgezero:link ../edgezero` then `unlink` round-trips `Cargo.toml`
-     exactly.
+     `edgezero:link ../edgezero` sets its `.tool-versions` and
+     `rust-toolchain.toml` to the checkout's versions, and `unlink`
+     round-trips `Cargo.toml`, `.tool-versions` and `rust-toolchain.toml`
+     byte for byte.
    - `tools check --ci` reports the same jobs as `check-ci-node-pin.mjs`.
 7. **Config tracking.** Editing `edgezero.toml` makes the next
    `edgezero:build` rerun `edgezero:check`, and a second run skips it. An
