@@ -6,6 +6,7 @@ use crate::scaffold::{
 };
 use edgezero_adapter::scaffold;
 use edgezero_adapter::scaffold::AdapterBlueprint;
+use edgezero_adapter::tool_versions;
 use handlebars::Handlebars;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -686,14 +687,22 @@ fn build_base_data(
 /// Per-adapter pins are added ONLY when the operator selected
 /// that adapter at `edgezero new` time.
 fn build_tool_versions(adapter_ids: &[String]) -> String {
-    let mut lines = vec!["rust 1.100.1".to_owned()];
+    let mut lines: Vec<String> = tool_versions::resolve("rust").into_iter().collect();
     let mut notes = Vec::new();
     for blueprint in scaffold::registered_blueprints() {
         if adapter_ids
             .iter()
             .any(|id| id.eq_ignore_ascii_case(blueprint.id))
         {
-            lines.extend(blueprint.tool_pins.iter().map(|pin| (*pin).to_owned()));
+            // A bare name takes EdgeZero's pinned version; a "name version"
+            // entry is kept as written. A test guards that every in-repo name
+            // has a pin, so `None` only drops an unknown third-party name.
+            lines.extend(
+                blueprint
+                    .tool_pins
+                    .iter()
+                    .filter_map(|pin| tool_versions::resolve(pin)),
+            );
             notes.extend(
                 blueprint
                     .install_notes
@@ -1486,6 +1495,21 @@ git = "https://example.invalid/spin-sdk-test"
                 got.contains(want),
                 "scaffold pins a different {tool} than the repo: scaffold={got:?} repo={want:?}"
             );
+        }
+    }
+
+    #[test]
+    fn every_registered_adapter_tool_has_a_pin() {
+        // Bare `tool_pins` names take EdgeZero's version; one without a pin
+        // would be silently dropped from generated apps.
+        for blueprint in scaffold::registered_blueprints() {
+            for entry in blueprint.tool_pins {
+                assert!(
+                    tool_versions::resolve(entry).is_some(),
+                    "{} names `{entry}`, which .tool-versions does not pin",
+                    blueprint.id
+                );
+            }
         }
     }
 

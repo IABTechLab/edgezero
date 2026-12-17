@@ -34,7 +34,7 @@ static CLOUDFLARE_ADAPTER: CloudflareCliAdapter = CloudflareCliAdapter;
 
 static CLOUDFLARE_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
     local_ignore_patterns: &["wrangler.toml", ".dev.vars", ".dev.vars.*", ".wrangler/"],
-    tool_pins: &["nodejs 26.15.0"],
+    tool_pins: &["nodejs"],
     install_notes: &[],
     id: "cloudflare",
     display_name: "Cloudflare Workers",

@@ -60,7 +60,7 @@ static FASTLY_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
         ".*.edgezero-lock",
         ".*.edgezero-*.tmp",
     ],
-    tool_pins: &["fastly 17.3.0", "viceroy 0.23.0"],
+    tool_pins: &["fastly", "viceroy"],
     install_notes: &[],
     id: "fastly",
     display_name: "Fastly Compute@Edge",
