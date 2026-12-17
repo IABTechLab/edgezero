@@ -3,6 +3,7 @@
 ## Status
 
 Approved 2026-12-18 (revision 5). The per-app `edgezero.toml` opt-out was dropped.
+Revision 6 (2026-12-18) removes every breaking change; see Compatibility.
 
 ## Problem
 
@@ -365,7 +366,7 @@ crates through git, since the crates are not published (`publish = false`).
 Today, a generated app's `.tool-versions` is built from hardcoded copies:
 
 - `rust 1.100.1` in `crates/edgezero-cli/src/generator.rs` (`build_tool_versions`).
-- `ScaffoldBlueprint::tool_pins` in each adapter's `cli.rs`. Fastly has
+- `AdapterBlueprint::tool_pins` in each adapter's `cli.rs`. Fastly has
   `["fastly 17.3.0", "viceroy 0.23.0"]`, Spin has `["spin 4.3.1"]`, and
   Cloudflare has `["nodejs 26.15.0"]`.
 
@@ -375,18 +376,25 @@ editing about five files.
 
 ### 1. One pin source for generated apps
 
-- A new module in `edgezero-adapter`, `tool_pins`, embeds the repository's
+- A new module in `edgezero-adapter`, `tool_versions`, embeds the repository's
   `.tool-versions` with `include_str!`. It parses the file once into a
   name-to-version map. This works because git dependencies check out the
   whole repository. If the crates are ever published, a `build.rs` copies the
-  file into `OUT_DIR` and the module reads it from there. The public API stays
-  the same.
-- `ScaffoldBlueprint::tool_pins` becomes `tools: &'static [&'static str]`,
-  holding tool names only: Fastly `["fastly", "viceroy"]`, Spin `["spin"]`,
-  Cloudflare `["nodejs"]`, Axum `[]`. celld is a repository test tool only and
-  is never pinned in generated apps.
-- `build_tool_versions` gets `rust` and each selected adapter's tools from the
-  map. A missing pin is a compile-time test failure, not a runtime default.
+  file into `OUT_DIR` and the module reads it from there. The module is new
+  public API, so adding it breaks nothing.
+- `AdapterBlueprint::tool_pins` keeps its name, type and meaning. Its entries
+  gain one accepted form:
+  - `"name version"` (today's form) is used as written. Third-party adapters
+    are unaffected.
+  - `"name"` (new form) means the version comes from the embedded
+    `.tool-versions`.
+- The four in-repo adapters switch to the name-only form: Fastly
+  `["fastly", "viceroy"]`, Spin `["spin"]`, Cloudflare `["nodejs"]`, Axum
+  `[]`. celld is a repository test tool only and is never pinned in generated
+  apps.
+- `build_tool_versions` gets `rust` from the map, and resolves each
+  name-only entry the same way. A name with no pin is a test failure, not a
+  runtime default.
 - The drift test is replaced by a test that every tool an adapter names exists
   in `.tool-versions`.
 - After this change, bumping a tool for every new app means editing
@@ -398,20 +406,24 @@ A new template, `root/mise.toml.hbs`, renders for every generated app:
 
 - `[tool_alias]` entries for the selected adapters' tools only (for example
   `spin = "github:spinframework/spin"`). The alias table lives in
-  `edgezero-adapter::tool_pins`, so the repository's own `mise.toml` and the
+  `edgezero-adapter::tool_versions`, so the repository's own `mise.toml` and the
   generated ones use one list. A test compares the two.
 - No `[tools]` table. The generated `.tool-versions` stays the pin source, so
   the deploy actions' contract is unchanged.
-- Tasks for each selected adapter, driven by the app's own `edgezero` binary:
-  `build <adapter>`, `serve <adapter>`, `deploy <adapter>`,
-  `provision <adapter>`, `config:push <adapter>`, plus `test`, `clippy`,
-  `fmt`, `ci` and `tools:check` (see below).
+- Tasks for each selected adapter. Existing commands run through the app's
+  own CLI binary, as they do today: `build <adapter>`, `serve <adapter>`,
+  `deploy <adapter>`, `provision <adapter>`, `config:push <adapter>`, plus
+  `test`, `clippy`, `fmt` and `ci`.
+- `config:check` and `tools:check` run `env` and `tools` through the
+  **bundled** `edgezero` binary (see Compatibility). The app's CLI doesn't need
+  those commands.
 - The generated README gains a "Tooling" section. The existing `install_notes`
   comments in `.tool-versions` stay.
 
 ### 3. Drift check and opt-in sync for existing apps
 
-Two new subcommands in `edgezero-cli`, under `Command::Tools`:
+Two new commands in the bundled `edgezero` binary. They are dispatched
+without changing `Command` (see Compatibility):
 
 - `edgezero tools check`
   - Reads the app's `.tool-versions` and compares each tool its configured
@@ -429,12 +441,56 @@ Two new subcommands in `edgezero-cli`, under `Command::Tools`:
     generated one. It never overwrites an existing `mise.toml`; it prints the
     entries the app is missing instead.
   - Writes atomically, the same way `env_file.rs` does.
-- `edgezero build`, `serve` and `deploy` run the check in warning mode, once
-  per invocation, as a single `log::warn!` line that names `tools sync`.
-  `EDGEZERO_SKIP_TOOLS_CHECK=1` turns it off. A mismatch never blocks a build
-  unless `--strict` is set.
+- The check runs only where someone asks for it: the `config:check` mise task
+  and a direct `edgezero tools check`. `run_build`, `run_serve` and
+  `run_deploy` don't change, so existing apps' CLI output is the same after
+  they update EdgeZero. There is no environment variable to skip the check;
+  not running the task is enough.
 - "Newer than expected" is a warning, not an error. Apps may move ahead of
   EdgeZero.
+
+### Compatibility
+
+Nothing in this design breaks existing code, commands, output or apps.
+
+- **`AdapterBlueprint`** has no field changes. `tool_pins` accepts one extra
+  entry form, and the existing form behaves as before.
+- **`edgezero_cli::args::Command` is not changed.** It isn't
+  `#[non_exhaustive]`, so adding a variant would break exhaustive matches.
+  Instead:
+  - `env` and `tools` get their own `clap::Parser`, `ToolingCli`.
+  - `main.rs` checks it first: when the first argument is `env` or `tools`,
+    it parses with `ToolingCli`; otherwise `Args::parse()` runs exactly as
+    today.
+  - `edgezero --help` lists both through `after_help` on `Args`. Help text
+    is the only change to existing output.
+- **New public API only:** `run_env`, `run_tools_check` and
+  `run_tools_sync`, with argument structs marked `#[non_exhaustive]` so they
+  can grow later.
+- **Existing apps' CLIs** stay as generated. `env` and `tools` read only
+  `edgezero.toml` and `.tool-versions`, so they need no typed app config,
+  the same as `config validate`. mise tasks run them through the bundled
+  binary:
+  - The generated `mise.toml` installs it with mise's `cargo:` backend from
+    the EdgeZero git repository.
+  - The commit is the `edgezero-cli` source revision in the app's
+    `Cargo.lock`. An `exec()` template in the generated `mise.toml` reads it
+    with `awk`, because the bundled binary can't be used to find its own
+    revision. The
+    bundled binary therefore always matches the EdgeZero version the app
+    builds against.
+  - Apps on a fork or a path dependency set `EDGEZERO_BIN` in
+    `mise.local.toml`, and the tasks use it instead.
+- **`tools sync --with-mise`** therefore works for apps generated before this
+  change, with no edits to their `Cmd` enum.
+- **No behavior change in existing commands:** `build`, `serve`, `deploy`,
+  `new` (same versions, new source), `config *` and the deploy actions behave
+  exactly as before. New files appear only when someone asks for them: in
+  `edgezero new` output, or through `tools sync --with-mise`.
+- **Costs:**
+  - The bundled binary compiles once per EdgeZero revision on first
+    `mise install`, which takes a few minutes. mise caches it.
+  - Fork and path users have to set `EDGEZERO_BIN` once.
 
 ### Downstream verification
 
@@ -448,6 +504,14 @@ Two new subcommands in `edgezero-cli`, under `Command::Tools`:
 4. `tools sync` keeps comments and app-owned tools, is idempotent, `--dry-run`
    writes nothing, and it never overwrites an existing `mise.toml`.
 5. The deploy-core tests still pass against a synced app's `.tool-versions`.
+5a. Compatibility:
+    - A blueprint test with versioned `tool_pins` entries produces the same
+      `.tool-versions` as before.
+    - `edgezero` with every existing subcommand parses and dispatches as on
+      `main`. A test runs each one's `--help` on both builds and compares.
+    - An app generated from `main`, before this change, runs
+      `tools sync --with-mise` and then `mise run config:check` with no
+      change to its CLI crate.
 6. In a generated app, touching `edgezero.toml` makes `mise run build <adapter>`
    rerun `config:check`. A second run with no change skips it. An app-added
    glob triggers the same rerun, and an invalid `edgezero.toml` stops the
@@ -480,13 +544,16 @@ Two new subcommands in `edgezero-cli`, under `Command::Tools`:
 - **Shell freshness.** Without the watch hook, a shell keeps stale manifest
   values until the next task run. The docs tell users to run a task, or
   `edgezero env --output .edgezero/mise.env`, after editing by hand.
-- **Scope.** This touches `edgezero-adapter` (a public struct field change),
-  all four adapter crates and `edgezero-cli`. The field rename breaks
-  third-party adapters that build a `ScaffoldBlueprint`. That's acceptable
-  before 1.0, and it's noted in `CHANGELOG.md`.
-- **Pins an app hasn't updated.** The build warning could be noisy for apps
-  that deliberately stay on older tools. `EDGEZERO_SKIP_TOOLS_CHECK=1` covers
-  this; there is no `edgezero.toml` setting, so the manifest schema is unchanged.
+- **Scope.** This touches `edgezero-adapter` (an additive module and entry
+  form), all four adapter crates (their `tool_pins` values) and
+  `edgezero-cli`. No public API breaks, and there's no `edgezero.toml` schema
+  change. `CHANGELOG.md` lists the additions only.
+- **Pre-parse dispatch.** `env` and `tools` become reserved first arguments
+  of the bundled binary. No existing subcommand uses either name. A test pins
+  this down so a later `Command` variant with one of those names fails CI.
+- **Bundled binary revision.** If an app's `Cargo.lock` has no git source for
+  `edgezero-cli`, for example with a path dependency, the task stops and
+  names `EDGEZERO_BIN`, instead of guessing a revision.
 - **Deploy tasks** can reach real accounts. They are never included in
   composite tasks, and they print the target before running.
 
