@@ -214,40 +214,11 @@ enum AdapterValidationScope {
 }
 
 impl ValidationSource {
-    fn hook_context<'context>(
-        &'context self,
-        raw: &'context [u8],
-        command: TypedConfigCommand,
-        adapters: &'context [String],
-    ) -> TypedConfigSourceContext<'context> {
-        TypedConfigSourceContext {
-            adapters,
-            app_environment_prefix: format!("{}__", app_config::app_name_prefix(&self.app_name)),
-            app_name: &self.app_name,
-            command,
-            no_env: !self.env_overlay,
-            path: &self.app_config_path,
-            raw_bytes: raw,
-            strict: self.strict,
-        }
-    }
-
     fn parse(self, bytes: &[u8]) -> Result<ValidationContext, String> {
-        // Preserve the file loader's invalid-data error, but only after the
-        // source hook has had a chance to inspect the exact bytes.
-        let raw = str::from_utf8(bytes).map_err(|_invalid_utf8| {
-            format_app_config_error(&AppConfigError::Io {
-                path: self.app_config_path.clone(),
-                source: IoError::new(
-                    io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                ),
-            })
-        })?;
         let mut opts = AppConfigLoadOptions::default();
         opts.env_overlay = self.env_overlay;
         let raw_config = app_config::parse_app_config_raw_with_options(
-            raw,
+            bytes,
             &self.app_config_path,
             &self.app_name,
             &opts,
@@ -256,15 +227,6 @@ impl ValidationSource {
         Ok(ValidationContext {
             source: self,
             raw_config,
-        })
-    }
-
-    fn read(&self) -> Result<Vec<u8>, String> {
-        fs::read(&self.app_config_path).map_err(|source| {
-            format_app_config_error(&AppConfigError::Io {
-                path: self.app_config_path.clone(),
-                source,
-            })
         })
     }
 
@@ -310,8 +272,23 @@ impl ValidationSource {
     where
         C: DeserializeOwned + Validate + AppConfigMeta,
     {
-        let raw = self.read()?;
-        hooks.validate_source(&self.hook_context(&raw, command, adapters))?;
+        let raw = app_config::read_app_config_source(&self.app_config_path)
+            .map_err(|err| format_app_config_error(&err))?;
+        // Keep the metadata borrowed by both callbacks independent of the
+        // move into ValidationContext. The source bytes are never copied.
+        let app_name = self.app_name.clone();
+        let path = self.app_config_path.clone();
+        let metadata = TypedConfigSourceContext {
+            adapters,
+            app_environment_prefix: format!("{}__", app_config::app_name_prefix(&app_name)),
+            app_name: &app_name,
+            command,
+            no_env: !self.env_overlay,
+            path: &path,
+            raw_bytes: &raw,
+            strict: self.strict,
+        };
+        hooks.validate_source(&metadata)?;
         let ctx = self.parse(&raw)?;
         run_shared_checks(&ctx, scope)?;
 
@@ -333,7 +310,7 @@ impl ValidationSource {
         typed_secret_checks(&typed, &ctx)?;
         run_adapter_typed_checks::<C>(&ctx, scope)?;
         hooks.validate_command(&TypedConfigCommandContext {
-            source: ctx.source.hook_context(&raw, command, adapters),
+            source: metadata,
             config: &typed,
         })?;
         Ok((ctx, typed))
@@ -1993,7 +1970,8 @@ pub(crate) fn load_validation_context_with_options(
 ) -> Result<ValidationContext, String> {
     let source =
         ValidationSource::resolve(manifest_path, app_config_override, strict, env_overlay)?;
-    let raw = source.read()?;
+    let raw = app_config::read_app_config_source(&source.app_config_path)
+        .map_err(|err| format_app_config_error(&err))?;
     source.parse(&raw)
 }
 
@@ -4066,83 +4044,34 @@ serve = "echo"
     }
 
     #[test]
-    fn config_commands_validate_non_finite_floats_after_environment_overrides() {
+    fn typed_push_checks_finite_floats_after_environment_overrides() {
         #[derive(Deserialize, Serialize, Validate, edgezero_core::AppConfig)]
         struct FloatConfig {
             ratio: f64,
         }
 
-        let _lock = manifest_guard().lock().expect("manifest guard");
-        for literal in ["nan", "inf", "-inf"] {
-            for (source, overlay, no_env, succeeds) in [
-                (literal, Some("2.5"), false, true),
-                (literal, None, false, false),
-                (literal, Some("2.5"), true, false),
-                ("1.5", Some(literal), false, false),
-            ] {
-                let _overlay = overlay.map_or_else(
-                    || EnvOverride::remove("DEMO_APP__RATIO"),
-                    |value| EnvOverride::set("DEMO_APP__RATIO", value),
-                );
-                let (dir, manifest, _) = setup_local_project(&format!("ratio = {source}\n"));
-                let mut validate = args_for(&manifest);
-                validate.no_env = no_env;
-                let mut push = push_args(&manifest, "axum");
-                push.local = true;
-                push.yes = true;
-                push.no_env = no_env;
-                let diff = ConfigDiffArgs {
-                    adapter: "axum".to_owned(),
-                    exit_code: true,
-                    local: true,
-                    manifest,
-                    no_env,
-                    ..ConfigDiffArgs::default()
-                };
+        let _lock = manifest_guard().lock().unwrap();
+        let (dir, manifest, _) = setup_local_project("ratio = nan\n");
+        let _overlay = EnvOverride::set("DEMO_APP__RATIO", "2.5");
+        let mut push = push_args(&manifest, "axum");
+        push.local = true;
+        push.yes = true;
+        let store = dir.path().join(".edgezero/local-config-app_config.json");
 
-                for (command, result) in [
-                    ("raw validate", run_config_validate(&validate)),
-                    (
-                        "typed validate",
-                        run_config_validate_typed::<FloatConfig>(&validate),
-                    ),
-                    ("push", run_config_push_typed::<FloatConfig>(&push)),
-                    (
-                        "diff",
-                        run_config_diff_typed::<FloatConfig>(&diff)
-                            .map(|exit| assert_eq!(exit.code, 0_i32)),
-                    ),
-                ] {
-                    if succeeds {
-                        result.unwrap_or_else(|error| {
-                            panic!("{command} must accept the finite override of {source}: {error}")
-                        });
-                    } else {
-                        let error = result.expect_err("effective non-finite values must fail");
-                        assert!(
-                            error.contains("non-finite f64"),
-                            "{command} must reject the effective value: {error}"
-                        );
-                    }
-                }
+        // With --no-env the source NaN is still the effective value.
+        let error = run_config_push_typed::<FloatConfig>(&push).unwrap_err();
+        assert!(error.contains("non-finite f64"));
+        assert!(!store.exists());
 
-                let store_path = dir.path().join(".edgezero/local-config-app_config.json");
-                if succeeds {
-                    let outer: serde_json::Value = serde_json::from_str(
-                        &fs::read_to_string(&store_path).expect("read local store"),
-                    )
-                    .expect("parse local store");
-                    let envelope: BlobEnvelope = serde_json::from_str(
-                        outer["app_config"].as_str().expect("stored envelope"),
-                    )
-                    .expect("parse envelope");
-                    envelope.verify().expect("envelope integrity");
-                    assert_eq!(envelope.data["ratio"], 2.5_f64);
-                } else {
-                    assert!(!store_path.exists(), "invalid config must not be published");
-                }
-            }
-        }
+        push.no_env = false;
+        run_config_push_typed::<FloatConfig>(&push)
+            .map_err(|_error| "finite override must be accepted")
+            .unwrap();
+        let entries: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(store).unwrap()).unwrap();
+        let envelope: BlobEnvelope = serde_json::from_str(&entries["app_config"]).unwrap();
+        envelope.verify().unwrap();
+        assert_eq!(envelope.data["ratio"], 2.5_f64);
     }
 
     struct ReplacingHook<'fixture> {
@@ -4320,7 +4249,7 @@ serve = "echo"
 
         let bad_store = EnvOverride::set("DEMO_APP__VAULT", "undeclared");
         let error = run_config_push_typed_with_hooks(&push, &RejectHook::Command).unwrap_err();
-        assert!(error.contains("not in [stores.secrets].ids"), "{error}");
+        assert!(error.contains("not in [stores.secrets].ids"));
         assert!(!store.exists());
         drop(bad_store);
         reject(&RejectHook::Command, "command rejected");

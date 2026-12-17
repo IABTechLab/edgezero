@@ -490,11 +490,20 @@ pub fn load_app_config_raw_with_options(
     app_name: &str,
     opts: &AppConfigLoadOptions,
 ) -> Result<Value, AppConfigError> {
-    let raw = fs::read_to_string(path).map_err(|source| AppConfigError::Io {
+    let bytes = read_app_config_source(path)?;
+    parse_app_config_raw_with_options(&bytes, path, app_name, opts)
+}
+
+/// Read the exact app-config bytes for source validation before parsing.
+///
+/// # Errors
+/// Returns [`AppConfigError::Io`] if the file cannot be read.
+#[inline]
+pub fn read_app_config_source(path: &Path) -> Result<Vec<u8>, AppConfigError> {
+    fs::read(path).map_err(|source| AppConfigError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    parse_app_config_raw_with_options(&raw, path, app_name, opts)
+    })
 }
 
 /// Parse already-loaded app-config source and apply the requested environment overlay.
@@ -503,14 +512,21 @@ pub fn load_app_config_raw_with_options(
 /// to share one exact source read and one effective value.
 ///
 /// # Errors
-/// Returns the same parse, overlay and value errors as the file-based loader.
+/// Returns the same UTF-8, parse, overlay and value errors as the file-based loader.
 #[inline]
 pub fn parse_app_config_raw_with_options(
-    raw: &str,
+    bytes: &[u8],
     path: &Path,
     app_name: &str,
     opts: &AppConfigLoadOptions,
 ) -> Result<Value, AppConfigError> {
+    let raw = str::from_utf8(bytes).map_err(|_invalid_utf8| AppConfigError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        ),
+    })?;
     let mut document: Value = toml::from_str(raw).map_err(|source| AppConfigError::Parse {
         path: path.to_path_buf(),
         source: Box::new(source),
