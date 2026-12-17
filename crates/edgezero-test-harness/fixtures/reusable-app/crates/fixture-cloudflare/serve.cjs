@@ -61,6 +61,7 @@ async function serve() {
       "modulesRules",
       "bindings",
       "kvNamespaces",
+      "durableObjects",
       "rootPath",
     ]);
     // Wrangler emits nested empty defaults for bindings that are not configured.
@@ -72,11 +73,18 @@ async function serve() {
     const populatedExtras = Object.entries(mapped.workerOptions).some(
       ([name, value]) => !nativeOptions.has(name) && isConfigured(value),
     );
+    const shards = mapped.workerOptions.durableObjects?.EDGEZERO_RECORD_SHARDS;
     const mainLocation = relative(options.modulesRoot, mapped.main);
     if (
       Object.keys(mapped.define).length ||
       mapped.externalWorkers.length ||
       populatedExtras ||
+      shards?.className !== "EdgeZeroRecordShard" ||
+      shards.useSQLite !== true ||
+      Object.keys(mapped.workerOptions.durableObjects).length !== 1 ||
+      Object.entries(shards).some(([key, value]) =>
+        key !== "className" && key !== "useSQLite" && value !== undefined
+      ) ||
       (mapped.workerOptions.rootPath !== undefined &&
         (!isAbsolute(options.config) ||
           mapped.workerOptions.rootPath !== dirname(options.config))) ||

@@ -76,7 +76,7 @@ auth-status = "wrangler whoami --json"
 - **`provision --local`** — synthesises each adapter's baseline
   manifest (Cloudflare `wrangler.toml`, Fastly `fastly.toml`, Spin
   `spin.toml` + `runtime-config.toml`, Axum `axum.toml`) and merges
-  per-store `[[kv_namespaces]]` / `[local_server.*]` /
+  Cloudflare Durable Objects for application KV and per-config `[[kv_namespaces]]` / `[local_server.*]` /
   `key_value_stores` bindings + writes line-oriented `.env` /
   `.dev.vars` / `.edgezero/.env` files. **No cloud shell-outs.** The
   scaffolder runs this for every selected adapter as part of
@@ -124,7 +124,7 @@ Per-adapter behaviour:
 
 - **axum** — local-only. Prints one note per declared store id (KV persists in `.edgezero/kv-<slug>-<hash>.redb`; config
   reads `.edgezero/local-config-<id>.json`; secrets read env vars).
-- **cloudflare** — for each KV / config id, shells out to:
+- **cloudflare** — adds one shared SQLite Durable Object binding and migration for application KV. For each config ID, shells out to:
 
   ```bash
   wrangler kv namespace create <platform-name>

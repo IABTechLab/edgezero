@@ -1,4 +1,11 @@
 //! Adapter helpers for Cloudflare Workers.
+#![cfg_attr(
+    all(feature = "cloudflare", target_arch = "wasm32"),
+    expect(
+        clippy::pub_use,
+        reason = "re-export Cloudflare record store and Durable Object class at the crate root for generated Worker templates"
+    )
+)]
 
 #[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
 pub mod cli;
@@ -12,8 +19,7 @@ mod after_response;
 pub mod config_store;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 pub mod context;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-pub mod key_value_store;
+
 mod logger;
 #[cfg(any(
     test,
@@ -21,6 +27,7 @@ mod logger;
     all(feature = "cloudflare", target_arch = "wasm32")
 ))]
 pub mod outbound;
+pub mod record_store;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 pub mod request;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
@@ -33,18 +40,16 @@ mod test_runtime;
 
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use edgezero_core::OutboundScopeOwner;
-#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
-use edgezero_core::app::StoresMetadata;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
-use edgezero_core::app::{App, Hooks};
+use edgezero_core::app::{App, StoreMetadata};
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+use edgezero_core::app::{Hooks, StoresMetadata};
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
 use edgezero_core::context::RuntimeVariables;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use edgezero_core::env_config::EnvConfig;
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
 use edgezero_core::error::EdgeError;
-#[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
-use edgezero_core::key_value_store::KvError;
 use edgezero_core::logging::ManagedLoggerError;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use edgezero_core::manifest::BakedManifest;
@@ -53,6 +58,8 @@ use edgezero_core::manifest::ResolvedEnvironmentBinding;
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use edgezero_core::time::MonotonicClock;
 use log::LevelFilter;
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+pub use record_store::{CloudflareRecordStore, EdgeZeroRecordShard};
 #[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
 use worker::{Context, Env, Error as WorkerError, Request, Response};
 
@@ -78,14 +85,9 @@ pub const CLOUDFLARE_PLATFORM: edgezero_core::PlatformMetadata =
     );
 
 #[cfg(any(test, all(feature = "cloudflare", target_arch = "wasm32")))]
-fn build_target_app<A>() -> Result<App, EdgeError>
-where
-    A: Hooks,
-{
-    let app = App::build::<A>(CLOUDFLARE_PLATFORM)?;
-    let metadata = A::stores().kv;
-    if app
-        .record_store_requirements()
+fn validate_record_stores(app: &App, metadata: Option<StoreMetadata>) -> Result<(), EdgeError> {
+    let required = app.record_store_requirements();
+    if required
         .keys()
         .any(|id| !metadata.is_some_and(|meta| meta.ids.contains(&id.as_str())))
     {
@@ -93,13 +95,8 @@ where
             "record declaration uses an undeclared ID"
         )));
     }
-    if !app.record_store_requirements().is_empty() {
-        return Err(KvError::Unsupported {
-            operation: "records".to_owned(),
-        }
-        .into());
-    }
-    Ok(app)
+
+    Ok(())
 }
 
 /// Install the Workers console backend with an immutable level and independent boot warnings.
@@ -190,7 +187,7 @@ where
             }
             let clock = MonotonicClock::default();
             let request_start = clock.now();
-            let app = match build_target_app::<A>() {
+            let app = match App::build::<A>(CLOUDFLARE_PLATFORM) {
                 Ok(app) => app,
                 Err(error) => {
                     drop(env);
@@ -253,6 +250,17 @@ where
             ));
         }
     };
+    if let Err(error) = validate_record_stores(app, stores.kv) {
+        drop(env);
+        return request::send_assembly_error(
+            req,
+            error,
+            ctx,
+            app.monotonic_now(),
+            app.monotonic_clock(),
+        );
+    }
+
     request::dispatch_with_registries(
         app,
         req,
@@ -262,6 +270,7 @@ where
             config_meta: stores.config,
             direct_ingress,
             kv_meta: stores.kv,
+
             secret_meta: stores.secrets,
             env_config: &env_config,
             runtime_variables,
@@ -330,14 +339,12 @@ mod record_requirement_tests {
     }
 
     #[test]
-    fn record_requirement_refuses_unsupported_platform_before_store_preparation() {
-        let error = super::build_target_app::<Required<true>>()
-            .err()
-            .expect("unsupported records");
-        assert_eq!(error.status(), StatusCode::NOT_IMPLEMENTED);
-        let undeclared = super::build_target_app::<Required<false>>()
-            .err()
-            .expect("undeclared record ID");
+    fn record_requirement_admits_declared_store_and_rejects_undeclared_id() {
+        let app = App::build::<Required<true>>(crate::CLOUDFLARE_PLATFORM).unwrap();
+        let metadata = Required::<true>::stores().kv;
+        super::validate_record_stores(&app, metadata).unwrap();
+        let undeclared = super::validate_record_stores(&app, Required::<false>::stores().kv)
+            .expect_err("undeclared record ID");
         assert_eq!(undeclared.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(
             undeclared
@@ -376,7 +383,7 @@ mod platform_tests {
 
     #[test]
     fn application_configuration_receives_cloudflare_platform_metadata() {
-        let app = super::build_target_app::<PlatformAwareConfiguration>()
+        let app = App::build::<PlatformAwareConfiguration>(crate::CLOUDFLARE_PLATFORM)
             .expect("configured application");
 
         assert_eq!(app.platform(), crate::CLOUDFLARE_PLATFORM);
@@ -397,7 +404,7 @@ mod platform_tests {
                 Err(EdgeError::service_unavailable("route state unavailable"))
             }
         }
-        let Err(error) = super::build_target_app::<RouteFailure>() else {
+        let Err(error) = App::build::<RouteFailure>(crate::CLOUDFLARE_PLATFORM) else {
             panic!("route failure must prevent target application assembly");
         };
         assert_eq!(error.status().as_u16(), 503);

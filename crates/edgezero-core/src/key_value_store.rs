@@ -11,15 +11,13 @@
 //!                              │
 //!               ┌──────────────┼──────────────┐
 //!               ▼              ▼              ▼
-//!      PersistentKvStore  FastlyKvStore  CloudflareKvStore
+//!      PersistentKvStore  FastlyKvStore  CloudflareRecordStore
 //! ```
 //!
 //! # Consistency Model
 //!
-//! Both Fastly and Cloudflare KV stores are **eventually consistent**.
-//! A value written at one edge location may not be immediately visible
-//! at another. Design handlers accordingly — do not assume
-//! read-after-write consistency across locations.
+//! Fastly KV is **eventually consistent** across locations. Cloudflare
+//! routes reads and writes for each key to one SQLite Durable Object.
 //!
 //! # Usage
 //!
@@ -931,7 +929,7 @@ pub struct KvPage {
 /// Implementations exist per adapter:
 /// - `PersistentKvStore` (axum adapter) — local dev / tests with persistent storage
 /// - `FastlyKvStore` (fastly adapter) — Fastly KV Store
-/// - `CloudflareKvStore` (cloudflare adapter) — Cloudflare Workers KV
+/// - `CloudflareRecordStore` (cloudflare adapter) — sharded SQLite Durable Objects
 #[async_trait(?Send)]
 pub trait KvStore: Send + Sync {
     /// Delete a key. Returns `Ok(())` even if the key did not exist.

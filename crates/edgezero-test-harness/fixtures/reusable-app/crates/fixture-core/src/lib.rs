@@ -408,10 +408,21 @@ async fn declared_kv(ctx: RequestContext) -> Result<String, EdgeError> {
             .delete("f8-key")
             .await
             .map(|()| serde_json::json!("deleted")),
-        "list" => store
-            .list_keys_page("f8-", None, 100)
+        "list" => {
+            async {
+                let mut keys = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = store.list_keys_page("f8-", cursor.as_deref(), 100).await?;
+                    keys.extend(page.keys);
+                    cursor = page.cursor;
+                    if cursor.is_none() {
+                        break Ok(serde_json::json!(keys));
+                    }
+                }
+            }
             .await
-            .map(|page| serde_json::json!(page.keys)),
+        }
         _ => return Err(EdgeError::bad_request("unknown controlled KV operation")),
     };
     let (status, reason) = match &outcome {

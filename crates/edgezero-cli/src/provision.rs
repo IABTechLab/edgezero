@@ -2341,6 +2341,42 @@ ids = ["default"]
         .expect("multi-config dispatch must succeed under KV-backed config");
     }
 
+    #[cfg(feature = "edgezero-adapter-cloudflare")]
+    #[test]
+    fn cloudflare_only_config_ids_share_the_workers_kv_binding_space() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().unwrap();
+        let args = ProvisionArgs {
+            adapter: "cloudflare".to_owned(),
+            dry_run: true,
+            local: false,
+            manifest: temp.path().join("edgezero.toml"),
+        };
+        fs::write(
+            &args.manifest,
+            r#"
+[app]
+name = "demo-app"
+[adapters.cloudflare.adapter]
+crate = "crates/demo-cloudflare"
+manifest = "wrangler.toml"
+[stores.kv]
+ids = ["shared"]
+[stores.config]
+ids = ["shared", "other"]
+default = "shared"
+"#,
+        )
+        .unwrap();
+        fs::write(temp.path().join("wrangler.toml"), "name = 'demo'\n").unwrap();
+        run_provision(&args).expect("application and config names are independent");
+        let _alias = EnvOverride::set("EDGEZERO__STORES__CONFIG__OTHER__NAME", "shared");
+        let error = run_provision(&args).expect_err("two config bindings would collide");
+        assert!(
+            error.contains("[stores.config].other") && error.contains("[stores.config].shared")
+        );
+    }
+
     #[test]
     fn run_provision_spin_rejects_env_overlay_platform_label_collision_across_kv_and_config() {
         // CLI-logic test: `reject_merged_id_collisions` catches
