@@ -189,8 +189,8 @@ look for what's supported.
 
 ### Repaired Viceroy
 
-The EdgeZero mise plugin's `viceroy` tool builds the repaired Viceroy (see
-"EdgeZero mise plugin").
+The `edgezero-viceroy` mise plugin builds the repaired Viceroy (see
+"EdgeZero mise plugins").
 
 - **Pins:** `VICEROY_REVISION`, `VICEROY_LOCK_SHA256` and
   `VICEROY_PATCH_SHA256` move from `test.yml`'s `env` into
@@ -234,7 +234,7 @@ tasks.
   - worker-build and wasm-bindgen-cli `cargo install`.
   - The celld download.
   - The stock and repaired Viceroy builds (`scripts/ci_viceroy.sh`), which
-    move into the plugin's `viceroy` tool.
+    move into the `edgezero-viceroy` plugin.
   Each gate step becomes `mise run <task>` with the same command it runs
   today.
 - **Kept as they are:**
@@ -318,15 +318,15 @@ repository and in generated apps.
       there isn't one.
     - Values that can't round-trip through dotenv are rejected with the same
       rules the Axum provision writer uses.
-  - **Loading:** the EdgeZero mise plugin's env hook (see "EdgeZero mise
-    plugin") runs `edgezero env --format json` and returns the variables
+  - **Loading:** the `edgezero-env` plugin's env hook (see "EdgeZero mise
+    plugins") runs `edgezero env --format json` and returns the variables
     through `MiseEnv`, with:
     - `watch_files`: `edgezero.toml`, the typed `<name>.toml`, and any
       `watch` globs passed as plugin options. mise runs the hook again when
       one of them changes, so values in the shell are never stale.
     - `redact = true` for any name on the plugin's `redact` list.
     It is configured as
-    `_.edgezero = { tools = true, adapter = "fastly", watch = [...] }`.
+    `_.edgezero-env = { tools = true, adapter = "fastly", watch = [...] }`.
     `tools = true` makes it run after the bundled `edgezero` binary is on
     `PATH`.
   - `--format dotenv` stays for people who don't use mise. No file is written
@@ -764,8 +764,11 @@ equal to `1.0.0` and `1.0.0-beta.1` as greater. So:
   - SemVer precedence applies: `1.0.0-rc.1` is older than `1.0.0`.
   - A version that isn't SemVer (`0.23`, date tags, `ref:`/`path:`
     sources) is reported as `unknown`, never guessed as older or newer.
-  - The `edgezero-viceroy` version compares as SemVer pre-release
-    `0.23.0-edgezero.N`, and the check reads it as "repaired build N".
+  - Under SemVer, `0.23.0-edgezero.N` is a pre-release and so sorts *below*
+    stock `0.23.0`. `tools check` therefore never compares it with stock
+    Viceroy. It compares the base version (`0.23.0`) with the `viceroy` pin
+    and `N` with the counter in `pins.env`, and reports `ok`,
+    `stale build` or `base differs`.
 - **EdgeZero is identified by its tag or commit, never by crate version.**
   The crates are `0.1.0` while releases are tagged `v1.0.x`, so crate
   versions can't tell releases apart. Aligning them is noted as separate
@@ -933,7 +936,7 @@ Nothing in this design breaks existing code, commands, output or apps.
   `edgezero.toml` and `.tool-versions`, so they need no typed app config,
   the same as `config validate`. mise tasks run them through the bundled
   binary:
-  - The plugin's `edgezero` tool installs it (see "EdgeZero mise plugin").
+  - The `edgezero` tool plugin installs it (see "EdgeZero mise plugins").
     It finds the source with `cargo metadata`, so the version always matches
     what the app builds against. That holds for a git tag (trusted-server
     pins `v1.0.0`), a fork, or a local path, with no extra settings.
