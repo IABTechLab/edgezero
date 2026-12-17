@@ -33,6 +33,7 @@ futures = { workspace = true }
 handlebars = { workspace = true, optional = true }
 log = { workspace = true }
 serde = { workspace = true }
+semver = { workspace = true, optional = true }
 similar = { workspace = true }
 simple_logger = { workspace = true }
 serde_json = { workspace = true}
@@ -67,6 +68,6 @@ default = [
     "edgezero-adapter-cloudflare",
     "edgezero-adapter-spin",
 ]
-cli = ["dep:clap", "dep:handlebars", "edgezero-adapter/cli"]
+cli = ["dep:clap", "dep:handlebars", "dep:semver", "edgezero-adapter/cli"]
 demo-example = ["dep:app-demo-core", "edgezero-adapter-axum", "edgezero-adapter-axum/axum"]
 nested-app-config-check = ["dep:proc-macro2", "dep:syn", "dep:walkdir"]

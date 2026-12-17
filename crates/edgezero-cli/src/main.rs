@@ -5,8 +5,25 @@ fn main() {
     use clap::Parser as _;
     use edgezero_cli::args::{self, Args, Command, ConfigCmd};
     use edgezero_cli::stream::info_line;
+    use edgezero_cli::tooling::{self, ToolingCli};
+    use std::env;
     use std::process;
 
+    // `env` and `tools` have their own parser so `Command` stays unchanged.
+    if tooling::is_tooling_command(env::args()) {
+        edgezero_cli::init_cli_logger();
+        if let Err(err) = tooling::run(ToolingCli::parse()) {
+            #[expect(
+                clippy::print_stderr,
+                reason = "terminal command errors must remain visible when runtime logging is Off"
+            )]
+            {
+                eprintln!("[edgezero] {err}");
+            };
+            process::exit(1);
+        }
+        return;
+    }
     let cmd = Args::parse().cmd;
     #[cfg(feature = "demo-example")]
     if !matches!(&cmd, Command::Demo) {
