@@ -1390,6 +1390,7 @@ dependencies = [
  "handlebars",
  "libc",
  "log",
+ "semver",
  "serde",
  "serde_json",
  "similar",
