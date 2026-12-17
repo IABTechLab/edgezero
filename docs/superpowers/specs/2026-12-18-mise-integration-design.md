@@ -2,7 +2,7 @@
 
 ## Status
 
-Approved 2026-12-18 (revision 14).
+Approved 2026-12-18 (revision 15).
 
 Revision 10 rebuilds the design around mise's built-in features: config
 `include`, shared task includes, the `cargo:` backend, `[doctor.checks]`, Rust
@@ -16,6 +16,28 @@ Revision 13 adds `ci-gates`, which runs the real CI workflows locally with
 `act`.
 Revision 14 makes `edgezero:link` sync the app's tool versions to the linked
 EdgeZero, and specifies the app guide.
+Revision 15 adds three mise plugins in a new `edgezero-mise-plugins`
+repository: the repaired Viceroy as a tool plugin, Spin plugins as a package
+manager plugin, and the existing env plugin. It also records the results of
+the Phase 1 real-install test.
+
+Phase 1 results (real installs on Linux x64, mise 2026.12.9):
+- `mise install` installed Fastly CLI 17.3.0, Spin 4.3.1, Viceroy 0.23.0,
+  celld 0.6.3 and Wasmtime 51.0.1 through the `[tool_alias]` mappings. mise
+  verified celld's GitHub artifact attestations. Fastly reports its version
+  with `fastly version`, not `--version`.
+- The `rust` tool installed 1.100.1 with `rustfmt`, `clippy` and the three
+  wasm targets from its `components`/`targets` options.
+- `[deps.npm]` runs only when a lockfile exists. It ran `npm ci` in a
+  test project with `package-lock.json`.
+  `crates/edgezero-adapter-cloudflare` has only `package.json`, so this
+  design uses the fallback `wrangler:install` task instead (see Committed
+  `mise.toml`).
+- `"cargo:https://github.com/IABTechLab/edgezero" = { version = "tag:v1.0.1",
+  crate = "edgezero-cli", locked = true }` built and installed the bundled
+  CLI in 97 seconds (6.5 CPU-minutes), and `edgezero --help` ran.
+- Tera's `trim_end_matches` is deprecated in mise templates (removal in
+  2027.4.0). The include template uses `trim_end(pat=...)`.
 
 Facts checked locally against mise 2026.12.9, and against the mise
 documentation of the same date:
@@ -76,7 +98,8 @@ toolset for each adapter:
   `.tool-versions` and `rust-toolchain*` files, for apps that don't use mise.
 - No container runtime management. The AWS emulator contracts still need
   Docker.
-- No custom tool or backend plugins.
+- No backend plugins. The three plugins this design adds are a tool plugin,
+  a package manager plugin and an env plugin.
 - Nothing reads, parses or watches `Cargo.lock`.
 - Prebuilt `edgezero` CLI binaries are out of scope. The `cargo:` backend
   builds from source; binaries can come later without changing this design.
@@ -157,20 +180,17 @@ include = ["./mise/edgezero.toml"]
 _.path = ["crates/edgezero-adapter-cloudflare/node_modules/.bin"]
 _.edgezero-env = { tools = true, manifest = "examples/app-demo/edgezero.toml" }
 
-[deps.npm]          # experimental
-auto = true
-dir = "crates/edgezero-adapter-cloudflare"
-sources = ["package.json", "package-lock.json"]
-outputs = ["node_modules/.package-lock.json"]
-
 [task_config]
 includes = ["mise/tasks", "mise-tasks"]
 ```
 
-- **`[deps.npm]`** runs `npm ci` for Wrangler before `mise run` when the
-  package files changed. It replaces the earlier `postinstall` hook. It is
-  experimental, so `[settings] experimental = true` is set in this
-  repository only; apps don't need it.
+- **Wrangler:** a `wrangler:install` task runs
+  `npm install --no-save` in `crates/edgezero-adapter-cloudflare`. Its
+  `sources` are the crate's `package.json` and its `outputs` are
+  `node_modules/.package-lock.json`, and the Cloudflare tasks depend on it.
+  `[deps.npm]` would do this automatically, but it stays inactive without a
+  lockfile, and committing one would pin Wrangler more tightly than
+  `package.json` does today. That is a separate decision.
 - **`mise-tasks/`** holds this repository's own tasks. **`mise/tasks/`**
   holds the shared tasks apps also include (Part B).
 
@@ -211,7 +231,7 @@ and `docs` (the VitePress site).
     order, sequentially (parallel Cargo runs contend on its lock). The
     non-Cargo subtasks run in parallel with each other.
   - `mise run full` = `ci` plus `scripts/run_tests.sh`, which depends on
-    `viceroy:repaired`.
+    the `edgezero-viceroy` tool.
 - **Skipping work:** each subtask declares its files as `sources`, so a
   second run with nothing changed is skipped. For example, `lint:sh` reruns
   only after a shell file changed.
@@ -345,23 +365,96 @@ Docker, as a pull request would trigger them.
 - **Apps:** the shared tasks don't include `fmt`. Formatting choices belong to
   each app.
 
-### Repaired Viceroy
+### mise plugins: `edgezero-mise-plugins`
 
-`viceroy:repaired` is a shared task (`mise/tasks/viceroy-repaired`):
+A new repository, `IABTechLab/edgezero-mise-plugins`, holds three plugins,
+one per top-level folder. mise loads a plugin from the root of a git
+repository or a zip, so each folder is published as a release zip,
+`<plugin>-<version>.zip`, with a SHA-256 file. The plugins have their own
+versions and are pinned by EdgeZero, not the other way round.
 
-- **Build:** it runs `scripts/ci_viceroy.sh <source root> <work dir>`.
-  - The script loses its dependence on `GITHUB_WORKSPACE` and `RUNNER_TEMP`.
-  - It reads `patches/viceroy/pins.env` and checks both hashes.
-  - It builds into `$XDG_CACHE_HOME/edgezero/viceroy/<patch sha256>/`.
-- **Caching:** the task declares the patch, `pins.env` and the script as
-  `sources` and the binary as `outputs`, so mise skips it when nothing
-  changed.
-- **Env:** the shared config sets
-  `VICEROY_BIN = "{{ xdg_cache_home }}/edgezero/viceroy/…/viceroy"` through
-  `[env]`.
-- **Never stock:** the stock `viceroy` tool stays on `PATH`, as
-  `patches/viceroy/README.md` requires.
-- **Tests:** `ci_tooling.test.mjs` is updated and must pass.
+- **Pinning:** `mise/edgezero.toml` pins each plugin by release zip URL in
+  `[plugins]`. An EdgeZero tag therefore selects exact plugin versions, and
+  apps get them through the include.
+- **This repository:** while developing, `mise.local.toml` can point
+  `[plugins]` at a local checkout of `edgezero-mise-plugins`. The committed
+  config always uses release zips.
+- **`edgezero:link`** also links the plugins from
+  `<path>/../edgezero-mise-plugins` when that checkout exists, and says so.
+- **Tests and CI:** each plugin has a test project run by
+  `edgezero-mise-plugins`' own CI on Linux and macOS, as mise's plugin
+  docs recommend. That covers install, executable, environment, an
+  unsupported platform, a missing checksum and a path with spaces.
+- **Versions in Lua** are opaque strings. No plugin sorts or compares them
+  (see "Version comparison").
+
+#### `edgezero-viceroy` (tool plugin): the repaired Viceroy
+
+- **Options:** the plugin is generic, and every EdgeZero-specific value comes
+  in as tool options. `scripts/render_mise_shared.sh` writes them into
+  `mise/edgezero.toml` from `patches/viceroy/pins.env`:
+
+  ```toml
+  edgezero-viceroy = { version = "0.23.0-edgezero.1", revision = "<sha>",
+    source_sha256 = "<sha256>", lock_sha256 = "<sha256>",
+    patch_url = "https://raw.githubusercontent.com/IABTechLab/edgezero/<ref>/patches/viceroy/0.23.0-body-readiness.patch",
+    patch_sha256 = "<sha256>" }
+  ```
+
+  In this repository, `patch_url` is replaced by `patch_path`, the local
+  file.
+- **Hooks:**
+  - **`Available`** returns only the requested version, because the version
+    is fixed by the options.
+  - **`PreInstall`** returns the GitHub source archive URL for `revision`,
+    with `source_sha256`. mise downloads and verifies it, and records it in
+    `mise.lock`.
+  - **`PostInstall`** fetches and verifies the patch against
+    `patch_sha256`, checks `Cargo.lock` against `lock_sha256`, applies the
+    patch, and runs `cargo build --release --locked` with the project's
+    Rust. Any mismatch raises an error; nothing continues with a missing
+    checksum.
+  - **`MiseInstallSatisfied`** rebuilds when the recorded patch hash or
+    revision differs from the options.
+  - **`EnvKeys`** sets `VICEROY_BIN` and adds the binary to `PATH` as
+    `viceroy-repaired`. The stock `viceroy` stays as it is, per
+    `patches/viceroy/README.md`.
+- **`metadata.lua`:**
+  - `depends = { "rust" }`.
+  - `systemDependencies` lists `cc`, `pkg-config` and `make`, with package
+    names for apt, dnf, brew and pacman, so a new machine reports or
+    installs what's missing.
+- **Replaces:**
+  - The `viceroy:repaired` task.
+  - The `ci_viceroy.sh` call in CI.
+  - `full` and the Fastly tasks read `VICEROY_BIN` from the tool.
+- **`ci_viceroy.sh` stays** as the documented manual path, and
+  `ci_tooling.test.mjs` keeps passing.
+
+#### `edgezero-env` (env plugin)
+
+The env plugin from the Env section moves here unchanged.
+
+#### `spin` (package manager plugin): Spin's own plugins
+
+The Spin adapter runs `spin cloud key-value set` for `config push`, and the
+guides use `spin cloud login`/`link`, which need Spin's `cloud` plugin.
+Nothing installs it today.
+
+- **`mise.plugin.toml`:** `[package-manager] requires = ["spin"]`,
+  `supports_version_pins = true`, `os = ["linux", "macos"]`.
+- **`PackageInstalled`** reads `spin plugins list --installed`.
+- **`PackageInstall`/`PackageUpgrade`** run
+  `spin plugins install <name> --version <v> --yes`, passing names through
+  environment variables, never spliced into the command line.
+- **`PackageUninstall`** runs `spin plugins uninstall <name>`.
+- **Config:** `mise/edgezero.spin.toml` (the Spin profile) adds
+  `[bootstrap.packages] "spin:cloud" = "<pinned>"`, with the version tracked
+  in `.tool-versions` as `spin-cloud`.
+- **Limit:** bootstrap packages install with
+  `mise bootstrap packages apply`, not `mise install`. A doctor check,
+  `spin-cloud`, reports when the plugin is missing or at another version,
+  with that command as its hint.
 
 ### Doctor checks
 
@@ -372,7 +465,8 @@ Docker, as a pull request would trigger them.
 | ---------------- | ----------------------------------------------------- | ---------------------------------------- |
 | `shared-pins`    | `scripts/render_mise_shared.sh --check`               | run the script and commit                |
 | `wasm-targets`   | `rustup target list --installed` contains all three   | `mise install`                           |
-| `viceroy`        | `$VICEROY_BIN` exists and its hashes match            | `mise run viceroy:repaired`              |
+| `viceroy`        | `$VICEROY_BIN` exists and the tool is installed       | `mise install`                           |
+| `spin-cloud`     | Spin's `cloud` plugin is installed at the pinned version | `mise bootstrap packages apply`       |
 | `spin-fixture`   | the fixture's `spin-cli` pin equals `.tool-versions`  | update the fixture pin                   |
 | `docker`         | `docker info` (Linux and macOS only)                  | needed only for `native:aws`             |
 
@@ -460,7 +554,7 @@ trusted-server is the reference app. Every feature below has to work for it.
 An app adds one line to its `mise.toml`:
 
 ```toml
-include = ["{% set c = read_toml(path='Cargo.toml') %}{% set d = c.workspace.dependencies['edgezero-cli'] %}{% if d.path is defined %}{{ d.path }}/mise/edgezero.toml{% else %}{% if d.tag is defined %}{% set r = d.tag %}{% elif d.rev is defined %}{% set r = d.rev %}{% elif d.branch is defined %}{% set r = d.branch %}{% else %}{% set r = 'main' %}{% endif %}git::{{ d.git | trim_end_matches(pat='.git') }}.git//mise/edgezero.toml?ref={{ r }}{% endif %}"]
+include = ["{% set c = read_toml(path='Cargo.toml') %}{% set d = c.workspace.dependencies['edgezero-cli'] %}{% if d.path is defined %}{{ d.path }}/mise/edgezero.toml{% else %}{% if d.tag is defined %}{% set r = d.tag %}{% elif d.rev is defined %}{% set r = d.rev %}{% elif d.branch is defined %}{% set r = d.branch %}{% else %}{% set r = 'main' %}{% endif %}git::{{ d.git | trim_end(pat='.git') }}.git//mise/edgezero.toml?ref={{ r }}{% endif %}"]
 ```
 
 That template was tested against all six dependency forms (see Status).
@@ -522,7 +616,6 @@ with `usage` specs, so they need no generation step:
 | `edgezero:preflight <adapter>`  | safer deploys (below)                                         |
 | `edgezero:upgrade [<tag>]`      | upgrade (below)                                               |
 | `edgezero:link <path>` / `unlink` | local EdgeZero (below)                                      |
-| `viceroy:repaired`              | as in Part A                                                  |
 
 - **Adapter choices** come from the manifest. The `usage` spec's completion
   lists `[adapters.*]` from `edgezero.toml`, and a task given an adapter the
@@ -567,7 +660,7 @@ changed:
   passes them only to the child process, with existing-env-wins rules.
 - **Manifest variables:** `[env]` keys can't be templated, so mise can't
   turn `[[environment.variables]]` into variables by itself. One small env
-  plugin does it, `edgezero-env`, in `mise/plugins/edgezero-env/`:
+  plugin does it, `edgezero-env`, in `edgezero-mise-plugins`:
   - **Hook:** `MiseEnv` runs `edgezero env --format json` and returns the
     variables with `watch_files` set to `edgezero.toml` and the typed config,
     and `redact` for listed names.
@@ -783,7 +876,16 @@ Nothing in this design breaks existing code, commands, output or apps.
   checklist runs the check.
 - **Floating refs.** A branch, or no ref, makes the include move with the
   branch. `tools check` and `doctor` warn.
-- **`[deps]` and daemons are experimental.** `[deps.npm]` is used only in
+- **Source archive bytes.** `edgezero-viceroy` verifies GitHub's source
+  archive against a pinned SHA-256. If GitHub ever changes the archive's
+  bytes, the install fails loudly, and `pins.env` gets the new hash after a
+  review.
+- **A separate plugins repository** means two places to release. EdgeZero
+  pins plugin versions, so a plugin release never changes an existing
+  EdgeZero tag's behavior.
+- **Spin plugin installs** are machine-wide and run through `mise bootstrap`,
+  not `mise install`. The doctor check makes the gap visible.
+- **`[deps]` and daemons are experimental.** `[deps.npm]` was considered in
   this repository, and daemons are not used. If `[deps]` changes, the
   fallback is a `wrangler:install` task with `sources`/`outputs`.
 - **Env plugin trust.** `[plugins]` needs `mise trust`. The guide says so,
@@ -804,7 +906,7 @@ Nothing in this design breaks existing code, commands, output or apps.
 1. **Fresh install.** In a clean `HOME`, `mise install` installs every tool,
    and `mise doctor project` passes. `spin --version` reports Fermyon 4.3.1,
    and `rustup target list --installed` includes the three wasm targets.
-2. **Gates.** `mise run ci` passes. `mise run viceroy:repaired`, then
+2. **Gates.** `mise run ci` passes. `mise install` builds the repaired Viceroy, then
    `mise run full`, passes.
 3. **Per adapter.** `adapter:test`, `demo:build` and `demo:serve` run, and a
    request to the served root returns 200.
