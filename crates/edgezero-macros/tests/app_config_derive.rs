@@ -247,6 +247,7 @@ mod tests {
         cases.compile_fail("tests/ui/non_secret_with_serde_flatten.rs");
         cases.compile_fail("tests/ui/non_secret_with_serde_skip_serializing.rs");
         cases.compile_fail("tests/ui/non_secret_with_serde_skip_serializing_if.rs");
+        cases.compile_fail("tests/ui/non_secret_with_serde_flatten_after_options.rs");
         // `#[app_config(nested)]` recursion + `Option<String>` secret guards.
         // The `secret_*.rs` glob above already covers
         // `secret_on_option_non_string.rs` and `secret_store_ref_optional.rs`.
@@ -257,6 +258,7 @@ mod tests {
         cases.compile_fail("tests/ui/nested_field_serde_rename.rs");
         cases.compile_fail("tests/ui/nested_parent_rename_all.rs");
         cases.pass("tests/ui/secret_with_store_ref_named.rs");
+        cases.pass("tests/ui/allowed_serde_options_on_secret.rs");
         // A generic `#[app_config(nested)]` child compiles (method-scope bound check).
         cases.pass("tests/ui/app_config_generic_nested_child.rs");
     }
