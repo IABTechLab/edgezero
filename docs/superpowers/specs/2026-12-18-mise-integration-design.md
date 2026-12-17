@@ -2,7 +2,7 @@
 
 ## Status
 
-Approved 2026-12-18 (revision 15).
+Approved 2026-12-18 (revision 15). Revision 16 records the implementation.
 
 Revision 10 rebuilds the design around mise's built-in features: config
 `include`, shared task includes, the `cargo:` backend, `[doctor.checks]`, Rust
@@ -20,6 +20,36 @@ Revision 15 adds three mise plugins in a new `edgezero-mise-plugins`
 repository: the repaired Viceroy as a tool plugin, Spin plugins as a package
 manager plugin, and the existing env plugin. It also records the results of
 the Phase 1 real-install test.
+
+Revision 16 records the implementation (Phases 1 to 10 on the
+`vett/integrate-mise-en-place` branch) and where it differs from this design:
+- The Spin package-manager plugin is written and tested but not wired up: no
+  task installs Spin plugins yet.
+- `edgezero-mise-plugins` exists only as a local repository. Until it is
+  published with releases, the repaired Viceroy is enabled per checkout in
+  `mise.local.toml` (documented in `docs/guide/mise.md`), and the committed
+  config has no `[plugins]` pins and no `_.edgezero-env` directive.
+- Per-adapter profiles (`mise/edgezero.<adapter>.toml`) are deferred; the
+  single shared file covers every adapter.
+- With a `path` dependency on EdgeZero, the bundled-CLI `cargo:` tool falls
+  back to `branch:main`, because a mise `cargo:` tool cannot build from a
+  local path.
+- `edgezero:upgrade` prints the release-notes URL instead of the changelog
+  text.
+- `edgezero --help` does not list `env` and `tools`, because they are parsed
+  before the main `Command` enum so that enum stays unchanged.
+- CI migration covers the first group: `format.yml`'s `format` job, a new
+  `mise-gates` job, and `deploy-action.yml`'s `static-checks`. `test.yml` and
+  the remaining jobs keep their current setup steps.
+- File gates go through `scripts/tracked.sh`, which fails when git cannot list
+  files. Under act in a git worktree the gates otherwise passed with no files.
+- Under act, `static-checks`' provider-neutral `run-app-cli.sh` contract
+  cases fail in the root container. They pass on the host and are recorded in
+  `.github/act/skip.txt` as a known act difference.
+- `mise/edgezero.toml` does not set `idiomatic_version_file_enable_tools`.
+  Apps with a `rust-toolchain.toml` opt in themselves, as
+  `docs/guide/mise-apps.md` describes, because mise's `RUSTUP_TOOLCHAIN`
+  otherwise takes precedence over that file.
 
 Phase 1 results (real installs on Linux x64, mise 2026.12.9):
 - `mise install` installed Fastly CLI 17.3.0, Spin 4.3.1, Viceroy 0.23.0,
