@@ -57,9 +57,9 @@ hint = "start Docker (systemctl --user start docker on rootless Linux)"
 # Tracked files only, so build output and node_modules never count.
 
 [vars]
-sh_files = "git ls-files -z '*.sh' '*.bash' 'mise/tasks/edgezero/*' | xargs -0"
-js_files = "git ls-files -z '*.js' '*.mjs' ':!:docs/**' | xargs -0"
-fmt_files = "git ls-files -z '*.js' '*.mjs' '*.md' ':!:docs/**' | xargs -0"
+sh_files = "scripts/tracked.sh '*.sh' '*.bash' 'mise/tasks/edgezero/*' --"
+js_files = "scripts/tracked.sh '*.js' '*.mjs' ':!:docs/**' --"
+fmt_files = "scripts/tracked.sh '*.js' '*.mjs' '*.md' ':!:docs/**' --"
 
 # --- Setup -------------------------------------------------------------------
 
@@ -148,7 +148,10 @@ run = [
   "cargo clippy -p edgezero-adapter-fastly --no-default-features --lib -- -D warnings",
   "cargo clippy -p edgezero-cli --lib --no-default-features -- -D warnings",
   "cargo clippy -p edgezero-cli --all-targets --no-default-features --features cli -- -D warnings",
-  "cargo clippy --manifest-path crates/edgezero-test-harness/Cargo.toml --all-targets -- -D warnings",
+  "cargo clippy --locked --manifest-path crates/edgezero-test-harness/Cargo.toml --all-targets -- -D warnings",
+  "cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-core -p fixture-axum --all-targets -- -D warnings",
+  "cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-core -p fixture-axum --all-targets --features fixture-core/native-body-witness,fixture-axum/progress -- -D warnings",
+  "cargo check --locked -p edgezero-cli --lib --no-default-features --features cli",
   "cd examples/app-demo && cargo clippy --workspace --all-targets --all-features -- -D warnings",
 ]
 
@@ -217,11 +220,11 @@ depends = ["check:features", "check:spin-wasm", "check:contracts"]
 
 [tasks."check:sh"]
 description = "bash -n on every tracked shell file"
-run = "for f in $({{vars.sh_files}} echo); do bash -n \"$f\" || exit 1; done"
+run = "{{vars.sh_files}} bash -c 'for f; do bash -n \"$f\" || exit 1; done' check-sh"
 
 [tasks."check:js"]
 description = "node --check on every tracked JS/MJS file outside docs/"
-run = "for f in $({{vars.js_files}} echo); do node --check \"$f\" || exit 1; done"
+run = "{{vars.js_files}} bash -c 'for f; do node --check \"$f\" || exit 1; done' check-js"
 
 [tasks."check:docs"]
 description = "Build the docs site"
@@ -275,7 +278,7 @@ run = [
 description = "node --test on every tracked *.test.mjs"
 depends = ["scripts:install", "harness:build"]
 env = { EDGEZERO_TEST_HARNESS_BIN = "{{ config_root }}/crates/edgezero-test-harness/target/debug/edgezero-test-harness" }
-run = "node --test $(git ls-files '*.test.mjs')"
+run = "scripts/tracked.sh '*.test.mjs' -- node --test"
 
 [tasks.test]
 description = "Test every language"
@@ -295,6 +298,15 @@ run = [
 [tasks.full]
 description = "ci, then the complete prescribed suite (scripts/run_tests.sh; needs VICEROY_BIN)"
 run = [{ task = "ci" }, "scripts/run_tests.sh"]
+
+[tasks.ci-gates]
+description = "Run the pull-request workflows locally with act (Docker), job by job"
+run = "scripts/ci_gates.sh"
+raw = true
+
+[tasks."ci-gates:list"]
+description = "List the jobs ci-gates would run"
+run = "scripts/ci_gates.sh --list --all"
 
 # --- per crate and adapter ---------------------------------------------------
 

@@ -2356,7 +2356,7 @@ test_fastly_smoke_release_contract() {
     '.jobs."static-checks".steps[] | select(.name == "Zizmor security scan") | .run' \
     "$workflow")
   assert_succeeds "Zizmor discovers every workflow and action under .github" \
-    grep -Eq 'zizmor" --offline[[:space:]]+\.github([[:space:]]|$)' <<<"$zizmor_scan"
+    grep -Eq 'zizmor"? --offline[[:space:]]+\.github([[:space:]]|$)' <<<"$zizmor_scan"
   assert_fails "Zizmor does not depend on an incomplete explicit target list" \
     grep -Fq '.github/workflows/deploy-action.yml' <<<"$zizmor_scan"
 
@@ -2445,11 +2445,13 @@ test_fastly_smoke_release_contract() {
 
   local install_step
   install_step=$(yq eval -r \
-    '.jobs.static-checks.steps[] | select(.name == "Install pinned validation binaries") | .run' \
+    '.jobs.static-checks.steps[] | select(.name == "Install pinned validation binaries")' \
     "$workflow")
-  # shellcheck disable=SC2016 # GitHub's path file is the literal workflow contract.
-  assert_succeeds "the pinned yq directory is handed to every later workflow step" \
-    grep -Fq '>>"$GITHUB_PATH"' <<<"$install_step"
+  # mise-action puts the installed tools on PATH for every later step.
+  assert_succeeds "the pinned validation tools come from mise" \
+    grep -Fq 'uses: jdx/mise-action@' <<<"$install_step"
+  assert_succeeds "the pinned yq is among the installed validation tools" \
+    grep -Eq 'install_args: .*yq' <<<"$install_step"
 
   assert_succeeds "the fixture supports an explicit store-free application mode" \
     grep -q 'store-free' "$fixture"

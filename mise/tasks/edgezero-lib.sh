@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Helpers for the shared edgezero:* tasks. Sourced, not run; not executable,
 # so mise does not list it as a task.
 

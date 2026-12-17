@@ -8,6 +8,8 @@ on:
       - .github/zizmor.yml
       - scripts/install-actionlint.sh
       - scripts/install-yq.sh
+      - mise.toml
+      - mise.lock
       - Cargo.toml
       - Cargo.lock
       - .tool-versions
@@ -28,6 +30,8 @@ on:
       - .github/zizmor.yml
       - scripts/install-actionlint.sh
       - scripts/install-yq.sh
+      - mise.toml
+      - mise.lock
       - Cargo.toml
       - Cargo.lock
       - .tool-versions
@@ -49,8 +53,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ACTIONLINT_VERSION: 1.7.7
-  ZIZMOR_VERSION: 1.16.3
   YQ_VERSION: 4.53.3
 
 jobs:
@@ -61,32 +63,23 @@ jobs:
         with:
           persist-credentials: false
 
+      # actionlint, yq, zizmor and ShellCheck are pinned in .tool-versions and
+      # locked in mise.lock; mise-action puts them on PATH for every later step.
       - name: Install pinned validation binaries
-        run: |
-          bin="$RUNNER_TEMP/tools/bin"
-          mkdir -p "$bin"
-          INSTALL_DIR="$bin" scripts/install-actionlint.sh "$ACTIONLINT_VERSION"
-          INSTALL_DIR="$bin" scripts/install-yq.sh "$YQ_VERSION"
-          cargo install zizmor --version "$ZIZMOR_VERSION" --locked --root "$RUNNER_TEMP/tools"
-          "$bin/actionlint" -version | grep -F "$ACTIONLINT_VERSION" >/dev/null
-          "$bin/yq" --version | grep -F "version v$YQ_VERSION" >/dev/null
-          "$bin/zizmor" --version | grep -F "$ZIZMOR_VERSION" >/dev/null
-          printf '%s\n' "$bin" >>"$GITHUB_PATH"
-
-      - name: Install ShellCheck
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y shellcheck
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.9
+          install_args: actionlint yq zizmor shellcheck
 
       - name: Actionlint
         run: |
-          "$RUNNER_TEMP/tools/bin/actionlint" -shellcheck='shellcheck -S warning'
+          actionlint -shellcheck='shellcheck -S warning'
 
       - name: Third-party action pin gate
         run: .github/actions/deploy-core/tests/check-action-pins.sh
 
       - name: Zizmor security scan
-        run: '"$RUNNER_TEMP/tools/bin/zizmor" --offline .github'
+        run: zizmor --offline .github
 
       - name: ShellCheck action scripts
         run: |

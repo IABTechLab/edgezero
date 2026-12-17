@@ -10,3 +10,9 @@ charset = utf-8
 indent_style = space
 indent_size = 2
 switch_case_indent = true
+
+# The shared mise file tasks are bash scripts without an extension.
+[mise/tasks/**]
+indent_style = space
+indent_size = 2
+switch_case_indent = true
