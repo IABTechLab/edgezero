@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft (revision 12), 2026-12-18. Awaiting approval before implementation.
+Draft (revision 13), 2026-12-18. Awaiting approval before implementation.
 
 Revision 10 rebuilds the design around mise's built-in features: config
 `include`, shared task includes, the `cargo:` backend, `[doctor.checks]`, Rust
@@ -12,6 +12,8 @@ No feature reads or watches `Cargo.lock`.
 Revision 11 makes `fmt` cover shell, JavaScript and Markdown as well as Rust.
 Revision 12 applies the same idea to every gate: `fmt`, `lint`, `check` and
 `test` each cover every language, with one subtask per language.
+Revision 13 adds `ci-gates`, which runs the real CI workflows locally with
+`act`.
 
 Facts checked locally against mise 2026.12.9, and against the mise
 documentation of the same date:
@@ -239,6 +241,64 @@ composite task.
 `docs:lint`.
 
 `mise tasks ls` lists all of them with descriptions.
+
+### Running the real workflows: `ci-gates`
+
+`mise run ci` runs the gate commands directly. It's fast, but it doesn't
+exercise the workflow files themselves: job setup, matrices, `if:`
+conditions, caching steps and `mise-action`. `mise run ci-gates` runs the
+actual workflows locally with [`act`](https://github.com/nektos/act), in
+Docker, as a pull request would trigger them.
+
+- **What runs:** every job that runs on `pull_request` in `format.yml`,
+  `test.yml`, `fastly-installer-check.yml` and `deploy-action.yml`, with
+  every matrix entry. `mise run ci-gates:<workflow>` runs one workflow, and
+  `mise run ci-gates -- -j <job>` runs one job.
+- **What's skipped, and why:** each skip is listed in `.github/act/skip.txt`
+  with a reason, and the task prints the list before it starts:
+  - `codeql.yml`, which needs GitHub's code-scanning upload.
+  - `deploy-docs.yml`, which runs on push only.
+  - Any job that needs a real platform account or GitHub-only service. Jobs
+    are added to the list only after they've been tried under `act`, never
+    pre-emptively.
+- **Pinned:**
+  - `act` goes in `.tool-versions`, installed through mise's registry.
+  - The runner image is pinned by digest in a committed `.actrc`
+    (`-P ubuntu-latest=ghcr.io/catthehacker/ubuntu:act-24.04@sha256:…`).
+  - On Apple Silicon, `.actrc` also sets
+    `--container-architecture linux/amd64`, matching GitHub's runners.
+- **Event:** a committed `.github/act/pull_request.json` gives the workflows
+  a pull-request payload against `main`, so `if:` conditions and path
+  filters behave as on a real PR. Path-filtered workflows such as
+  `fastly-installer-check.yml` run only when their paths changed against
+  `main`, as on GitHub. `--all` forces them.
+- **Token:** `GITHUB_TOKEN` is passed from `gh auth token` when `gh` is
+  signed in, otherwise from `MISE_GITHUB_TOKEN`, so `mise-action` and the
+  `github:` backends aren't rate-limited. The value is never written to disk,
+  and `act`'s output masks it.
+- **Caches and artifacts:**
+  - `act`'s built-in cache server backs `actions/cache`. Its data lives
+    under `$XDG_CACHE_HOME/edgezero/act/`.
+  - `--artifact-server-path` points to the same place, so
+    `upload-artifact`/`download-artifact` work between jobs.
+- **Docker-in-Docker:** the `native-aws-emulator` job needs Docker inside the
+  job. The task mounts the host Docker socket only for that job (`act`'s
+  `--container-daemon-socket`). This gives the job control of the host's
+  Docker, so it's off by default and enabled with `--with-docker-jobs`.
+- **Requirements:** Docker. `mise doctor project` gains an `act` check that
+  Docker is running and the pinned image is pulled, with the pull command as
+  its hint.
+- **Results:** the task prints a pass/fail table per workflow and job, and
+  exits non-zero if any job failed.
+- **Relation to `ci`:** `ci` stays the quick inner loop. `ci-gates` is the
+  "will my PR pass" check before pushing. It is slow, so it's never part of
+  another composite task.
+- **Known limits:** `act` doesn't reproduce GitHub's hosted runner exactly:
+  preinstalled software, service containers and some contexts differ.
+  Differences found while making the jobs pass are fixed in the workflow
+  when that's correct for GitHub too. Otherwise they're recorded in
+  `skip.txt` or in the guide, never with `if: ${{ !env.ACT }}` scattered
+  through workflows.
 
 ### Formatting
 
@@ -691,6 +751,11 @@ Nothing in this design breaks existing code, commands, output or apps.
 - **CI migration.** Done in groups, with a comparison run each.
 - **GitHub rate limits.** CI passes `GITHUB_TOKEN`. The guide shows
   `MISE_GITHUB_TOKEN` for local use.
+- **`act` fidelity.** Some jobs may behave differently in `act` than on
+  GitHub. Each difference is fixed or listed with a reason. `ci-gates`
+  doesn't replace GitHub CI.
+- **`act` and Docker resources.** The full matrix is heavy: many containers
+  and large images. The guide documents running a single workflow or job.
 - **Deploy tasks** reach real accounts. They are never part of composite
   tasks, and preflight prints the target.
 
@@ -703,6 +768,12 @@ Nothing in this design breaks existing code, commands, output or apps.
    `mise run full`, passes.
 3. **Per adapter.** `adapter:test`, `demo:build` and `demo:serve` run, and a
    request to the served root returns 200.
+3c. **`ci-gates`.**
+    - `mise run ci-gates` runs every non-skipped `pull_request` job and
+      matrix entry and prints the result table.
+    - Its results match the GitHub run of the same commit.
+    - A job forced to fail locally makes the task exit non-zero.
+    - `skip.txt` gives a reason for every skipped job.
 3b. **Gates by language.**
     - Each `<verb>:<lang>` cell runs the documented command.
     - `mise run ci` runs the same commands as today's workflows, and
