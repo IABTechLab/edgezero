@@ -31,7 +31,7 @@ main() {
       {alias:"cache", resource:"KVSTAGE", type:"kv-store"},
       {alias:"credentials", resource:"SECRETSTAGE", type:"secret-store"}
     ] | sort_by(.type, .alias))
-  ' <"$FAKE_LINK_DIR/version-42.tsv" | grep -qx true || fail "staging links do not expose staging resources under logical aliases"
+  ' <"$FAKE_LINK_DIR/version-42.tsv" | grep -x true >/dev/null || fail "staging links do not expose staging resources under logical aliases"
 
   local expected mutations
   expected=$(cat <<'MUTATIONS'

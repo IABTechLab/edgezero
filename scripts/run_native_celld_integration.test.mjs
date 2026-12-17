@@ -217,6 +217,8 @@ test(
           if (pid > 0) process.kill(pid, 'SIGKILL')
         }
       } catch (error) {
+        // A cleanup failure other than an already-gone process is the real error.
+        // eslint-disable-next-line no-unsafe-finally
         if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error
       } finally {
         await rm(root, { recursive: true, force: true })

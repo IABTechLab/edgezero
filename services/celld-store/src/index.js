@@ -106,6 +106,8 @@ function validKey(key, allowEmpty = false) {
     typeof key === 'string' &&
     (allowEmpty || key.length > 0) &&
     encoder.encode(key).length <= LIMITS.maxKeyBytes &&
+    // Control characters are exactly what this rejects.
+    // eslint-disable-next-line no-control-regex
     !/[\u0000-\u001f\u007f-\u009f]/u.test(key)
   )
 }
@@ -119,6 +121,8 @@ function validNamespace(namespace) {
     typeof namespace === 'string' &&
     namespace.length > 0 &&
     encoder.encode(namespace).length <= 256 &&
+    // Control characters are exactly what this rejects.
+    // eslint-disable-next-line no-control-regex
     !/[\u0000-\u001f\u007f-\u009f]/u.test(namespace)
   )
 }
@@ -393,7 +397,7 @@ let cachedPolicy = { source: undefined, policy: undefined }
 function loadPolicy(env) {
   const source = env.EDGEZERO_STORE_POLICY
   if (cachedPolicy.source !== source) {
-    let policy = null
+    let policy
     try {
       policy = source === undefined ? null : parsePolicy(source)
     } catch {

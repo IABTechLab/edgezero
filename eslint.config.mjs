@@ -60,4 +60,13 @@ export default [
     ...js.configs.recommended,
     languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals },
   },
+  {
+    // Function bodies the Cloudflare tests run with `new Function('wire', ...)`.
+    files: ['crates/edgezero-adapter-cloudflare/tests/*_runtime.js'],
+    languageOptions: {
+      sourceType: 'script',
+      parserOptions: { ecmaFeatures: { globalReturn: true } },
+      globals: { wire: 'readonly' },
+    },
+  },
 ]

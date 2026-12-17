@@ -458,7 +458,7 @@ test('record generations survive reopening, preserve exact u64 and exhaust witho
 
 test('record payload bounds preserve maximum binary values, UTF-8 metadata and escaped keys', async () => {
   const h = await handle(environment(trustedPolicy))
-  const key = '\"é/'.repeat(100) + 'x'.repeat(112)
+  const key = '"é/'.repeat(100) + 'x'.repeat(112)
   assert.equal(Buffer.byteLength(key), 512)
   const body = new Uint8Array(1_048_576).fill(255)
   const metadata = 'é'.repeat(512)

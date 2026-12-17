@@ -131,7 +131,7 @@ check() {
 
 check_contains() {
   local label="$1" needle="$2" haystack="$3"
-  if printf '%s' "$haystack" | grep -F -q -- "$needle"; then
+  if printf '%s' "$haystack" | grep -F -- "$needle" >/dev/null; then
     printf '  PASS  %s\n' "$label"
     PASS=$((PASS + 1))
   else

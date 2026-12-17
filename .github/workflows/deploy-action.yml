@@ -68,9 +68,9 @@ jobs:
           INSTALL_DIR="$bin" scripts/install-actionlint.sh "$ACTIONLINT_VERSION"
           INSTALL_DIR="$bin" scripts/install-yq.sh "$YQ_VERSION"
           cargo install zizmor --version "$ZIZMOR_VERSION" --locked --root "$RUNNER_TEMP/tools"
-          "$bin/actionlint" -version | grep -qF "$ACTIONLINT_VERSION"
-          "$bin/yq" --version | grep -qF "version v$YQ_VERSION"
-          "$bin/zizmor" --version | grep -qF "$ZIZMOR_VERSION"
+          "$bin/actionlint" -version | grep -F "$ACTIONLINT_VERSION" >/dev/null
+          "$bin/yq" --version | grep -F "version v$YQ_VERSION" >/dev/null
+          "$bin/zizmor" --version | grep -F "$ZIZMOR_VERSION" >/dev/null
           printf '%s\n' "$bin" >>"$GITHUB_PATH"
 
       - name: Install ShellCheck

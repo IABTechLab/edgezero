@@ -122,7 +122,7 @@ validate_capabilities() {
     [.. | select(tag == "!!map")
       | (keys as $keys | ($keys | length) == ($keys | unique | length))]
     | all
-  ' "$file" 2>/dev/null | grep -qx true ||
+  ' "$file" 2>/dev/null | grep -x true >/dev/null ||
     fail "lifecycle capability declaration contains a duplicate field"
   jq -e '
     type == "object"
