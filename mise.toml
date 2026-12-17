@@ -67,8 +67,8 @@ fmt_files = "git ls-files -z '*.js' '*.mjs' '*.md' ':!:docs/**' | xargs -0"
 description = "Install the docs site's npm packages (also Prettier and ESLint for the repo)"
 dir = "docs"
 run = "npm ci --no-audit --no-fund"
-sources = ["docs/package.json", "docs/package-lock.json"]
-outputs = ["docs/node_modules/.package-lock.json"]
+sources = ["package.json", "package-lock.json"]
+outputs = ["node_modules/.package-lock.json"]
 
 [tasks."scripts:install"]
 description = "Install the scripts' npm packages (the CI tooling tests need them)"
@@ -80,8 +80,8 @@ outputs = ["scripts/node_modules/.package-lock.json"]
 description = "Install Wrangler for the Cloudflare adapter"
 dir = "crates/edgezero-adapter-cloudflare"
 run = "npm install --no-save --no-audit --no-fund"
-sources = ["crates/edgezero-adapter-cloudflare/package.json"]
-outputs = ["crates/edgezero-adapter-cloudflare/node_modules/.package-lock.json"]
+sources = ["package.json"]
+outputs = ["node_modules/.package-lock.json"]
 
 # --- fmt ---------------------------------------------------------------------
 
