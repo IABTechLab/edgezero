@@ -620,7 +620,7 @@ fn enforce_no_container_rename_all(attrs: &[Attribute]) -> Result<(), syn::Error
     Ok(())
 }
 
-/// `#[secret]` cannot coexist with `#[serde(flatten)]` /
+/// `#[secret]` cannot coexist with `#[serde(alias)]` / `#[serde(flatten)]` /
 /// `#[serde(rename)]` / `#[serde(skip*)]` because the derive emits the
 /// Rust field name verbatim and downstream tooling (config validate /
 /// config push) expects that name to round-trip via TOML serde without
@@ -637,6 +637,10 @@ fn enforce_no_disallowed_serde_attrs(field: &Field) -> Result<(), syn::Error> {
         attr.parse_nested_meta(|meta| {
             if let Some(ident) = meta.path.get_ident() {
                 offending = match ident.to_string().as_str() {
+                    // The runtime secret walk looks up only the Rust
+                    // field name, so a value stored under an alias would
+                    // deserialize unresolved (the store key, not the secret).
+                    "alias" => Some("alias"),
                     "flatten" => Some("flatten"),
                     "rename" => Some("rename"),
                     "skip" => Some("skip"),

@@ -75,23 +75,23 @@ struct Vaulted {
     vault: String,
 }
 
-// #559: allowed serde options on optional and nested secrets keep the wire
-// key equal to the Rust field name `secret_fields()` reports.
+// #559: allowed serde options on optional and nested secrets leave the
+// secrets resolvable under the Rust field name `secret_fields()` reports.
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 #[serde(deny_unknown_fields)]
-struct AliasedChild {
-    #[serde(alias = "old_key", default)]
+struct OptionsChild {
+    #[serde(default, deserialize_with = "Option::deserialize")]
     #[secret]
     key: Option<String>,
 }
 
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 #[serde(deny_unknown_fields)]
-struct AliasedSettings {
+struct OptionsSettings {
     #[app_config(nested)]
     #[validate(nested)]
-    child: AliasedChild,
-    #[serde(alias = "old_token", default)]
+    child: OptionsChild,
+    #[serde(deserialize_with = "Option::deserialize", default)]
     #[secret]
     token: Option<String>,
 }
@@ -234,7 +234,7 @@ fn optional_secrets_with_allowed_serde_options_resolve() {
     let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
     let ctx = ctx_with_stores(serde_json::to_string(&envelope).expect("serialise envelope"));
     let AppConfigExtractor(cfg) =
-        block_on(AppConfigExtractor::<AliasedSettings>::from_request(&ctx))
+        block_on(AppConfigExtractor::<OptionsSettings>::from_request(&ctx))
             .expect("extraction succeeds");
 
     // Resolved values, not the key names stored in the blob.

@@ -3,18 +3,20 @@
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 #[serde(deny_unknown_fields, default = "Config::new")]
 struct Config {
-    #[serde(alias = "old_token", default)]
-    #[serde(alias = "older_token")]
+    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     #[secret]
     token: Option<String>,
-    #[serde(alias = "legacy_key", deserialize_with = "String::deserialize")]
+    #[serde(deserialize_with = "String::deserialize", default)]
     #[secret]
     api_key: String,
+    #[serde(alias = "old_label", default)]
+    label: String,
 }
 
 impl Config {
     fn new() -> Self {
-        Self { token: None, api_key: String::new() }
+        Self { token: None, api_key: String::new(), label: String::new() }
     }
 }
 

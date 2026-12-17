@@ -2,7 +2,7 @@
 
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 struct Config {
-    #[serde(default, alias = "old")]
+    #[serde(default, bound(deserialize = ""))]
     #[serde(deserialize_with = "serde::Deserialize::deserialize", rename = "renamed")]
     #[secret]
     token: String,
