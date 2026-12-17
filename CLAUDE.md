@@ -71,6 +71,11 @@ cd docs && npm ci && npm run dev
 **Always run `cargo test` after touching code.** Use `-p <crate-name>` for
 faster iteration on a single crate.
 
+### With mise
+
+`mise install` installs every pinned tool; `mise run ci` runs the gates above in
+order; `mise tasks ls` lists the rest. See `docs/guide/mise.md`.
+
 ## Compilation Targets
 
 | Adapter    | Target                   | Notes                              |
