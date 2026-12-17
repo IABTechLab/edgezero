@@ -2,13 +2,14 @@
 
 ## Status
 
-Draft (revision 10), 2026-12-18. Awaiting approval before implementation.
+Draft (revision 11), 2026-12-18. Awaiting approval before implementation.
 
 Revision 10 rebuilds the design around mise's built-in features: config
 `include`, shared task includes, the `cargo:` backend, `[doctor.checks]`, Rust
 tool options and `mise.lock`. Revisions up to 9 relied on three custom Lua
 plugins and helper scripts. Those are gone, except for one small env plugin.
 No feature reads or watches `Cargo.lock`.
+Revision 11 makes `fmt` cover shell, JavaScript and Markdown as well as Rust.
 
 Facts checked locally against mise 2026.12.9, and against the mise
 documentation of the same date:
@@ -176,7 +177,8 @@ and rejects anything else.
 
 | Task              | Runs                                                       |
 | ----------------- | ---------------------------------------------------------- |
-| `fmt`             | `cargo fmt --all -- --check`                               |
+| `fmt`             | formats Rust, shell, JS/MJS and Markdown in place (see Formatting) |
+| `fmt:check`       | the same, check-only; this is the CI gate                  |
 | `clippy`          | workspace clippy with `-D warnings`                        |
 | `test`            | `cargo test --workspace --all-targets`                     |
 | `test-doc`        | `cargo test -p edgezero-core --doc`                        |
@@ -206,6 +208,49 @@ composite task.
 `docs:lint`.
 
 `mise tasks ls` lists all of them with descriptions.
+
+### Formatting
+
+`mise run fmt` formats every language the repository has, in place.
+`mise run fmt:check` runs the same tools in check mode, and CI runs it.
+
+| Files                     | Tool and command                                      | Tracked files today |
+| ------------------------- | ----------------------------------------------------- | ------------------- |
+| Rust                      | `cargo fmt --all` (`-- --check` in check mode)        | workspace           |
+| Shell (`*.sh`, `*.bash`)  | `shfmt -w` (`-d` in check mode), with `-i 2 -ci`      | 85                  |
+| JS/MJS (`*.js`, `*.mjs`)  | `prettier --write` (`--check` in check mode)          | 26                  |
+| Markdown (`*.md`)         | the same `prettier` run                               | 192                 |
+
+- **Pins:**
+  - `shfmt` is added to `.tool-versions` and to `mise/edgezero.toml`'s
+    generated `[tools]`, through mise's registry.
+  - `prettier` is installed as `"npm:prettier"`. Its version comes from
+    `docs/package-lock.json` through `read_json()`, so the docs site and the
+    repo-wide run use the same Prettier, with no second pin.
+- **Config:**
+  - Prettier gets a root `.prettierrc` matching `docs/.prettierrc`, and a
+    root `.prettierignore`. The ignore file keeps every exclusion from
+    `docs/.prettierignore`, including `docs/superpowers/` specs and plans,
+    whose wrapped prose Prettier mangles. It also skips `target/`,
+    `node_modules/`, generated and fixture files, Handlebars templates, and
+    `CHANGELOG.md` if its format is release-tooling-owned.
+  - `shfmt` options live in a root `.editorconfig` (`[*.sh]` section), so
+    editors agree.
+  - The ignore lists are settled during implementation by running check mode
+    and reviewing each hit; anything whose bytes matter (fixtures, golden
+    files, test inputs) is excluded instead of reformatted.
+- **One-time reformat:** the first run reformats existing shell, JS and
+  Markdown files. That lands as its own commit containing only formatter
+  output, listed in `.git-blame-ignore-revs`, so reviews and `git blame` stay
+  readable.
+- **Shell safety:** after the reformat, `shellcheck` (existing CI step),
+  `ci_tooling.test.mjs`, and the script test suites must pass unchanged.
+  `shfmt` only changes whitespace and layout, but heredocs and embedded
+  scripts are checked by those suites anyway.
+- **Docs site:** `docs/package.json`'s `format` scripts keep working; they
+  use the same version and config.
+- **Apps:** the shared tasks don't include `fmt`. Formatting choices belong to
+  each app.
 
 ### Repaired Viceroy
 
@@ -627,6 +672,11 @@ Nothing in this design breaks existing code, commands, output or apps.
    `mise run full`, passes.
 3. **Per adapter.** `adapter:test`, `demo:build` and `demo:serve` run, and a
    request to the served root returns 200.
+3a. **Formatting.**
+    - `mise run fmt:check` passes after the one-time reformat commit.
+    - It fails on a misformatted `.sh`, `.mjs` and `.md` fixture.
+    - Files under `docs/superpowers/` are never changed by `mise run fmt`.
+    - `shellcheck` and the script test suites pass after the reformat.
 4. **Shared pins.** Changing a version in `.tool-versions` without
    regenerating `mise/edgezero.toml` fails the test and the doctor check.
 5. **Include template.** It renders for a tag, rev, branch, fork, no ref and
