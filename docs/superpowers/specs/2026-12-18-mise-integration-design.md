@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft (revision 11), 2026-12-18. Awaiting approval before implementation.
+Draft (revision 12), 2026-12-18. Awaiting approval before implementation.
 
 Revision 10 rebuilds the design around mise's built-in features: config
 `include`, shared task includes, the `cargo:` backend, `[doctor.checks]`, Rust
@@ -10,6 +10,8 @@ tool options and `mise.lock`. Revisions up to 9 relied on three custom Lua
 plugins and helper scripts. Those are gone, except for one small env plugin.
 No feature reads or watches `Cargo.lock`.
 Revision 11 makes `fmt` cover shell, JavaScript and Markdown as well as Rust.
+Revision 12 applies the same idea to every gate: `fmt`, `lint`, `check` and
+`test` each cover every language, with one subtask per language.
 
 Facts checked locally against mise 2026.12.9, and against the mise
 documentation of the same date:
@@ -173,20 +175,49 @@ includes = ["mise/tasks", "mise-tasks"]
 Adapter tasks use a `usage` spec that accepts `axum|fastly|cloudflare|spin`
 and rejects anything else.
 
-**CI gates** (same commands as CLAUDE.md):
+**Gates by verb and language.** Every gate is a verb, and each verb covers
+every language the repository has. `mise run <verb>` runs all of its
+languages; `mise run <verb>:<lang>` runs one. The language suffixes are
+`rust`, `sh`, `js` (JS and MJS), `md`, `gha` (GitHub workflows and actions)
+and `docs` (the VitePress site).
 
-| Task              | Runs                                                       |
-| ----------------- | ---------------------------------------------------------- |
-| `fmt`             | formats Rust, shell, JS/MJS and Markdown in place (see Formatting) |
-| `fmt:check`       | the same, check-only; this is the CI gate                  |
-| `clippy`          | workspace clippy with `-D warnings`                        |
-| `test`            | `cargo test --workspace --all-targets`                     |
-| `test-doc`        | `cargo test -p edgezero-core --doc`                        |
-| `check-features`  | `cargo check` with `fastly cloudflare spin`                |
-| `check-spin-wasm` | spin adapter check for `wasm32-wasip2`                     |
-| `harness`         | isolated test-harness workspace tests                      |
-| `ci`              | all of the above, sequentially (parallel runs contend on Cargo's lock) |
-| `full`            | `scripts/run_tests.sh`, depending on `viceroy:repaired`    |
+| Task | `rust` | `sh` | `js` | `md` | `gha` | `docs` |
+| ---- | ------ | ---- | ---- | ---- | ----- | ------ |
+| `fmt` / `fmt:check` | `cargo fmt --all` | `shfmt` | `prettier` | `prettier` | — | `prettier` (docs config) |
+| `lint` | workspace `clippy -D warnings` | `shellcheck -x --severity=warning` on every tracked shell file | `eslint` with a root config extending `docs/eslint.config.js` | `prettier --check` only (no separate Markdown linter) | `actionlint`, then `zizmor --offline .github` | `eslint` |
+| `check` | `check-features` and `check-spin-wasm`, plus the repo contract scripts (`check_*.sh`: shared dep pins, placeholder pins, legacy typed reads, outbound legacy API, native store and geo dependency contracts, adapter feature matrix) | `bash -n` on every shell file | `node --check` on every JS/MJS file | — | — | `vitepress build` |
+| `test` | `cargo test --workspace --all-targets`, core doctests, and the isolated harness | the shell test suites: every `.github/actions/*/tests/run.sh` and `scripts/test_*.sh` | `node --test` on every `*.test.mjs` | — | — | — |
+
+- **Coverage of today's CI:** every command CI runs today as a lint, check or
+  test step is mapped to exactly one cell. `check_ci_gate_docs.sh` is
+  extended to fail if a workflow runs a gate command that no task covers.
+- **New tools, pinned like the others:**
+  - `shfmt` and `shellcheck` go in `.tool-versions`.
+  - `actionlint` and `zizmor` go in `.tool-versions` too, replacing the
+    install scripts and runner downloads CI uses now.
+  - `prettier` and `eslint` come from `docs/package-lock.json` through
+    `read_json()`.
+- **Today's narrower scopes widen:**
+  - `shellcheck` runs on all tracked shell files, not only `scripts/`.
+  - `eslint` runs on `scripts/` as well as `docs/`.
+  - New findings are fixed in the one-time cleanup commit, or listed in the
+    tools' own ignore files with a reason. They are never silently skipped.
+- **Composite tasks:**
+  - `mise run ci` = `fmt:check`, then `lint`, `check`, `test`, in that
+    order, sequentially (parallel Cargo runs contend on its lock). The
+    non-Cargo subtasks run in parallel with each other.
+  - `mise run full` = `ci` plus `scripts/run_tests.sh`, which depends on
+    `viceroy:repaired`.
+- **Skipping work:** each subtask declares its files as `sources`, so a
+  second run with nothing changed is skipped. For example, `lint:sh` reruns
+  only after a shell file changed.
+- **Old names stay as aliases:** `clippy` (`lint:rust`), `test-doc`,
+  `check-features`, `check-spin-wasm` and `harness` stay available, so the
+  commands in CLAUDE.md keep working.
+- **Apps:** the shared app tasks add `edgezero:lint`, `edgezero:check` and
+  `edgezero:test`, which only cover Rust and the manifest. An app adds its
+  own languages by defining `lint:<lang>` and the like; the generated
+  `mise.toml` shows the pattern.
 
 **Per crate and adapter:**
 
@@ -672,6 +703,11 @@ Nothing in this design breaks existing code, commands, output or apps.
    `mise run full`, passes.
 3. **Per adapter.** `adapter:test`, `demo:build` and `demo:serve` run, and a
    request to the served root returns 200.
+3b. **Gates by language.**
+    - Each `<verb>:<lang>` cell runs the documented command.
+    - `mise run ci` runs the same commands as today's workflows, and
+      `check_ci_gate_docs.sh` finds no uncovered gate.
+    - A second `mise run lint` with no changes skips every subtask.
 3a. **Formatting.**
     - `mise run fmt:check` passes after the one-time reformat commit.
     - It fails on a misformatted `.sh`, `.mjs` and `.md` fixture.
