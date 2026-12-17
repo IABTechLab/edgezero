@@ -4,6 +4,7 @@
 
 Approved 2026-12-18 (revision 5). The per-app `edgezero.toml` opt-out was dropped.
 Revision 6 (2026-12-18) removes every breaking change; see Compatibility.
+Revision 7 (2026-12-18) adds the platform crate check.
 
 ## Problem
 
@@ -449,6 +450,60 @@ without changing `Command` (see Compatibility):
 - "Newer than expected" is a warning, not an error. Apps may move ahead of
   EdgeZero.
 
+### 4. Platform crate check
+
+mise doesn't resolve Rust libraries; Cargo does. This check reads Cargo's
+output, and it runs through mise like the rest: `config:check` and
+`tools:check` call it. Nobody has to run it by hand.
+
+**The problem.** Some adapters pin their platform SDKs exactly in the
+workspace `Cargo.toml`, for example `fastly = "=0.13.3"`,
+`spin-sdk = "=8.0.0"`, `worker = "=0.9.0"` and `hyper = "=1.13.1"`. An app
+that also depends on one of these directly, at another version, gets one of
+two results:
+- With a compatible version, Cargo's resolution fails with a confusing
+  error.
+- With an incompatible version, Cargo builds two copies. Types from one
+  copy don't match the other, and the platform's imports or link sections can
+  clash at build or deploy time.
+
+**What EdgeZero was tested with.**
+- `edgezero-adapter::tool_versions` also embeds the workspace `Cargo.lock`
+  with `include_str!`, in the same way and with the same publish fallback as
+  `.tool-versions`.
+- A table in the same module maps each adapter id to the crates it
+  watches:
+  - fastly: `fastly`, `fastly-shared`, `fastly-sys`
+  - cloudflare: `worker`, `wasm-bindgen`
+  - spin: `spin-sdk`
+  - axum: `axum`, `hyper`, `tokio`
+  The table lives in the module, not on `AdapterBlueprint`, so no struct
+  changes. Third-party adapters can't add entries yet. Their absence just
+  means nothing is checked for them.
+- A unit test fails if a crate in the table is missing from the workspace
+  lock, so the table can't drift from the dependencies.
+
+**The check.** `edgezero tools check` (and `tools check --crates` on its
+own) reads the app's `Cargo.lock` and, for each crate the app's adapters
+watch, reports one of:
+- `ok`: one copy, the same version as EdgeZero's lock.
+- `differs`: one copy at another version. A warning, because Cargo accepted
+  it and the app may need it, for example for a patch release.
+- `duplicate`: more than one copy in the lock. This is an error with
+  `--strict`, and the report names which dependency pulls in each copy.
+- `absent`: the app doesn't use that adapter. This isn't reported.
+
+The output uses the same line and `--format json` shapes as the tool check.
+
+**No automatic fix.** `tools sync` doesn't touch `Cargo.toml` or
+`Cargo.lock`. For a duplicate, the report prints the exact `cargo update -p`
+command, or the version requirement to change. Changing dependencies stays
+the app owner's choice.
+
+**Missing lock.** If the app has no `Cargo.lock`, the check says so and
+skips the crate part, without failing. `config:check` runs after
+`cargo metadata` has produced one.
+
 ### Compatibility
 
 Nothing in this design breaks existing code, commands, output or apps.
@@ -504,6 +559,15 @@ Nothing in this design breaks existing code, commands, output or apps.
 4. `tools sync` keeps comments and app-owned tools, is idempotent, `--dry-run`
    writes nothing, and it never overwrites an existing `mise.toml`.
 5. The deploy-core tests still pass against a synced app's `.tool-versions`.
+5b. Crate check:
+    - An app lock with matching versions reports `ok`.
+    - A patch-level difference reports `differs`.
+    - Two `fastly` copies report `duplicate`, name both dependents, and exit
+      1 under `--strict`.
+    - An adapter the app doesn't use reports nothing.
+    - A missing `Cargo.lock` is skipped with a message.
+    - `config:check` runs it, so a `Cargo.lock` change makes the next
+      `mise run build` rerun it.
 5a. Compatibility:
     - A blueprint test with versioned `tool_pins` entries produces the same
       `.tool-versions` as before.
@@ -554,6 +618,10 @@ Nothing in this design breaks existing code, commands, output or apps.
 - **Bundled binary revision.** If an app's `Cargo.lock` has no git source for
   `edgezero-cli`, for example with a path dependency, the task stops and
   names `EDGEZERO_BIN`, instead of guessing a revision.
+- **Crate table upkeep.** A new platform SDK added to an adapter isn't
+  checked until it is added to the table. The unit test only catches crates
+  that disappear from the lock, not new ones. Reviewers have to look for
+  this on dependency PRs, and the table's doc comment says so.
 - **Deploy tasks** can reach real accounts. They are never included in
   composite tasks, and they print the target before running.
 
