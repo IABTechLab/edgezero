@@ -256,6 +256,23 @@ stay in `Display`, logs and `client_identity_error()`.
 Only Fastly presents identities today; Cloudflare, Spin and Axum reject them with `Unsupported`.
 See [Fastly client certificates](/guide/adapters/fastly#client-certificates) for its binding.
 
+## Public Outbound Destinations
+
+Call `require_public_destination()` on an `OutboundRequest` when its destination
+comes from an untrusted source. The option is off by default. The built-in Axum
+client checks IP literals, filters resolved addresses before connecting and
+ignores forward proxies for opted-in requests. A refused request returns
+`EdgeError::OutboundDestinationRefused` with kind `outbound_destination_refused`
+and status 403. The error contains no target URL. The shared `is_non_public_ip`
+predicate exposes the same address policy to applications.
+
+Prepared redirects copy the option to each hop. Apply it yourself when
+constructing a hop or supplying a replacement request to a redirect callback.
+Fastly, Cloudflare and Spin reject the option before dispatch, since the
+guest cannot inspect the dialed address. Applications that install their own
+outbound client must enforce or reject the option in that client.
+See the [outbound capability matrix](/guide/capabilities#outbound-matrix).
+
 ## Following Redirects
 
 `HttpClient::follow` is an explicit per-call choice with a mandatory target policy and hop limit.
@@ -288,10 +305,11 @@ let result = client.follow(request, OutboundRedirectLimit::new(4)?, |hop| {
 ```
 
 The initial target is not passed to the redirect policy: authorize it before calling `follow`.
-The policy is the only target authorization policy. An open policy also follows private or
-link-local addresses. There is no built-in SSRF filter; select schemes, hosts, ports and any
-application-specific network restrictions deliberately. A platform host declaration is not a
-substitute for application authorization.
+By default, an open redirect policy can follow hops to private or link-local addresses.
+When `require_public_destination()` is set, the built-in Axum client checks each prepared
+redirect hop against the [public destination policy](#public-outbound-destinations). Use the
+redirect policy to authorize schemes, hosts, ports and any other targets your application
+restricts. Apply those rules alongside platform host declarations.
 
 ### Methods And Replay
 

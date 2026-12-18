@@ -3631,6 +3631,9 @@ mod bounded_ingress_tests {
                         .await
                         .expect("capacity after hook timeout");
                     healthy(&mut recovered).await;
+                    // Wait for the keep-alive connection to release the sole slot.
+                    recovered.shutdown().await.expect("close recovery request stream");
+                    closed(&mut recovered).await;
                 }
             }
             let mut client = TcpStream::connect(address).await.expect("client");

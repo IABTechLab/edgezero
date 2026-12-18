@@ -163,6 +163,7 @@ impl Adapter for AxumCliAdapter {
             | Capability::OutboundFlexiblePhaseBudget
             | Capability::OutboundHeaderFidelity
             | Capability::OutboundHttp
+            | Capability::OutboundPublicDestination
             | Capability::OutboundRedirectFollowing
             | Capability::LazyStreamedResponsePassthrough
             | Capability::StreamedUploadDeadlines => CapabilitySupport::Native,
@@ -1770,6 +1771,10 @@ mod integrated_contract_tests {
                 CapabilitySupport::Native,
             ),
             (Capability::OutboundHttp, CapabilitySupport::Native),
+            (
+                Capability::OutboundPublicDestination,
+                CapabilitySupport::Native,
+            ),
             (
                 Capability::OutboundRedirectFollowing,
                 CapabilitySupport::Native,

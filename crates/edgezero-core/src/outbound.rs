@@ -335,6 +335,7 @@ pub struct OutboundRequest {
     #[cfg(feature = "test-utils")]
     native_body_witness: Option<test_support::NativeBodyWitness>,
     proxy_marker: OutboundProxyMarker,
+    require_public_destination: bool,
     response_decoding: ResponseDecoding,
     response_mode: ResponseMode,
     timeout: Option<Duration>,
@@ -369,6 +370,7 @@ pub struct OutboundRequestParts {
     #[cfg(feature = "test-utils")]
     native_body_witness: Option<test_support::NativeBodyWitness>,
     pub proxy_marker: OutboundProxyMarker,
+    pub require_public_destination: bool,
     pub response_decoding: ResponseDecoding,
     pub response_mode: ResponseMode,
     pub timeout: Option<Duration>,
@@ -463,8 +465,8 @@ pub trait OutboundHttpClient: Send + Sync {
     /// Checks provider support without I/O, tasks, timers or body polling.
     ///
     /// # Errors
-    /// Returns an internal error for unsupported options or operation modes, since the handler
-    /// built the request.
+    /// Returns an error for unsupported options or operation modes. The error
+    /// kind depends on the option and provider.
     fn validate_supported_options(
         &self,
         request: &OutboundRequest,
@@ -1248,6 +1250,7 @@ impl OutboundRequest {
             #[cfg(feature = "test-utils")]
             native_body_witness: parts.native_body_witness,
             proxy_marker: parts.proxy_marker,
+            require_public_destination: parts.require_public_destination,
             response_decoding: parts.response_decoding,
             response_mode: parts.response_mode,
             timeout: parts.timeout,
@@ -1419,6 +1422,7 @@ impl OutboundRequest {
             #[cfg(feature = "test-utils")]
             native_body_witness: self.native_body_witness,
             proxy_marker: self.proxy_marker,
+            require_public_destination: self.require_public_destination,
             response_decoding: self.response_decoding,
             response_mode: self.response_mode,
             timeout: self.timeout,
@@ -1567,6 +1571,24 @@ impl OutboundRequest {
         self.proxy_marker
     }
 
+    /// Refuses destinations covered by [`is_non_public_ip`] on supported transports.
+    ///
+    /// The option is off by default. Prepared redirect replays keep it. Set it
+    /// again on redirect hops you construct yourself.
+    #[must_use]
+    #[inline]
+    pub fn require_public_destination(mut self) -> Self {
+        self.require_public_destination = true;
+        self
+    }
+
+    /// Returns whether the request requires a public destination.
+    #[must_use]
+    #[inline]
+    pub fn requires_public_destination(&self) -> bool {
+        self.require_public_destination
+    }
+
     fn resolved_port(&self) -> u16 {
         self.uri.port_u16().unwrap_or_else(|| {
             if self.uri.scheme_str() == Some("https") {
@@ -1645,12 +1667,40 @@ impl OutboundRequest {
             #[cfg(feature = "test-utils")]
             native_body_witness: None,
             proxy_marker: OutboundProxyMarker::Inherit,
+            require_public_destination: false,
             response_decoding: ResponseDecoding::Decode,
             response_mode: ResponseMode::Buffered {
                 max_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             },
             timeout: None,
             uri,
+        }
+    }
+}
+
+/// Returns whether the outbound public-destination policy refuses this IP.
+///
+/// Covers IPv4 loopback, private, link-local, 0/8, shared address space and
+/// limited broadcast, plus IPv6 loopback, unspecified, unique-local and
+/// unicast link-local addresses. IPv4-mapped IPv6 uses the IPv4 rule.
+#[must_use]
+#[inline]
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            address.is_loopback()
+                || address.is_private()
+                || address.is_link_local()
+                || address.is_broadcast()
+                || first == 0
+                || (first == 100 && second & 0xc0 == 64)
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback()
+                || address.is_unspecified()
+                || address.is_unique_local()
+                || address.is_unicast_link_local()
         }
     }
 }

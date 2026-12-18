@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Axum outbound requests can opt in to public-destination filtering. Fastly,
+  Cloudflare and Spin reject the option explicitly before dispatch.
+
 ### Toolchain and dependency upgrades
 
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
