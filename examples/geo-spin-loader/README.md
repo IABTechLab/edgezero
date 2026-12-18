@@ -3,7 +3,7 @@
 This separate operator application reuses the KV geo tool's artifact validation,
 immutable publication and full remote-tree verification. It is never part of the
 serving application. It requires Python 3.11+, Rust with `wasm32-wasip2`, and Spin
-4.1.0. The runner supports macOS/Linux and invokes the installed Spin executable;
+4.3.1. The runner supports macOS/Linux and invokes the installed Spin executable;
 it neither provisions resources nor deploys an app.
 
 Build the loader from the repository root:

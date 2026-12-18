@@ -5009,8 +5009,12 @@ printf '[]\n200'
 
         let plan = plan_link_reconciliation(&[], &existing, &deploy_plan_inventories())
             .expect("an undeclared inherited link does not require inventory visibility");
-        assert!(plan.delete_link_ids.is_empty());
-        assert!(plan.create.is_empty());
+        assert!(
+            plan.delete_link_ids.is_empty(),
+            "{:?}",
+            plan.delete_link_ids
+        );
+        assert!(plan.create.is_empty(), "{:?}", plan.create);
     }
 
     #[test]

@@ -97,10 +97,6 @@ impl Fixture {
         Self::start(replies, Some(TlsAcceptor::from(Arc::new(config)))).await
     }
 
-    #[expect(
-        clippy::integer_division_remainder_used,
-        reason = "Tokio select generates bounded branch-index arithmetic"
-    )]
     async fn start(replies: Vec<Reply>, acceptor: Option<TlsAcceptor>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -179,10 +175,6 @@ impl Fixture {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.task.abort();
