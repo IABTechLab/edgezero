@@ -4,14 +4,14 @@
 
 At every release tag, the workspace version in `Cargo.toml` must equal the tag. Right after a release, `main` moves to the next development version. If a user pins `IABTechLab/edgezero/.github/actions/deploy-fastly@v1.1.0`, adds a git dependency with `tag = "v1.1.0"`, or runs `edgezero --version` on a build of that tag, they see `1.1.0`. A build of `main` after that release reports `1.1.1-dev`. Release candidates follow the same rule: the tag `v1.2.0-rc.1` points at a commit on `main` whose manifest says `1.2.0-rc.1`. Versions follow Semantic Versioning, and nobody types a version number: a maintainer picks `patch`, `minor` or `major`, and the action computes the version.
 
-The same steps must work for projects built on EdgeZero. Trusted Server has the same problem today: its workspace version is `0.1.0` at its `v1.0.0` tag. So the release steps ship as composite actions next to the deploy actions. A downstream project pins them the same way it pins `deploy-fastly`.
+The same steps must work for projects built on EdgeZero. Trusted Server has the same problem today: its workspace version is `0.1.0` at its `v1.1.0` tag. So the release steps ship as composite actions next to the deploy actions. A downstream project pins them the same way it pins `deploy-fastly`.
 
 In scope:
 
 - Four composite actions under `.github/actions/`. Any Cargo workspace with one shared version can call them:
   - `set-workspace-version` sets the version everywhere Cargo records it.
-  - `open-release-pr` computes the next release or candidate version and opens its PR.
-  - `finish-release` runs after that PR merges. It tags the merge commit, can create the GitHub release, and after a release opens the next development-version PR.
+  - `open-release-pr` computes the next release or candidate version and opens its PR, or refreshes that PR when the base branch has moved.
+  - `finish-release` runs after that PR merges. It tags the merge commit, can create the GitHub release, and opens the next development-version PR.
   - `verify-release-tag` fails a tag-triggered job whose tag disagrees with the manifest.
 - EdgeZero's own workflows that call those actions.
 - `edgezero --version`.
@@ -35,46 +35,43 @@ The last two items are listed under follow-ups.
 
 ## Decisions
 
-The owner settled these on 2026-12-11 and revised decisions 2 to 5 on 2026-12-17. Each entry gives the answer, then the reason.
+The owner settled these on 2026-12-11 and revised decisions 2 to 5 and 7 on 2026-12-17 and 2026-12-18. Each entry gives the answer, then the reason.
 
 1. **Approach: the composite actions in this spec.** The owner chose "Yes, as recommended". `main` moves to a development version after each release, and nothing is published to crates.io. The alternative was the hashbrown setup, release-plz with `git_only = true`, where `main` keeps the last released version until the next release PR. It has no development-version bump, and the survey below explains why it fits EdgeZero less well. Downstream reuse widens the gap: Trusted Server's publisher rejects annotated tags, and the one release-plz tag I looked at (hashbrown's `v0.17.2`) is annotated.
-2. **First aligned version: `1.0.1-dev`,** set in the first implementation PR. It is decision 3's rule applied to the last release, `v1.0.0`. The owner first answered `1.1.0-dev` under the earlier next-minor rule, and the revision of decision 3 changes it. `v1.0.0` stays as published, with `0.1.0` in its manifest. Users pin that tag, and moving it would change what their pins resolve to. The first release through the process picks `minor`, because `main` holds new features since `v1.0.0`, so it is `v1.1.0`. Each downstream project picks its own first version; Trusted Server's is discussed below.
-3. **Development version: after releasing `X.Y.Z`, `main` becomes `X.Y.(Z+1)-dev`. Each release picks `patch`, `minor` or `major`, and the action computes the version.** The owner said: "version should on dev should 1.4.1-dev if released version 1.4.0", "1.4.2-dev if release version is 1.4.1 and so on", "i don't want to manual manage next version" and "but i want to keep to also commonly understood semantic versioning". This replaces the next-minor rule (`X.(Y+1).0-dev`) from the 2026-12-11 answers.
-   - `X.Y.(Z+1)-dev` sorts above `X.Y.Z` and below every release that can come next, whether `X.Y.(Z+1)`, `X.(Y+1).0` or `(X+1).0.0`. So `main`'s version never goes backwards, whatever size the next release has.
-   - Semantic Versioning ties a release's size to what changed: fixes only make a patch, new features a minor, breaking changes a major. Only a person knows which. My proposal, for the owner to confirm, is that the release workflow asks for that one choice and computes the number. The rules are those of `semver.inc` in npm's `semver` package, checked with version 7.8.5: from `1.4.1-dev`, `patch` gives `1.4.1`, `minor` `1.5.0` and `major` `2.0.0`.
+2. **First aligned version: `1.0.2-dev`,** set in the first implementation PR. It is decision 3's rule applied to the newest release, `v1.0.1`, which a maintainer created by hand on 2026-12-16. The owner confirmed: "but main should still will be v1.0.2-dev .. right?". `v1.0.0` and `v1.0.1` stay as published, with `0.1.0` in their manifests. Users pin those tags, and moving them would change what their pins resolve to. The breaking changes merged after `v1.0.0` shipped in `v1.0.1`. The first release through the process picks its size from what `[Unreleased]` lists at that time, like every later release. Each downstream project picks its own first version; Trusted Server's is discussed below.
+3. **Development version: after a tag for `X.Y.Z` or `X.Y.Z-rc.N`, `main` becomes `X.Y.(Z+1)-dev`. Each release or candidate picks `patch`, `minor` or `major`, and the action computes the version.** The owner said: "version should on dev should 1.4.1-dev if released version 1.4.0", "1.4.2-dev if release version is 1.4.1 and so on", "i don't want to manual manage next version" and "but i want to keep to also commonly understood semantic versioning", and accepted the `patch`, `minor` or `major` choice. This replaces the next-minor rule (`X.(Y+1).0-dev`) from the 2026-12-11 answers.
+   - After a release, `X.Y.(Z+1)-dev` sorts above `X.Y.Z` and below every release that can come next, whether `X.Y.(Z+1)`, `X.(Y+1).0` or `(X+1).0.0`.
+   - Semantic Versioning ties a release's size to what changed: fixes only make a patch, new features a minor, breaking changes a major. Only a person knows which, so the release workflow asks for that one choice and computes the number from the newest tag. The rules are those of `semver.inc` in npm's `semver` package, checked with version 7.8.5. After `v1.4.0`, `patch` gives `1.4.1`, `minor` `1.5.0` and `major` `2.0.0`.
    - A patch release still comes from the base branch and ships everything merged since the previous tag. Maintenance branches are out of scope. nushell's alternative is a plain patch bump with no suffix (`0.117.1`). It reads like a real release, and that is the confusion the `-dev` suffix exists to prevent.
-4. **Release candidates: `X.Y.Z-rc.N`, released through a PR on `main` like a release.** The owner chose "Add an RC path now" on 2026-12-11 and added: "previous tags without v should be ignored. tags should always have v". On 2026-12-17 the owner replaced the branch-snapshot design ("Snapshot any branch", "Approve each candidate" and "Keep tag-only, defer TS"), saying "why we need those branches .. i don't want ot manage them", "are we doing somehing less standard .. maybe we should adopt better policy" and "but i want to keep to also commonly understood semantic versioning".
-   - A maintainer runs the release workflow with the same `patch`, `minor` or `major` choice and `prerelease` set. `open-release-pr` computes `X.Y.Z` as for a release, appends `-rc.N` with `N` one higher than the last candidate tag for `X.Y.Z`, and opens a PR that sets that version. After it merges, `finish-release` tags the merge commit. The manifest at every tag equals the tag, as semver readers expect.
+4. **Release candidates: `X.Y.Z-rc.N`, released through a PR on `main` like a release.** The owner chose "Add an RC path now" on 2026-12-11 and added: "previous tags without v should be ignored. tags should always have v". On 2026-12-17 the owner replaced the branch-snapshot design ("Snapshot any branch", "Approve each candidate" and "Keep tag-only, defer TS"), saying "why we need those branches .. i don't want ot manage them", "are we doing somehing less standard .. maybe we should adopt better policy" and "but i want to keep to also commonly understood semantic versioning". On 2026-12-18 the owner accepted no tags for integration branches and the PR review as a candidate's approval, and chose "move main to 1.5.1-dev" for `main` after a candidate of `1.5.0`.
+   - A maintainer runs the release workflow with the same `patch`, `minor` or `major` choice and `prerelease` set. `open-release-pr` computes `X.Y.Z` as for a release, appends `-rc.N` with `N` one higher than the last candidate tag for `X.Y.Z`, and opens a PR that sets that version. After it merges, `finish-release` tags the merge commit and opens the PR that moves `main` to `X.Y.(Z+1)-dev`. The manifest at every tag equals the tag, as semver readers expect.
+   - The PR review is the approval. Candidates need no environment and no reviewer of their own, because the App creates tags only from `finish-release` on `main`, after a reviewed PR merged.
+   - Integration branches get no tags. Unreleased work is pinned by commit, `rev = "<sha>"`, the usual Cargo way. This replaces the hand-made `v0.0.12-rc-*` tags. The creation ruleset of decision 6 also blocks hand-made `v*` tags, so Trusted Server needs another trigger for its integration preview builds.
    - Every new tag starts with `v`. Earlier tags without one, such as `ts-axum-rc-20261111`, are ignored by every lookup.
    - Trusted Server adopts candidates with everything else. Its release build refuses tags on commits outside every branch, and candidate commits are on `main`.
-
-   Three parts of this decision are my proposals, which the owner has not yet confirmed:
-
-   - **`main` keeps the candidate version after a candidate,** until the next candidate or the release. Going back to `X.Y.Z-dev` would move it backwards, because semver orders `1.5.0-dev` below `1.5.0-rc.1`. The alternative is a second automatic PR per candidate that sets `X.Y.Z-rc.N.dev`. Semver orders `1.5.0-rc.1` < `1.5.0-rc.1.dev` < `1.5.0-rc.2` (checked with `semver.compare`), so `main` would carry a `-dev`-style version again, at the cost of one more PR per candidate.
-   - **Integration branches get no tags.** Unreleased work is pinned by commit, `rev = "<sha>"`, the usual Cargo way. This replaces the hand-made `v0.0.12-rc-*` tags and the owner's earlier "Snapshot any branch". The creation ruleset of decision 6 also blocks hand-made `v*` tags, so Trusted Server loses its tag-triggered builds of integration branches and needs another trigger for them.
-   - **The PR review is the approval.** It replaces the owner's earlier "Approve each candidate". Candidates need no environment and no reviewer of their own, because the App creates tags only from `finish-release` on `main`, after a reviewed PR merged.
+   - After a candidate of `1.5.0`, `main` says `1.5.1-dev`, which semver orders above `1.5.0` itself. The release of `1.5.0` then moves `main` from `1.5.1-dev` down to `1.5.0`, and its bump PR moves it back to `1.5.1-dev`. The alternatives were to keep `1.5.0-rc.1` on `main` or to move it to `1.5.0-rc.1.dev`, which semver orders between `rc.1` and `rc.2`.
 5. **GitHub App: create one for EdgeZero releases.** The owner chose a GitHub App with two tag rulesets. An org admin creates it. Its client ID and private key live in the `release` environment, whose deployment-branch policy admits only `main`, so no other branch can mint its token. The `release-candidate` environment of the 2026-12-11 design is dropped with decision 4's revision. Without an App, a maintainer would have to approve the CI runs on every release PR and bump PR, and a tag pushed with `GITHUB_TOKEN` starts no workflows (see Token below). Every action takes the token as an input, so this choice changes no action code.
 6. **Tag rulesets: two rulesets on `refs/tags/v*`, without immutable releases.** The owner chose "App + 2 rulesets, not immutable". Bypass actors apply to a whole ruleset, so the rules are split in two:
    - **Creation.** Only the release App may create `v*` tags. It is the ruleset's only bypass actor.
    - **Update and deletion.** Nobody may move or delete a `v*` tag. This ruleset has no bypass actors.
 
    This decision depends on decision 5. With the App as the only bypass actor, the creation ruleset would also block a `GITHUB_TOKEN` tag push. The update-and-deletion ruleset matters because downstream projects run these actions, with their own write tokens, from an EdgeZero tag. A moved tag would run different scripts under the same pin.
-7. **Changelog: switch to Keep a Changelog headings and relabel today's section as `1.0.0`.** The owner chose "Relabel as 1.0.0". The headings become `## [Unreleased]` and `## [X.Y.Z] - YYYY-MM-DD`. Trusted Server already uses them, so one changelog step serves both projects.
-   - Today `CHANGELOG.md` is byte-identical at `v1.0.0` and at `main` (`f944f784`), and its only heading is `## Unreleased`.
-   - The repository tree at `main` differs from `v1.0.0` only by the serde bump from #583, in five lockfiles: three `version` lines and three `checksum` lines in each. So that section describes `1.0.0`.
-   - The first implementation PR renames it to `## [1.0.0] - 2026-12-07` and adds an empty `## [Unreleased]` above it. If `CHANGELOG.md` has changed since `v1.0.0` by then, only the `v1.0.0` text moves under `[1.0.0]`, and later additions stay under `[Unreleased]`.
-   - `scripts/check_outbound_docs_contract.mjs` finds its changelog table by the `### Platform resource metadata` heading, so the rename does not affect it.
-   - The link text "Unreleased migration table" at `docs/guide/adapters/overview.md:91` then names `1.0.0`.
+7. **Changelog: switch to Keep a Changelog headings and label the released text by its tags.** The owner chose "Relabel as 1.0.0" on 2026-12-11, when `v1.0.0` was the only release since the last heading. `v1.0.1` followed on 2026-12-16, and applying the same rule to it is my call. The headings become `## [Unreleased]` and `## [X.Y.Z] - YYYY-MM-DD`. Trusted Server already uses them, so one changelog step serves both projects.
+   - Today `CHANGELOG.md` has one heading, `## Unreleased`. The text it held at `v1.0.0` is still there unchanged, `v1.0.1` added 241 lines, and 13 more lines came after `v1.0.1`.
+   - The first implementation PR splits that text by tag: what `git show v1.0.0:CHANGELOG.md` holds goes under `## [1.0.0] - 2026-12-07`, what `v1.0.1` added goes under `## [1.0.1] - 2026-12-16`, and everything later stays under a new `## [Unreleased]` at the top.
+   - `scripts/check_outbound_docs_contract.mjs` finds its changelog table by the `### Platform resource metadata` heading, so the split does not affect it.
+   - The link text "Unreleased migration table" at `docs/guide/adapters/overview.md:91` then names the section that holds that table.
 
 ## Where things stand
 
 | Fact | Evidence |
 | --- | --- |
-| The workspace version has been `0.1.0` at every tag from `v0.0.1` to `v1.0.0` | `[workspace.package] version` at `Cargo.toml:29`, read at each tag |
+| The workspace version has been `0.1.0` at every tag from `v0.0.1` to `v1.0.1` | `[workspace.package] version` at `Cargo.toml:29`, read at each tag |
 | Ten crates inherit it | `version = { workspace = true }` in each `crates/*/Cargo.toml` except the test harness |
-| Release tags are lightweight. A maintainer created each one from the GitHub Releases page, targeting `main` | `git cat-file -t v1.0.0` returns `commit`; `gh release view v1.0.0` |
+| Release tags are lightweight. A maintainer created each one from the GitHub Releases page, targeting `main`. The newest, `v1.0.1`, is at `05dabecf` (#582), created on 2026-12-16 | `git cat-file -t v1.0.1` returns `commit`; `gh release view v1.0.1` |
 | Every `vX.Y.Z` tag except `v0.0.5` is an ancestor of `main` | `git merge-base --is-ancestor <tag> origin/main` for each tag |
 | Seven candidate tags exist: `v0.0.12-rc-axum.202611.1` to `.3`, `v0.0.12-rc-identity.202611.1`, `v0.0.12-rc-records.202611.1` and `.2`, and `ts-axum-rc-20261111`. None is on `main`, none has a GitHub release, and each says `0.1.0` | `git ls-remote --tags origin`, `git merge-base --is-ancestor`, `gh release list` |
+| `CHANGELOG.md` has one `## Unreleased` heading. `v1.0.1` added 241 lines to it, including entries marked **Breaking**, and 13 lines came after `v1.0.1` | `git diff v1.0.0 v1.0.1 -- CHANGELOG.md`; `git diff v1.0.1 origin/main -- CHANGELOG.md` at `035fb43e` |
 | Six lockfiles record the versions of root-workspace members | root, `examples/app-demo`, `examples/geo-kv-prototype`, `examples/geo-spin-loader`, `crates/edgezero-test-harness/fixtures/reusable-app`, `crates/edgezero-test-harness/fixtures/request-fidelity` |
 | CI already rejects a lockfile that disagrees with the manifest | `--locked` gates in `.github/workflows/format.yml` and `.github/workflows/test.yml` cover all six |
 | `edgezero --version` fails | `#[command(name = "edgezero", about = "EdgeZero CLI")]` at `crates/edgezero-cli/src/args.rs:14` has no `version`; the binary prints `unexpected argument '--version'` |
@@ -85,20 +82,19 @@ The owner settled these on 2026-12-11 and revised decisions 2 to 5 on 2026-12-17
 | Nothing protects tags | `gh api repos/IABTechLab/edgezero/rulesets` lists two rulesets, both `"target":"branch"`; `gh api repos/IABTechLab/edgezero/immutable-releases` returns `{"enabled":false,...}` |
 | The pinned actionlint rejects `concurrency.queue` | actionlint 1.7.7 (`ACTIONLINT_VERSION` in `deploy-action.yml`) reports `unexpected key "queue" for "concurrency" section` |
 
-Trusted Server, read at `c4eb9e7` on 2026-12-10 and 2026-12-11, and its tags on 2026-12-17:
+Trusted Server, read at `c4eb9e7` on 2026-12-10 and 2026-12-11, and its tags, changelog and `main` (`f6dbce7`) again on 2026-12-18:
 
 | Fact | Evidence |
 | --- | --- |
-| Its workspace version is `0.1.0` at its `v1.0.0` tag, and all eleven members inherit it | `[workspace.package] version` in its root `Cargo.toml` |
+| Its workspace version is `0.1.0` at its newest tag, `v1.1.0` (lightweight, 2026-12-17), and on `main`. All eleven members inherit it | `[workspace.package] version` in its root `Cargo.toml` at both refs |
 | It pins EdgeZero by tag | `edgezero-* = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.0" }` in its root `Cargo.toml` |
 | `release.yml` runs on pushes to `main` and on `v*` tags. Its `build` job calls the reusable `release-build.yml`, whose `checks` job runs first | `release.yml` lines 4-7 and 14-15; `release-build.yml` line 60 (`needs: checks`) |
 | Its `checks` job refuses a tag whose commit is on no remote branch | "Refuse tags on commits outside every branch" in `release-build.yml`, with the comment "Draft creation failed with HTTP 403 in rehearsals when the tagged commit was on no branch" |
-| Publication is switched off. The `release` job runs only when `vars.RELEASE_PUBLICATION_ENABLED == 'true'`, no repository variable sets it, and the `v1.0.0` tag run skipped signing and the release | `release.yml` line 21; `publish.mjs` line 74; `gh api .../actions/variables` returns `{"total_count":0}`; run 47966086977 |
+| Publication is switched off. The `release` job runs only when `vars.RELEASE_PUBLICATION_ENABLED == 'true'`, and no repository variable sets it | `release.yml` line 21; `publish.mjs` line 74; `gh api .../actions/variables` returns `{"total_count":0}`; run 47966086977 skipped signing and the release for `v1.0.0` |
 | Its publisher requires a lightweight tag at the source commit, accepts any semver tag including prereleases, and refuses to run if a release or draft for the tag exists | `scripts/release/publish.mjs`: the `semverTag` pattern at lines 19-20, "Phase 1 requires a lightweight tag at SOURCE_COMMIT", and "Release or draft already exists" at line 210 |
 | It tags integration-branch candidates by hand, on commits whose manifest does not match | `v0.1.1-rc-axum.202611.1` to `.6` and `v0.1.1-rc.202610.1`; `Cargo.toml` at `v0.1.1-rc.202610.1` says `0.1.0` |
 | A test requires every `uses:` line in `release-build.yml` and `release.yml` to match `actions/<name>@v<N>` | `scripts/release/phase1.test.mjs` lines 155-159, run by `release-build.yml` line 23 |
-| Its changelog uses Keep a Changelog headings `[Unreleased]`, `[1.2.0]`, `[1.1.0]` and `[1.0.6]` down to `[1.0.0]`, followed by link reference definitions | `CHANGELOG.md` lines 8-253 and 259-268 |
-| Its open PR #1799 renames `## [Unreleased]` to `## [1.0.0]` and the older sections to `0.0.x`, and leaves no `## [Unreleased]` heading | `gh pr diff 1799 --repo IABTechLab/trusted-server` |
+| Its changelog uses Keep a Changelog headings: `## [Unreleased]`, `## [1.1.0] - 2026-12-17`, `## [1.0.0] - 2026-12-08`, then `0.0.x` sections, followed by link reference definitions. #1799, which relabeled the older sections, merged on 2026-12-11 | `CHANGELOG.md` at `main`; `gh pr view 1799 --repo IABTechLab/trusted-server` |
 | Its second lockfile sits inside a root-workspace member, so Cargo never reads it, and Dependabot does not update it | `crates/trusted-server-openrtb-codegen/Cargo.lock`; `cargo metadata` there reports the repository root as `workspace_root`; `dependabot.yml` lines 8-9 configure cargo only at `/` |
 
 ## How other Rust projects do it
@@ -123,6 +119,8 @@ Only Bevy and wasmtime make release candidates. uv, ripgrep, hashbrown and nushe
 
 Each keeps one branch per release, and both publish to crates.io, which requires the manifest to carry the version. Neither tags integration branches.
 
+hashbrown's release-plz rewrites its open release PR on every push to `main`, so the PR never falls behind. `open-release-pr` does the same each time it runs (see the Stale release PR gotcha).
+
 The tools:
 
 - **release-plz** is what hashbrown uses. Version 0.3.151 added `git_only = true`, which reads the previous version from git tags rather than crates.io. Version 0.3.152 made it consider `publish = false` packages. Four things count against it here.
@@ -137,7 +135,7 @@ The tools:
 - **release-please** cannot be used. Its `cargo-workspace` plugin rejects `version.workspace = true` ([googleapis/release-please#2111](https://github.com/googleapis/release-please/issues/2111), still open).
 - **dist** builds artifacts when a tag is pushed and never changes versions. It ignores `publish = false` packages unless they set `dist = true`. EdgeZero ships no binaries, so dist has nothing to do here.
 
-The design below follows wasmtime and Bevy in keeping a `-dev` version on `main`. Its `-dev` version is the next patch rather than their next release, so it sorts below whatever release comes next (decision 3). It follows hashbrown and uv in creating the tag only after the release commit is on `main`, from the version in that commit. uv also opens its version PR from a dispatched workflow with an app token, as decision 5 does. The bump to the next development version happens in the same run as the tag, so it can't fall behind the way Bevy's did. Candidates follow Bevy and wasmtime: the candidate version is written into `Cargo.toml`, and the tag goes on that commit. They land on `main` instead of a release branch, because EdgeZero keeps no release branches (decision 4). The design is bash scripts in four composite actions, with no release tool to install or configure.
+The design below follows wasmtime and Bevy in keeping a `-dev` version on `main`. Its `-dev` version is the next patch rather than their next release (decision 3). It follows hashbrown and uv in creating the tag only after the release commit is on `main`, from the version in that commit. uv also opens its version PR from a dispatched workflow with an app token, as decision 5 does. The bump to the next development version happens in the same run as the tag, so it can't fall behind the way Bevy's did. Candidates follow Bevy and wasmtime: the candidate version is written into `Cargo.toml`, and the tag goes on that commit. They land on `main` instead of a release branch, because EdgeZero keeps no release branches (decision 4). The design is bash scripts in four composite actions, with no release tool to install or configure.
 
 ## Why the version cannot come from the tag at build time
 
@@ -148,13 +146,12 @@ Cargo reads the package version from the manifest. It has no hook that computes 
 ### Version lifecycle
 
 ```
-main 1.4.1-dev ─ PRs ─ "Release v1.5.0-rc.1" PR ─ 1.5.0-rc.1 ─ PRs ─ "Release v1.5.0" PR ─┬─ "Start 1.5.1-dev development" PR ─ 1.5.1-dev
-                                                │                                       │
-                                         tag v1.5.0-rc.1                           tag v1.5.0
-                                     (on the merge commit)                    (on the merge commit)
+main 1.4.1-dev ─ PRs ─ "Release v1.5.0-rc.1" ─┬─ "Start 1.5.1-dev" ─ 1.5.1-dev ─ PRs ─ "Release v1.5.0" ─┬─ "Start 1.5.1-dev" ─ 1.5.1-dev
+                                               │                                                        │
+                                        tag v1.5.0-rc.1                                            tag v1.5.0
 ```
 
-A release costs two PRs and a candidate one. The `main` ruleset requires a PR for every change, and a squash merge gives the release commit a new SHA. So the tag can only be created after the PR merges, from the commit that landed on `main`. After a release, the second PR moves `main` to the next development version. After a candidate, `main` keeps the candidate version until the next candidate or the release.
+A release and a candidate each cost two PRs. The `main` ruleset requires a PR for every change, and a squash merge gives the release commit a new SHA. So the tag can only be created after the PR merges, from the commit that landed on `main`. The second PR, `Start <N> development`, moves `main` to the next development version.
 
 ### Versions and tags
 
@@ -164,13 +161,13 @@ A release costs two PRs and a candidate one. The `main` ruleset requires a PR fo
 - A **release tag** is `v` followed by a release version. A **candidate tag** is `v` followed by a candidate version.
 - Cargo and semver order them the same way: `1.4.0` < `1.4.1-dev` < `1.4.1` < `1.5.0-rc.1` < `1.5.0-rc.2` < `1.5.0-rc.10` < `1.5.0`. That order was checked with `semver.compare` from npm's `semver` 7.8.5.
 - "The newest release tag" means the greatest remote tag matching `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`, compared part by part as base-10 numbers. Candidate tags, tags with leading zeros and tags without a leading `v` never count.
-- **The next version.** From the base branch's version `B = X.Y.Z-<suffix>` and the maintainer's choice, the release version is:
-  - `patch`: `X.Y.Z`.
-  - `minor`: `X.Y.0` when `Z` is 0, otherwise `X.(Y+1).0`.
-  - `major`: `X.0.0` when `Y` and `Z` are both 0, otherwise `(X+1).0.0`.
+- "The newest tag" means the greatest remote release or candidate tag in semver order. Tags that match neither pattern never count.
+- **The next version.** From the newest tag `T` and the maintainer's choice, the release version is `semver.inc(T, choice)`:
+  - when `T` is a release `X.Y.Z`: `patch` gives `X.Y.(Z+1)`, `minor` gives `X.(Y+1).0`, and `major` gives `(X+1).0.0`.
+  - when `T` is a candidate `X.Y.Z-rc.N`: `patch` gives `X.Y.Z`; `minor` gives `X.Y.0` when `Z` is 0 and `X.(Y+1).0` otherwise; `major` gives `X.0.0` when `Y` and `Z` are both 0 and `(X+1).0.0` otherwise.
 
-  These are `semver.inc`'s rules for a prerelease version. From `1.4.1-dev`, they give `1.4.1`, `1.5.0` and `2.0.0`. From the candidate `1.5.0-rc.1`, `patch` and `minor` both give `1.5.0`, and `major` gives `2.0.0`. A candidate adds `-rc.N` to that version, with `N` one higher than the greatest `N` among remote tags `v<X.Y.Z>-rc.<N>`, or 1 when there is none.
-- After releasing `X.Y.Z`, the next development version is `X.Y.(Z+1)-dev`.
+  After `v1.4.0`, the choices give `1.4.1`, `1.5.0` and `2.0.0`. After `v1.5.0-rc.1`, `patch` and `minor` both give `1.5.0`, and `major` gives `2.0.0`. Those values were checked with `semver.inc` from npm's `semver` 7.8.5. A candidate adds `-rc.N` to that version, with `N` one higher than the greatest `N` among remote tags `v<X.Y.Z>-rc.<N>`, or 1 when there is none.
+- After a tag for `X.Y.Z` or `X.Y.Z-rc.N`, the next development version is `X.Y.(Z+1)-dev`. The development version on `main` never feeds the computation above. It marks a build of `main` as unreleased.
 
 ### The actions
 
@@ -179,8 +176,8 @@ The actions live next to the deploy actions, so a downstream project pins them t
 | Action | Inputs | What it does |
 | --- | --- | --- |
 | `set-workspace-version` | `version`, `changelog` (default `CHANGELOG.md`, empty to skip) | Checks everything first, then writes the version, refreshes lockfiles and, for a release version, starts the changelog section. Output: `version` |
-| `open-release-pr` | `bump` (`patch`, `minor` or `major`, required), `prerelease` (default `false`), `github-token`, `base-branch` (default `main`), `changelog`, `git-user-name`, `git-user-email` | Computes the next release or candidate version from the base branch and `bump`, runs `set-workspace-version`, pushes `release/v<version>` and opens the PR. Outputs: `version`, `pr-url` |
-| `finish-release` | `github-token`, `create-release` (default `true`), `base-branch`, `changelog`, `git-user-name`, `git-user-email` | Tags the release or candidate commit, can create the GitHub release, and after a release opens the next development-version PR. Outputs: `version`, `tag`, `tag-created`, `next-version-pr-url` |
+| `open-release-pr` | `bump` (`patch`, `minor` or `major`, required), `prerelease` (default `false`), `github-token`, `base-branch` (default `main`), `changelog`, `git-user-name`, `git-user-email` | Computes the next release or candidate version from the newest tag and `bump`, runs `set-workspace-version` on the base branch's tip, pushes `release/v<version>` and opens or refreshes the PR. Outputs: `version`, `pr-url` |
+| `finish-release` | `github-token`, `create-release` (default `true`), `base-branch`, `changelog`, `git-user-name`, `git-user-email` | Tags the release or candidate commit, can create the GitHub release, and opens the next development-version PR. Outputs: `version`, `tag`, `tag-created`, `next-version-pr-url` |
 | `verify-release-tag` | `tag` (default `${{ github.ref_name }}`) | Fails unless the tag is a release or candidate tag and the checked-out workspace version equals it |
 
 A maintainer can also run `.github/actions/set-workspace-version/scripts/set-workspace-version.sh <version>` from a checkout.
@@ -201,7 +198,7 @@ The actions work in any repository that meets these conditions:
 
 ### Remote access and credentials
 
-The actions never read local tags. A default `actions/checkout` is shallow and fetches no tags, so a check against local tags would pass without checking anything. The actions list tags with `git ls-remote --tags origin`. To read the manifest at a tag or branch, they fetch that one ref with `--depth 1` and read the file from it. To read the manifest at a commit, they fetch that commit by SHA with `--depth 1`. The GitHub REST API is used only for pull requests and releases.
+The actions never read local tags. A default `actions/checkout` is shallow and fetches no tags, so a check against local tags would pass without checking anything. The actions list tags with `git ls-remote --tags origin`. To read the manifest at a tag or branch, they fetch that one ref with `--depth 1` and read the file from it. To read the manifest at a commit, they fetch that commit by SHA with `--depth 1`. A commit fetched with `--depth 1` shows no parent in `git rev-list --parents`, so any parent check reads the `parent` lines of `git cat-file commit` instead. The GitHub REST API is used only for pull requests and releases.
 
 Every `ls-remote`, `fetch` and `push` authenticates with the token the action receives, because a private repository refuses even reads without it:
 
@@ -230,7 +227,7 @@ If step 5 fails, for example on a network error, steps 3 and 4 have already writ
 
 Trials of steps 3 to 5, run by hand:
 
-- **EdgeZero.** On `main` at `aecf3dbf` with `1.1.0-dev`, the member-name rule picked the same six lockfiles listed above, each one its own workspace root. The diff was the one `Cargo.toml` line plus 40 `version =` lines across those lockfiles, with no other changes. The version string does not affect which lines change, so `1.0.1-dev` gives the same diff with a different number.
+- **EdgeZero.** On `main` at `aecf3dbf` with `1.1.0-dev`, the member-name rule picked the same six lockfiles listed above, each one its own workspace root. The diff was the one `Cargo.toml` line plus 40 `version =` lines across those lockfiles, with no other changes. The version string does not affect which lines change, so `1.0.2-dev` gives the same diff with a different number.
 - **Without `--offline`.** With an empty `CARGO_HOME`, as on a fresh CI runner, `cargo metadata --offline` failed in `examples/geo-spin-loader` (`no matching package named 'anyhow' found`). Without `--offline` it downloaded the packages and changed only the three member version lines.
 - **Trusted Server.** On a clone at `c4eb9e7`, the bump changed one `Cargo.toml` line and 11 lines in the root lockfile. The codegen lockfile is not a workspace root, so the step skipped it. Maintainers regenerate that file by hand when they need it.
 
@@ -248,19 +245,19 @@ A repo-wide search and replace of `0.1.0` would break all of them.
 
 It runs from a manually dispatched workflow, with `bump` set to `patch`, `minor` or `major` and `prerelease` set for a candidate.
 
-1. **Read the base.** It reads the base branch's current version `B` from the remote. It fails unless `B` is a development version, or a candidate version whose tag `v<B>` exists. A release version means the `Start <N> development` PR has not merged yet, and a candidate version without its tag means that candidate's `finish-release` run has not tagged it. Either way, the previous release or candidate is unfinished, and the message names `B`.
-2. **Compute the version.** It computes `V` from `B` and `bump` by the rules in Versions and tags, and adds `-rc.N` when `prerelease` is `true`.
-3. **Check it.** It fails unless the `X.Y.Z` part of `V` is greater than the newest release tag and the tag `v<V>` does not exist. It also fails, naming the PR, if the prefix lookup under Remote access finds an open PR from a `release/v` branch other than `release/v<V>`, so only one release or candidate is in progress at a time.
+1. **Read the base.** It reads the base branch's current version `B` from the remote. It fails unless `B` is a development version. A release or candidate version means the last tag, or the `Start <N> development` PR after it, is still pending, and the message names `B`.
+2. **Compute the version.** It finds the newest tag `T`, computes `V` from `T` and `bump` by the rules in Versions and tags, and adds `-rc.N` when `prerelease` is `true`.
+3. **Check it.** It fails unless the `X.Y.Z` part of `V` is greater than the newest release tag and the tag `v<V>` does not exist. It also fails, naming the PR, if the prefix lookup under Remote access finds an open PR from a `release/v` branch other than `release/v<V>`, so only one release or candidate is in progress at a time. A different choice for a PR that is already open is made by closing that PR first.
 4. It records the SHA of `release/v<V>` on the remote, or that the branch is absent.
-5. If an open PR from `<owner>:release/v<V>` exists, it returns that PR's URL and changes nothing. A re-run computes the same `V`, because the tags it reads have not changed.
-6. Otherwise it branches from the base branch's tip and runs `set-workspace-version V`.
+5. **Reuse a current PR.** If an open PR from `<owner>:release/v<V>` exists, and its branch is one commit whose only parent is the base branch's current tip, it returns that PR's URL and changes nothing. A re-run computes the same `V`, because the tags it reads have not changed.
+6. Otherwise it branches from the base branch's tip and runs `set-workspace-version V`. This covers a new PR, a branch left by a failed run, and an open PR whose branch no longer sits on the tip, because `main` moved or someone used **Update branch**. In that last case the cut runs again on the current `[Unreleased]`, so entries merged since the first run land in the release's section.
 7. It commits as `Release v<V>`. The commit author defaults to `github-actions[bot]`, and the caller can override it with the `git-user-name` and `git-user-email` inputs.
-8. It pushes the branch with `--force-with-lease=refs/heads/release/v<V>:<the SHA from step 4>`, where an empty value means the branch must still be absent. Then it opens a PR titled `Release v<V>`. Its body starts with the choice and the computed version, for example `minor: 1.4.1-dev to 1.5.0`, followed by the new changelog section for a release, or by the `[Unreleased]` section for a candidate.
+8. It pushes the branch with `--force-with-lease=refs/heads/release/v<V>:<the SHA from step 4>`, where an empty value means the branch must still be absent. If a PR is open, it updates that PR's body and reports in the job summary that the branch was rebuilt, which replaces any commits pushed to it by hand. Otherwise it opens a PR titled `Release v<V>`. The body starts with the choice and the result, for example `minor: v1.4.0 to 1.5.0`, followed by the new changelog section for a release, or by the `[Unreleased]` section for a candidate.
 9. If the push is rejected, or GitHub answers the PR request with 422, it looks for the open PR again. If it finds one, it returns that PR's URL. Otherwise it fails.
 
-Maintainers check the version and edit the changelog in that PR as needed, then squash-merge it. A wrong choice is fixed by closing the PR and running the workflow again.
+Maintainers check the version and squash-merge the PR. Changelog wording belongs in ordinary PRs before the release starts, because a refresh rebuilds the release branch. When `main` moves while the PR waits, a maintainer runs the workflow again with the same choice instead of using **Update branch**.
 
-The action owns its branches: `release/v<V>` here, and `release/start-<N>` in `finish-release`. If an earlier run pushed the branch but failed to open the PR, a re-run replaces the branch and opens the PR. Once a PR is open, a later run returns its URL and doesn't push. The lease also covers two runs that overlap: if the other run pushed or opened the PR after step 4, this run's push is rejected and nothing is overwritten. EdgeZero's workflow also serializes these runs in a concurrency group.
+The action owns its branches: `release/v<V>` here, and `release/start-<N>` in `finish-release`. The lease covers two runs that overlap: if the other run pushed or opened the PR after step 4, this run's push is rejected and nothing is overwritten. EdgeZero's workflow also serializes these runs in a concurrency group.
 
 ### `finish-release`
 
@@ -271,12 +268,12 @@ It runs on pushes to the base branch that change `Cargo.toml`, in a concurrency 
    - If `B` is a release or candidate version, `v<B>` does not exist, and `B` differs from `V`, the release or candidate `B` has not finished, and this run fails with a message that names `B`. Every run makes this check, whatever its own `V`. So a retried older run, whether its tree says a development version, an earlier candidate or an earlier release, can't succeed while a newer one waits. A run that was already in progress when the PR merged can fail here too, while the run for that PR still waits in the concurrency group. That failure is expected, and a re-run after that run finishes passes. When `B` equals `V`, the run continues, and step 3 decides whether this push is the one that set `V`.
    - If `V` is a development version, there is nothing to tag, and the run stops.
 3. **Tag.**
-   - If `v<V>` already exists, the `Cargo.toml` at that tag must say `V`, or the run fails. A matching tag means an earlier run got this far, so the step is done. This also covers later pushes while `main` keeps a candidate version.
+   - If `v<V>` already exists, the `Cargo.toml` at that tag must say `V`, or the run fails. A matching tag means an earlier run got this far, so the step is done.
    - If the tag is absent, the `X.Y.Z` part of `V` must be greater than the newest release tag, or the run fails. That check stops `main` at `0.1.0` today from producing a `v0.1.0` tag, and stops a candidate of a version that is already released.
    - The push must also be the one that set `V`. The action reads the push's `before` commit from `GITHUB_EVENT_PATH`, fetches it, and fails unless its workspace version differs from `V`. `before` is the base branch tip before the push, so this holds whether the PR was squashed, rebased with several commits, or merged with a merge commit. A re-run keeps the same event and passes too. Without this check, a later commit that changes `Cargo.toml` before the tagging run has tagged would get the tag. The failure message names `V` and says to re-run the run of the push that set it. A `before` of all zeros fails.
    - Then it creates a lightweight tag `v<V>` at `GITHUB_SHA` and pushes it.
-4. **GitHub release.** When `create-release` is `true` and no release exists for `v<V>`, it creates one. Its notes come from the changelog at the tag's commit, fetched as `v<V>`, so a later run in the candidate window still uses the tagged text. For a release version, they are the section for `V`. For a candidate version, they are the `[Unreleased]` section, and the release is marked as a prerelease. If GitHub answers 422, it checks again and accepts a release that now exists. Trusted Server passes `false`, because its own publisher creates the release with the signed binaries and refuses to run if one exists.
-5. **Next development version.** Only for a release version. The next version `N` is `X.Y.(Z+1)-dev` of `V`. It records the remote SHA of `release/start-<N>`, then reads the base branch's current `Cargo.toml` from the remote. If that no longer says `V`, or an open PR from `<owner>:release/start-<N>` exists, it does nothing. Otherwise it branches from the base branch's tip, runs `set-workspace-version <N>`, commits, pushes with the lease from `open-release-pr`, and opens a PR titled `Start <N> development`. A rejected push or a 422 gets the same second lookup as in `open-release-pr`. After a candidate, this step does nothing, and `main` keeps the candidate version.
+4. **GitHub release.** When `create-release` is `true` and no release exists for `v<V>`, it creates one. Its notes come from the changelog at the tag's commit, fetched as `v<V>`, so a later run still uses the tagged text. For a release version, they are the section for `V`. For a candidate version, they are the `[Unreleased]` section, and the release is marked as a prerelease. If GitHub answers 422, it checks again and accepts a release that now exists. Trusted Server passes `false`, because its own publisher creates the release with the signed binaries and refuses to run if one exists.
+5. **Next development version.** For a release and for a candidate alike, the next version `N` is `X.Y.(Z+1)-dev`, from the `X.Y.Z` part of `V`. It records the remote SHA of `release/start-<N>`, then reads the base branch's current `Cargo.toml` from the remote. If that no longer says `V`, or an open PR from `<owner>:release/start-<N>` exists, it does nothing. Otherwise it branches from the base branch's tip, runs `set-workspace-version <N>`, commits, pushes with the lease from `open-release-pr`, and opens a PR titled `Start <N> development`. A rejected push or a 422 gets the same second lookup as in `open-release-pr`. The lease on the recorded SHA lets it replace a merged branch of the same name, which happens when a candidate and then its release both lead to `N`.
 
 **Recovering a run.** With the default queue, a concurrency group keeps one pending run and cancels an older pending run when a new one arrives. A tagging run that was cancelled while it waited, or that failed, is recovered by re-running that run. Its event is still the push that set the version, so step 3 passes. Until then, every later run on the base branch, and every retried older run, fails at step 2 or 3 with a message naming the version, and `open-release-pr` refuses to start the next release or candidate. GitHub's `queue: max` would keep every pending run, but the pinned actionlint 1.7.7 rejects that key. The workflows can adopt it after an actionlint upgrade.
 
@@ -315,8 +312,8 @@ This section is based on reading Trusted Server's repository, plus the version-b
 
 Adoption has to happen in this order:
 
-1. **`## [Unreleased]` exists.** PR #1799, as written, removes it. If #1799 merges, the heading has to come back before adoption, because `set-workspace-version` fails without it.
-2. **`main` moves to a development version first.** Trusted Server's `main` says `0.1.0`, below its `v1.0.0` tag, and Dependabot updates its cargo dependencies at `/`. Once `release-finish.yml` exists, every push to `main` that changes `Cargo.toml` runs `finish-release`, and on `0.1.0` that run fails. So `main` must say a development version before `release-finish.yml` lands, or in the same PR. It must be above its newest tag and above every heading in its changelog. With today's changelog, whose headings run from `[1.0.0]` to `[1.2.0]`, decision 3's rule gives `1.2.1-dev`. If #1799 merges first, the headings change, and the owners choose against the changelog as it is then.
+1. **`## [Unreleased]` exists.** It does today, above `## [1.1.0] - 2026-12-17`. `set-workspace-version` fails without it.
+2. **`main` moves to a development version first.** Trusted Server's `main` says `0.1.0`, below its `v1.1.0` tag, and Dependabot updates its cargo dependencies at `/`. Once `release-finish.yml` exists, every push to `main` that changes `Cargo.toml` runs `finish-release`, and on `0.1.0` that run fails. So `main` must say a development version before `release-finish.yml` lands, or in the same PR. Decision 3's rule applied to `v1.1.0` gives `1.1.1-dev`, which is above its newest tag and every heading in its changelog. If it releases again by hand first, the rule applies to that tag instead.
 3. **Publication decides who creates the GitHub release.** Its publisher runs only when `RELEASE_PUBLICATION_ENABLED` is `'true'`, and today nothing sets it. Until it does, a tag run only builds. With `create-release: false`, nobody creates the release. Either enable publication before the first release through these actions, or create the release by hand after the tag run. Don't create a draft in advance: the publisher refuses to run when a release or draft exists.
 4. **Hand-made candidate tags stop** before `verify-release-tag` lands, because it then checks every `v` tag, and today's hand-made candidate tags do not match the manifest. Integration-branch previews need another trigger, such as a dispatched build of the branch. That choice belongs to Trusted Server's owners.
 
@@ -331,7 +328,7 @@ Its workflows:
 
 ### Versioning the actions
 
-The actions ship inside EdgeZero's tags. Changes to their inputs or behavior go in EdgeZero's changelog under the same semver rules as the crates. A downstream project pins them by full commit SHA, which `check-action-pins.sh` accepts, or by tag. A SHA is the recommendation, because these actions receive write tokens and a SHA doesn't depend on the tag rulesets. No EdgeZero tag contains the actions until the first release they produce, `v1.1.0`. A downstream project that wants them earlier pins the merge commit's SHA.
+The actions ship inside EdgeZero's tags. Changes to their inputs or behavior go in EdgeZero's changelog under the same semver rules as the crates. A downstream project pins them by full commit SHA, which `check-action-pins.sh` accepts, or by tag. A SHA is the recommendation, because these actions receive write tokens and a SHA doesn't depend on the tag rulesets. No EdgeZero tag contains the actions until the first release through the process. A downstream project that wants them earlier pins the merge commit's SHA.
 
 ### Token
 
@@ -353,20 +350,21 @@ Add `version` to the `#[command(...)]` attribute at `crates/edgezero-cli/src/arg
 
 Two new guide pages and four edits. Each page is written for one reader.
 
-- **`docs/guide/versioning.md`, for people who use EdgeZero.** It lands in the first implementation PR, with the `1.0.1-dev` alignment, so `main` never says a `-dev` version that no page explains. It states the policy:
-  - EdgeZero follows Semantic Versioning 2.0.0. Its public API, which semver covers, is the public Rust API of the workspace crates other than `edgezero-test-harness`, the `edgezero.toml` manifest format, the `edgezero` CLI's commands and flags, and the inputs and outputs of the composite actions under `.github/actions/`. A breaking change to any of them means a major release. That list is my proposal for the owner to confirm.
-  - What each kind of version means: `X.Y.Z` is a release, `X.Y.Z-rc.N` is a candidate for `X.Y.Z` cut from `main`, and `X.Y.Z-dev` is unreleased work on `main` after the release `X.Y.(Z-1)`. No tag ever carries `-dev`.
-  - The order, `1.4.0` < `1.4.1-dev` < `1.4.1` < `1.5.0-rc.1` < `1.5.0`, and that a build of `main` after a candidate reports the candidate's version until the next one.
+- **`docs/guide/versioning.md`, for people who use EdgeZero.** It lands in the first implementation PR, with the `1.0.2-dev` alignment, so `main` never says a `-dev` version that no page explains. It states the policy:
+  - EdgeZero follows Semantic Versioning 2.0.0. Its public API, which semver covers, is the public Rust API of the workspace crates other than `edgezero-test-harness`, the `edgezero.toml` manifest format, the `edgezero` CLI's commands and flags, and the inputs and outputs of the composite actions under `.github/actions/`. A breaking change to any of them means a major release. The owner accepted this list on 2026-12-18.
+  - What each kind of version means: `X.Y.Z` is a release, `X.Y.Z-rc.N` is a candidate for `X.Y.Z` cut from `main`, and `X.Y.Z-dev` is unreleased work on `main` after the tag for `X.Y.(Z-1)` or a candidate of it. No tag ever carries `-dev`.
+  - The order, `1.4.0` < `1.4.1-dev` < `1.4.1` < `1.5.0-rc.1` < `1.5.0`, and that after a candidate of `1.5.0`, `main` says `1.5.1-dev` until the release, although `1.5.0` is not out yet.
   - How to pin: a release tag, `tag = "v1.1.0"`, for normal use; a candidate tag to try a release early; `rev = "<sha>"` for unreleased work. A `version` key next to `git` fails on `-dev` and candidate versions (see Gotchas), so the examples use none. Actions are pinned by full SHA with the tag in a comment.
   - `edgezero --version`, the changelog (`CHANGELOG.md`, Keep a Changelog) and the GitHub releases as the places to read what a version holds.
-  - That tags are never moved or deleted, and that tags from before this policy are irregular: `v1.0.0` and older say `0.1.0`, and the `v0.0.12-rc-*` tags and `ts-axum-rc-20261111` are integration previews.
+  - That tags are never moved or deleted, and that tags from before this policy are irregular: `v1.0.1` and older say `0.1.0`, `v1.0.1` is a patch tag that shipped breaking changes, and the `v0.0.12-rc-*` tags and `ts-axum-rc-20261111` are integration previews.
 - **`docs/guide/release-actions.md`, for maintainers of EdgeZero and of projects that adopt the actions.** It lands in the second implementation PR, with the workflows.
-  - How to cut a release: run `release-prepare.yml`, choose `patch`, `minor` or `major` from what `[Unreleased]` lists (only fixes, any addition, any breaking change), check the version and edit the changelog in the PR, merge it, then merge the `Start <N> development` PR.
-  - How to cut a candidate: the same run with `prerelease` set, and what `main` says afterwards.
+  - How to cut a release: get the changelog wording right in ordinary PRs, run `release-prepare.yml`, choose `patch`, `minor` or `major` from what `[Unreleased]` lists (only fixes, any addition, any breaking change), check the version in the PR, merge it, then merge the `Start <N> development` PR.
+  - How to cut a candidate: the same run with `prerelease` set.
+  - What to do when `main` moves while the release PR waits: run the workflow again with the same choice, not **Update branch**.
   - How to recover a cancelled or failed tagging run, and what a wrong tag takes to fix.
   - The requirements on a calling repository from this spec, the App and `release` environment setup, and one workflow example per action, pinned by full SHA with the tag in a comment, with the reason: the actions receive write tokens.
   - Trusted Server's adoption, in the order above, as the worked example.
-  - That no tag before `v1.1.0` contains the actions.
+  - That no tag before the first release through the process contains the actions.
 - **Edits.**
   - `docs/guide/cli-reference.md` documents `edgezero --version`, in the first implementation PR.
   - `docs/guide/deploy-github-actions.md` and `docs/guide/deploy-action-adoption.md` say once, where `@<ref>` first appears, that `<ref>` is the full SHA of a release tag, and link to the versioning page.
@@ -378,28 +376,29 @@ Two new guide pages and four edits. Each page is written for one reader.
 ### Rollout
 
 1. This spec.
-2. The first implementation PR, "Part of #584": `set-workspace-version` and `version-core`. In the same PR, EdgeZero uses the new script to set `main` to `1.0.1-dev`, switches the changelog headings, cuts the `1.0.0` section, adds `edgezero --version`, and adds the versioning page and the CLI reference entry.
+2. The first implementation PR, "Part of #584": `set-workspace-version` and `version-core`. In the same PR, EdgeZero uses the new script to set `main` to `1.0.2-dev`, switches the changelog headings and splits the text into `[1.0.0]`, `[1.0.1]` and `[Unreleased]`, adds `edgezero --version`, and adds the versioning page and the CLI reference entry.
 3. The repository settings above, by an org admin.
 4. The second implementation PR, "Part of #584": `open-release-pr`, `finish-release` and `verify-release-tag`, EdgeZero's three workflows, the release guide and the pin notes in the deploy guides. It merges after the settings exist and after a trial on a fork.
-5. The first release through the process, `minor` from `1.0.1-dev`, which is `v1.1.0`. It is the first tag that contains the actions. #584 closes after it.
+5. The first release through the process. Its size follows `[Unreleased]` at that time: the actions and `edgezero --version` alone make it at least `minor`, `v1.1.0`, and a breaking entry makes it `major`, `v2.0.0`. It is the first tag that contains the actions. #584 closes after it.
 
-`main` must say `1.0.1-dev` before the workflows land. The lower-bound check in `finish-release` still covers a mistake in that order.
+`main` must say `1.0.2-dev` before the workflows land. The lower-bound check in `finish-release` still covers a mistake in that order.
 
 ## Gotchas
 
-- **Unbumped window.** Between the release PR merging and the `Start <N> development` PR merging, `main` says `V` while it moves past the tag. Merge the bump PR before anything else. A run of `finish-release` on a later commit in that window finds `v<V>` and does nothing. If the tag is still missing, that run fails, as described under recovery.
-- **Candidate window.** After a candidate, `main` says `X.Y.Z-rc.N` while later PRs merge, so a build of `main` reports the candidate's version without being the candidate. The window ends with the next candidate or the release. The tag is the way to get the candidate itself.
+- **Unbumped window.** Between a release or candidate PR merging and its `Start <N> development` PR merging, `main` says `V` while it moves past the tag. Merge the bump PR before anything else. A run of `finish-release` on a later commit in that window finds `v<V>` and does nothing. If the tag is still missing, that run fails, as described under recovery.
+- **After a candidate, `main` sorts above the coming release.** After `v1.5.0-rc.1`, `main` says `1.5.1-dev`, which semver orders above `1.5.0`. The release of `1.5.0` moves `main` from `1.5.1-dev` down to `1.5.0` for one commit, and its bump PR moves it back to `1.5.1-dev`. Nothing in the actions compares `main`'s version with the next release, so this costs nothing but the reading.
+- **Stale release PR.** `main` requires a branch to be up to date before it merges. If another PR merges while a release PR waits, running the workflow again with the same choice rebuilds the release branch on the new tip and cuts the changelog again. **Update branch** would instead leave the newer entries under `[Unreleased]` in the tagged commit, outside the release's section and notes. Commits pushed to the release branch by hand are replaced by a refresh.
 - **Choosing the size is a person's job.** `patch` is right only when `[Unreleased]` lists fixes alone. A patch release comes from `main`, so it ships everything merged since the last tag, features included, and a `patch` choice over new features breaks semver. New features need `minor`, and breaking changes need `major`. The release guide says so, the PR body shows the choice next to the changelog, and nothing checks it automatically (see Follow-ups).
 - **Prerelease versions and version requirements.** A requirement like `"1.1"` does not match `1.1.1-dev` or `1.2.0-rc.1` ([Cargo book, pre-releases](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html)). Every internal dependency is a path dependency with no version requirement, so nothing inside the repo changes. Cargo also checks a `version` key written next to `git` against the dependency's manifest. A user who writes `{ git = "...", branch = "main", version = "1.1" }` would therefore get an error on a `1.1.1-dev` `main`. That consequence is inferred from the Cargo book and not tested. Users who pin a tag or a `rev` without a `version` key are unaffected, as Trusted Server does today. The documentation shows pins without a `version` key.
-- **Older irregular tags.** `ts-axum-rc-20261111` has no `v`, and every lookup ignores it. The `v0.0.12-rc-*` tags look like candidate tags but don't match the candidate pattern, and they say `0.1.0`. They stay as they are. No lookup reads them, including the one that picks `N`, and `verify-release-tag` runs only when a tag is pushed, so it never reads them.
-- **`v1.0.0` keeps saying `0.1.0`.** `verify-release-tag` runs only on new tags, so it never reads `v1.0.0`.
+- **Older irregular tags.** `ts-axum-rc-20261111` has no `v`, and every lookup ignores it. The `v0.0.12-rc-*` tags look like candidate tags but don't match the candidate pattern, and they say `0.1.0`. They stay as they are. No lookup reads them, including the ones that find the newest tag and pick `N`, and `verify-release-tag` runs only when a tag is pushed, so it never reads them.
+- **`v1.0.0` and `v1.0.1` keep saying `0.1.0`.** `verify-release-tag` runs only on new tags, so it never reads them.
 - **A tag that is wrong can't be fixed in place.** The update-and-deletion ruleset has no bypass actors. Removing a bad tag takes an admin who disables that ruleset first, and the change appears in the ruleset history.
 
 ## Follow-ups
 
 - **Pin the generator.** With the version trustworthy, `edgezero new` can write `tag = "v<CARGO_PKG_VERSION>"` into the git fallback for a release build and `branch = "main"` for a `-dev` build. A generated project would then build against the EdgeZero that scaffolded it.
 - **Downstream pin updates.** When EdgeZero releases, something should open a PR that moves Trusted Server's `tag = "v1.0.0"` pins to the new tag.
-- **Trusted Server adoption.** Its own PR in its repository, after `v1.1.0` exists, following the Trusted Server section above.
+- **Trusted Server adoption.** Its own PR in its repository, after EdgeZero's first release through the process, following the Trusted Server section above.
 - **Check the release size.** `cargo-semver-checks` against the newest release tag could refuse a `patch` or `minor` choice when the public Rust API breaks.
 - **`queue: max`.** Adopt it in the release workflows once the pinned actionlint accepts it.
 - **Maintenance branches.** If a release line ever needs fixes without the rest of `main`, that needs a per-line lower bound and a next-version rule for a non-default `base-branch`.
@@ -408,15 +407,16 @@ Two new guide pages and four edits. Each page is written for one reader.
 ## Verification
 
 - Action tests run with no network, against a path-only fixture workspace and a bare git remote, with `curl` faked. Every clone that claims to be shallow uses a `file://` URL, because git ignores `--depth` for a plain path. The tests are registered in `.github/actions/deploy-core/tests/run.sh`, in the public-surface test and in the environment-scrub test, like the other actions.
-- `set-workspace-version 1.0.1-dev` on EdgeZero: `git diff --stat` lists `Cargo.toml` and the six lockfiles, and every `--locked` CI gate passes.
-- Workflows, on a fork with its own test App, a `release` environment, a copy of the `main` ruleset with required checks, and both tag rulesets:
+- `set-workspace-version 1.0.2-dev` on EdgeZero: `git diff --stat` lists `Cargo.toml` and the six lockfiles, and every `--locked` CI gate passes.
+- Workflows, on a fork with its own test App, a `release` environment, a copy of the `main` ruleset including its up-to-date requirement, and both tag rulesets:
   - after a release PR merges, a lightweight tag points at the squash commit on `main`.
   - the release notes match the changelog section.
   - the bump PR opens with `X.Y.(Z+1)-dev`, and its required checks start without an approval.
-  - a candidate run opens `Release vX.Y.Z-rc.1`. After it merges, the tag points at the merge commit, a GitHub prerelease exists, no bump PR opens, and `main` keeps the candidate version. A second candidate gets `rc.2`, and the release that follows gets `X.Y.Z`.
+  - a candidate run opens `Release vX.Y.Z-rc.1`. After it merges, the tag points at the merge commit, a GitHub prerelease exists, and the bump PR opens with `X.Y.(Z+1)-dev`. A second candidate gets `rc.2`, and the release that follows gets `X.Y.Z`.
+  - a PR merged while a release PR waits makes the release PR stale. Running the workflow again rebuilds it on the new tip, and the release's section includes the newer entries.
   - a cancelled tagging run, re-run after a later `Cargo.toml` commit, still tags the commit that set the version, and the later commit's run fails naming the version.
   - re-running each workflow after it succeeds changes nothing.
-  - a hand-made `v*` tag, and an attempt to move `v1.1.0`, are both rejected.
+  - a hand-made `v*` tag, and an attempt to move a release tag, are both rejected.
 - `edgezero --version` prints the manifest version, and `edgezero healthcheck ... --version <n>` still parses (unit tests, plus one manual run on the built binary).
 - `npm run lint`, `npm run format` and `npm run build` in `docs/` pass with the new pages.
-- The real `v1.1.0` release, through the process, closes #584.
+- The first release through the process closes #584.
