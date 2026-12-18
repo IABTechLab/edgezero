@@ -182,6 +182,8 @@ The actions live next to the deploy actions, so a downstream project pins them t
 
 A maintainer can also run `.github/actions/set-workspace-version/scripts/set-workspace-version.sh <version>` from a checkout.
 
+`open-release-pr` and `finish-release` run that script directly, as a child process, with `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STEP_SUMMARY` and the token removed from its environment. Otherwise its own `version` output would land in the caller's output file and overwrite the caller's `version`, for example `finish-release`'s `1.1.0` with the bump's `1.1.1-dev`. Removing the token keeps it out of Cargo's environment and logs. It is not an isolation boundary: the script runs on the base branch's own tree, which passed review, and nothing unreviewed runs in the step.
+
 ### What a calling repository needs
 
 The actions work in any repository that meets these conditions:

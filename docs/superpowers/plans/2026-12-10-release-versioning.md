@@ -43,6 +43,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 - Checkouts use `persist-credentials: false`. Inputs reach scripts through `env:` and are never interpolated into `run:`. zizmor must stay clean.
 - Composite steps run `exec "$GITHUB_ACTION_PATH/scripts/<name>.sh"`, as `require-github-environment` does. Each script finds its siblings from its own path, never from `GITHUB_ACTION_PATH`: `script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"`. It sources `$script_dir/../../version-core/scripts/version-lib.sh` and `$script_dir/../../deploy-core/scripts/common.sh`.
 - Step outputs are written only with `append_output <name> "<value>"` from `deploy-core/scripts/common.sh`. `test_action_output_contracts` greps each step script for that exact call.
+- Another action runs `set-workspace-version.sh` only as `env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY -u EDGEZERO__VERSION__GITHUB_TOKEN "$script_dir/../../set-workspace-version/scripts/set-workspace-version.sh" <version>`, so its `version` output cannot overwrite the caller's.
 - Credentials:
   - every `ls-remote`, `fetch` and `push` goes through `vc_git`, which sets `http.$GITHUB_SERVER_URL/.extraheader` for that one command through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`.
   - the token and its base64 header value never appear in any command's arguments or in `.git/config`.
@@ -188,7 +189,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 **Interfaces:**
 - Consumes: from Task 1, `vc_is_release_version`, `vc_is_dev_version`, `vc_is_candidate_version`, `vc_read_workspace_version`, `vc_write_workspace_version`, `vc_check_inheritance`, `vc_check_members`, `vc_preflight_changelog`, `vc_refresh_lockfiles` and `vc_cut_changelog`.
 - Produces:
-  - `set-workspace-version.sh <version>`, run from the repository root. It reads `EDGEZERO__VERSION__CHANGELOG` (default `CHANGELOG.md`, where empty means skip) and `EDGEZERO__VERSION__RELEASE_DATE` (default today's UTC date). Tasks 3 to 5 call it.
+  - `set-workspace-version.sh <version>`, run from the repository root. It reads `EDGEZERO__VERSION__CHANGELOG` (default `CHANGELOG.md`, where empty means skip) and `EDGEZERO__VERSION__RELEASE_DATE` (default today's UTC date). Task 3 runs it by hand. Tasks 4 and 5 run it in the `env -u` form from Global Constraints.
   - The action has inputs `version` (required) and `changelog` (default `CHANGELOG.md`), and output `version`, written with `append_output version`.
 
 - [ ] **Step 1: Write the failing tests in `tests/run.sh`.**
@@ -286,6 +287,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   - `a branch that moves after the lookup is not overwritten`: `FAKE_GIT_BEFORE_PUSH` pushes another commit to `release/v1.1.0`. The push is rejected, the remote keeps that commit, and the run returns the PR the fake serves on the second lookup.
   - `a 422 on the PR request returns the PR found on the second lookup`
   - `the token stays out of arguments and .git/config`: the git shim and fake `curl` logs have no `ARGV-LEAK`, and `git config --get-regexp extraheader` prints nothing.
+  - `the nested call leaves the step outputs alone`: after `minor opens Release v1.1.0`, the file at `GITHUB_OUTPUT` has exactly two lines, `version=1.1.0` and `pr-url=<the PR URL>`.
 - [ ] **Step 2: Run them and confirm they fail.**
   Run: `bash .github/actions/open-release-pr/tests/run.sh`
 - [ ] **Step 3: Implement the script and `action.yml` in the spec's order.** A PR is current when the branch tip, fetched with `--depth 1`, has exactly one parent from `vc_commit_parents` and it equals `vc_remote_ref_sha refs/heads/<base>`.
@@ -335,6 +337,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   - `skips the bump PR when one is open`
   - `re-run after a failed bump PR request replaces the branch and opens the PR`
   - `the token stays out of arguments and .git/config`, as in Task 4.
+  - `the nested bump leaves the step outputs alone`: after a run that opens `Start 1.1.1-dev development`, the only `version=` line in the file at `GITHUB_OUTPUT` is `version=1.1.0`, and it has `tag=v1.1.0`, `tag-created=true` and a `next-version-pr-url=` line.
 - [ ] **Step 2: Run them and confirm they fail.**
   Run: `bash .github/actions/finish-release/tests/run.sh`
 - [ ] **Step 3: Implement the five steps in the spec's order.** Each step checks whether its result exists before acting. Step 4 reads the changelog with `vc_file_at_ref v<V> <changelog>`.
