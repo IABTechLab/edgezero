@@ -1,6 +1,6 @@
 //! Tooling commands: `edgezero env` and `edgezero tools …`.
 //!
-//! These are parsed by [`ToolingCli`] before the normal [`crate::args::Args`]
+//! These are parsed by [`crate::tooling::ToolingCli`] before the normal [`crate::args::Args`]
 //! parser, so [`crate::args::Command`] stays unchanged and downstream CLIs
 //! that match on it exhaustively keep compiling. See
 //! `docs/guide/mise-apps.md` for how mise tasks and plugins call them.
