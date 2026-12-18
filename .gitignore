@@ -92,3 +92,4 @@ axum.toml
 # --- mise ---
 # Personal mise overrides; the committed config is mise.toml.
 mise.local.toml
+mise.local.lock
