@@ -3269,7 +3269,7 @@ source = "target/wasm32-wasip2/release/demo.wasm"
             assert!(
                 (error.starts_with("failed to load ") || error.starts_with("inspect "))
                     && error.contains("missing-manifest.toml"),
-                "expected normal manifest loading: {error}"
+                "expected normal manifest loading diagnostic"
             );
         }
     }
