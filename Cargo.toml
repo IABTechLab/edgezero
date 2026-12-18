@@ -104,7 +104,7 @@ simd-adler32 = { version = "=0.3.10", default-features = false }
 # `config push --adapter spin` writer to write into Spin's local KV
 # file (`<spin.toml dir>/.spin/sqlite_key_value.db`) using the schema
 # vendored from spinframework/spin's `crates/key-value-spin/src/store.rs`.
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 ryu = "1"
 serde = { version = "1", features = ["derive"] }
