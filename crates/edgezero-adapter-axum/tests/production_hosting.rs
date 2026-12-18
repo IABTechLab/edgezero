@@ -375,10 +375,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Server {
         fn drop(&mut self) {
             let _killed = self.child.kill();
@@ -2863,7 +2859,7 @@ mod tests {
             server.addr(),
             "GET /geo-abort HTTP/1.1\r\nHost: fixture\r\nForwarded: for=192.0.2.238\r\nConnection: close\r\n\r\n",
         );
-        assert!(rejected.is_empty());
+        assert_eq!(rejected, "");
         let untrusted = geo_response(&server, "Forwarded: for=unknown\r\n");
         assert_eq!(untrusted["geo"]["status"], "missing_reader_ip");
         assert_eq!(untrusted["kv_reads"], country_only["kv_reads"]);

@@ -93,7 +93,7 @@ impl AwsPreparation {
         } else {
             let budget = self.dynamodb_budget(settings)?;
             let result = timeout(budget, async {
-                let shared = aws_config::defaults(BehaviorVersion::v2026_01_12())
+                let shared = aws_config::defaults(BehaviorVersion::v2026_11_17())
                     .region(Region::new(settings.region.clone()))
                     .load()
                     .await;

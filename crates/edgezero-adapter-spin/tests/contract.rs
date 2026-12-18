@@ -760,10 +760,6 @@ mod tests {
             }
         }
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -2565,3 +2561,27 @@ mod outbound_contract_tests {
         assert!(oversized.provider_failure_detail().is_some());
     }
 }
+
+#[cfg(test)]
+#[cfg(all(feature = "spin", target_arch = "wasm32"))]
+mod timing_tests {
+    #[test]
+    fn request_timing_clock_handle_and_attachment_work_on_runtime() {
+        super::request_timing_tests::clock_handle_and_attachment_work_on_runtime();
+    }
+
+    #[test]
+    fn request_timing_clock_advances_in_wasmtime_harness() {
+        use std::time::{Duration, SystemTime};
+
+        let deadline = SystemTime::now() + Duration::from_secs(2);
+        super::request_timing_tests::clock_advances_on_local_runtime(|| {
+            SystemTime::now() >= deadline
+        });
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "spin", target_arch = "wasm32"))]
+#[path = "../../edgezero-core/tests/support/request_timing.rs"]
+mod request_timing_tests;

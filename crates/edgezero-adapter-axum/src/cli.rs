@@ -1,32 +1,50 @@
+#![expect(
+    clippy::self_named_module_files,
+    reason = "the workspace denies both contradictory module-file conventions; retain its self-named-file convention"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "group adapter CLI lifecycle methods and their helpers by responsibility"
+)]
+
+use crate::secret_env::secret_env_var;
+use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use ctor::ctor;
-use edgezero_adapter::cli_support::{
-    find_manifest_upwards, find_workspace_root, path_distance, read_package_name,
+use edgezero_adapter::cli_support;
+use edgezero_adapter::env_file::{
+    EDGEZERO_PROVISION_HEADER, append_lines_dedup_with_header, reject_symlink_components,
+    reject_symlinked_target,
 };
+use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
-    Adapter, AdapterAction, AdapterExecutionTarget, AdapterPushContext, ProvisionStores,
-    ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
+    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
+    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
     ManifestSpec, ReadmeInfo, TemplateRegistration, register_adapter_blueprint,
 };
-use edgezero_core::addr;
-use edgezero_core::manifest::ManifestLoader;
-use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
-use toml::Value;
-use walkdir::WalkDir;
 
-use crate::native_build::NativeCargoSelection;
-use crate::secret_env::secret_env_var;
+mod provision_local;
+mod run;
 
+// `axum.toml` is intentionally absent from the scaffold registration.
+// It is written by the scaffold-time provision loop that runs
+// immediately after file emission (see `generator.rs`
+// `provision_all_selected_adapters` -> `Adapter::synthesise_baseline_manifest`
+// -> `run::synthesise_axum_toml`). Registering a scaffold template
+// here would cause `axum.toml` to be created before provision runs;
+// provision's `write_baseline_to_disk` skips files that already
+// exist (spec § "Adapter manifests are gitignored"), so the two
+// baselines would diverge — the scaffold template would win at
+// `edgezero new`, but the synthesiser would win on a clean clone.
+// Keep this single-source: only the synthesiser writes `axum.toml`.
 static AXUM_TEMPLATE_REGISTRATIONS: &[TemplateRegistration] = &[
     TemplateRegistration {
         name: "axum_Cargo_toml",
@@ -35,10 +53,6 @@ static AXUM_TEMPLATE_REGISTRATIONS: &[TemplateRegistration] = &[
     TemplateRegistration {
         name: "axum_src_main_rs",
         contents: include_str!("templates/src/main.rs.hbs"),
-    },
-    TemplateRegistration {
-        name: "axum_axum_toml",
-        contents: include_str!("templates/axum.toml.hbs"),
     },
 ];
 
@@ -50,10 +64,6 @@ static AXUM_FILE_SPECS: &[AdapterFileSpec] = &[
     AdapterFileSpec {
         template: "axum_src_main_rs",
         output: "src/main.rs",
-    },
-    AdapterFileSpec {
-        template: "axum_axum_toml",
-        output: "axum.toml",
     },
 ];
 
@@ -73,6 +83,9 @@ static AXUM_DEPENDENCIES: &[DependencySpec] = &[
 ];
 
 static AXUM_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
+    local_ignore_patterns: &["axum.toml"],
+    tool_pins: &[],
+    install_notes: &[],
     id: "axum",
     display_name: "Axum",
     crate_suffix: "adapter-axum",
@@ -83,15 +96,24 @@ static AXUM_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
     extra_dirs: &["src"],
     dependencies: AXUM_DEPENDENCIES,
     manifest: ManifestSpec {
+        adapter_defaults: "",
         manifest_filename: "axum.toml",
         build_target: "native",
         build_profile: "dev",
         build_features: &[],
     },
     commands: CommandTemplates {
+        // Omit the `[adapters.axum.commands]` shell block: a shell override
+        // would take precedence over the registry dispatch and run cargo by
+        // package name, bypassing `axum.toml` (its `crate_dir` in
+        // particular). With no block, `build`/`serve` route through the
+        // axum.toml-aware registry adapter. These strings are unused while
+        // `emit_commands` is false; kept for parity with the other
+        // blueprints.
         build: "cargo build -p {crate}",
         serve: "cargo run -p {crate}",
         deploy: "# configure deployment for Axum",
+        emit_commands: false,
     },
     logging: LoggingDefaults {
         endpoint: None,
@@ -113,29 +135,9 @@ static AXUM_ADAPTER: AxumCliAdapter = AxumCliAdapter;
 
 struct AxumCliAdapter;
 
-#[derive(Debug)]
-struct AxumProject {
-    addr: SocketAddr,
-    axum_host: Option<String>,
-    axum_manifest: PathBuf,
-    axum_port: Option<u16>,
-    build_features: Vec<String>,
-    cargo_manifest: PathBuf,
-    crate_dir: PathBuf,
-    crate_name: String,
-    env_host: Option<String>,
-    env_port: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct EdgezeroAxumConfig {
-    host: Option<String>,
-    port: Option<u16>,
-}
-
 #[expect(
     clippy::missing_trait_methods,
-    reason = "axum has no validate_app_config_keys / validate_adapter_manifest requirements; those two trait defaults are intentionally inherited. `validate_typed_secrets` IS overridden below (each `#[secret]` value must map to one `EDGEZERO__SECRETS__<KEY>` env var). `read_config_entry` delegates to `read_config_entry_local` (axum is local-only). `single_store_kinds` explicitly supports multiple IDs for all kinds."
+    reason = "inherit the pinned deployment default and unsupported client-identity validation default"
 )]
 impl Adapter for AxumCliAdapter {
     fn capability(&self, capability: Capability) -> CapabilitySupport {
@@ -172,20 +174,86 @@ impl Adapter for AxumCliAdapter {
         }
     }
 
-    fn execute(&self, action: AdapterAction, args: &[String]) -> Result<(), String> {
+    fn platform_metadata(&self) -> PlatformMetadata {
+        crate::AXUM_PLATFORM
+    }
+
+    fn execute_target(
+        &self,
+        action: AdapterAction,
+        target: &AdapterExecutionTarget,
+        args: &[String],
+    ) -> Result<(), String> {
+        if !matches!(
+            action,
+            AdapterAction::Build | AdapterAction::Serve | AdapterAction::Deploy
+        ) {
+            return Err(format!(
+                "axum adapter does not support pinned target action {action:?}"
+            ));
+        }
+        let manifest = target
+            .platform_manifest()
+            .map_or_else(|| target.app_root().join("axum.toml"), Path::to_path_buf);
+        if !manifest.is_file() {
+            return Err(format!(
+                "pinned axum manifest {} is not a regular file",
+                manifest.display()
+            ));
+        }
+        let exec = AdapterExecContext::from_target(target).with_adapter_manifest(&manifest);
+        self.execute(action, args, &exec)
+    }
+
+    fn manifest_option_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn preflight_deploy(
+        &self,
+        _context: &AdapterDeployContext,
+        _args: &[String],
+        _exec: &AdapterExecContext<'_>,
+    ) -> Result<DeployOwnership, String> {
+        Ok(DeployOwnership::ManifestCommand)
+    }
+    fn finalize_deploy(
+        &self,
+        _context: &AdapterDeployContext,
+        _output: Option<&str>,
+        _exec: &AdapterExecContext<'_>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn validate_config_key_for_target(
+        &self,
+        _logical: &str,
+        _key: &str,
+        _staging: bool,
+        _local: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn execute(
+        &self,
+        action: AdapterAction,
+        args: &[String],
+        ctx: &AdapterExecContext<'_>,
+    ) -> Result<(), String> {
         match action {
             // The axum adapter is the in-process native dev server —
             // there is no remote auth provider to sign in/out of.
-            // This is an explicit no-op.
+            // Per spec this is an explicit no-op.
             AdapterAction::AuthLogin | AdapterAction::AuthLogout | AdapterAction::AuthStatus => {
                 log::info!(
                     "[edgezero] axum has no remote auth surface; `auth` is a no-op for this adapter"
                 );
                 Ok(())
             }
-            AdapterAction::Build => build(args),
-            AdapterAction::Deploy => deploy(args),
-            AdapterAction::Serve => serve(args),
+            AdapterAction::Build => run::build(args, ctx),
+            AdapterAction::Deploy => run::deploy(args),
+            AdapterAction::Serve => run::serve(args, ctx),
             // The Fastly staging lifecycle is Fastly-only.
             AdapterAction::DeployStaging
             | AdapterAction::EmitVersion
@@ -197,45 +265,130 @@ impl Adapter for AxumCliAdapter {
         }
     }
 
-    fn execute_target(
+    fn local_layout(
         &self,
-        action: AdapterAction,
-        target: &AdapterExecutionTarget,
-        args: &[String],
-    ) -> Result<(), String> {
-        match action {
-            AdapterAction::Build => build_target(target, args),
-            AdapterAction::Deploy => deploy(args),
-            AdapterAction::Serve => serve_target(target, args),
-            AdapterAction::AuthLogin
-            | AdapterAction::AuthLogout
-            | AdapterAction::AuthStatus
-            | AdapterAction::DeployStaging
-            | AdapterAction::EmitVersion
-            | AdapterAction::Healthcheck
-            | AdapterAction::Rollback
-            | _ => Err(format!(
-                "axum adapter does not support pinned target action {action:?}"
-            )),
-        }
+        context: &AdapterLocalContext<'_>,
+    ) -> Result<AdapterLocalLayout, String> {
+        let manifest = context.manifest().unwrap_or("axum.toml");
+        Ok(AdapterLocalLayout::new(manifest)
+            .with_artifact(".edgezero/.env", LocalArtifactKind::Env)
+            .with_serve_env(".edgezero/.env"))
     }
 
     fn name(&self) -> &'static str {
         "axum"
     }
 
-    fn platform_metadata(&self) -> PlatformMetadata {
-        crate::AXUM_PLATFORM
+    // Axum has no cloud identifiers to persist across provisions.
+    #[inline]
+    fn deployed_fields(&self) -> &'static [&'static str] {
+        &[]
     }
 
-    fn provision(
+    // Axum's KV / config / secrets each live in their own file — no
+    // logical-id merging across store kinds.
+    #[inline]
+    fn merged_id_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    // Axum has no per-platform adapter manifest to validate — axum.toml
+    // is the runtime's own file, checked at load time by the axum
+    // adapter, not by the CLI. No-op mirrors the trait default.
+    #[inline]
+    fn validate_adapter_manifest(
         &self,
         _manifest_root: &Path,
         _adapter_manifest_path: Option<&str>,
         _component_selector: Option<&str>,
+        _allow_component_refresh: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    // Axum has no adapter-specific key naming constraint on
+    // app-config keys. Trait default no-op.
+    #[inline]
+    fn validate_app_config_keys(&self, _keys: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Axum writes each typed secret as a `# EDGEZERO__SECRETS__<KEY>=` hint into
+    /// `.edgezero/.env`. A key that cannot round-trip through that format
+    /// would emit a line meaning something else: `partner=token` becomes
+    /// `partner=token=`, which every `.env` reader parses back as the key
+    /// `partner` with the value `token=`. Reject those keys here rather
+    /// than writing an unrepresentable file.
+    #[inline]
+    fn validate_typed_secrets(&self, entries: &[TypedSecretEntry<'_>]) -> Result<(), String> {
+        for entry in entries {
+            let key = entry.key_value;
+            let reason = if key.is_empty() {
+                Some("is empty")
+            } else if key.contains('=') {
+                Some("contains `=`")
+            } else if key.contains('\n') || key.contains('\r') {
+                Some("contains a newline")
+            } else if key.trim() != key {
+                Some("has leading or trailing whitespace")
+            } else if key.starts_with('#') {
+                Some("starts with `#`, which `.env` readers treat as a comment")
+            } else {
+                None
+            };
+            if let Some(rejection) = reason {
+                return Err(format!(
+                    "secret key `{key}` (field `{field}`) {rejection}; axum writes typed secrets as \
+                     `<key>=` lines in `.edgezero/.env`, and this key cannot round-trip through \
+                     that format. Rename the key on the `#[secret]` field.",
+                    field = entry.field_name,
+                ));
+            }
+        }
+        let mut claimed: BTreeMap<String, &TypedSecretEntry<'_>> = BTreeMap::new();
+        for entry in entries {
+            let var = secret_env_var(entry.key_value)
+                .map_err(|err| format!("`#[secret]` field `{}`: {err}", entry.field_name))?;
+            if let Some(prev) = claimed.get(&var) {
+                if prev.key_value != entry.key_value {
+                    return Err(format!(
+                        "`#[secret]` field `{prev_field}` (`{prev_value}`) and `#[secret]` field `{this_field}` (`{this_value}`) both read Axum env var `{var}`, which cannot tell them apart. Pick `#[secret]` values whose uppercased forms differ.",
+                        prev_field = prev.field_name,
+                        prev_value = prev.key_value,
+                        this_field = entry.field_name,
+                        this_value = entry.key_value,
+                    ));
+                }
+                continue;
+            }
+            claimed.insert(var, entry);
+        }
+        Ok(())
+    }
+
+    fn provision(
+        &self,
+        manifest_root: &Path,
+        _adapter_manifest_path: Option<&str>,
+        _component_selector: Option<&str>,
         stores: &ProvisionStores<'_>,
-        _dry_run: bool,
-    ) -> Result<Vec<String>, String> {
+        _deployed: Option<&AdapterDeployedState>,
+        mode: ProvisionMode,
+        dry_run: bool,
+    ) -> Result<ProvisionOutcome, String> {
+        match mode {
+            ProvisionMode::Cloud => {}
+            ProvisionMode::Local => {
+                return provision_local::provision(manifest_root, stores, dry_run);
+            }
+            // ProvisionMode is #[non_exhaustive]; explicit error so a
+            // future mode variant doesn't quietly fall through.
+            other => {
+                return Err(format!(
+                    "axum adapter does not implement provision mode {other:?}"
+                ));
+            }
+        }
         //: axum has no remote resources. Print one note per
         // declared store id so the operator sees the CLI heard
         // them — same shape `dry_run` would have, since there is
@@ -257,7 +410,7 @@ impl Adapter for AxumCliAdapter {
             // Axum reads `.edgezero/local-config-<logical>.json`.
             // The platform name is informational here -- the env
             // overlay isn't used for local file paths because the
-            // path encoding is the canonical form.
+            // path encoding is the spec's canonical form.
             let logical = store.logical.as_str();
             out.push(format!(
                 "axum config store `{logical}` reads `.edgezero/local-config-{logical}.json`; nothing to provision"
@@ -272,7 +425,56 @@ impl Adapter for AxumCliAdapter {
         if out.is_empty() {
             out.push("axum has no declared stores to provision".to_owned());
         }
-        Ok(out)
+        Ok(ProvisionOutcome::from_status_lines(out))
+    }
+
+    fn provision_typed(
+        &self,
+        manifest_root: &Path,
+        _adapter_manifest_path: Option<&str>,
+        _component_selector: Option<&str>,
+        typed_secrets: &[TypedSecretEntry<'_>],
+        mode: ProvisionMode,
+        dry_run: bool,
+    ) -> Result<ProvisionOutcome, String> {
+        // Axum has no cloud secret store: cloud is a documented no-op.
+        // Local mode appends inactive `# EDGEZERO__SECRETS__<KEY_UPPER>=`
+        // hints to `.edgezero/.env`. The operator uncomments and fills a hint;
+        // an untouched file must leave the credential missing.
+        // `append_lines_dedup` handles parent-dir creation so
+        // `.edgezero/` gets auto-created on the first-run case.
+        if !matches!(mode, ProvisionMode::Local) {
+            return Ok(ProvisionOutcome::default());
+        }
+        let env_path = manifest_root.join(".edgezero").join(".env");
+        let lines: Vec<String> = typed_secrets
+            .iter()
+            .map(|entry| secret_env_var(entry.key_value).map(|name| format!("# {name}=")))
+            .collect::<Result<_, _>>()?;
+        let wrote = append_lines_dedup_with_header(
+            &env_path,
+            Some(EDGEZERO_PROVISION_HEADER),
+            &lines,
+            dry_run,
+        )
+        .map_err(|err| format!("write {}: {err}", env_path.display()))?;
+        // Report what actually landed, not the candidate count: on a
+        // re-provision where every placeholder already exists, the write
+        // is a dedup no-op and claiming "wrote N" would be misleading.
+        let status_lines = if wrote {
+            vec![format!(
+                "axum: wrote {} secret placeholder(s) to {}",
+                typed_secrets.len(),
+                env_path.display()
+            )]
+        } else {
+            vec![format!(
+                "axum: {} secret placeholder(s) already present in {}; no change",
+                typed_secrets.len(),
+                env_path.display()
+            )]
+        };
+        Ok(ProvisionOutcome::from_status_lines(status_lines))
     }
 
     fn push_config_entries(
@@ -289,7 +491,7 @@ impl Adapter for AxumCliAdapter {
         // `string -> string` JSON object `AxumConfigStore` reads
         // back from `.edgezero/local-config-<id>.json`. The path
         // is keyed on the LOGICAL id, not the env-resolved
-        // platform name -- the local file flow is the
+        // platform name -- the local file flow is the spec's
         // canonical form and isn't subject to the per-store env
         // overlay (which targets platform store names, not local
         // file paths).
@@ -303,23 +505,43 @@ impl Adapter for AxumCliAdapter {
                 target.display()
             )]);
         }
+        // A symlinked local-config file would have the read below
+        // follow it and the write clobber (or, if dangling, create)
+        // its target outside the project tree.
+        reject_symlinked_target(&target)?;
         fs::create_dir_all(&local_dir)
             .map_err(|err| format!("failed to create {}: {err}", local_dir.display()))?;
         // Upsert into any existing map so a `config push --key
         // app_config_staging` doesn't wipe a previously-pushed
-        // `app_config` blob (default + staging must coexist
-        // for the `EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY`
+        // `app_config` blob (spec 12.7 requires default + staging
+        // to coexist for the `EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY`
         // override to switch between them). The map is owned (rather
         // than borrowed) so we can merge old + new without lifetime
         // surgery on the slice.
+        // Only two cases legitimately yield an empty starting map: the
+        // file does not exist yet, or it exists but is blank. EVERY
+        // other read failure (invalid UTF-8, permission denied, a
+        // transient I/O error) MUST propagate -- a `_ => BTreeMap::new()`
+        // catch-all silently discards the operator's existing keys and
+        // the `fs::write` below then replaces the file with just this
+        // push's entries, losing every sibling blob (e.g. a previously
+        // pushed `app_config` when pushing `app_config_staging`).
         let mut map: BTreeMap<String, String> = match fs::read_to_string(&target) {
-            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(|err| {
+            Ok(text) if text.trim().is_empty() => BTreeMap::new(),
+            Ok(text) => serde_json::from_str(&text).map_err(|err| {
                 format!(
                     "failed to parse existing {}: {err} (expected a JSON object of key->envelope)",
                     target.display()
                 )
             })?,
-            _ => BTreeMap::new(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(err) => {
+                return Err(format!(
+                    "failed to read existing {}: {err} -- refusing to overwrite it, which would \
+                     drop any config keys it already holds",
+                    target.display()
+                ));
+            }
         };
         for (key, value) in entries {
             map.insert(key.clone(), value.clone());
@@ -403,6 +625,11 @@ impl Adapter for AxumCliAdapter {
         let path = manifest_root
             .join(".edgezero")
             .join(format!("local-config-{}.json", store.logical));
+        // Reject a symlink at ANY component from `manifest_root` down to the
+        // JSON file -- not just the final one -- so a symlinked `.edgezero`
+        // directory can't redirect the diff read off the tree either.
+        // Matches the write side's containment policy.
+        reject_symlink_components(manifest_root, &path)?;
         match fs::read_to_string(&path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ReadConfigEntry::MissingStore),
             Err(err) => Err(format!("failed to read {}: {err}", path.display())),
@@ -417,32 +644,148 @@ impl Adapter for AxumCliAdapter {
         }
     }
 
+    // Axum config is a local JSON map (one value per key, no chunk fan-out),
+    // so there are no orphaned chunk entries to reclaim -- inherit the trait's
+    // "not implemented" default (spelled out for the `missing_trait_methods`
+    // lint).
+    fn gc_config_entries(
+        &self,
+        _manifest_root: &Path,
+        _adapter_manifest_path: Option<&str>,
+        _component_selector: Option<&str>,
+        _store: &ResolvedStoreId,
+        _push_ctx: &AdapterPushContext<'_>,
+        _older_than_secs: u64,
+        _dry_run: bool,
+    ) -> Result<Vec<String>, String> {
+        Err(format!(
+            "adapter `{}` does not implement `config gc`",
+            self.name()
+        ))
+    }
+
+    fn preflight_config_write(&self, _key: &str, _body: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     fn single_store_kinds(&self) -> &'static [&'static str] {
         // Every kind supports multiple logical IDs. Local secret bindings may
         // share the environment backend; that does not restrict their ID count.
         &[]
     }
 
-    fn validate_typed_secrets(&self, entries: &[TypedSecretEntry<'_>]) -> Result<(), String> {
-        let mut claimed: BTreeMap<String, &TypedSecretEntry<'_>> = BTreeMap::new();
-        for entry in entries {
-            let var = secret_env_var(entry.key_value)
-                .map_err(|err| format!("`#[secret]` field `{}`: {err}", entry.field_name))?;
-            if let Some(prev) = claimed.get(&var) {
-                if prev.key_value != entry.key_value {
-                    return Err(format!(
-                        "`#[secret]` field `{prev_field}` (`{prev_value}`) and `#[secret]` field `{this_field}` (`{this_value}`) both read Axum env var `{var}`, which cannot tell them apart. Pick `#[secret]` values whose uppercased forms differ.",
-                        prev_field = prev.field_name,
-                        prev_value = prev.key_value,
-                        this_field = entry.field_name,
-                        this_value = entry.key_value,
-                    ));
-                }
-                continue;
-            }
-            claimed.insert(var, entry);
-        }
-        Ok(())
+    fn synthesise_baseline_manifest(
+        &self,
+        manifest_root: &Path,
+        adapter_manifest_path: Option<&str>,
+        adapter_crate_path: Option<&str>,
+        _component_selector: Option<&str>,
+        app_name: &str,
+        _deployed: Option<&AdapterDeployedState>,
+        _allowed_outbound_hosts: &[String],
+    ) -> Result<Vec<(PathBuf, String)>, String> {
+        // Axum's manifest is pure operator-facing dev-server config
+        // (host, port, crate name, crate dir). There are no cloud
+        // identifiers to weave in, and provision's merge path is a
+        // no-op on the file. The baseline is emitted so a fresh
+        // clone's `provision --local` gets a runnable `axum.toml`
+        // without needing the operator to hand-author one -- same
+        // model as Cloudflare / Fastly / Spin.
+        let rel = adapter_manifest_path.map_or_else(|| PathBuf::from("axum.toml"), PathBuf::from);
+        // Prefer the authoritative declared `[adapters.axum.adapter].crate`
+        // for the crate name; fall back to the ancestor `Cargo.toml`
+        // search, then the scaffold convention. (An ancestor search alone
+        // could pick a nested package between the manifest and the crate.)
+        let crate_name = match cli_support::read_crate_name_at(manifest_root, adapter_crate_path)? {
+            Some(name) => name,
+            None => cli_support::read_adapter_crate_name(manifest_root, adapter_manifest_path)
+                .unwrap_or_else(|| {
+                    if app_name.is_empty() {
+                        "app-adapter-axum".to_owned()
+                    } else {
+                        format!("{app_name}-adapter-axum")
+                    }
+                }),
+        };
+        // Compute `crate_dir` (relative path from the manifest's
+        // parent to the crate root). The scaffold convention
+        // `crates/<crate>/axum.toml` puts the manifest INSIDE the
+        // crate root so `crate_dir = "."`. A nested manifest like
+        // `crates/server/config/axum.toml` needs `".."` because
+        // the crate root sits one level above the manifest's
+        // parent — the axum-adapter loader consumes `crate_dir`
+        // to locate `Cargo.toml`, and without the right count of
+        // `..` it looks in `config/Cargo.toml` and fails
+        // discovery.
+        let crate_dir =
+            derive_axum_crate_dir(manifest_root, adapter_manifest_path, adapter_crate_path);
+        Ok(vec![(
+            rel,
+            run::synthesise_axum_toml(&crate_name, &crate_dir),
+        )])
+    }
+}
+
+/// Return the `crate_dir` string the synthesiser should emit for
+/// this manifest layout: the relative path from the manifest's
+/// parent to the crate root (the dir carrying `Cargo.toml`).
+///
+/// The crate root is the AUTHORITATIVE declared
+/// `[adapters.axum.adapter].crate` when present (so `crate_dir` agrees
+/// with the crate NAME, which also honours `.crate`); it falls back to
+/// the nearest-ancestor `Cargo.toml` search only when `.crate` is
+/// undeclared. Without this, a nested package between the manifest and
+/// the intended crate could make the crate NAME and `crate_dir` name two
+/// DIFFERENT crates in the same `axum.toml`.
+///
+/// Falls back to `"."` when `.manifest` is unset (first-run scaffold),
+/// when no crate root can be resolved, or when the resolved crate root
+/// isn't a lexical ancestor of the manifest's parent (a `.crate` /
+/// `.manifest` misconfiguration) -- `"."` is the scaffold-convention
+/// default (`crates/<crate>/axum.toml`).
+fn derive_axum_crate_dir(
+    manifest_root: &Path,
+    adapter_manifest_path: Option<&str>,
+    adapter_crate_path: Option<&str>,
+) -> String {
+    use std::iter;
+    use std::path::Component;
+    let Some(rel_str) = adapter_manifest_path else {
+        return ".".to_owned();
+    };
+    let crate_root = match adapter_crate_path {
+        Some(cp) => manifest_root.join(cp),
+        None => match cli_support::read_adapter_crate_root(manifest_root, adapter_manifest_path) {
+            Some(root) => root,
+            None => return ".".to_owned(),
+        },
+    };
+    let manifest_abs = manifest_root.join(rel_str);
+    let Some(manifest_parent) = manifest_abs.parent() else {
+        return ".".to_owned();
+    };
+    // Count directory hops from `manifest_parent` back up to
+    // `crate_root`. Both are built from the SAME `manifest_root.join(...)`
+    // base, and `read_adapter_crate_root` returns a lexical ancestor of
+    // `manifest_parent` (it walks up via `.parent()`), so `strip_prefix`
+    // succeeds LEXICALLY. We deliberately do NOT `canonicalize()` here:
+    // canonicalisation requires the path to exist on disk, and on a fresh
+    // clone the nested `<crate>/config/` dir may not be created yet -- it
+    // would leave `manifest_parent` relative while an existing
+    // `crate_root` resolved to absolute, so `strip_prefix` would fail and
+    // emit `.` (wrong: the nested manifest needs `..`). Falls back to `.`
+    // only if the lexical prefix genuinely doesn't hold.
+    let Ok(down_from_crate) = manifest_parent.strip_prefix(&crate_root) else {
+        return ".".to_owned();
+    };
+    let hops = down_from_crate
+        .components()
+        .filter(|comp| matches!(comp, Component::Normal(_)))
+        .count();
+    if hops == 0 {
+        ".".to_owned()
+    } else {
+        iter::repeat_n("..", hops).collect::<Vec<_>>().join("/")
     }
 }
 
@@ -457,467 +800,923 @@ fn register_ctor() {
     register();
 }
 
-fn build(extra_args: &[String]) -> Result<(), String> {
-    let project = locate_project()?;
-    run_cargo(&project, "build", extra_args, &[])
-}
-
-fn build_target(target: &AdapterExecutionTarget, extra_args: &[String]) -> Result<(), String> {
-    let project = read_axum_project(&target_manifest(target, "axum.toml")?)?;
-    run_cargo(&project, "build", extra_args, target.environment_defaults())
-}
-
-fn serve(extra_args: &[String]) -> Result<(), String> {
-    let project = locate_project()?;
-    run_cargo(&project, "run", extra_args, &[])
-}
-
-fn serve_target(target: &AdapterExecutionTarget, extra_args: &[String]) -> Result<(), String> {
-    let project = read_axum_project(&target_manifest(target, "axum.toml")?)?;
-    run_cargo(&project, "run", extra_args, target.environment_defaults())
-}
-
-fn target_manifest(target: &AdapterExecutionTarget, name: &str) -> Result<PathBuf, String> {
-    let manifest = target
-        .platform_manifest()
-        .map_or_else(|| target.app_root().join(name), Path::to_path_buf);
-    if !manifest.is_file() {
-        return Err(format!(
-            "pinned axum manifest {} is not a regular file",
-            manifest.display()
-        ));
-    }
-    Ok(manifest)
-}
-
-fn deploy(_extra_args: &[String]) -> Result<(), String> {
-    Err("Axum adapter does not define a deploy command. Extend your workspace manifest with one if needed.".into())
-}
-
-fn locate_project() -> Result<AxumProject, String> {
-    let cwd = env::current_dir().map_err(|err| err.to_string())?;
-    let manifest = find_axum_manifest(&cwd)?;
-    let mut project = read_axum_project(&manifest)?;
-    if let Some(edgezero_manifest) = find_manifest_upwards(&cwd, "edgezero.toml") {
-        let loader = ManifestLoader::from_path(&edgezero_manifest)
-            .map_err(|err| format!("failed to load {}: {err}", edgezero_manifest.display()))?;
-        if let Some((_name, adapter)) = loader.manifest().adapter_entry("axum") {
-            project.build_features.clone_from(&adapter.build.features);
-        }
-    }
-    Ok(project)
-}
-
-fn cargo_command(
-    project: &AxumProject,
-    subcommand: &str,
-    extra_args: &[String],
-    defaults: &[(String, String)],
-) -> Result<Command, String> {
-    let resolution = resolve_subprocess_addr(project)?;
-    for warning in &resolution.warnings {
-        log::warn!("[edgezero] {warning}");
-    }
-
-    let bind_addr = resolution.addr;
-    let display = project.crate_dir.display();
-    log::info!(
-        "[edgezero] Axum {subcommand} ({}) in {display} ({bind_addr})",
-        project.crate_name
-    );
-    let mut command = Command::new("cargo");
-    command.arg(subcommand);
-    command.arg("--manifest-path");
-    command.arg(
-        project
-            .cargo_manifest
-            .to_str()
-            .ok_or_else(|| format!("invalid manifest path {}", project.cargo_manifest.display()))?,
-    );
-    let selection = NativeCargoSelection::normalize_args(&project.build_features, extra_args)?;
-    command.args(selection.cargo_args());
-    match subcommand {
-        "run" if !selection.run_args.is_empty() => {
-            command.arg("--").args(&selection.run_args);
-        }
-        "build" if !selection.run_args.is_empty() => {
-            return Err("`cargo build` does not accept runtime arguments after `--`".to_owned());
-        }
-        _ => {}
-    }
-    command.current_dir(&project.crate_dir);
-    // Canonical env vars. The runtime's `EnvConfig` reads only the
-    // `EDGEZERO__*` form (see `crates/edgezero-core/src/env_config.rs`);
-    // setting the legacy `EDGEZERO_HOST` / `EDGEZERO_PORT` here would be a
-    // no-op for the child process.
-    command.env("EDGEZERO__ADAPTER__HOST", bind_addr.ip().to_string());
-    command.env("EDGEZERO__ADAPTER__PORT", bind_addr.port().to_string());
-    command.envs(defaults.iter().map(|(key, value)| (key, value)));
-    Ok(command)
-}
-
-fn run_cargo(
-    project: &AxumProject,
-    subcommand: &str,
-    extra_args: &[String],
-    defaults: &[(String, String)],
-) -> Result<(), String> {
-    let mut command = cargo_command(project, subcommand, extra_args, defaults)?;
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run cargo {subcommand}: {err}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("cargo {subcommand} failed with status {status}"))
-    }
-}
-
-fn resolve_subprocess_addr(project: &AxumProject) -> Result<addr::BindAddrResolution, String> {
-    let axum_only = resolve_subprocess_addr_from_parts(
-        project.env_host.as_deref(),
-        project.env_port.as_deref(),
-        None,
-        None,
-        project.axum_host.as_deref(),
-        project.axum_port,
-    );
-    debug_assert_eq!(
-        project.addr, axum_only.addr,
-        "cached AxumProject.addr must match a fresh axum-only resolution"
-    );
-
-    let edgezero = load_edgezero_axum_config(&project.axum_manifest)?;
-    Ok(resolve_subprocess_addr_from_parts(
-        project.env_host.as_deref(),
-        project.env_port.as_deref(),
-        edgezero.as_ref().and_then(|cfg| cfg.host.as_deref()),
-        edgezero.as_ref().and_then(|cfg| cfg.port),
-        project.axum_host.as_deref(),
-        project.axum_port,
-    ))
-}
-
-fn resolve_subprocess_addr_from_parts(
-    env_host: Option<&str>,
-    env_port: Option<&str>,
-    edgezero_host: Option<&str>,
-    edgezero_port: Option<u16>,
-    axum_host: Option<&str>,
-    axum_port: Option<u16>,
-) -> addr::BindAddrResolution {
-    let mut warnings = Vec::new();
-    let host = resolve_subprocess_host(env_host, edgezero_host, axum_host, &mut warnings);
-    let port = resolve_subprocess_port(env_port, edgezero_port, axum_port, &mut warnings);
-
-    addr::BindAddrResolution {
-        addr: SocketAddr::from((host, port)),
-        warnings,
-    }
-}
-
-fn resolve_subprocess_host(
-    env_host: Option<&str>,
-    edgezero_host: Option<&str>,
-    axum_host: Option<&str>,
-    warnings: &mut Vec<String>,
-) -> IpAddr {
-    if let Some(value) = env_host {
-        match value.parse() {
-            Ok(host) => return host,
-            Err(_) => warnings.push(format!(
-                "EDGEZERO__ADAPTER__HOST={value:?} is not a valid IP address (hostnames like \"localhost\" are not supported); falling back"
-            )),
-        }
-    }
-
-    if let Some(value) = edgezero_host {
-        match value.parse() {
-            Ok(host) => return host,
-            Err(_) => warnings.push(format!(
-                "configured host={value:?} in edgezero.toml is not a valid IP address (hostnames like \"localhost\" are not supported); falling back"
-            )),
-        }
-    }
-
-    if let Some(value) = axum_host {
-        match value.parse() {
-            Ok(host) => return host,
-            Err(_) => warnings.push(format!(
-                "configured host={value:?} in axum.toml is not a valid IP address (hostnames like \"localhost\" are not supported); falling back"
-            )),
-        }
-    }
-
-    addr::DEFAULT_HOST
-}
-
-fn resolve_subprocess_port(
-    env_port: Option<&str>,
-    edgezero_port: Option<u16>,
-    axum_port: Option<u16>,
-    warnings: &mut Vec<String>,
-) -> u16 {
-    if let Some(value) = env_port {
-        match value.parse::<u16>() {
-            Ok(0) => warnings.push(
-                "EDGEZERO__ADAPTER__PORT=\"0\" is not supported (would bind to a random OS port); falling back".to_owned(),
-            ),
-            Ok(port) => return port,
-            Err(_) => warnings.push(format!(
-                "EDGEZERO__ADAPTER__PORT={value:?} is not a valid port number; falling back"
-            )),
-        }
-    }
-
-    match edgezero_port {
-        Some(0) => warnings.push(
-            "configured port=0 in edgezero.toml is not supported (would bind to a random OS port); falling back".to_owned(),
-        ),
-        Some(port) => return port,
-        None => {}
-    }
-
-    match axum_port {
-        Some(0) => warnings.push(
-            "configured port=0 in axum.toml is not supported (would bind to a random OS port); falling back".to_owned(),
-        ),
-        Some(port) => return port,
-        None => {}
-    }
-
-    addr::DEFAULT_PORT
-}
-
-fn load_edgezero_axum_config(axum_manifest: &Path) -> Result<Option<EdgezeroAxumConfig>, String> {
-    let Some(start_dir) = axum_manifest.parent() else {
-        return Ok(None);
-    };
-
-    let Some(manifest_path) = find_manifest_upwards(start_dir, "edgezero.toml") else {
-        return Ok(None);
-    };
-
-    let manifest = ManifestLoader::from_path(&manifest_path)
-        .map_err(|err| format!("failed to load {}: {err}", manifest_path.display()))?;
-    let Some(adapter) = manifest.manifest().adapters.get("axum") else {
-        return Ok(None);
-    };
-
-    Ok(Some(EdgezeroAxumConfig {
-        host: adapter.adapter.host.clone(),
-        port: adapter.adapter.port,
-    }))
-}
-
-fn find_axum_manifest(start: &Path) -> Result<PathBuf, String> {
-    if let Some(found) = find_manifest_upwards(start, "axum.toml") {
-        return Ok(found);
-    }
-
-    let root = find_workspace_root(start);
-    let mut candidates: Vec<PathBuf> = WalkDir::new(&root)
-        .follow_links(true)
-        .max_depth(8)
-        .into_iter()
-        .filter_map(Result::ok)
-        .map(walkdir::DirEntry::into_path)
-        .filter(|path| {
-            path.file_name().is_some_and(|name| name == "axum.toml")
-                && path
-                    .parent()
-                    .is_some_and(|dir| dir.join("Cargo.toml").exists())
-        })
-        .collect();
-
-    if candidates.is_empty() {
-        return Err("could not locate axum.toml".into());
-    }
-
-    candidates.sort_by_key(|path| {
-        let parent = path.parent().unwrap_or(Path::new(""));
-        path_distance(start, parent)
-    });
-
-    Ok(candidates.remove(0))
-}
-
-fn read_axum_project(manifest: &Path) -> Result<AxumProject, String> {
-    // Per the hard-cutoff: only the canonical
-    // `EDGEZERO__ADAPTER__HOST` / `EDGEZERO__ADAPTER__PORT` env
-    // vars are honoured. The pre-rewrite `EDGEZERO_HOST` /
-    // `EDGEZERO_PORT` shim is gone -- the core runtime stopped
-    // reading those names, and keeping the axum wrapper compatible
-    // with them silently revived a precedence path the rest of
-    // the codebase had cut. Operators with legacy CI scripts must
-    // rename to the canonical form.
-    let env_host = env::var("EDGEZERO__ADAPTER__HOST").ok();
-    let env_port = env::var("EDGEZERO__ADAPTER__PORT").ok();
-    read_axum_project_with_env(manifest, env_host.as_deref(), env_port.as_deref())
-}
-
-fn read_axum_project_with_env(
-    manifest: &Path,
-    env_host: Option<&str>,
-    env_port: Option<&str>,
-) -> Result<AxumProject, String> {
-    let contents = fs::read_to_string(manifest)
-        .map_err(|err| format!("failed to read {}: {err}", manifest.display()))?;
-    let value: Value = toml::from_str(&contents)
-        .map_err(|err| format!("failed to parse {}: {err}", manifest.display()))?;
-
-    let adapter = value
-        .get("adapter")
-        .and_then(Value::as_table)
-        .ok_or_else(|| format!("adapter table missing in {}", manifest.display()))?;
-
-    let crate_dir_rel = adapter
-        .get("crate_dir")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("adapter.crate_dir missing in {}", manifest.display()))?;
-
-    let manifest_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
-    let crate_dir = manifest_dir.join(crate_dir_rel);
-    let cargo_manifest = crate_dir.join("Cargo.toml");
-    if !cargo_manifest.exists() {
-        return Err(format!(
-            "Cargo.toml missing at {} referenced by {}",
-            cargo_manifest.display(),
-            manifest.display()
-        ));
-    }
-
-    let crate_name = adapter.get("crate").and_then(Value::as_str).map_or_else(
-        || {
-            read_package_name(&cargo_manifest).unwrap_or_else(|_| {
-                crate_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("axum-adapter")
-                    .to_owned()
-            })
-        },
-        ToOwned::to_owned,
-    );
-
-    let config_host = adapter
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let config_port = match adapter.get("port").and_then(Value::as_integer) {
-        Some(port_value) => Some(u16::try_from(port_value).map_err(|err| {
-            format!(
-                "adapter.port in {} must be between 0 and 65535 ({err})",
-                manifest.display()
-            )
-        })?),
-        None => None,
-    };
-
-    let resolution =
-        addr::resolve_bind_addr(env_host, env_port, config_host.as_deref(), config_port);
-    for warning in &resolution.warnings {
-        log::warn!("[edgezero] {warning} (in {})", manifest.display());
-    }
-
-    Ok(AxumProject {
-        addr: resolution.addr,
-        axum_host: config_host,
-        axum_manifest: manifest.to_path_buf(),
-        axum_port: config_port,
-        // Pinned targets use only the feature inputs selected by the caller;
-        // the CLI dispatcher has already forwarded manifest build features.
-        build_features: Vec::new(),
-        cargo_manifest,
-        crate_dir,
-        crate_name,
-        env_host: env_host.map(str::to_owned),
-        env_port: env_port.map(str::to_owned),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edgezero_adapter::cli_support::find_manifest_upwards;
+    use edgezero_adapter::env_records;
+    use std::fs;
     use tempfile::tempdir;
 
-    #[test]
-    fn provision_notes_describe_persistent_kv_without_creating_files() {
-        let directory = tempdir().unwrap();
-        let kv = [ResolvedStoreId::new("session", "remote-session")];
-        let config = [ResolvedStoreId::from_logical("app_config")];
-        let secrets = [ResolvedStoreId::from_logical("default")];
-        let stores = ProvisionStores {
-            kv: &kv,
-            config: &config,
-            secrets: &secrets,
-        };
-        let notes = AXUM_ADAPTER
-            .provision(directory.path(), None, None, &stores, false)
-            .unwrap();
-        assert_eq!(
-            notes,
-            AXUM_ADAPTER
-                .provision(directory.path(), None, None, &stores, true)
-                .unwrap()
-        );
-        assert_eq!(notes.len(), 3);
-        assert_eq!(
-            notes[0],
-            "axum KV store `session` persists in `.edgezero/kv-<slug>-<hash>.redb`; nothing to provision"
-        );
-        assert!(notes[1].contains("app_config"));
-        assert!(notes[2].contains("default"));
-        assert!(
-            notes
-                .iter()
-                .all(|note| !note.contains("in-memory") && !note.contains("remote-session"))
-        );
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    fn write_crate(root: &Path, rel: &str, name: &str) {
+        let dir = root.join(rel);
+        fs::create_dir_all(&dir).expect("mkdir crate");
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .expect("write Cargo.toml");
     }
 
     #[test]
-    fn all_store_kinds_accept_multiple_logical_ids() {
-        assert!(AXUM_ADAPTER.single_store_kinds().is_empty());
-    }
-
-    #[test]
-    fn cargo_commands_preserve_ingress_defaults_and_bind_precedence() {
-        let dir = tempdir().unwrap();
-        let project = AxumProject {
-            addr: SocketAddr::from(([127, 0, 0, 1], 8787)),
-            axum_host: None,
-            axum_manifest: dir.path().join("axum.toml"),
-            axum_port: None,
-            build_features: Vec::new(),
-            cargo_manifest: dir.path().join("Cargo.toml"),
-            crate_dir: dir.path().to_path_buf(),
-            crate_name: "fixture".to_owned(),
-            env_host: None,
-            env_port: None,
-        };
-        let defaults = vec![
-            (
-                "EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS".to_owned(),
-                "3".to_owned(),
-            ),
-            ("EDGEZERO__ADAPTER__PORT".to_owned(), "9090".to_owned()),
+    fn validate_typed_secrets_accepts_same_key_in_two_fields() {
+        let entries = [
+            TypedSecretEntry::new("default", "api_token", "shared_token"),
+            TypedSecretEntry::new("vault", "backup_token", "shared_token"),
         ];
-        for subcommand in ["build", "run"] {
-            let command = cargo_command(&project, subcommand, &[], &defaults).unwrap();
-            assert!(command.get_envs().any(|(key, value)| key
-                == "EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS"
-                && value.is_some_and(|configured| configured == "3")));
+        assert_eq!(AXUM_ADAPTER.validate_typed_secrets(&entries), Ok(()));
+    }
+
+    #[test]
+    fn validate_typed_secrets_rejects_distinct_keys_that_share_an_env_var() {
+        let entries = [
+            TypedSecretEntry::new("default", "api_token", "upstream_token"),
+            TypedSecretEntry::new("vault", "backup_token", "UPSTREAM_TOKEN"),
+        ];
+        let err = AXUM_ADAPTER.validate_typed_secrets(&entries).unwrap_err();
+        assert!(err.contains("`api_token`"), "{err}");
+        assert!(err.contains("`backup_token`"), "{err}");
+        assert!(err.contains("`EDGEZERO__SECRETS__UPSTREAM_TOKEN`"), "{err}");
+    }
+
+    #[test]
+    fn validate_typed_secrets_rejects_key_outside_charset_naming_field() {
+        let entries = [
+            TypedSecretEntry::new("default", "api_token", "demo_api_token"),
+            TypedSecretEntry::new("default", "partners[0].key", "partner-key"),
+        ];
+        let err = AXUM_ADAPTER.validate_typed_secrets(&entries).unwrap_err();
+        assert!(err.contains("`partners[0].key`"), "{err}");
+        assert!(err.contains("partner-key"), "{err}");
+        assert!(err.contains("ASCII letters, digits, or `_`"), "{err}");
+    }
+
+    #[test]
+    fn validate_typed_secrets_accepts_keys_that_map_to_env_vars() {
+        let entries = [
+            TypedSecretEntry::new("default", "api_token", "demo_api_token"),
+            TypedSecretEntry::new("default", "partners[0].key", "Partner_Key_2"),
+        ];
+        assert_eq!(AXUM_ADAPTER.validate_typed_secrets(&entries), Ok(()));
+    }
+
+    #[test]
+    fn typed_provision_uses_runtime_secret_env_names() {
+        let dir = tempfile::tempdir().expect("temporary project");
+        let entries = [TypedSecretEntry::new(
+            "default",
+            "api_token",
+            "demo_api_token",
+        )];
+        AxumCliAdapter
+            .provision_typed(
+                dir.path(),
+                None,
+                None,
+                &entries,
+                ProvisionMode::Local,
+                false,
+            )
+            .expect("provision placeholders");
+        let raw = fs::read_to_string(dir.path().join(".edgezero/.env")).expect("secret env file");
+        assert!(
+            raw.lines()
+                .any(|line| line == "# EDGEZERO__SECRETS__DEMO_API_TOKEN="),
+            "placeholder must match the runtime secret reader: {raw}"
+        );
+    }
+
+    #[test]
+    fn derive_axum_crate_dir_nested_manifest_without_existing_config_dir() {
+        // Regression: the nested `config/` dir does NOT exist yet (fresh
+        // clone / synthesis), but the crate root does. The derivation must
+        // still emit `..` -- it did not when it canonicalised the two
+        // sides independently (missing path stayed relative, existing path
+        // went absolute, `strip_prefix` failed and emitted `.`).
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        write_crate(root, "crates/server", "server");
+        // `crates/server/config/` is deliberately NOT created. `None`
+        // crate path exercises the ancestor-search fallback.
+        assert_eq!(
+            derive_axum_crate_dir(root, Some("crates/server/config/axum.toml"), None),
+            "..",
+            "a manifest one dir below the crate root needs `..`"
+        );
+        assert_eq!(
+            derive_axum_crate_dir(root, Some("crates/server/config/deep/axum.toml"), None),
+            "../..",
+            "two dirs below the crate root needs `../..`"
+        );
+    }
+
+    #[test]
+    fn derive_axum_crate_dir_scaffold_convention_is_dot() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        write_crate(root, "crates/app", "app");
+        assert_eq!(
+            derive_axum_crate_dir(root, Some("crates/app/axum.toml"), None),
+            ".",
+            "a manifest AT the crate root needs `.`"
+        );
+    }
+
+    #[test]
+    fn derive_axum_crate_dir_prefers_declared_crate_over_nested_package() {
+        // A nested package sits BETWEEN the manifest and the intended
+        // crate. Ancestor search would stop at `crates/server/config`
+        // (crate_dir `.`), disagreeing with the crate NAME (which honours
+        // `.crate`). The declared `.crate` must win: `crate_dir = ".."`.
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        write_crate(root, "crates/server", "server");
+        // Intervening nested package that ancestor search would wrongly pick.
+        write_crate(root, "crates/server/config", "server-config");
+        assert_eq!(
+            derive_axum_crate_dir(
+                root,
+                Some("crates/server/config/axum.toml"),
+                Some("crates/server"),
+            ),
+            "..",
+            "declared `.crate` must anchor crate_dir, not the nested package"
+        );
+    }
+
+    #[test]
+    fn derive_axum_crate_dir_no_manifest_is_dot() {
+        let dir = tempdir().expect("tempdir");
+        assert_eq!(derive_axum_crate_dir(dir.path(), None, None), ".");
+    }
+
+    #[test]
+    fn adapter_name_is_axum() {
+        assert_eq!(AXUM_ADAPTER.name(), "axum");
+    }
+
+    #[test]
+    fn blueprint_has_correct_id() {
+        assert_eq!(AXUM_BLUEPRINT.id, "axum");
+        assert_eq!(AXUM_BLUEPRINT.display_name, "Axum");
+    }
+
+    // ---------- validate_typed_secrets ----------
+
+    #[test]
+    fn validate_typed_secrets_rejects_key_containing_equals() {
+        // `partner=token` would be written as `partner=token=`, which
+        // reads back as key `partner` with value `token=`.
+        let entries = vec![TypedSecretEntry::new("default", "field", "partner=token")];
+        let err = AXUM_ADAPTER
+            .validate_typed_secrets(&entries)
+            .expect_err("a key containing `=` cannot round-trip through a .env line");
+        assert!(
+            err.contains("partner=token") && err.contains("contains `=`"),
+            "error names the key and the reason: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_typed_secrets_rejects_newline_whitespace_and_comment_keys() {
+        for bad in ["with\nnewline", " padded", "padded ", "#commented", ""] {
+            let entries = vec![TypedSecretEntry::new("default", "field", bad)];
+            AXUM_ADAPTER
+                .validate_typed_secrets(&entries)
+                .expect_err("a key that cannot round-trip through a .env line must be rejected");
+        }
+    }
+
+    #[test]
+    fn typed_secrets_with_runtime_looking_keys_use_the_secret_namespace() {
+        for key in [
+            "EDGEZERO__STORES__CONFIG__APP__KEY",
+            "EDGEZERO__ADAPTER__HOST",
+            "EDGEZERO__LOGGING__LEVEL",
+            "edgezero__adapter__port",
+        ] {
+            let entries = [TypedSecretEntry::new("default", "field", key)];
+            AXUM_ADAPTER.validate_typed_secrets(&entries).unwrap();
+            let dir = tempdir().unwrap();
+            AXUM_ADAPTER
+                .provision_typed(
+                    dir.path(),
+                    None,
+                    None,
+                    &entries,
+                    ProvisionMode::Local,
+                    false,
+                )
+                .unwrap();
+            let expected = secret_env_var(key).unwrap();
+            let body = fs::read_to_string(dir.path().join(".edgezero/.env")).unwrap();
             assert!(
-                command
-                    .get_envs()
-                    .any(|(key, value)| key == "EDGEZERO__ADAPTER__PORT"
-                        && value.is_some_and(|configured| configured == "9090"))
+                body.lines().any(|line| line == format!("# {expected}=")),
+                "{body}"
+            );
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{key}=")))
             );
         }
     }
 
+    #[cfg(feature = "axum")]
+    #[test]
+    fn runtime_looking_secret_round_trips_without_changing_adapter_host() {
+        use crate::secret_store::EnvSecretStore;
+        use crate::test_utils::env_guard;
+        use edgezero_core::secret_store::SecretStore as _;
+        use edgezero_core::test_env::EnvOverride;
+        use futures::executor::block_on;
+        use std::env;
+        let _lock = block_on(env_guard().lock());
+        let _host = EnvOverride::set("EDGEZERO__ADAPTER__HOST", "original-host");
+        let _secret = EnvOverride::set("EDGEZERO__SECRETS__EDGEZERO__ADAPTER__HOST", "credential");
+        AXUM_ADAPTER
+            .validate_typed_secrets(&[TypedSecretEntry::new(
+                "default",
+                "field",
+                "EDGEZERO__ADAPTER__HOST",
+            )])
+            .unwrap();
+        let value = block_on(EnvSecretStore::new().get_bytes("default", "EDGEZERO__ADAPTER__HOST"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.as_ref(), b"credential");
+        assert_eq!(
+            env::var("EDGEZERO__ADAPTER__HOST").unwrap(),
+            "original-host"
+        );
+    }
+
+    #[test]
+    fn validate_typed_secrets_accepts_ordinary_keys() {
+        let entries = vec![
+            TypedSecretEntry::new("default", "field_a", "demo_api_token"),
+            TypedSecretEntry::new("default", "field_b", "PARTNER_TOKEN"),
+        ];
+        AXUM_ADAPTER
+            .validate_typed_secrets(&entries)
+            .expect("ordinary keys round-trip fine");
+    }
+
+    // ---------- push_config_entries ----------
+
+    #[test]
+    fn push_writes_flat_json_to_local_config_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entries = vec![
+            ("greeting".to_owned(), "hello".to_owned()),
+            ("service.timeout_ms".to_owned(), "1500".to_owned()),
+        ];
+        let lines = AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                &entries,
+                &AdapterPushContext::new(),
+                false,
+            )
+            .expect("push succeeds");
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("wrote 2 entries"),
+            "status line names count: {lines:?}"
+        );
+        let json_path = dir.path().join(".edgezero/local-config-app_config.json");
+        let raw = fs::read_to_string(&json_path).expect("read written file");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(parsed["greeting"], "hello");
+        assert_eq!(parsed["service.timeout_ms"], "1500");
+    }
+
+    #[test]
+    fn push_dry_run_does_not_create_local_dir_or_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entries = vec![("greeting".to_owned(), "hello".to_owned())];
+        let lines = AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                &entries,
+                &AdapterPushContext::new(),
+                true,
+            )
+            .expect("dry-run succeeds");
+        assert!(
+            lines[0].contains("would write 1 entries"),
+            "dry-run line: {lines:?}"
+        );
+        assert!(
+            !dir.path().join(".edgezero").exists(),
+            ".edgezero must not exist after dry-run"
+        );
+    }
+
+    #[test]
+    fn push_creates_dot_edgezero_directory_when_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entries = vec![("key".to_owned(), "value".to_owned())];
+        AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("x"),
+                &entries,
+                &AdapterPushContext::new(),
+                false,
+            )
+            .expect("push succeeds");
+        assert!(dir.path().join(".edgezero").is_dir(), ".edgezero created");
+    }
+
+    #[test]
+    fn push_with_empty_entries_writes_empty_json_object() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("empty"),
+                &[],
+                &AdapterPushContext::new(),
+                false,
+            )
+            .expect("push succeeds even with no entries");
+        let raw = fs::read_to_string(dir.path().join(".edgezero/local-config-empty.json"))
+            .expect("read written file");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(parsed, serde_json::json!({}));
+    }
+
+    #[test]
+    fn push_propagates_read_error_instead_of_clobbering_existing_keys() {
+        // Regression: the read
+        // arm used to be `_ => BTreeMap::new()`, which swallowed EVERY
+        // read failure -- not just NotFound. A local-config file that
+        // is unreadable (invalid UTF-8 here; permission-denied and
+        // transient I/O errors take the same arm) would silently reset
+        // the map, and the `fs::write` that follows would replace the
+        // file with only this push's entries -- destroying every
+        // sibling blob the operator had already pushed.
+        //
+        // Invalid UTF-8 is the portable way to force `read_to_string`
+        // to fail: a permission-based fixture would need root-less
+        // chmod semantics that differ across CI platforms.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_dir = dir.path().join(".edgezero");
+        fs::create_dir_all(&local_dir).expect("mkdir .edgezero");
+        let target = local_dir.join("local-config-app_config.json");
+        fs::write(&target, [0x66, 0x6f, 0x6f, 0xff, 0xfe]).expect("seed invalid UTF-8");
+
+        let err = AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                &[("app_config".to_owned(), "{}".to_owned())],
+                &AdapterPushContext::new(),
+                false,
+            )
+            .expect_err("an unreadable local-config file must abort the push");
+        assert!(
+            err.contains("failed to read existing"),
+            "error must name the read failure rather than silently resetting the store: {err}"
+        );
+
+        // The load-bearing assertion: the unreadable file is untouched,
+        // so no operator data was destroyed by the failed push.
+        let after = fs::read(&target).expect("file still present");
+        assert_eq!(
+            after,
+            vec![0x66, 0x6f, 0x6f, 0xff, 0xfe],
+            "push must not overwrite a local-config file it could not read"
+        );
+    }
+
+    /// Push-after-provision COMPOSITION: run real `provision_typed`
+    /// (which writes the secret file), let the operator fill in the
+    /// value, then `config push --local` (which writes
+    /// `.edgezero/local-config-<id>.json`) and assert the operator's
+    /// secret survives. Running the actual provision means a
+    /// provision-output-shape regression can't slip past this test.
+    #[test]
+    fn push_after_provision_preserves_dotenv_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 1. Provision writes the secret placeholder into .edgezero/.env.
+        AxumCliAdapter
+            .provision_typed(
+                dir.path(),
+                None,
+                None,
+                &[TypedSecretEntry::new(
+                    "default",
+                    "api_token",
+                    "demo_api_token",
+                )],
+                ProvisionMode::Local,
+                false,
+            )
+            .expect("provision_typed writes the placeholder");
+        let env_path = dir.path().join(".edgezero").join(".env");
+        assert!(
+            fs::read_to_string(&env_path)
+                .expect("provision wrote .env")
+                .contains("EDGEZERO__SECRETS__DEMO_API_TOKEN="),
+            "provision must write the secret placeholder line"
+        );
+        // 2. Operator fills the placeholder with a real value.
+        let filled = fs::read_to_string(&env_path).unwrap().replace(
+            "# EDGEZERO__SECRETS__DEMO_API_TOKEN=",
+            "EDGEZERO__SECRETS__DEMO_API_TOKEN=real-secret-value",
+        );
+        fs::write(&env_path, &filled).expect("operator edit");
+
+        // 3. Push config; the secret file must be left intact.
+        AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                &[("app_config".to_owned(), "{}".to_owned())],
+                &AdapterPushContext::new(),
+                false,
+            )
+            .expect("push succeeds");
+
+        assert!(
+            fs::read_to_string(&env_path)
+                .expect("read .env")
+                .contains("EDGEZERO__SECRETS__DEMO_API_TOKEN=real-secret-value"),
+            "config push must not touch the provision-written .env secret"
+        );
+    }
+
+    /// A symlinked local-config file must be refused before push
+    /// reads through it and the write clobbers the link's target.
+    #[cfg(unix)]
+    #[test]
+    fn push_refuses_a_symlinked_local_config_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim-outside");
+        fs::write(&victim, "OPERATOR DATA\n").expect("seed victim");
+        let local_dir = dir.path().join(".edgezero");
+        fs::create_dir_all(&local_dir).expect("mkdir .edgezero");
+        symlink(&victim, local_dir.join("local-config-app_config.json")).expect("symlink");
+
+        let err = AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                &[("app_config".to_owned(), "{}".to_owned())],
+                &AdapterPushContext::new(),
+                false,
+            )
+            .expect_err("a symlinked local-config file must be refused");
+        assert!(err.contains("is a symlink"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("victim intact"),
+            "OPERATOR DATA\n",
+            "push must not write through the symlink"
+        );
+    }
+
+    // ---------- read_config_entry / read_config_entry_local ----------
+
+    #[cfg(unix)]
+    #[test]
+    fn read_config_entry_local_rejects_a_symlinked_edgezero_dir() {
+        // The diff/read path must reject a symlinked INTERMEDIATE `.edgezero`
+        // dir, not just the final JSON, so a planted directory symlink can't
+        // redirect the read off the tree.
+        use std::fs::create_dir_all;
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("proj");
+        create_dir_all(&root).expect("mkdir proj");
+        let outside = dir.path().join("outside");
+        create_dir_all(&outside).expect("mkdir outside");
+        symlink(&outside, root.join(".edgezero")).expect("symlink .edgezero");
+
+        let Err(err) = AxumCliAdapter.read_config_entry_local(
+            &root,
+            None,
+            None,
+            &ResolvedStoreId::from_logical("app_config"),
+            "greeting",
+            &AdapterPushContext::new(),
+        ) else {
+            panic!("a symlinked .edgezero must be refused, not read through");
+        };
+        assert!(err.contains("symlink"), "error names the symlink: {err}");
+    }
+
+    #[test]
+    fn read_config_entry_local_returns_missing_store_when_file_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let result = AxumCliAdapter
+            .read_config_entry_local(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                "greeting",
+                &AdapterPushContext::new(),
+            )
+            .expect("infallible on missing file");
+        assert!(
+            matches!(result, ReadConfigEntry::MissingStore),
+            "missing file => MissingStore"
+        );
+    }
+
+    #[test]
+    fn read_config_entry_local_returns_missing_key_when_key_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Write a JSON file with one key so the store exists, but the
+        // requested key is not in it.
+        let local_dir = dir.path().join(".edgezero");
+        fs::create_dir_all(&local_dir).expect("create dir");
+        fs::write(
+            local_dir.join("local-config-app_config.json"),
+            r#"{"other_key": "value"}"#,
+        )
+        .expect("write");
+        let result = AxumCliAdapter
+            .read_config_entry_local(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                "greeting",
+                &AdapterPushContext::new(),
+            )
+            .expect("infallible on missing key");
+        assert!(
+            matches!(result, ReadConfigEntry::MissingKey),
+            "key absent => MissingKey"
+        );
+    }
+
+    #[test]
+    fn read_config_entry_local_returns_present_when_key_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_dir = dir.path().join(".edgezero");
+        fs::create_dir_all(&local_dir).expect("create dir");
+        fs::write(
+            local_dir.join("local-config-app_config.json"),
+            r#"{"greeting": "hello-axum"}"#,
+        )
+        .expect("write");
+        let result = AxumCliAdapter
+            .read_config_entry_local(
+                dir.path(),
+                None,
+                None,
+                &ResolvedStoreId::from_logical("app_config"),
+                "greeting",
+                &AdapterPushContext::new(),
+            )
+            .expect("key present");
+        let ReadConfigEntry::Present(value) = result else {
+            panic!("expected Present variant");
+        };
+        assert_eq!(value, "hello-axum", "value matches");
+    }
+
+    #[test]
+    fn read_config_entry_delegates_to_local() {
+        // Axum has no remote: read_config_entry and read_config_entry_local
+        // must return the same result for the same inputs.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_dir = dir.path().join(".edgezero");
+        fs::create_dir_all(&local_dir).expect("create dir");
+        fs::write(
+            local_dir.join("local-config-app_config.json"),
+            r#"{"greeting": "hello-axum"}"#,
+        )
+        .expect("write");
+        let store = ResolvedStoreId::from_logical("app_config");
+        let ctx = AdapterPushContext::new();
+        let via_local = AxumCliAdapter
+            .read_config_entry_local(dir.path(), None, None, &store, "greeting", &ctx)
+            .expect("local ok");
+        let via_remote = AxumCliAdapter
+            .read_config_entry(dir.path(), None, None, &store, "greeting", &ctx)
+            .expect("remote ok");
+        let ReadConfigEntry::Present(local_val) = via_local else {
+            panic!("expected Present from local");
+        };
+        let ReadConfigEntry::Present(remote_val) = via_remote else {
+            panic!("expected Present from remote");
+        };
+        assert_eq!(local_val, remote_val, "local and remote agree");
+    }
+
+    #[test]
+    fn read_config_entry_local_errors_on_malformed_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_dir = dir.path().join(".edgezero");
+        fs::create_dir_all(&local_dir).expect("create dir");
+        fs::write(
+            local_dir.join("local-config-app_config.json"),
+            "not valid json {{{",
+        )
+        .expect("write");
+        let result = AxumCliAdapter.read_config_entry_local(
+            dir.path(),
+            None,
+            None,
+            &ResolvedStoreId::from_logical("app_config"),
+            "greeting",
+            &AdapterPushContext::new(),
+        );
+        match result {
+            Err(err) => assert!(
+                err.contains("failed to parse"),
+                "error names the failure: {err}"
+            ),
+            Ok(_) => panic!("expected Err for malformed JSON"),
+        }
+    }
+
+    /// Spec 12.7: pushing two blobs under different keys (e.g.
+    /// `app_config` + `app_config_staging`) must leave both keys
+    /// readable so the runtime
+    /// `EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY` override can
+    /// switch between them. Prior to the upsert fix the second push
+    /// wiped the first by wholesale-rewriting the JSON map.
+    #[test]
+    fn push_config_entries_preserves_sibling_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ResolvedStoreId::from_logical("app_config");
+        let ctx = AdapterPushContext::new();
+
+        AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &store,
+                &[("app_config".to_owned(), "{\"envelope\":\"A\"}".to_owned())],
+                &ctx,
+                false,
+            )
+            .expect("first push");
+        AxumCliAdapter
+            .push_config_entries(
+                dir.path(),
+                None,
+                None,
+                &store,
+                &[(
+                    "app_config_staging".to_owned(),
+                    "{\"envelope\":\"B\"}".to_owned(),
+                )],
+                &ctx,
+                false,
+            )
+            .expect("second push (sibling key)");
+
+        let raw = fs::read_to_string(dir.path().join(".edgezero/local-config-app_config.json"))
+            .expect("read");
+        let map: BTreeMap<String, String> = serde_json::from_str(&raw).expect("parse map");
+        assert_eq!(
+            map.get("app_config").map(String::as_str),
+            Some("{\"envelope\":\"A\"}"),
+            "default key must survive sibling push: {raw}"
+        );
+        assert_eq!(
+            map.get("app_config_staging").map(String::as_str),
+            Some("{\"envelope\":\"B\"}"),
+            "staging key must be present: {raw}"
+        );
+    }
+
+    // ---------- provision_typed (Local mode) — secret placeholders ----------
+
+    #[test]
+    fn axum_provision_typed_appends_secret_placeholders_to_edgezero_env() {
+        // Fixture: no `.edgezero/` pre-existing (append_lines_dedup
+        // creates it via parent-dir handling). provision_typed writes
+        // `<key_value>=` per entry — unquoted empty value.
+        let dir = tempdir().unwrap();
+        let entries = [TypedSecretEntry::new(
+            "default",
+            "api_token",
+            "demo_api_token",
+        )];
+        let outcome = AxumCliAdapter
+            .provision_typed(
+                dir.path(),
+                None,
+                None,
+                &entries,
+                ProvisionMode::Local,
+                false,
+            )
+            .unwrap();
+        let env_path = dir.path().join(".edgezero/.env");
+        assert!(env_path.exists(), ".env exists: {}", env_path.display());
+        let env = fs::read_to_string(&env_path).unwrap();
+        assert!(
+            env_records::records(&env).iter().all(|record| {
+                record.assignment.is_none_or(|entry| {
+                    entry.key != "EDGEZERO__SECRETS__DEMO_API_TOKEN" || entry.commented
+                })
+            }),
+            "fresh provision must keep an unset secret missing: {env}"
+        );
+        assert!(
+            env.lines()
+                .any(|line| line == "# EDGEZERO__SECRETS__DEMO_API_TOKEN="),
+            "unquoted empty-value placeholder present: {env}"
+        );
+        assert!(
+            outcome
+                .status_lines
+                .iter()
+                .any(|line| line.contains(&env_path.display().to_string())),
+            "status line names the .env path: {:?}",
+            outcome.status_lines
+        );
+        assert!(
+            outcome.deployed.is_none(),
+            "local provision_typed returns no deployed state"
+        );
+    }
+
+    #[test]
+    fn axum_provision_typed_creates_dot_edgezero_if_missing() {
+        // No `.edgezero/` pre-existing. append_lines_dedup
+        // creates parent dirs, so the first-run case works without an
+        // explicit `create_dir_all` in provision_typed.
+        let dir = tempdir().unwrap();
+        assert!(
+            !dir.path().join(".edgezero").exists(),
+            "sanity: .edgezero/ must NOT pre-exist"
+        );
+        let entries = [TypedSecretEntry::new(
+            "default",
+            "api_token",
+            "demo_api_token",
+        )];
+        AxumCliAdapter
+            .provision_typed(
+                dir.path(),
+                None,
+                None,
+                &entries,
+                ProvisionMode::Local,
+                false,
+            )
+            .unwrap();
+        assert!(
+            dir.path().join(".edgezero").is_dir(),
+            ".edgezero/ auto-created via append_lines_dedup parent-dir handling"
+        );
+        assert!(
+            dir.path().join(".edgezero/.env").exists(),
+            ".env landed inside auto-created .edgezero/"
+        );
+    }
+
+    #[test]
+    fn axum_provision_typed_cloud_mode_is_a_no_op() {
+        // Cloud is a no-op: axum has no cloud secret store. The load-
+        // bearing negative assertion is that Cloud mode must NOT
+        // create `.edgezero/` or `.env`.
+        let dir = tempdir().unwrap();
+        let entries = [TypedSecretEntry::new(
+            "default",
+            "api_token",
+            "demo_api_token",
+        )];
+        let outcome = AxumCliAdapter
+            .provision_typed(
+                dir.path(),
+                None,
+                None,
+                &entries,
+                ProvisionMode::Cloud,
+                false,
+            )
+            .unwrap();
+        assert!(
+            outcome.status_lines.is_empty(),
+            "cloud mode emits no status lines: {:?}",
+            outcome.status_lines
+        );
+        assert!(
+            outcome.deployed.is_none(),
+            "cloud mode returns no deployed state"
+        );
+        assert!(
+            !dir.path().join(".edgezero").exists(),
+            "cloud mode must NOT auto-create .edgezero/"
+        );
+    }
+
+    #[test]
+    fn axum_provision_typed_deduplicates_matching_key() {
+        // Operator has already filled in the real value. Re-running
+        // provision_typed must NOT clobber it with the empty
+        // placeholder — append_lines_dedup collapses keys.
+        let dir = tempdir().unwrap();
+        let dot_edgezero = dir.path().join(".edgezero");
+        fs::create_dir_all(&dot_edgezero).unwrap();
+        let env_path = dot_edgezero.join(".env");
+        fs::write(
+            &env_path,
+            "EDGEZERO__SECRETS__DEMO_API_TOKEN=operator_value\n",
+        )
+        .unwrap();
+        let entries = [TypedSecretEntry::new(
+            "default",
+            "api_token",
+            "demo_api_token",
+        )];
+        AxumCliAdapter
+            .provision_typed(
+                dir.path(),
+                None,
+                None,
+                &entries,
+                ProvisionMode::Local,
+                false,
+            )
+            .unwrap();
+        let env = fs::read_to_string(&env_path).unwrap();
+        assert!(
+            env.contains("EDGEZERO__SECRETS__DEMO_API_TOKEN=operator_value"),
+            "operator's real value survives: {env}"
+        );
+        let token_lines = env
+            .lines()
+            .filter(|line| {
+                let after_hash = line.trim_start().strip_prefix('#').unwrap_or(line);
+                after_hash
+                    .trim_start()
+                    .starts_with("EDGEZERO__SECRETS__DEMO_API_TOKEN=")
+            })
+            .count();
+        assert_eq!(
+            token_lines, 1,
+            "exactly one demo_api_token line remains: {env}"
+        );
+    }
+
+    #[test]
+    fn axum_provision_typed_handles_multiple_entries() {
+        // Multiple TypedSecretEntry values across different store_ids.
+        // Every key_value must land as a `<key_value>=` line, exactly
+        // once each.
+        let dir = tempdir().unwrap();
+        let entries = [
+            TypedSecretEntry::new("default", "api_token", "demo_api_token"),
+            TypedSecretEntry::new("default", "hmac_key", "demo_hmac_key"),
+            TypedSecretEntry::new("audit", "audit_token", "audit_secret"),
+        ];
+        AxumCliAdapter
+            .provision_typed(
+                dir.path(),
+                None,
+                None,
+                &entries,
+                ProvisionMode::Local,
+                false,
+            )
+            .unwrap();
+        let env = fs::read_to_string(dir.path().join(".edgezero/.env")).unwrap();
+        for expected in [
+            "# EDGEZERO__SECRETS__DEMO_API_TOKEN=",
+            "# EDGEZERO__SECRETS__DEMO_HMAC_KEY=",
+            "# EDGEZERO__SECRETS__AUDIT_SECRET=",
+        ] {
+            let count = env.lines().filter(|line| *line == expected).count();
+            assert_eq!(
+                count, 1,
+                "expected exactly one line `{expected}` in .env: {env}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod integrated_contract_tests {
+    use super::*;
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -1031,14 +1830,6 @@ mod tests {
     }
 
     #[test]
-    fn client_identities_are_unsupported() {
-        assert_eq!(
-            AXUM_ADAPTER.capability(Capability::OutboundClientIdentity),
-            CapabilitySupport::Unsupported
-        );
-    }
-
-    #[test]
     fn adapter_platform_metadata_matches_runtime_metadata() {
         let metadata = AXUM_ADAPTER.platform_metadata();
 
@@ -1061,649 +1852,5 @@ mod tests {
                 edgezero_core::PlatformUnknownReason::OperatorConfigured
             )
         );
-    }
-
-    #[test]
-    fn read_axum_project_loads_addresses_and_precedence() {
-        for (case, fields, env, expected) in [
-            ("default", "", (None, None), "127.0.0.1:8787"),
-            (
-                "custom port",
-                "port = 4001\n",
-                (None, None),
-                "127.0.0.1:4001",
-            ),
-            ("zero port", "port = 0\n", (None, None), "127.0.0.1:8787"),
-            (
-                "maximum port",
-                "port = 65535\n",
-                (None, None),
-                "127.0.0.1:65535",
-            ),
-            ("minimum port", "port = 1\n", (None, None), "127.0.0.1:1"),
-            (
-                "custom host",
-                "host = \"0.0.0.0\"\n",
-                (None, None),
-                "0.0.0.0:8787",
-            ),
-            (
-                "invalid host",
-                "host = \"not-an-ip\"\n",
-                (None, None),
-                "127.0.0.1:8787",
-            ),
-            (
-                "env precedence",
-                "host = \"127.0.0.1\"\nport = 3000\n",
-                (Some("0.0.0.0"), Some("9999")),
-                "0.0.0.0:9999",
-            ),
-        ] {
-            let dir = tempdir().expect(case);
-            let root = dir.path();
-            let manifest = root.join("axum.toml");
-            fs::write(
-                &manifest,
-                format!("[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\n{fields}"),
-            )
-            .expect(case);
-            let cargo_manifest = root.join("Cargo.toml");
-            fs::write(
-                &cargo_manifest,
-                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-            )
-            .expect(case);
-            let project = read_axum_project_with_env(&manifest, env.0, env.1).expect(case);
-            assert_eq!(project.crate_name, "demo", "{case}: package");
-            assert_eq!(project.crate_dir, root, "{case}: crate directory");
-            assert_eq!(
-                project.cargo_manifest, cargo_manifest,
-                "{case}: Cargo manifest"
-            );
-            assert_eq!(
-                project.addr,
-                expected.parse::<SocketAddr>().expect(case),
-                "{case}: address"
-            );
-        }
-    }
-
-    #[test]
-    fn find_manifest_upwards_locates_parent() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let nested = root.join("nested/level");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\n",
-        )
-        .unwrap();
-
-        let found = find_manifest_upwards(&nested, "axum.toml").expect("manifest");
-        assert_eq!(found, root.join("axum.toml"));
-    }
-
-    #[test]
-    fn read_axum_project_rejects_invalid_port() {
-        for (case, port) in [("too large", 70000_i32), ("negative", -1_i32)] {
-            let dir = tempdir().expect(case);
-            let root = dir.path();
-            let manifest = root.join("axum.toml");
-            fs::write(
-                &manifest,
-                format!("[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\nport = {port}\n"),
-            )
-            .expect(case);
-            fs::write(
-                root.join("Cargo.toml"),
-                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-            )
-            .expect(case);
-            let result = read_axum_project_with_env(&manifest, None, None);
-            let Err(err) = result else {
-                panic!("{case}: expected error");
-            };
-            assert!(err.contains("must be between 0 and 65535"), "{case}: {err}");
-        }
-    }
-
-    #[test]
-    fn read_axum_project_rejects_missing_config_parts() {
-        for (case, input, expected) in [
-            (
-                "no adapter table",
-                "[other]\nkey = \"value\"\n",
-                "adapter table missing",
-            ),
-            (
-                "no crate directory field",
-                "[adapter]\ncrate = \"demo\"\n",
-                "crate_dir missing",
-            ),
-            (
-                "no crate manifest",
-                "[adapter]\ncrate = \"demo\"\ncrate_dir = \"subdir\"\n",
-                "Cargo.toml missing",
-            ),
-        ] {
-            let dir = tempdir().expect(case);
-            let root = dir.path();
-            let manifest = root.join("axum.toml");
-            fs::create_dir_all(root.join("subdir")).expect(case);
-            fs::write(&manifest, input).expect(case);
-            fs::write(
-                root.join("Cargo.toml"),
-                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-            )
-            .expect(case);
-            let Err(err) = read_axum_project_with_env(&manifest, None, None) else {
-                panic!("{case}: expected error");
-            };
-            assert!(err.contains(expected), "{case}: {err}");
-        }
-    }
-
-    #[test]
-    fn read_axum_project_falls_back_to_package_name() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        // No crate key in adapter table
-        fs::write(root.join("axum.toml"), "[adapter]\ncrate_dir = \".\"\n").unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"my-package\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.crate_name, "my-package");
-    }
-
-    #[test]
-    fn read_axum_project_with_relative_crate_dir() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let adapter_dir = root.join("crates/my-adapter");
-        fs::create_dir_all(&adapter_dir).unwrap();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"my-adapter\"\ncrate_dir = \"crates/my-adapter\"\n",
-        )
-        .unwrap();
-        fs::write(
-            adapter_dir.join("Cargo.toml"),
-            "[package]\nname = \"my-adapter\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-
-        let project =
-            read_axum_project_with_env(&root.join("axum.toml"), None, None).expect("project");
-        assert_eq!(project.crate_name, "my-adapter");
-        assert_eq!(project.crate_dir, adapter_dir);
-    }
-
-    #[test]
-    fn find_axum_manifest_returns_error_when_not_found() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        // Create an empty directory with a Cargo.toml but no axum.toml
-        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
-
-        let result = find_axum_manifest(root);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("could not locate axum.toml"));
-    }
-
-    #[test]
-    fn find_axum_manifest_finds_in_current_dir() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"demo\"\ncrate_dir = \".\"\n",
-        )
-        .unwrap();
-
-        let found = find_axum_manifest(root).expect("manifest");
-        assert_eq!(found, root.join("axum.toml"));
-    }
-
-    #[test]
-    fn find_axum_manifest_finds_closest() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let nested = root.join("level1/level2");
-        fs::create_dir_all(&nested).unwrap();
-
-        // Create axum.toml at root
-        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
-        fs::write(
-            root.join("axum.toml"),
-            "[adapter]\ncrate = \"root\"\ncrate_dir = \".\"\n",
-        )
-        .unwrap();
-
-        // Create axum.toml at level1
-        fs::write(
-            root.join("level1/Cargo.toml"),
-            "[package]\nname = \"level1\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("level1/axum.toml"),
-            "[adapter]\ncrate = \"level1\"\ncrate_dir = \".\"\n",
-        )
-        .unwrap();
-
-        // Search from level2, should find level1's axum.toml (closer)
-        let found = find_axum_manifest(&nested).expect("manifest");
-        assert_eq!(found, root.join("level1/axum.toml"));
-    }
-
-    #[test]
-    fn deploy_returns_error() {
-        let result = deploy(&[]);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .contains("does not define a deploy command")
-        );
-    }
-
-    #[test]
-    fn resolve_subprocess_addr_respects_per_field_precedence() {
-        for (case, env, edgezero, axum, expected, warnings) in [
-            (
-                "edgezero manifest wins",
-                (None, None),
-                (Some("0.0.0.0"), Some(4000)),
-                (Some("127.0.0.1"), Some(3000)),
-                "0.0.0.0:4000",
-                0,
-            ),
-            (
-                "axum fallback",
-                (None, None),
-                (None, None),
-                (Some("0.0.0.0"), Some(3000)),
-                "0.0.0.0:3000",
-                0,
-            ),
-            (
-                "env overrides both",
-                (Some("::1"), Some("9000")),
-                (Some("0.0.0.0"), Some(4000)),
-                (Some("127.0.0.1"), Some(3000)),
-                "[::1]:9000",
-                0,
-            ),
-            (
-                "invalid edgezero host",
-                (None, None),
-                (Some("invalid-host"), Some(4000)),
-                (Some("0.0.0.0"), Some(3000)),
-                "0.0.0.0:4000",
-                1,
-            ),
-            (
-                "zero edgezero port",
-                (None, None),
-                (Some("127.0.0.1"), Some(0)),
-                (Some("0.0.0.0"), Some(3000)),
-                "127.0.0.1:3000",
-                1,
-            ),
-        ] {
-            let resolution = resolve_subprocess_addr_from_parts(
-                env.0, env.1, edgezero.0, edgezero.1, axum.0, axum.1,
-            );
-            assert_eq!(
-                resolution.addr,
-                expected.parse::<SocketAddr>().expect(case),
-                "{case}: address"
-            );
-            assert_eq!(resolution.warnings.len(), warnings, "{case}: warnings");
-        }
-    }
-
-    // ---------- push_config_entries ----------
-
-    #[test]
-    fn push_writes_flat_json_to_local_config_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let entries = vec![
-            ("greeting".to_owned(), "hello".to_owned()),
-            ("service.timeout_ms".to_owned(), "1500".to_owned()),
-        ];
-        let lines = AxumCliAdapter
-            .push_config_entries(
-                dir.path(),
-                None,
-                None,
-                &ResolvedStoreId::from_logical("app_config"),
-                &entries,
-                &AdapterPushContext::new(),
-                false,
-            )
-            .expect("push succeeds");
-        assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0].contains("wrote 2 entries"),
-            "status line names count: {lines:?}"
-        );
-        let json_path = dir.path().join(".edgezero/local-config-app_config.json");
-        let raw = fs::read_to_string(&json_path).expect("read written file");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
-        assert_eq!(parsed["greeting"], "hello");
-        assert_eq!(parsed["service.timeout_ms"], "1500");
-    }
-
-    #[test]
-    fn push_dry_run_does_not_create_local_dir_or_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let entries = vec![("greeting".to_owned(), "hello".to_owned())];
-        let lines = AxumCliAdapter
-            .push_config_entries(
-                dir.path(),
-                None,
-                None,
-                &ResolvedStoreId::from_logical("app_config"),
-                &entries,
-                &AdapterPushContext::new(),
-                true,
-            )
-            .expect("dry-run succeeds");
-        assert!(
-            lines[0].contains("would write 1 entries"),
-            "dry-run line: {lines:?}"
-        );
-        assert!(
-            !dir.path().join(".edgezero").exists(),
-            ".edgezero must not exist after dry-run"
-        );
-    }
-
-    #[test]
-    fn push_creates_dot_edgezero_directory_when_missing() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let entries = vec![("key".to_owned(), "value".to_owned())];
-        AxumCliAdapter
-            .push_config_entries(
-                dir.path(),
-                None,
-                None,
-                &ResolvedStoreId::from_logical("x"),
-                &entries,
-                &AdapterPushContext::new(),
-                false,
-            )
-            .expect("push succeeds");
-        assert!(dir.path().join(".edgezero").is_dir(), ".edgezero created");
-    }
-
-    #[test]
-    fn push_with_empty_entries_writes_empty_json_object() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        AxumCliAdapter
-            .push_config_entries(
-                dir.path(),
-                None,
-                None,
-                &ResolvedStoreId::from_logical("empty"),
-                &[],
-                &AdapterPushContext::new(),
-                false,
-            )
-            .expect("push succeeds even with no entries");
-        let raw = fs::read_to_string(dir.path().join(".edgezero/local-config-empty.json"))
-            .expect("read written file");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
-        assert_eq!(parsed, serde_json::json!({}));
-    }
-
-    // ---------- read_config_entry / read_config_entry_local ----------
-
-    #[test]
-    fn read_config_entry_local_returns_missing_store_when_file_absent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let result = AxumCliAdapter
-            .read_config_entry_local(
-                dir.path(),
-                None,
-                None,
-                &ResolvedStoreId::from_logical("app_config"),
-                "greeting",
-                &AdapterPushContext::new(),
-            )
-            .expect("infallible on missing file");
-        assert!(
-            matches!(result, ReadConfigEntry::MissingStore),
-            "missing file => MissingStore"
-        );
-    }
-
-    #[test]
-    fn read_config_entry_local_returns_missing_key_when_key_absent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // Write a JSON file with one key so the store exists, but the
-        // requested key is not in it.
-        let local_dir = dir.path().join(".edgezero");
-        fs::create_dir_all(&local_dir).expect("create dir");
-        fs::write(
-            local_dir.join("local-config-app_config.json"),
-            serde_json::json!({"other_key": "value"}).to_string(),
-        )
-        .expect("write");
-        let result = AxumCliAdapter
-            .read_config_entry_local(
-                dir.path(),
-                None,
-                None,
-                &ResolvedStoreId::from_logical("app_config"),
-                "greeting",
-                &AdapterPushContext::new(),
-            )
-            .expect("infallible on missing key");
-        assert!(
-            matches!(result, ReadConfigEntry::MissingKey),
-            "key absent => MissingKey"
-        );
-    }
-
-    #[test]
-    fn read_config_entry_local_returns_present_when_key_exists() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let local_dir = dir.path().join(".edgezero");
-        fs::create_dir_all(&local_dir).expect("create dir");
-        fs::write(
-            local_dir.join("local-config-app_config.json"),
-            serde_json::json!({"greeting": "hello-axum"}).to_string(),
-        )
-        .expect("write");
-        let result = AxumCliAdapter
-            .read_config_entry_local(
-                dir.path(),
-                None,
-                None,
-                &ResolvedStoreId::from_logical("app_config"),
-                "greeting",
-                &AdapterPushContext::new(),
-            )
-            .expect("key present");
-        let ReadConfigEntry::Present(value) = result else {
-            panic!("expected Present variant");
-        };
-        assert_eq!(value, "hello-axum", "value matches");
-    }
-
-    #[test]
-    fn read_config_entry_delegates_to_local() {
-        // Axum has no remote: read_config_entry and read_config_entry_local
-        // must return the same result for the same inputs.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let local_dir = dir.path().join(".edgezero");
-        fs::create_dir_all(&local_dir).expect("create dir");
-        fs::write(
-            local_dir.join("local-config-app_config.json"),
-            serde_json::json!({"greeting": "hello-axum"}).to_string(),
-        )
-        .expect("write");
-        let store = ResolvedStoreId::from_logical("app_config");
-        let ctx = AdapterPushContext::new();
-        let via_local = AxumCliAdapter
-            .read_config_entry_local(dir.path(), None, None, &store, "greeting", &ctx)
-            .expect("local ok");
-        let via_remote = AxumCliAdapter
-            .read_config_entry(dir.path(), None, None, &store, "greeting", &ctx)
-            .expect("remote ok");
-        let ReadConfigEntry::Present(local_val) = via_local else {
-            panic!("expected Present from local");
-        };
-        let ReadConfigEntry::Present(remote_val) = via_remote else {
-            panic!("expected Present from remote");
-        };
-        assert_eq!(local_val, remote_val, "local and remote agree");
-    }
-
-    #[test]
-    fn read_config_entry_local_errors_on_malformed_json() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let local_dir = dir.path().join(".edgezero");
-        fs::create_dir_all(&local_dir).expect("create dir");
-        fs::write(
-            local_dir.join("local-config-app_config.json"),
-            "not valid json {{{",
-        )
-        .expect("write");
-        let result = AxumCliAdapter.read_config_entry_local(
-            dir.path(),
-            None,
-            None,
-            &ResolvedStoreId::from_logical("app_config"),
-            "greeting",
-            &AdapterPushContext::new(),
-        );
-        match result {
-            Err(err) => assert!(
-                err.contains("failed to parse"),
-                "error names the failure: {err}"
-            ),
-            Ok(_) => panic!("expected Err for malformed JSON"),
-        }
-    }
-
-    /// Pushing two blobs under different keys (e.g.
-    /// `app_config` + `app_config_staging`) must leave both keys
-    /// readable so the runtime
-    /// `EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY` override can
-    /// switch between them. Prior to the upsert fix the second push
-    /// wiped the first by wholesale-rewriting the JSON map.
-    #[test]
-    fn push_config_entries_preserves_sibling_keys() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = ResolvedStoreId::from_logical("app_config");
-        let ctx = AdapterPushContext::new();
-
-        AxumCliAdapter
-            .push_config_entries(
-                dir.path(),
-                None,
-                None,
-                &store,
-                &[("app_config".to_owned(), "{\"envelope\":\"A\"}".to_owned())],
-                &ctx,
-                false,
-            )
-            .expect("first push");
-        AxumCliAdapter
-            .push_config_entries(
-                dir.path(),
-                None,
-                None,
-                &store,
-                &[(
-                    "app_config_staging".to_owned(),
-                    "{\"envelope\":\"B\"}".to_owned(),
-                )],
-                &ctx,
-                false,
-            )
-            .expect("second push (sibling key)");
-
-        let raw = fs::read_to_string(dir.path().join(".edgezero/local-config-app_config.json"))
-            .expect("read");
-        let map: BTreeMap<String, String> = serde_json::from_str(&raw).expect("parse map");
-        assert_eq!(
-            map.get("app_config").map(String::as_str),
-            Some("{\"envelope\":\"A\"}"),
-            "default key must survive sibling push: {raw}"
-        );
-        assert_eq!(
-            map.get("app_config_staging").map(String::as_str),
-            Some("{\"envelope\":\"B\"}"),
-            "staging key must be present: {raw}"
-        );
-    }
-
-    #[test]
-    fn validate_typed_secrets_checks_env_key_shape_and_collisions() {
-        for (case, entries, details) in [
-            (
-                "valid keys",
-                [
-                    TypedSecretEntry::new("default", "api_token", "demo_api_token"),
-                    TypedSecretEntry::new("default", "partners[0].key", "Partner_Key_2"),
-                ],
-                &[][..],
-            ),
-            (
-                "invalid key",
-                [
-                    TypedSecretEntry::new("default", "api_token", "demo_api_token"),
-                    TypedSecretEntry::new("default", "partners[0].key", "partner-key"),
-                ],
-                &[
-                    "`partners[0].key`",
-                    "partner-key",
-                    "ASCII letters, digits, or `_`",
-                ][..],
-            ),
-            (
-                "different keys share an env var",
-                [
-                    TypedSecretEntry::new("default", "api_token", "upstream_token"),
-                    TypedSecretEntry::new("vault", "backup_token", "UPSTREAM_TOKEN"),
-                ],
-                &[
-                    "`api_token`",
-                    "`backup_token`",
-                    "`EDGEZERO__SECRETS__UPSTREAM_TOKEN`",
-                ][..],
-            ),
-            (
-                "same key in different fields",
-                [
-                    TypedSecretEntry::new("default", "api_token", "shared_token"),
-                    TypedSecretEntry::new("vault", "backup_token", "shared_token"),
-                ],
-                &[][..],
-            ),
-        ] {
-            let result = AXUM_ADAPTER.validate_typed_secrets(&entries);
-            if details.is_empty() {
-                assert_eq!(result, Ok(()), "{case}");
-            } else {
-                let err = result.expect_err(case);
-                for detail in details {
-                    assert!(err.contains(detail), "{case}: missing {detail:?} in {err}");
-                }
-            }
-        }
     }
 }

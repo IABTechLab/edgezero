@@ -784,7 +784,6 @@ impl HttpClient {
 
     /// Starts eagerly and collects in original input order.
     /// The observation cutoff can intentionally truncate still-live request budgets.
-    #[must_use]
     #[inline]
     pub fn send_all_until(
         &self,
@@ -1848,13 +1847,11 @@ fn insert_proxy_header(
     Ok(())
 }
 
-#[must_use]
 #[inline]
 pub fn limit_decoded_stream(stream: BodyStream, max: Option<u64>) -> BodyStream {
     limit_response_stream(stream, max, ResponseLimitReason::DecodedBody)
 }
 
-#[must_use]
 #[inline]
 pub fn limit_encoded_stream(stream: BodyStream, max: Option<u64>) -> BodyStream {
     limit_response_stream(stream, max, ResponseLimitReason::EncodedBody)
@@ -1944,7 +1941,6 @@ fn original_content_type_provenance(headers: &HeaderMap) -> ContentTypeProvenanc
     }
 }
 
-#[must_use]
 #[inline]
 pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU64>) -> BodyStream {
     let Some(maximum) = optional_maximum else {

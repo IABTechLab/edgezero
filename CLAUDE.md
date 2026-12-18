@@ -30,9 +30,9 @@ scripts/                      # Build/deploy/test helper scripts
 
 ## Toolchain & Versions
 
-- **Rust**: 1.98.1 (from `.tool-versions`)
-- **Node.js**: 24.20.0 (for docs site only)
-- **Fastly CLI**: 17.2.0
+- **Rust**: 1.100.1 (from `.tool-versions`)
+- **Node.js**: 26.15.0 (for docs site only)
+- **Fastly CLI**: 17.3.0
 - **Edition**: 2024
 - **Resolver**: 2
 - **License**: Apache-2.0
@@ -42,6 +42,9 @@ scripts/                      # Build/deploy/test helper scripts
 ```sh
 # Full workspace test (primary CI command)
 cargo test --workspace --all-targets
+
+# Core doctests (not included by --all-targets)
+cargo test -p edgezero-core --doc
 
 # Test a specific crate
 cargo test -p edgezero-core
@@ -197,8 +200,9 @@ Every PR must pass:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 3. `cargo test --workspace --all-targets`
-4. `cargo check --workspace --all-targets --features "fastly cloudflare spin"`
-5. `cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin`
+4. `cargo test -p edgezero-core --doc`
+5. `cargo check --workspace --all-targets --features "fastly cloudflare spin"`
+6. `cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin`
 
 The isolated integration harness has its own workspace and lockfile. Also run
 `cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml`.
@@ -302,7 +306,7 @@ Custom commands live in `.claude/commands/`:
 
 | Command           | Purpose                                            |
 | ----------------- | -------------------------------------------------- |
-| `/check-ci`       | Run all 4 CI gate checks locally                   |
+| `/check-ci`       | Run all 6 CI gate checks locally                   |
 | `/test-all`       | Run full workspace test suite                      |
 | `/test-crate`     | Run tests for a specific crate                     |
 | `/review-changes` | Staff-engineer-level review of uncommitted changes |

@@ -12,7 +12,9 @@
 
 use app_demo_core::config::AppDemoConfig;
 use edgezero_adapter::cli_support::validate_spin_outbound_host_contract;
+use edgezero_adapter::registry::get_adapter;
 use edgezero_adapter_axum::config_store_limits::ConfigStoreLimits;
+use edgezero_adapter_spin::cli::register as register_spin_adapter;
 use edgezero_cli::args::{ConfigPushArgs, ConfigValidateArgs};
 use edgezero_core::Capability;
 use edgezero_core::manifest::ManifestLoader;
@@ -128,7 +130,6 @@ fn push_args(manifest: &Path, adapter: &str, dry_run: bool) -> ConfigPushArgs {
 fn app_demo_manifest_declares_outbound_http_optional() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let app_manifest_path = root.join("edgezero.toml");
-    let spin_manifest_path = root.join("crates/app-demo-adapter-spin/spin.toml");
     let manifest =
         ManifestLoader::from_path(&app_manifest_path).expect("parse shipped app-demo manifest");
     assert_eq!(
@@ -144,7 +145,43 @@ fn app_demo_manifest_declares_outbound_http_optional() {
         .expect("app-demo outbound hosts");
     assert_eq!(hosts, ["https://*:*"]);
 
-    let spin = fs::read_to_string(&spin_manifest_path).expect("read shipped Spin manifest");
+    // Provider manifests are generated local state. Exercise the real adapter
+    // synthesizer against the tracked declarations instead of requiring one in Git.
+    register_spin_adapter();
+    let adapter = get_adapter("spin").expect("registered Spin adapter");
+    let (_, config) = manifest
+        .manifest()
+        .adapter_entry("spin")
+        .expect("Spin declaration");
+    let generated = adapter
+        .synthesise_baseline_manifest(
+            &root,
+            config.adapter.manifest.as_deref(),
+            config.adapter.crate_path.as_deref(),
+            config.adapter.component.as_deref(),
+            "app-demo",
+            None,
+            config
+                .adapter
+                .allowed_outbound_hosts
+                .as_deref()
+                .unwrap_or(hosts),
+        )
+        .expect("synthesize Spin manifests");
+    let selected = Path::new(
+        config
+            .adapter
+            .manifest
+            .as_deref()
+            .expect("declared Spin manifest"),
+    );
+    let (_, spin) = generated
+        .into_iter()
+        .find(|entry| entry.0 == selected)
+        .expect("selected Spin manifest output");
+    let scratch = tempfile::tempdir().expect("isolated Spin output");
+    let spin_manifest_path = scratch.path().join("spin.toml");
+    fs::write(&spin_manifest_path, &spin).expect("write synthesized Spin manifest");
     assert_eq!(
         spin.matches("allowed_outbound_hosts = [\"https://*:*\"]")
             .count(),

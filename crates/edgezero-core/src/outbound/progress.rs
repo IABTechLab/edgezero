@@ -57,10 +57,6 @@ impl fmt::Debug for OutboundExchangeOwner {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for OutboundExchangeOwner {
     #[inline]
     fn drop(&mut self) {
@@ -263,10 +259,6 @@ impl fmt::Debug for OutboundPending {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for PendingState {
     fn drop(&mut self) {
         // Stop scheduled work before releasing its receiver or an uncollected response.
@@ -342,10 +334,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Completion {
         fn drop(&mut self) {
             self.counts
@@ -354,20 +342,12 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropCount {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for OrderedDrop {
         fn drop(&mut self) {
             self.events.borrow_mut().push(self.name);

@@ -186,10 +186,6 @@ mod platform {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for FastlyPrepared {
         fn drop(&mut self) {
             if let Some(body) = self.body.take() {
@@ -203,10 +199,6 @@ mod platform {
 
     pub(super) struct FastlyBodySink(Option<BodyHandle>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for FastlyBodySink {
         fn drop(&mut self) {
             if let Some(body) = self.0.take() {
@@ -1055,7 +1047,7 @@ mod tests {
                 assert_eq!(stamped.events, baseline.events);
                 assert!(!String::from_utf8_lossy(&stamped.accepted).contains("private-token"));
                 if method == Method::HEAD {
-                    assert!(stamped.accepted.is_empty());
+                    assert!(stamped.accepted.is_empty(), "{:?}", stamped.accepted);
                 } else {
                     let body: serde_json::Value =
                         serde_json::from_slice(&stamped.accepted).unwrap();
@@ -1226,7 +1218,6 @@ mod tests {
 
         struct Release(Rc<Cell<usize>>);
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Release {
             fn drop(&mut self) {
                 self.0.set(self.0.get().saturating_add(1));
@@ -1410,7 +1401,7 @@ mod tests {
                 error: DeliveryError::Deadline
             })
         );
-        assert!(observer.reports().is_empty());
+        assert!(observer.reports().is_empty(), "{:?}", observer.reports());
     }
 
     #[test]
@@ -1446,7 +1437,11 @@ mod tests {
         );
         assert_eq!(state.borrow().accepted, b"abcdef");
         assert_eq!(state.borrow().commits.len(), 1);
-        assert!(state.borrow().events.is_empty());
+        assert!(
+            state.borrow().events.is_empty(),
+            "{:?}",
+            state.borrow().events
+        );
         assert_eq!(observer.reports().len(), 1);
         assert_eq!(observer.reports()[0].bytes_written, 6);
     }
@@ -1484,8 +1479,16 @@ mod tests {
                 ),
                 Ok(())
             );
-            assert!(state.borrow().staged.is_empty());
-            assert!(state.borrow().accepted.is_empty());
+            assert!(
+                state.borrow().staged.is_empty(),
+                "{:?}",
+                state.borrow().staged
+            );
+            assert!(
+                state.borrow().accepted.is_empty(),
+                "{:?}",
+                state.borrow().accepted
+            );
             assert_eq!(observer.reports()[0].bytes_written, 0);
         }
     }
@@ -1855,7 +1858,6 @@ mod tests {
     struct TimedWorkOwner(Rc<Cell<usize>>);
 
     #[cfg(feature = "fastly")]
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for TimedWorkOwner {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -2145,7 +2147,6 @@ mod tests {
 
         struct TimerOwner(Arc<AtomicUsize>);
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for TimerOwner {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -2410,7 +2411,11 @@ mod tests {
             Err(TransmitFailure::Postcommit(DeliveryError::Deadline))
         );
         assert_eq!(polls.get(), 0);
-        assert!(state.borrow().accepted.is_empty());
+        assert!(
+            state.borrow().accepted.is_empty(),
+            "{:?}",
+            state.borrow().accepted
+        );
         assert_eq!(state.borrow().events, ["abandon"]);
         assert_eq!(
             report_observer.reports()[0].outcome,
@@ -2454,8 +2459,16 @@ mod tests {
                 error: DeliveryError::Deadline,
             })
         );
-        assert!(state.borrow().commits.is_empty());
-        assert!(report_observer.reports().is_empty());
+        assert!(
+            state.borrow().commits.is_empty(),
+            "{:?}",
+            state.borrow().commits
+        );
+        assert!(
+            report_observer.reports().is_empty(),
+            "{:?}",
+            report_observer.reports()
+        );
     }
 
     #[test]
@@ -2494,7 +2507,11 @@ mod tests {
             Err(TransmitFailure::Postcommit(DeliveryError::Deadline))
         );
         assert_eq!(polls.get(), 1);
-        assert!(state.borrow().accepted.is_empty());
+        assert!(
+            state.borrow().accepted.is_empty(),
+            "{:?}",
+            state.borrow().accepted
+        );
         assert_eq!(state.borrow().events, ["abandon"]);
         let reports = report_observer.reports();
         assert_eq!(reports.len(), 1);
@@ -2541,10 +2558,6 @@ mod tests {
     #[test]
     fn head_suppression_releases_source_without_polling() {
         struct DropSignal(Rc<Cell<usize>>);
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.set(self.0.get() + 1);
@@ -2588,7 +2601,11 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(polls.get(), 0);
         assert_eq!(drops.get(), 1);
-        assert!(state.borrow().accepted.is_empty());
+        assert!(
+            state.borrow().accepted.is_empty(),
+            "{:?}",
+            state.borrow().accepted
+        );
         assert_eq!(observer.reports()[0].bytes_written, 0);
     }
 
@@ -2631,7 +2648,11 @@ mod tests {
             assert_eq!(*committed_status, status);
             assert_eq!(headers.get("content-length").expect("length"), "99");
             assert!(!transmits_body);
-            assert!(observed_state.accepted.is_empty());
+            assert!(
+                observed_state.accepted.is_empty(),
+                "{:?}",
+                observed_state.accepted
+            );
         }
     }
 
@@ -2877,7 +2898,11 @@ mod tests {
         let state = Rc::new(RefCell::new(SinkState::default()));
         let mut committer = MockCommitter::new(Rc::clone(&state));
         assert_eq!(send_egress_with(egress, &mut committer).error(), None);
-        assert!(state.borrow().accepted.is_empty());
+        assert!(
+            state.borrow().accepted.is_empty(),
+            "{:?}",
+            state.borrow().accepted
+        );
         let reports = observer.reports();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].body_kind, ResponseEgressBodyKind::Fallback);
@@ -2934,9 +2959,21 @@ mod tests {
             send_egress_with(egress, &mut committer).error(),
             Some(DeliveryError::Deadline)
         );
-        assert!(state.borrow().accepted.is_empty());
-        assert!(state.borrow().commits.is_empty());
-        assert!(state.borrow().events.is_empty());
+        assert!(
+            state.borrow().accepted.is_empty(),
+            "{:?}",
+            state.borrow().accepted
+        );
+        assert!(
+            state.borrow().commits.is_empty(),
+            "{:?}",
+            state.borrow().commits
+        );
+        assert!(
+            state.borrow().events.is_empty(),
+            "{:?}",
+            state.borrow().events
+        );
         let reports = observer.reports();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].outcome, ResponseEgressOutcome::ConversionError);
@@ -2995,7 +3032,11 @@ mod tests {
                 Some(ResponseEgressFallbackDisposition::Aborted)
             );
             assert_eq!(reports[0].bytes_written, 0);
-            assert!(state.borrow().accepted.is_empty());
+            assert!(
+                state.borrow().accepted.is_empty(),
+                "{:?}",
+                state.borrow().accepted
+            );
             assert_eq!(state.borrow().commits.len(), usize::from(commit_error));
         }
     }

@@ -166,6 +166,10 @@ pub fn repository_root() -> PathBuf {
 pub fn acceptance_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("acceptance")
 }
+/// Lowercase hex of a byte string, such as a SHA-256 digest.
+pub fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 pub fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/reusable-app")
 }
