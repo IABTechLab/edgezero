@@ -27,7 +27,7 @@ checksums, for Linux and macOS on x64 and arm64.
 | `.tool-versions`             | every tool version                                         | yes, the only one |
 | `patches/viceroy/pins.env`   | the repaired Viceroy's revision and hashes                 | yes               |
 | `mise/edgezero.toml`         | the versions apps include, generated from `.tool-versions` | no                |
-| `mise/repo-tools.toml`       | this repository's own linters and `act`, generated         | no                |
+| `mise/repo-tools.toml`       | this repository's own linters, generated                   | no                |
 | `mise/edgezero-viceroy.toml` | the repaired Viceroy tool, generated from `pins.env`       | no                |
 | `mise.lock`                  | download URLs and checksums for every platform             | `mise lock`       |
 
@@ -112,6 +112,9 @@ scripts/ci_gates.sh --all --job mise-gates format.yml
 - `GITHUB_TOKEN` comes from `gh auth token`, or from `MISE_GITHUB_TOKEN`.
 - Logs are written to `~/.cache/edgezero/act/<workflow>-<job>.log`.
 - Worktrees work: the script mounts the git directory into the job.
+
+act is optional. `mise install` skips it, and the `ci-gates` tasks install the
+pinned version (0.2.99, set in `mise.toml`) the first time you run one.
 
 act doesn't reproduce GitHub's runners exactly, so `ci-gates` is the "will my
 pull request pass" check, not a replacement for CI.

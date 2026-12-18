@@ -299,13 +299,17 @@ run = [
 description = "ci, then the complete prescribed suite (scripts/run_tests.sh; needs VICEROY_BIN)"
 run = [{ task = "ci" }, "scripts/run_tests.sh"]
 
+# act is optional: `mise install` does not install it. These tasks install
+# the pinned act the first time one of them runs.
 [tasks.ci-gates]
 description = "Run the pull-request workflows locally with act (Docker), job by job"
+tools = { act = "0.2.99" }
 run = "scripts/ci_gates.sh"
 raw = true
 
 [tasks."ci-gates:list"]
 description = "List the jobs ci-gates would run"
+tools = { act = "0.2.99" }
 run = "scripts/ci_gates.sh --list --all"
 
 # --- per crate and adapter ---------------------------------------------------

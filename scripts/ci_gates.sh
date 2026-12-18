@@ -9,6 +9,10 @@
 # --list              print the jobs that would run, and exit
 # --job <id>          run only this job (repeatable)
 set -euo pipefail
+command -v act >/dev/null || {
+  echo "ci_gates: act is not installed; run it as 'mise run ci-gates', which installs the pinned act" >&2
+  exit 127
+}
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
