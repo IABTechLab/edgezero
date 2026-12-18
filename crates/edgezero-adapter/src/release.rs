@@ -367,10 +367,6 @@ fn canonical_regular_file(path: &Path, label: &str) -> Result<PathBuf, String> {
         .map_err(|error| format!("could not resolve {label} {}: {error}", path.display()))
 }
 
-#[expect(
-    clippy::filetype_is_file,
-    reason = "the verifier must reject every non-directory, non-symlink, non-regular release member"
-)]
 fn verify_exact_members(root: &Path, recorded: &BTreeSet<PathBuf>) -> Result<(), String> {
     let mut expected = recorded.clone();
     expected.insert(PathBuf::from(RELEASE_METADATA_NAME));

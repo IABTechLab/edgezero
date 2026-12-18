@@ -44,10 +44,6 @@ where
 }
 
 /// Owns bounded HTTP/1 parsing, response deadlines and graceful lifecycle drain.
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio::select! expands to internal randomized branch selection arithmetic"
-)]
 pub(crate) fn serve_http1_with_shutdown<ServiceType, ResponseBody>(
     stream: TcpStream,
     service: ServiceType,
@@ -280,7 +276,7 @@ mod bounded_tests {
                 .await
                 .unwrap();
             if delayed_poll {
-                assert!(response.is_empty());
+                assert!(response.is_empty(), "{response:?}");
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
             } else {
                 assert!(response.starts_with(b"HTTP/1.1 200"));
@@ -442,10 +438,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for SourceDropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -1696,7 +1688,7 @@ mod tests {
             read_deadline: head.read_deadline_after(Duration::from_secs(1)),
         });
         let (wire, exit) = exchange_with_app(app).await;
-        assert!(wire.is_empty());
+        assert!(wire.is_empty(), "{wire:?}");
         let _error = exit.expect_err("oversized response head must close the connection");
         assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);

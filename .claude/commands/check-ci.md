@@ -3,9 +3,12 @@ Run the primary Rust gates locally before pushing, then the standalone integrati
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 3. `cargo test --workspace --all-targets`
-4. `cargo check --workspace --all-targets --features "fastly cloudflare spin"`
-5. `cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin`
-6. `cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml`
+4. `cargo test -p edgezero-core --doc`
+5. `cargo check --workspace --all-targets --features "fastly cloudflare spin"`
+6. `cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin`
+
+Then run the integration harness, which has its own workspace and lockfile:
+`cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml`.
 
 Use `scripts/run_tests.sh` for the complete prescribed suite, including excluded
 demo/generated workspaces and target feature matrices. Set `VICEROY_BIN` to the repaired

@@ -219,7 +219,6 @@ async fn process_response(
     use edgezero_core::{BudgetSource, HttpClient};
 
     struct Reset;
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Reset {
         fn drop(&mut self) {
             FIXTURE_RESPONSE.with(|slot| drop(slot.borrow_mut().take()));

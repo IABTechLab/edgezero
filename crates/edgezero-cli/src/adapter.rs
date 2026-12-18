@@ -2042,7 +2042,11 @@ mod integrated_runtime_tests {
         );
         for value in ["operator", ""] {
             let _parent = EnvOverride::set(KEY, value);
-            assert!(super::resolve_environment_defaults(&resolved).is_empty());
+            assert!(
+                super::resolve_environment_defaults(&resolved).is_empty(),
+                "{:?}",
+                super::resolve_environment_defaults(&resolved)
+            );
         }
     }
 
