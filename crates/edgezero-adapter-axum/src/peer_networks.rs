@@ -1,4 +1,4 @@
-//! Shared bounded socket-peer networks for forwarding and protected Geo admission.
+//! Shared bounded socket-peer networks for forwarding, JA4 and protected Geo admission.
 use crate::trusted_proxy::ProxyTrustConfigError;
 use ipnet::{IpNet, Ipv4Net};
 use std::net::{IpAddr, Ipv6Addr};
@@ -8,6 +8,34 @@ pub(crate) const MAX_NETWORKS: usize = 256;
 #[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct PeerNetworks(Vec<IpNet>);
 impl PeerNetworks {
+    fn from_entries<I>(
+        networks: I,
+        mut parse: impl FnMut(usize, I::Item) -> Result<IpNet, ProxyTrustConfigError>,
+    ) -> Result<Self, ProxyTrustConfigError>
+    where
+        I: IntoIterator,
+    {
+        let mut normalized = Vec::new();
+        for (index, entry) in networks.into_iter().enumerate() {
+            if index >= MAX_NETWORKS {
+                return Err(ProxyTrustConfigError);
+            }
+            let network = normalize_network(parse(index, entry)?)?;
+            if !normalized.contains(&network) {
+                normalized.push(network);
+            }
+        }
+        // Count IPv4-mapped networks toward aggregate IPv4 coverage after normalization.
+        if covers_ipv4(&normalized) {
+            return Err(ProxyTrustConfigError);
+        }
+        Ok(Self(normalized))
+    }
+
+    pub(crate) fn from_nets(networks: Vec<IpNet>) -> Result<Self, ProxyTrustConfigError> {
+        Self::from_entries(networks, |_, network| Ok(network))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -19,12 +47,8 @@ impl PeerNetworks {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut normalized = Vec::new();
         let mut bytes = 0_usize;
-        for (index, entry) in networks.into_iter().enumerate() {
-            if index >= MAX_NETWORKS {
-                return Err(ProxyTrustConfigError);
-            }
+        Self::from_entries(networks, |index, entry| {
             let raw = entry.as_ref();
             bytes = bytes
                 .checked_add(raw.len())
@@ -38,22 +62,13 @@ impl PeerNetworks {
                 return Err(ProxyTrustConfigError);
             }
             let literal = raw.trim_matches([' ', '\t']);
-            let parsed = literal
+            literal
                 .parse::<IpNet>()
                 .or_else(|_error| literal.parse::<IpAddr>().map(IpNet::from))
-                .map_err(|_error| ProxyTrustConfigError)?;
-            let network = normalize_network(parsed)?;
-            if !normalized.contains(&network) {
-                normalized.push(network);
-            }
-        }
-        // IPv6 cannot cover the whole family after `normalize_network` excludes
-        // the mapped IPv4 range. Check aggregate coverage on the IPv4 side.
-        if covers_ipv4(&normalized) {
-            return Err(ProxyTrustConfigError);
-        }
-        Ok(Self(normalized))
+                .map_err(|_error| ProxyTrustConfigError)
+        })
     }
+
     pub(crate) fn trusts(&self, address: IpAddr) -> bool {
         let canonical = canonical_ip(address);
         self.0.iter().any(|network| network.contains(&canonical))
