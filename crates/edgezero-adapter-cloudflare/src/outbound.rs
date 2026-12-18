@@ -1,12 +1,8 @@
 #![cfg_attr(
-    all(
-        feature = "cloudflare",
-        target_arch = "wasm32",
-        any(test, feature = "test-utils")
-    ),
+    all(feature = "cloudflare", target_arch = "wasm32"),
     expect(
         clippy::self_named_module_files,
-        reason = "the established outbound module keeps private Workers response fixtures in a submodule"
+        reason = "the established outbound module keeps Workers identity handling and test fixtures in private submodules"
     )
 )]
 #![cfg_attr(
@@ -293,8 +289,12 @@ mod worker_impl {
     /// Native outbound HTTP implementation for Cloudflare Workers.
     #[derive(Clone)]
     pub struct CloudflareOutboundClient {
+        identities: Option<client_identity::Bindings>,
         time: OutboundTime,
     }
+
+    mod client_identity;
+    use client_identity::IdentityFetcher;
 
     struct AbortGuard {
         controller: Option<web_sys::AbortController>,
@@ -317,6 +317,7 @@ mod worker_impl {
             &self,
             prepared: OutboundDispatchRequest,
         ) -> Result<OutboundHead, EdgeError> {
+            let identity = client_identity::resolve(self.identities.as_ref(), &prepared)?;
             let (parts, context) = prepared.into_parts();
             let budget = context.budget();
             let time = context.time().clone();
@@ -342,9 +343,20 @@ mod worker_impl {
             let worker_body =
                 request_body(body, max_request_body_bytes, budget, time.clone()).await?;
             let url = uri.to_string();
-            let request =
-                build_worker_request(&method, &url, &headers, worker_body, &cache_policy)?;
+            let effective_cache_policy = if identity.is_some() {
+                OutboundCachePolicy::Bypass
+            } else {
+                cache_policy
+            };
+            let request = build_worker_request(
+                &method,
+                &url,
+                &headers,
+                worker_body,
+                &effective_cache_policy,
+            )?;
             let (response, abort_guard) = raw_fetch(
+                identity.as_deref(),
                 request,
                 budget,
                 &time,
@@ -353,6 +365,17 @@ mod worker_impl {
             )
             .await?;
             response_head(response, abort_guard, context)
+        }
+
+        /// Supplies the Worker bindings associated with the inbound request.
+        ///
+        /// Only a client with bindings can present client identities. Without
+        /// them, identity requests fail as `Unsupported` before fetch.
+        #[must_use]
+        #[inline]
+        pub fn with_env(mut self, env: worker::Env) -> Self {
+            self.identities = Some(client_identity::Bindings::new(env));
+            self
         }
 
         /// Builds a client using the process-default monotonic clock.
@@ -366,7 +389,10 @@ mod worker_impl {
         #[must_use]
         #[inline]
         pub fn with_time(time: OutboundTime) -> Self {
-            Self { time }
+            Self {
+                identities: None,
+                time,
+            }
         }
     }
 
@@ -678,6 +704,7 @@ mod worker_impl {
     }
 
     async fn raw_fetch(
+        identity: Option<&IdentityFetcher>,
         request: WorkerRequest,
         budget: DispatchBudget,
         time: &OutboundTime,
@@ -717,10 +744,11 @@ mod worker_impl {
         }
 
         let global: web_sys::WorkerGlobalScope = global().unchecked_into();
-        let (promise, _remaining) = begin_fetch(budget, clock, || {
-            global.fetch_with_request_and_init(request.inner(), &fetch_init)
+        let (promise, _remaining) = begin_fetch(budget, clock, || match identity {
+            Some(binding) => binding.fetch(request.inner(), &fetch_init),
+            None => Ok(global.fetch_with_request_and_init(request.inner(), &fetch_init)),
         })?;
-        let native_fetch = JsFuture::from(promise);
+        let native_fetch = JsFuture::from(promise?);
         #[cfg(feature = "test-utils")]
         let fetch = own_sdk_operation(Box::pin(native_fetch), recorder);
         #[cfg(not(feature = "test-utils"))]
@@ -1267,6 +1295,9 @@ mod worker_impl {
 
         upload_holds && response_holds && polls.load(Ordering::SeqCst) == 2
     }
+
+    #[cfg(test)]
+    mod client_identity_tests;
 
     #[cfg(test)]
     mod redirect_tests;
@@ -2462,6 +2493,7 @@ mod worker_impl {
                         .expect("restore function");
                     let _restore = RestoreGlobal::new(restore);
                     raw_fetch(
+                        None,
                         request,
                         budget,
                         &native_time(MonotonicClock::new(move || start)),
@@ -3883,7 +3915,13 @@ fn timeout_error(cause: BudgetSource) -> EdgeError {
     feature = "test-utils"
 ))]
 fn validate_supported_options(request: &OutboundRequest) -> Result<(), EdgeError> {
-    if let Some(name) = request.client_identity_name() {
+    if let Some(name) = request.client_identity_name()
+        && (request.image_optimizer_options().is_some()
+            || matches!(
+                request.cache_policy_setting(),
+                OutboundCachePolicy::PlatformDefaultWithSurrogateKey(_)
+            ))
+    {
         return Err(EdgeError::client_identity(
             name,
             ClientIdentityError::Unsupported {

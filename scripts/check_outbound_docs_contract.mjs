@@ -151,7 +151,7 @@ const expectedOutboundRows = [
   [
     'outbound-client-identity',
     'Unsupported',
-    'Unsupported',
+    'BestEffort',
     'Native',
     'Unsupported',
   ],
