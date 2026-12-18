@@ -275,7 +275,6 @@ mod tests {
 
     struct Release(Rc<Cell<usize>>);
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Release {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
