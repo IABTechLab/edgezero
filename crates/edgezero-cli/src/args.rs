@@ -293,6 +293,10 @@ pub struct NewArgs {
     /// Directory to create the app in (default: current dir).
     #[arg(long)]
     pub dir: Option<String>,
+    /// Also write a `mise.toml` that includes `EdgeZero`'s tool pins and the
+    /// shared `edgezero:*` tasks at the app's `EdgeZero` ref.
+    #[arg(long)]
+    pub mise: bool,
     /// App name (e.g., my-edge-app).
     pub name: String,
 }

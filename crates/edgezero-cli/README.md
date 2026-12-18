@@ -71,7 +71,7 @@ flag detail):
   `fastly compute serve` / `wrangler dev` / `spin up` / native Axum.
 - `edgezero demo` — run the bundled `app-demo` example locally on the
   native Axum adapter. **Contributor-only** — requires `--features
-  demo-example`.
+demo-example`.
 
 ## Library API
 
@@ -118,5 +118,5 @@ adapters (`fastly`, `cloudflare`, `spin`, `axum`).
   `src/templates/` and `examples/app-demo` to stay in sync.
 - Run `cargo test -p edgezero-cli` and `cargo fmt --all -- --check` before
   opening a PR. The opt-in `cargo test -p edgezero-cli --test
-  generated_project_builds -- --ignored` exercises the full scaffold path
+generated_project_builds -- --ignored` exercises the full scaffold path
   end-to-end (creates a temp workspace from the templates and compiles it).

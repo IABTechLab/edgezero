@@ -33,12 +33,12 @@ Full documentation is available at **[iabtechlab.github.io/edgezero](https://iab
 
 ## Supported Platforms
 
-| Platform           | Target                   | Status |
-| ------------------ | ------------------------ | ------ |
-| Fastly Compute     | `wasm32-wasip1`          | Stable |
-| Cloudflare Workers | `wasm32-unknown-unknown` | Stable |
+| Platform           | Target                   | Status  |
+| ------------------ | ------------------------ | ------- |
+| Fastly Compute     | `wasm32-wasip1`          | Stable  |
+| Cloudflare Workers | `wasm32-unknown-unknown` | Stable  |
 | Fermyon Spin       | `wasm32-wasip2`          | Preview |
-| Axum (Native)      | Host                     | Stable |
+| Axum (Native)      | Host                     | Stable  |
 
 ## License
 

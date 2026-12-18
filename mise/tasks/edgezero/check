@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+#MISE description="Validate tracked config: manifest, tool versions, CI pins"
+#MISE sources=["edgezero.toml", "*.toml", ".tool-versions", "rust-toolchain.toml", "Cargo.toml", "mise.toml", ".github/workflows/*.yml", "{{ env.EDGEZERO_TRACK | default(value='edgezero.toml') | replace(from=',', to='\", \"') }}"]
+#MISE outputs={ auto = true }
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+"$EDGEZERO_CLI" config validate --manifest "$EDGEZERO_MANIFEST"
+"$EDGEZERO_CLI" tools check
+if [[ -d .github/workflows ]]; then
+  "$EDGEZERO_CLI" tools check --ci
+fi
+if [[ -n "${EDGEZERO_CHECK_EXTRA:-}" ]]; then
+  bash -c "$EDGEZERO_CHECK_EXTRA"
+fi

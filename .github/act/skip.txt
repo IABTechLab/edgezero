@@ -1,0 +1,9 @@
+# Jobs `mise run ci-gates` does not run under act, one per line:
+#   <workflow file> <job id>  <reason>
+# Add a job only after trying it under act. codeql.yml (code-scanning
+# upload) and deploy-docs.yml (push only) are never selected.
+test.yml native-aws-emulator  needs Docker inside the job; run with --with-docker-jobs
+# Known act differences (the job runs; these steps fail only under act):
+#   deploy-action.yml static-checks, "Bash contract tests": the
+#   provider-neutral run-app-cli.sh cases fail in act's root container and
+#   pass on the host and on GitHub runners. Not yet investigated.

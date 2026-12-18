@@ -162,7 +162,13 @@ const expectedOutboundRows = [
     'Unsupported',
     'Unsupported',
   ],
-  ['outbound-connect-timeout', 'BestEffort', 'BestEffort', 'Native', 'BestEffort'],
+  [
+    'outbound-connect-timeout',
+    'BestEffort',
+    'BestEffort',
+    'Native',
+    'BestEffort',
+  ],
   ['outbound-header-fidelity', 'Native', 'BestEffort', 'Native', 'BestEffort'],
   ['outbound-deadlines', 'Native', 'BestEffort', 'BestEffort', 'BestEffort'],
   [
@@ -1759,12 +1765,18 @@ if (JSON.stringify(actualMemoryRows) !== JSON.stringify(expectedMemoryRows)) {
   )
 }
 const normalizedCapabilitySource = capabilitySource.replaceAll(/\s+/gu, ' ')
-if (!normalizedCapabilitySource.includes(
-  'Host-certified empty inbound bodies is a behavior row, not a declarable manifest capability.'
-)) fail('empty-body behavior must not be advertised as a manifest capability')
-if (!normalizedCapabilitySource.includes(
-  'recording are behavior rows, not declarable manifest capabilities.'
-)) fail('outbound behavior rows must not be advertised as manifest capabilities')
+if (
+  !normalizedCapabilitySource.includes(
+    'Host-certified empty inbound bodies is a behavior row, not a declarable manifest capability.'
+  )
+)
+  fail('empty-body behavior must not be advertised as a manifest capability')
+if (
+  !normalizedCapabilitySource.includes(
+    'recording are behavior rows, not declarable manifest capabilities.'
+  )
+)
+  fail('outbound behavior rows must not be advertised as manifest capabilities')
 for (const fragment of [
   'SDK failure evidence, not stronger transport guarantees',
   'pinned Viceroy can report an internal cause',
@@ -2671,17 +2683,21 @@ const responseEgressProviderCaveats = new Map([
   ],
 ])
 function missingEgressCaveat(bullet, requiredFragments) {
-  return requiredFragments.find((fragment) => !bullet.includes(fragment)) ?? null
+  return (
+    requiredFragments.find((fragment) => !bullet.includes(fragment)) ?? null
+  )
 }
 
 const fastlyCaveats = responseEgressProviderCaveats.get('Fastly')
 if (
   missingEgressCaveat(fastlyCaveats.join('; '), fastlyCaveats) !== null ||
   missingEgressCaveat(
-    fastlyCaveats.join('; ').replace(
-      'writes through close',
-      'writes through `stream_to_client` close'
-    ),
+    fastlyCaveats
+      .join('; ')
+      .replace(
+        'writes through close',
+        'writes through `stream_to_client` close'
+      ),
     fastlyCaveats
   ) === null
 ) {
@@ -2693,7 +2709,9 @@ for (const [provider, requiredFragments] of responseEgressProviderCaveats) {
     requiredFragments
   )
   if (missing !== null) {
-    fail(`${capabilityPath} ${provider} response-egress caveat is missing: ${missing}`)
+    fail(
+      `${capabilityPath} ${provider} response-egress caveat is missing: ${missing}`
+    )
   }
 }
 

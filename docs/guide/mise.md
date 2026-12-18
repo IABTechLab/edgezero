@@ -1,0 +1,127 @@
+# Developing EdgeZero with mise
+
+EdgeZero's development tools are managed by [mise](https://mise.jdx.dev). One
+`mise install` gives you the pinned Rust toolchain (with `rustfmt`, `clippy`
+and the three wasm targets), Node.js, the Fastly CLI, Viceroy, Spin, Wasmtime,
+celld, and the linters the CI gates use. Every gate is a mise task.
+
+mise is optional. Every task runs a command documented in `CLAUDE.md` or a
+script under `scripts/`, so you can run those directly.
+
+## Setup
+
+```sh
+curl https://mise.run | sh   # or your package manager; needs 2026.12.9 or newer
+mise trust                   # once per checkout
+mise install
+mise doctor project          # checks the setup and prints a fix for each failure
+```
+
+`mise install --locked` installs exactly what `mise.lock` records, with
+checksums, for Linux and macOS on x64 and arm64.
+
+## Where versions live
+
+| File                         | Holds                                                      | Edit it?          |
+| ---------------------------- | ---------------------------------------------------------- | ----------------- |
+| `.tool-versions`             | every tool version                                         | yes, the only one |
+| `patches/viceroy/pins.env`   | the repaired Viceroy's revision and hashes                 | yes               |
+| `mise/edgezero.toml`         | the versions apps include, generated from `.tool-versions` | no                |
+| `mise/repo-tools.toml`       | this repository's own linters, generated                   | no                |
+| `mise/edgezero-viceroy.toml` | the repaired Viceroy tool, generated from `pins.env`       | no                |
+| `mise.lock`                  | download URLs and checksums for every platform             | `mise lock`       |
+
+After changing `.tool-versions` or `pins.env`:
+
+```sh
+scripts/render_mise_shared.sh
+mise lock --platform linux-x64,linux-arm64,macos-x64,macos-arm64
+```
+
+`mise run check` fails (through `render_mise_shared.sh --check`), and so does a
+unit test in `edgezero-adapter`, if the generated files are out of date.
+
+## Gates
+
+Every gate is a verb, and each verb covers every language in the repository.
+`mise run <verb>` runs all of them, and `mise run <verb>:<lang>` runs one.
+
+| Task               | `rust`                               | `sh`                     | `js`           | `md`           | `gha`              | `docs`            |
+| ------------------ | ------------------------------------ | ------------------------ | -------------- | -------------- | ------------------ | ----------------- |
+| `fmt`, `fmt:check` | `cargo fmt` (all workspaces)         | `shfmt`                  | Prettier       | Prettier       |                    | Prettier          |
+| `lint`             | clippy `-D warnings`, as CI runs it  | ShellCheck               | ESLint         | Prettier check | actionlint, zizmor | ESLint            |
+| `check`            | feature checks, Spin wasm, contracts | `bash -n`                | `node --check` |                |                    | `vitepress build` |
+| `test`             | workspace tests, doctests, harness   | action and script suites | `node --test`  |                |                    |                   |
+
+- `mise run ci` runs `fmt:check`, `lint`, `check` and `test` in that order.
+- `mise run full` runs `ci`, then `scripts/run_tests.sh`. It needs the
+  repaired Viceroy (below).
+- The old names still work: `clippy`, `check-features`, `check-spin-wasm`,
+  `test-doc`, `harness`, `docs`, `docs:lint`.
+- File gates run only on tracked files, and fail instead of passing when git
+  cannot list them.
+- `mise tasks ls` lists everything, including `test-crate <crate>`,
+  `adapter:features <adapter>`, `integration <adapter>`, `smoke <kind>`,
+  `demo`, `native:aws` and `native:celld`.
+
+Formatting config lives in `.editorconfig` (shfmt), `.prettierrc` and
+`.prettierignore`. Prettier and ESLint come from `docs/package-lock.json`, so
+the docs site and the repository use the same versions.
+
+## The repaired Viceroy
+
+The Fastly suite needs Viceroy with EdgeZero's readiness patch
+(`patches/viceroy/README.md`). The `edgezero-viceroy` mise plugin builds it
+from the pinned source revision, verifying the source archive, `Cargo.lock`
+and the patch by SHA-256. It sets `VICEROY_BIN` and adds `viceroy-repaired` to
+`PATH`, leaving the stock `viceroy` alone.
+
+Until `edgezero-mise-plugins` is published, enable it from a local checkout of
+that repository in your gitignored `mise.local.toml`:
+
+```toml
+include = ["./mise/edgezero-viceroy.toml"]
+
+[plugins]
+edgezero-viceroy = "/path/to/edgezero-mise-plugins/edgezero-viceroy"
+```
+
+Then run `mise install`. The first build takes several minutes; later installs
+skip it until the revision or the patch changes.
+
+## Running the real workflows: `ci-gates`
+
+`mise run ci` runs the gate commands directly. `mise run ci-gates` runs the
+pull-request workflows themselves under [act](https://github.com/nektos/act),
+in Docker, job by job, and prints a pass/fail table.
+
+```sh
+mise run ci-gates:list                           # the jobs it would run
+mise run ci-gates                                # every job; slow
+scripts/ci_gates.sh --all --job mise-gates format.yml
+```
+
+- `.actrc` pins the runner image by digest. `.github/act/pull_request.json`
+  is the event, so `if:` conditions and path filters behave as on a pull
+  request. Path-filtered workflows run only when their paths changed against
+  `main`, unless you pass `--all`.
+- `.github/act/skip.txt` lists the jobs that are skipped, and the known act
+  differences, each with a reason.
+- Jobs that need the host Docker socket run only with `--with-docker-jobs`,
+  which gives them control of your Docker.
+- `GITHUB_TOKEN` comes from `gh auth token`, or from `MISE_GITHUB_TOKEN`.
+- Logs are written to `~/.cache/edgezero/act/<workflow>-<job>.log`.
+- Worktrees work: the script mounts the git directory into the job.
+
+act is optional. `mise install` skips it, and the `ci-gates` tasks install the
+pinned version (0.2.99, set in `mise.toml`) the first time you run one.
+
+act doesn't reproduce GitHub's runners exactly, so `ci-gates` is the "will my
+pull request pass" check, not a replacement for CI.
+
+## Personal overrides
+
+Put anything personal in `mise.local.toml`, which is gitignored: extra tools,
+credentials for the deploy tasks, plugin paths. Don't pin a different `rust`
+there unless you mean it: mise sets `RUSTUP_TOOLCHAIN`, so that override wins
+over the repository's pin everywhere mise runs.

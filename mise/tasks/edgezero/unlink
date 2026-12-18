@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Undo edgezero:link"
+#USAGE flag "--force" help="Restore even when files changed since linking"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+args=(tools unlink)
+[[ "${usage_force:-false}" == true ]] && args+=(--force)
+"$EDGEZERO_CLI" "${args[@]}"
+packages=()
+while read -r name; do packages+=(-p "$name"); done < <(sed -nE 's/^(edgezero-[A-Za-z0-9_-]*) *= *\{.*git *=.*/\1/p' Cargo.toml)
+[[ ${#packages[@]} -eq 0 ]] || cargo update "${packages[@]}"
+mise install
+git status --short

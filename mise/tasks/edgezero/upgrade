@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Move the app to a newer EdgeZero tag (tools and CLI follow)"
+#USAGE arg "[tag]" help="Target tag (default: the highest SemVer tag)"
+#USAGE flag "--pre" help="Consider pre-release tags"
+#USAGE flag "--dry-run" help="Show the target and the Cargo.toml edits only"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+[[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "commit or stash your changes first"
+
+line="$(grep -E '^edgezero-cli *= *\{.*git *= *"' Cargo.toml | head -n 1)" ||
+  die "Cargo.toml has no git edgezero-cli dependency in [workspace.dependencies]"
+remote="$(sed -E 's/.*git *= *"([^"]+)".*/\1/' <<<"$line")"
+current="$(sed -nE 's/.*tag *= *"([^"]+)".*/\1/p' <<<"$line")"
+[[ -n "$current" ]] || die "edgezero-cli is not pinned by tag; upgrade moves tags only"
+
+target="${usage_tag:-}"
+if [[ -z "$target" ]]; then
+  latest=("$EDGEZERO_CLI" tools latest --remote "$remote")
+  [[ "${usage_pre:-false}" == true ]] && latest+=(--pre)
+  target="$("${latest[@]}")"
+fi
+if [[ "$target" == "$current" ]]; then
+  echo "edgezero: already at $current"
+  exit 0
+fi
+echo "edgezero: $current -> $target ($remote)"
+
+new="$(sed -E "/^edgezero-[A-Za-z0-9_-]* *= *\{.*git *= *\"${remote//\//\\/}\"/ s/tag *= *\"$current\"/tag = \"$target\"/" Cargo.toml)"
+if [[ "${usage_dry_run:-false}" == true ]]; then
+  diff -u Cargo.toml - <<<"$new" || true
+  echo "edgezero: changelog: ${remote%.git}/blob/$target/CHANGELOG.md"
+  exit 0
+fi
+printf '%s\n' "$new" >Cargo.toml
+
+packages=()
+while read -r name; do packages+=(-p "$name"); done < <(sed -nE "s/^(edgezero-[A-Za-z0-9_-]*) *= *\{.*tag = \"$target\".*/\1/p" Cargo.toml)
+cargo update "${packages[@]}"
+mise install
+mise run edgezero:check
+"$EDGEZERO_CLI" tools sync
+echo "edgezero: changelog: ${remote%.git}/blob/$target/CHANGELOG.md"
+git status --short
