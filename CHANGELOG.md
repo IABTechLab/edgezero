@@ -293,7 +293,8 @@ settings, and request records.
 
 ### KV TTL limit errors
 
-- KV writes with a TTL above the portable 365-day cap now return
+- KV writes with a TTL above the portable 365-day cap, including record
+  `insert` and `update`, now return
   `KvError::TtlLimitExceeded { requested, maximum }` instead of
   `KvError::Validation`. Callers matching `Validation` for excessive TTLs must
   handle the new variant explicitly; existing catch-all branches still compile
