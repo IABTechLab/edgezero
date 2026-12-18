@@ -806,6 +806,7 @@ dependencies = [
  "futures",
  "log",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

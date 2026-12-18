@@ -1293,6 +1293,7 @@ fn warn_missing_store_once(store_name: &str, detail: &str) {
 
 #[cfg(test)]
 mod synthesis_tests {
+    // The block_on cases exercise request-bound stores and preflight without Tokio.
     use super::*;
     use edgezero_core::config_store::{
         BoundedStoreRead, ConfigStore, ConfigStoreError, ConfigStoreHandle,
@@ -1782,13 +1783,12 @@ mod synthesis_tests {
         assert!(observations.load(Ordering::SeqCst) >= 3);
     }
 
-    #[test]
-    fn extended_request_extensions_are_visible_to_handler() {
+    #[tokio::test]
+    async fn extended_request_extensions_are_visible_to_handler() {
         use edgezero_core::body::Body;
         use edgezero_core::context::RequestContext;
         use edgezero_core::http::{Method, StatusCode, request_builder};
         use edgezero_core::router::RouterService;
-        use futures::executor::block_on;
 
         #[derive(Clone)]
         struct Ja4(String);
@@ -1814,7 +1814,7 @@ mod synthesis_tests {
         core_request.extensions_mut().extend(scratch);
 
         let service = RouterService::builder().get("/ja4", handler).build();
-        let response = block_on(service.oneshot(core_request)).expect("response");
+        let response = service.oneshot(core_request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.body().as_bytes().expect("buffered"), b"t13d1516h2");
     }

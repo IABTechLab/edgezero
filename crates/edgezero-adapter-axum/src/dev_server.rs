@@ -2175,7 +2175,6 @@ mod tests {
     #[test]
     fn transient_accept_errors_are_retryable() {
         use std::io::{Error, ErrorKind};
-
         for kind in [
             ErrorKind::Interrupted,
             ErrorKind::WouldBlock,
@@ -2184,6 +2183,9 @@ mod tests {
             ErrorKind::ConnectionRefused,
             ErrorKind::TimedOut,
             ErrorKind::OutOfMemory,
+            ErrorKind::NetworkDown,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
         ] {
             assert!(
                 super::is_retryable_accept_error(&Error::from(kind)),
@@ -2195,20 +2197,6 @@ mod tests {
             assert!(
                 super::is_retryable_accept_error(&Error::from_raw_os_error(code)),
                 "temporary accept resource exhaustion: {code}"
-            );
-        }
-    }
-
-    #[test]
-    fn network_accept_errors_are_retryable() {
-        for kind in [
-            ErrorKind::NetworkDown,
-            ErrorKind::NetworkUnreachable,
-            ErrorKind::HostUnreachable,
-        ] {
-            assert!(
-                super::is_retryable_accept_error(&io::Error::from(kind)),
-                "transient accept network error: {kind:?}"
             );
         }
     }
@@ -2674,9 +2662,8 @@ mod tests {
         assert_eq!(app.platform(), crate::AXUM_PLATFORM);
     }
 
-    #[test]
-    fn initializer_borrows_inputs_across_await_and_captures_rc() {
-        use futures::executor::block_on;
+    #[tokio::test]
+    async fn initializer_borrows_inputs_across_await_and_captures_rc() {
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -2696,7 +2683,7 @@ mod tests {
         let calls = Rc::new(Cell::new(0_u32));
         let recorded = Rc::clone(&calls);
         let mut owned_app = App::new(RouterService::builder().build());
-        block_on(initialize(
+        initialize(
             &mut owned_app,
             &PreparedStores::default(),
             move |app, stores| {
@@ -2708,7 +2695,8 @@ mod tests {
                     Ok(())
                 })
             },
-        ))
+        )
+        .await
         .expect("initialize");
         assert_eq!(calls.get(), 1);
     }
@@ -2718,33 +2706,7 @@ mod tests {
         let config = AxumDevServerConfig::default();
         assert_eq!(config.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(config.addr.port(), 8787);
-    }
-
-    #[test]
-    fn default_config_enables_ctrl_c() {
-        let config = AxumDevServerConfig::default();
         assert!(config.enable_ctrl_c);
-    }
-
-    #[test]
-    fn config_can_be_cloned() {
-        let config = AxumDevServerConfig::default();
-        let cloned = config.clone();
-        assert_eq!(cloned.addr, config.addr);
-        assert_eq!(cloned.enable_ctrl_c, config.enable_ctrl_c);
-    }
-
-    #[test]
-    fn config_with_custom_address() {
-        let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
-        let config = AxumDevServerConfig {
-            addr,
-            enable_ctrl_c: false,
-            ingress: AxumIngressConfig::default(),
-        };
-        assert_eq!(config.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(config.addr.port(), 3000);
-        assert!(!config.enable_ctrl_c);
     }
 
     #[test]
@@ -2862,16 +2824,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dev_server_new_uses_default_config() {
-        use edgezero_core::router::RouterService;
-
-        let router = RouterService::builder().build();
-        let server = AxumDevServer::new(App::new(router));
-        assert_eq!(server.config.addr.port(), 8787);
-        assert!(server.config.enable_ctrl_c);
-    }
-
     async fn router_json_upload(addr: SocketAddr, body: String, status: u16) -> String {
         use std::io::ErrorKind;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2947,16 +2899,22 @@ mod tests {
             let addr = listener.local_addr().expect("address");
             let router = RouterService::builder().post("/json", count_json).build();
             let server = if with_config {
-                AxumDevServer::with_config(
+                let server = AxumDevServer::with_config(
                     App::new(router),
                     AxumDevServerConfig {
                         addr,
                         enable_ctrl_c: false,
                         ..AxumDevServerConfig::default()
                     },
-                )
+                );
+                assert_eq!(server.config.addr, addr);
+                assert!(!server.config.enable_ctrl_c);
+                server
             } else {
-                AxumDevServer::new(App::new(router))
+                let server = AxumDevServer::new(App::new(router));
+                assert_eq!(server.config.addr.port(), 8787);
+                assert!(server.config.enable_ctrl_c);
+                server
             };
             let configured_server = if let Some(limit) = configured_limit {
                 server.with_json_body_limit_bytes(limit).expect("JSON cap")
@@ -2986,21 +2944,6 @@ mod tests {
             serving.abort();
             assert!(serving.await.expect_err("cancel server").is_cancelled());
         }
-    }
-
-    #[test]
-    fn dev_server_with_config_uses_custom_config() {
-        use edgezero_core::router::RouterService;
-
-        let router = RouterService::builder().build();
-        let config = AxumDevServerConfig {
-            addr: SocketAddr::from(([127, 0, 0, 1], 9000)),
-            enable_ctrl_c: false,
-            ingress: AxumIngressConfig::default(),
-        };
-        let server = AxumDevServer::with_config(App::new(router), config);
-        assert_eq!(server.config.addr.port(), 9000);
-        assert!(!server.config.enable_ctrl_c);
     }
 
     #[test]
@@ -3216,41 +3159,42 @@ mod tests {
     }
 
     #[test]
-    fn resolve_addr_defaults_without_env_config() {
-        let empty: [(&str, &str); 0] = [];
-        let resolution = resolve_addr(&EnvConfig::from_vars(empty));
-        assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
-    }
-
-    #[test]
-    fn resolve_addr_reads_env_host_and_port() {
-        let env = EnvConfig::from_vars([
-            ("EDGEZERO__ADAPTER__HOST", "0.0.0.0"),
-            ("EDGEZERO__ADAPTER__PORT", "3000"),
-        ]);
-        let resolution = resolve_addr(&env);
-        assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 3000)));
-        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
-    }
-
-    #[test]
-    fn resolve_addr_partial_env_override() {
-        let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__HOST", "0.0.0.0")]);
-        let resolution = resolve_addr(&env);
-        assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 8787)));
-        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
-    }
-
-    #[test]
-    fn resolve_addr_invalid_env_falls_back_to_default() {
-        let env = EnvConfig::from_vars([
-            ("EDGEZERO__ADAPTER__HOST", "not-an-ip"),
-            ("EDGEZERO__ADAPTER__PORT", "abc"),
-        ]);
-        let resolution = resolve_addr(&env);
-        assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert_eq!(resolution.warnings.len(), 2);
+    fn resolve_addr_uses_valid_env_overrides() {
+        for (case, vars, expected, warnings) in [
+            ("default", &[][..], "127.0.0.1:8787", 0),
+            (
+                "both overrides",
+                &[
+                    ("EDGEZERO__ADAPTER__HOST", "0.0.0.0"),
+                    ("EDGEZERO__ADAPTER__PORT", "3000"),
+                ][..],
+                "0.0.0.0:3000",
+                0,
+            ),
+            (
+                "host override only",
+                &[("EDGEZERO__ADAPTER__HOST", "0.0.0.0")][..],
+                "0.0.0.0:8787",
+                0,
+            ),
+            (
+                "invalid overrides",
+                &[
+                    ("EDGEZERO__ADAPTER__HOST", "not-an-ip"),
+                    ("EDGEZERO__ADAPTER__PORT", "abc"),
+                ][..],
+                "127.0.0.1:8787",
+                2,
+            ),
+        ] {
+            let resolution = resolve_addr(&EnvConfig::from_vars(vars.iter().copied()));
+            assert_eq!(
+                resolution.addr,
+                expected.parse::<SocketAddr>().expect(case),
+                "{case}: address"
+            );
+            assert_eq!(resolution.warnings.len(), warnings, "{case}: warnings");
+        }
     }
 
     /// `build_config_registry` must pack `default_key` from
@@ -3291,8 +3235,8 @@ mod tests {
         assert_eq!(binding.default_key, "app_config");
     }
 
-    #[test]
-    fn malformed_declared_snapshot_is_not_an_absent_binding() {
+    #[tokio::test]
+    async fn malformed_declared_snapshot_is_not_an_absent_binding() {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("config.json");
         fs::write(&path, "credential=private invalid JSON").expect("fixture");
@@ -3309,7 +3253,11 @@ mod tests {
         .expect("failed binding")
         .expect("registry");
         let binding = registry.named("config").expect("declared binding survives");
-        let error = block_on(binding.handle.get("key")).expect_err("unavailable, not absent");
+        let error = binding
+            .handle
+            .get("key")
+            .await
+            .expect_err("unavailable, not absent");
         assert!(matches!(error, ConfigStoreError::Unavailable { .. }));
         assert!(!error.to_string().contains("credential=private"));
     }
@@ -4946,20 +4894,17 @@ mod record_preparation_tests {
         AxumRunOptions::new("127.0.0.1:19001".parse().unwrap()).unwrap()
     }
 
-    #[test]
-    fn local_record_preparation_publishes_the_declared_layout() {
+    #[tokio::test]
+    async fn local_record_preparation_publishes_the_declared_layout() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
         let plan =
             NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
                 .unwrap();
-        let stores = block_on(build_production_stores_with_records(
-            metadata(),
-            &options,
-            plan,
-            &requirements(),
-        ))
-        .unwrap();
+        let stores =
+            build_production_stores_with_records(metadata(), &options, plan, &requirements())
+                .await
+                .unwrap();
         let records = stores.kv().unwrap().named("first").unwrap();
         assert_eq!(
             records
@@ -4977,7 +4922,7 @@ mod record_preparation_tests {
             .unwrap()
             .require_records()
             .unwrap_err();
-        block_on(assert_record_contract(&records, "group/"));
+        assert_record_contract(&records, "group/").await;
     }
 
     #[test]
@@ -5102,8 +5047,8 @@ mod record_preparation_tests {
         }
     }
 
-    #[test]
-    fn unknown_record_id_fails_before_opening_local_files() {
+    #[tokio::test]
+    async fn unknown_record_id_fails_before_opening_local_files() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
         let plan =
@@ -5114,19 +5059,15 @@ mod record_preparation_tests {
             RecordLayout::new(Groups(1)).unwrap(),
         )]);
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                plan,
-                &unknown
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, plan, &unknown)
+                .await
+                .is_err()
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
-    #[test]
-    fn shared_local_backing_names_cannot_mix_layouts_or_formats() {
+    #[tokio::test]
+    async fn shared_local_backing_names_cannot_mix_layouts_or_formats() {
         let root = tempfile::tempdir().unwrap();
         let options = AxumRunOptions::from_vars([
             ("EDGEZERO__STORES__KV__FIRST__NAME", "shared"),
@@ -5144,13 +5085,9 @@ mod record_preparation_tests {
                 NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
                     .unwrap();
             assert!(
-                block_on(build_production_stores_with_records(
-                    metadata(),
-                    &options,
-                    plan,
-                    &required
-                ))
-                .is_err()
+                build_production_stores_with_records(metadata(), &options, plan, &required)
+                    .await
+                    .is_err()
             );
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
         }
@@ -5158,13 +5095,9 @@ mod record_preparation_tests {
         let plan =
             NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
                 .unwrap();
-        let stores = block_on(build_production_stores_with_records(
-            metadata(),
-            &options,
-            plan,
-            &required,
-        ))
-        .unwrap();
+        let stores = build_production_stores_with_records(metadata(), &options, plan, &required)
+            .await
+            .unwrap();
         stores
             .kv()
             .unwrap()
@@ -5174,8 +5107,8 @@ mod record_preparation_tests {
             .unwrap();
     }
 
-    #[test]
-    fn ready_mismatch_is_rejected_before_deferred_work_is_polled() {
+    #[tokio::test]
+    async fn ready_mismatch_is_rejected_before_deferred_work_is_polled() {
         let polled = Rc::new(Cell::new(false));
         let observed = Rc::clone(&polled);
         let mut overrides = NativeStoreOverrides::default();
@@ -5191,19 +5124,15 @@ mod record_preparation_tests {
         let options = options();
         let plan = NativeSourcePlan::validate(metadata(), &options, overrides).unwrap();
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                plan,
-                &requirements()
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, plan, &requirements())
+                .await
+                .is_err()
         );
         assert!(!polled.get());
     }
 
-    #[test]
-    fn deferred_handles_must_already_be_record_capable_before_publication() {
+    #[tokio::test]
+    async fn deferred_handles_must_already_be_record_capable_before_publication() {
         let mut overrides = NativeStoreOverrides::default();
         overrides
             .prepare_kv("first", async { Ok(KvHandle::new(Arc::new(NoopKvStore))) })
@@ -5214,18 +5143,14 @@ mod record_preparation_tests {
         let options = options();
         let plan = NativeSourcePlan::validate(metadata(), &options, overrides).unwrap();
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                plan,
-                &requirements()
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, plan, &requirements())
+                .await
+                .is_err()
         );
     }
 
-    #[test]
-    fn raw_builtin_is_not_implicitly_upgraded_and_record_mode_requires_layout() {
+    #[tokio::test]
+    async fn raw_builtin_is_not_implicitly_upgraded_and_record_mode_requires_layout() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
         let settings: DynamoDbKvSettings = toml::from_str(
@@ -5240,13 +5165,9 @@ mod record_preparation_tests {
             NativeStoreSource::BuiltIn(NativeKvSource::DynamoDb(settings.clone())),
         );
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                raw_plan,
-                &requirements()
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, raw_plan, &requirements())
+                .await
+                .is_err()
         );
         let mut record_plan =
             NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
@@ -5256,12 +5177,13 @@ mod record_preparation_tests {
             NativeStoreSource::BuiltIn(NativeKvSource::DynamoDbRecords(settings)),
         );
         assert!(
-            block_on(build_production_stores_with_records(
+            build_production_stores_with_records(
                 metadata(),
                 &options,
                 record_plan,
                 &RecordStoreRequirements::new()
-            ))
+            )
+            .await
             .is_err()
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -5283,7 +5205,6 @@ mod native_store_tests {
     use edgezero_core::key_value_store::NoopKvStore;
     use edgezero_core::secret_store::InMemorySecretStore;
     use edgezero_core::{ConfigValue, EdgeError, action};
-    use futures::executor::block_on;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5519,8 +5440,8 @@ mod native_store_tests {
         assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn ready_and_deferred_kv_need_no_local_data_root() {
+    #[tokio::test]
+    async fn ready_and_deferred_kv_need_no_local_data_root() {
         let opened = Rc::new(Cell::new(0_usize));
         let tracked = Rc::clone(&opened);
         let mut overrides = NativeStoreOverrides::default();
@@ -5542,7 +5463,9 @@ mod native_store_tests {
         };
         let options = options();
         let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
-        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let stores = build_production_stores(metadata, &options, plan)
+            .await
+            .unwrap();
         assert_eq!(opened.get(), 1);
         assert_eq!(stores.kv().unwrap().default_id(), "second");
         assert!(stores.kv().unwrap().named("first").is_some());
@@ -5786,8 +5709,8 @@ mod native_store_tests {
         }
     }
 
-    #[test]
-    fn local_roots_are_required_only_for_remaining_local_ids() {
+    #[tokio::test]
+    async fn local_roots_are_required_only_for_remaining_local_ids() {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("local-config-second.json"),
@@ -5804,7 +5727,9 @@ mod native_store_tests {
         let metadata = WithLocalKv::stores();
         let options = options().with_config_dir(root.path()).unwrap();
         let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
-        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let stores = build_production_stores(metadata, &options, plan)
+            .await
+            .unwrap();
         let registry = stores.config().unwrap();
         assert_eq!(
             registry.named_ref("first").unwrap().default_key,
@@ -5813,18 +5738,15 @@ mod native_store_tests {
         let local = registry.named_ref("second").unwrap();
         assert_eq!(local.default_key, "second");
         assert_eq!(
-            block_on(local.handle.get("second"))
-                .unwrap()
-                .unwrap()
-                .as_str(),
+            local.handle.get("second").await.unwrap().unwrap().as_str(),
             "local"
         );
         assert!(stores.kv().unwrap().named("state").is_some());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
-    #[test]
-    fn supplied_secret_namespace_is_preserved_and_wrong_namespaces_miss() {
+    #[tokio::test]
+    async fn supplied_secret_namespace_is_preserved_and_wrong_namespaces_miss() {
         let handle =
             SecretHandle::new(Arc::new(InMemorySecretStore::new([("right/key", "value")])));
         let mut overrides = NativeStoreOverrides::default();
@@ -5848,15 +5770,22 @@ mod native_store_tests {
         };
         let options = options();
         let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
-        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let stores = build_production_stores(metadata, &options, plan)
+            .await
+            .unwrap();
         let registry = stores.secrets().unwrap();
         assert_eq!(registry.default_id(), "second");
         assert_eq!(
-            block_on(registry.named("first").unwrap().get_bytes("key")).unwrap(),
+            registry
+                .named("first")
+                .unwrap()
+                .get_bytes("key")
+                .await
+                .unwrap(),
             Some(Bytes::from("value"))
         );
         assert_eq!(
-            block_on(registry.default().unwrap().get_bytes("key")).unwrap(),
+            registry.default().unwrap().get_bytes("key").await.unwrap(),
             None
         );
     }

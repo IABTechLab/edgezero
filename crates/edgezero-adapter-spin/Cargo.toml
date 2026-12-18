@@ -48,3 +48,4 @@ rusqlite = { workspace = true, optional = true }
 edgezero-core = { path = "../edgezero-core", features = ["test-utils", "geo-kv-build"] }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
