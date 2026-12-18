@@ -1,6 +1,6 @@
 #![expect(
-    clippy::mod_module_files,
-    reason = "keep each adapter CLI root and its subcommands together under cli/"
+    clippy::self_named_module_files,
+    reason = "the workspace denies both contradictory module-file conventions; retain its self-named-file convention"
 )]
 #![expect(
     clippy::arbitrary_source_item_ordering,
@@ -39,7 +39,7 @@ static SPIN_ADAPTER: SpinCliAdapter = SpinCliAdapter;
 
 static SPIN_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
     local_ignore_patterns: &["spin.toml", "runtime-config.toml", ".spin/"],
-    tool_pins: &["spin 4.1.0"],
+    tool_pins: &["spin 4.3.1"],
     install_notes: &[
         "Spin is not asdf-managed in this scaffold; install via",
         "https://spinframework.dev/install",
@@ -141,11 +141,11 @@ static SPIN_FILE_SPECS: &[AdapterFileSpec] = &[
 static SPIN_TEMPLATE_REGISTRATIONS: &[TemplateRegistration] = &[
     TemplateRegistration {
         name: "spin_Cargo_toml",
-        contents: include_str!("../templates/Cargo.toml.hbs"),
+        contents: include_str!("templates/Cargo.toml.hbs"),
     },
     TemplateRegistration {
         name: "spin_src_lib_rs",
-        contents: include_str!("../templates/src/lib.rs.hbs"),
+        contents: include_str!("templates/src/lib.rs.hbs"),
     },
 ];
 
@@ -993,8 +993,7 @@ fn collect_spin_component_ids(parsed: &toml::Value) -> Vec<String> {
         .as_table()
         .and_then(|root| root.get("component"))
         .and_then(toml::Value::as_table)
-        .map(|components| components.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|components| components.keys().cloned().collect())
 }
 
 /// Resolve which `[component.<id>]` table `provision` should

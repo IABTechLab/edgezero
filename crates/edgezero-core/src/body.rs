@@ -387,7 +387,6 @@ impl ManualBodyStream {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for ManualBodyStream {
     fn drop(&mut self) {
         self.release();
@@ -464,7 +463,6 @@ impl Default for Body {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for Body {
     #[inline]
     fn drop(&mut self) {
@@ -571,7 +569,6 @@ mod tests {
     struct ClosedSourceDrop(Rc<Cell<bool>>);
 
     #[cfg(panic = "unwind")]
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for ClosingPanic {
         fn drop(&mut self) {
             panic!("fixture owner cleanup failure");
@@ -579,7 +576,6 @@ mod tests {
     }
 
     #[cfg(panic = "unwind")]
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for ClosedSourceDrop {
         fn drop(&mut self) {
             let ambient = OutboundScope::capture(Rc::new(IndependentOutboundProgress));
@@ -587,7 +583,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for RevokedSourceDrop {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -822,14 +817,12 @@ mod tests {
     #[test]
     fn dropping_attached_source_closes_roots_before_closed_scope_cleanup() {
         struct Release(Rc<Cell<usize>>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Release {
             fn drop(&mut self) {
                 self.0.set(self.0.get().saturating_add(1));
             }
         }
         struct Cleanup(Rc<Cell<bool>>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let ambient = OutboundScope::capture(Rc::new(IndependentOutboundProgress));
@@ -916,7 +909,11 @@ mod tests {
     #[test]
     fn default_body_is_empty() {
         let body = Body::default();
-        assert!(body.as_bytes().expect("buffered").is_empty());
+        assert!(
+            body.as_bytes().expect("buffered").is_empty(),
+            "{:?}",
+            body.as_bytes().expect("buffered")
+        );
     }
 
     #[test]

@@ -276,10 +276,6 @@ mod worker_impl {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for HostEventYield {
         fn drop(&mut self) {
             self.release();
@@ -407,10 +403,6 @@ mod worker_impl {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for AbortGuard {
         fn drop(&mut self) {
             if let Some(controller) = self.controller.take() {
@@ -2305,10 +2297,6 @@ mod worker_impl {
             assert_eq!(registrations.as_f64(), Some(0.0_f64));
         }
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for RestoreGlobal {
             fn drop(&mut self) {
                 let _restored = self.0.call0(&JsValue::UNDEFINED);
@@ -3708,10 +3696,6 @@ mod worker_impl {
                     Poll::Pending
                 }
             }
-            #[expect(
-                clippy::missing_trait_methods,
-                reason = "Drop::pin_drop is unstable and conflicts with drop"
-            )]
             impl Drop for ExpireOnDrop {
                 fn drop(&mut self) {
                     *self.observed.lock().expect("clock") = self.deadline;

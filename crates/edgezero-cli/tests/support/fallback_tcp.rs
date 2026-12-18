@@ -205,10 +205,6 @@ impl Server {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "unpinned test child ownership uses Drop's standard pin forwarding"
-)]
 impl Drop for Server {
     fn drop(&mut self) {
         drop(self.child.kill());
@@ -385,7 +381,11 @@ pub fn assert_fallbacks(command: Command, app: &str, expected_health: &[u8]) {
                     assert_plain(&replies[0], 413, b"request body too large\n");
                 } else {
                     assert_eq!(replies[0].status, fallback);
-                    assert!(replies[0].values("retry-after").is_empty());
+                    assert!(
+                        replies[0].values("retry-after").is_empty(),
+                        "{:?}",
+                        replies[0].values("retry-after")
+                    );
                     if fallback == 405 {
                         assert_eq!(replies[0].values("allow"), [b"GET".as_slice()]);
                     }
