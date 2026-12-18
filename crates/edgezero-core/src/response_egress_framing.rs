@@ -298,7 +298,9 @@ pub fn response_egress_source_error_category(error: &EdgeError) -> &'static str 
             ResponseLimitReason::Unspecified => "response_too_large_unspecified",
         },
         EdgeError::ServiceUnavailable { .. } => "service_unavailable",
-        EdgeError::StoreExtraction { .. } => "store_extraction",
+        EdgeError::ConfigValidation { .. } | EdgeError::StoreExtraction { .. } => {
+            "store_extraction"
+        }
         EdgeError::UriTooLong { .. } => "uri_too_long",
         EdgeError::Validation { .. } => "validation",
     }
