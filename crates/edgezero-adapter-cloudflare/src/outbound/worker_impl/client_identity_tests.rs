@@ -329,7 +329,7 @@ async fn a_client_without_worker_bindings_rejects_identities_as_unsupported() {
         }),
     );
     assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(fixture.calls().is_empty());
+    assert_eq!(fixture.calls(), Vec::<String>::new());
     let response = client
         .send(OutboundRequest::get("https://first.example/send").expect("valid request"))
         .await
