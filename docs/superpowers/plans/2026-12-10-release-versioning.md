@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-10-release-versioning-design.md`
 
-**Decisions:** The owner settled the spec's decisions on 2026-12-11, revised them on 2026-12-17 and 2026-12-18, and approved the spec at `eb823ec3` on 2026-12-18. This plan follows them: composite actions with a `-dev` bump; `main` at `1.0.2-dev` after the hand-made `v1.0.1`; `X.Y.(Z+1)-dev` after every release or candidate tag; a `patch`, `minor` or `major` choice from which the version is computed; candidates `X.Y.Z-rc.N` through release PRs on `main`, approved by PR review; no tags on integration branches; a re-run that refreshes a stale release PR; a release App whose key lives in a `main`-only `release` environment; two tag rulesets without immutable releases; Keep a Changelog headings with today's text split into `[1.0.0]`, `[1.0.1]` and `[Unreleased]`; and the documentation the spec lists.
+**Decisions:** The owner settled the spec's decisions on 2026-12-11, revised them on 2026-12-17 and 2026-12-18, and approved the spec at `eb823ec3` on 2026-12-18. This plan follows them: composite actions with a `-dev` bump; `main` at `1.0.2-dev` after the hand-made `v1.0.1`; `X.Y.(Z+1)-dev` after every release or candidate tag; a `patch`, `minor` or `major` choice from which the version is computed; candidates `X.Y.Z-rc.N` through release PRs on `main`, approved by PR review; no tags on integration branches; a re-run that refreshes a stale release PR; one maintainer may release alone; a release App whose key lives in a `main`-only `release` environment; two tag rulesets without immutable releases, with the seven irregular tags deleted first; lightweight, unsigned tags; a raised toolchain minimum is at least `minor`; only the newest release gets fixes; Keep a Changelog headings with today's text split into `[1.0.0]`, `[1.0.1]` and `[Unreleased]`; and the documentation the spec lists.
 
 **Delivery:**
 
@@ -223,11 +223,12 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 **Files:**
 - Modify: `Cargo.toml` (`[workspace.package] version`) and the six lockfiles, all written by the script.
 - Modify: `CHANGELOG.md`. Split the text under `## Unreleased` into `## [Unreleased]`, `## [1.0.1] - 2026-12-16` and `## [1.0.0] - 2026-12-07`, by hand. The script does not cut for `-dev` versions.
-- Modify: `docs/guide/adapters/overview.md`. The link text "Unreleased migration table" names the section that now holds that table.
+- Modify: `docs/guide/adapters/overview.md`. The link text "Unreleased migration table" becomes "1.0.0 migration table".
+- Modify: `scripts/check_outbound_docs_contract.mjs`. Its two failure messages that say "Unreleased" ("Unreleased changelog must contain the focused design migration table exactly" and "adapter overview must link to the Unreleased migration table") name `1.0.0` instead.
 - Modify: `crates/edgezero-cli/src/args.rs`. Add `version` to the `#[command(name = "edgezero", about = "EdgeZero CLI")]` attribute above `pub struct Args`, without `propagate_version`.
 - Test: `crates/edgezero-cli/src/args.rs`, in its existing `#[cfg(test)] mod tests`.
 - Create: `docs/guide/versioning.md`.
-- Modify: `docs/guide/cli-reference.md` and `docs/.vitepress/config.mts`.
+- Modify: `docs/guide/cli-reference.md`, `docs/guide/getting-started.md` and `docs/.vitepress/config.mts`.
 
 Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, so the flag does not reach them.
 
@@ -242,8 +243,21 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   Run: `.github/actions/set-workspace-version/scripts/set-workspace-version.sh 1.0.2-dev`
   Then run `git diff --stat`. Expected: `Cargo.toml` plus exactly the six lockfiles named in the spec.
 - [ ] **Step 5: Split the changelog by tag.** Put each entry under the first tag whose `CHANGELOG.md` contains it: `git show v1.0.0:CHANGELOG.md` text under `[1.0.0]`, text first present in `git show v1.0.1:CHANGELOG.md` under `[1.0.1]`, and everything later under `[Unreleased]`, keeping each entry under its `###` heading. Check: `git diff v1.0.1 -- CHANGELOG.md` adds only the three headings, moves of existing lines, and the entries merged after `v1.0.1` (on 2026-12-18 that is the 13-line `### KV TTL limit errors` entry).
-- [ ] **Step 6: Edit the overview link text.**
-- [ ] **Step 7: Write `docs/guide/versioning.md`** with the six topics the spec's Documentation section lists for it: the semver policy and the public API it covers, what each kind of version means, the order and the note on `main` after a candidate, how to pin with no `version` key next to `git`, where to read what a version holds, and the irregular older tags. Add `edgezero --version` to `docs/guide/cli-reference.md`, and a `Versioning` entry to the guide sidebar in `docs/.vitepress/config.mts`, next to `CLI Reference`.
+- [ ] **Step 6: Edit the overview link text and the two contract-script messages.**
+- [ ] **Step 7: Write `docs/guide/versioning.md`** with the eight topics the spec's Documentation section lists for it:
+  - the semver policy, the public API it covers, and the toolchain-minimum rule (at least `minor`, with a changelog entry).
+  - what each kind of version means.
+  - the order, and the note on `main` after a candidate.
+  - how to pin, with no `version` key next to `git`.
+  - which releases get fixes: only the newest.
+  - where to read what a version holds.
+  - what vouches for a tag in place of a signature.
+  - the irregular pre-policy tags `v1.0.0` and `v1.0.1`.
+
+  Then edit the other docs:
+  - add `edgezero --version` to `docs/guide/cli-reference.md`.
+  - change the two examples that install `main` to release pins: `cargo install --git https://github.com/IABTechLab/edgezero.git --tag vX.Y.Z edgezero-cli` in `docs/guide/getting-started.md`, and `tag = "vX.Y.Z"` in the `edgezero-cli = { git = ... }` example in `docs/guide/cli-reference.md`. Each says to use the newest release from the releases page, and links to `versioning.md`.
+  - add a `Versioning` entry to the guide sidebar in `docs/.vitepress/config.mts`, next to `CLI Reference`.
 - [ ] **Step 8: Run the formatting, lint, script and docs gates.**
   Run: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings`
   Then run the standalone ShellCheck command from Task 2 step 4 again, because this is the first PR's last change.
@@ -254,7 +268,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   Then run `bash .github/actions/deploy-core/tests/run.sh`.
   Expected: both pass, and `cargo run -p edgezero-cli -- --version` prints `edgezero 1.0.2-dev`.
 - [ ] **Step 10: Commit.**
-  `git add -A Cargo.toml Cargo.lock CHANGELOG.md crates docs examples && git commit -m "Align main to 1.0.2-dev, add edgezero --version and document versioning"`
+  `git add -A Cargo.toml Cargo.lock CHANGELOG.md crates docs examples scripts && git commit -m "Align main to 1.0.2-dev, add edgezero --version and document versioning"`
 
 ### Task 4: `open-release-pr` action
 
@@ -372,6 +386,10 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
 
 This task is done by an org admin, before Task 8's workflows merge. It produces no code.
 
+- [ ] **Step 0: Delete the seven irregular tags,** before the tag rulesets exist. The owner chose this on 2026-12-18. Deletion can't be undone, and anything pinned to one of these tags stops resolving.
+  Run: `git push origin --delete ts-axum-rc-20261111 v0.0.12-rc-axum.202611.1 v0.0.12-rc-axum.202611.2 v0.0.12-rc-axum.202611.3 v0.0.12-rc-identity.202611.1 v0.0.12-rc-records.202611.1 v0.0.12-rc-records.202611.2`
+  Then run: `git ls-remote --tags origin | grep -c -E 'refs/tags/(ts-axum-rc-|v0\.0\.12-rc-)'`
+  Expected: `0`.
 - [ ] **Step 1: Create the release App.** Give it repository permissions contents (write) and pull requests (write), and install it on `IABTechLab/edgezero`.
 - [ ] **Step 2: Create the `release` environment.** Set its deployment-branch policy to selected branches, with `main` only. Add the environment variable `RELEASE_APP_CLIENT_ID`, with the App's client ID, and the environment secret `RELEASE_APP_PRIVATE_KEY`.
 - [ ] **Step 3: Add the two tag rulesets.**
@@ -412,10 +430,11 @@ The two token-minting jobs:
 - Create: `docs/guide/release-actions.md`, with the seven topics the spec's Documentation section lists for it. In short:
   - cutting a release and choosing `patch`, `minor` or `major` from `[Unreleased]`, with changelog wording done in ordinary PRs first.
   - cutting a candidate.
-  - re-running the workflow, not **Update branch**, when `main` moves.
+  - re-running the workflow, not **Update branch**, when `main` moves past a release PR. **Update branch** is safe for a `Start <N> development` PR, which cuts no changelog.
+  - that one maintainer may release alone, and how many approvals the App's PRs needed in the fork trial.
   - recovering a tagging run, and what a wrong tag takes to fix.
   - the calling-repository requirements, including the **Allow GitHub Actions to create and approve pull requests** setting when the token is `GITHUB_TOKEN`; the App and `release` environment setup; and one workflow example per action, pinned by full SHA with the tag in a comment, with the reason.
-  - Trusted Server's adoption in the spec's order. It starts at `1.1.1-dev`, enables publication or creates releases by hand, stops hand-made candidate tags, and runs `verify-release-tag` in the `checks` job of `release-build.yml` with `if: ${{ startsWith(github.ref, 'refs/tags/v') }}`. It also relaxes the `phase1.test.mjs` assertion.
+  - Trusted Server's adoption in the spec's order. It starts at `1.1.1-dev`, sets up its own App, `release` environment and both tag rulesets, enables publication or creates releases by hand, makes no more hand-made candidate tags, and runs `verify-release-tag` in the `checks` job of `release-build.yml` with `if: ${{ startsWith(github.ref, 'refs/tags/v') }}`. It also relaxes the `phase1.test.mjs` assertion.
   - that no tag before the first release through the process contains the actions.
 - Modify: `docs/guide/deploy-github-actions.md` and `docs/guide/deploy-action-adoption.md`. Where `@<ref>` first appears, say once that `<ref>` is the full SHA of a release tag, and link to `versioning.md`.
 - Modify: `docs/.vitepress/config.mts`. Add the page next to the `deploy-github-actions` entry.
@@ -436,11 +455,12 @@ This task is manual and produces no code. It needs an account or organization wh
   - Fork `IABTechLab/edgezero`, push the second PR's branch to the fork's `main`, and make sure the fork has the tag `v1.0.1`.
   - Create a test App with the Task 7 permissions, and install it on the fork.
   - Repeat Task 7 steps 2 and 3 on the fork.
-  - Copy the `main` ruleset, with its required checks, squash-only merges, one approval and the up-to-date requirement.
+  - Copy the `main` ruleset's rules verbatim: `gh api repos/IABTechLab/edgezero/rulesets/13333642 --jq '{name, target, enforcement, conditions, rules}' > main-ruleset.json`, then `gh api -X POST repos/<fork>/rulesets --input main-ruleset.json`. This keeps `require_extra_approval_for_unattributed_changes` and `required_review_thread_resolution`.
 - [ ] **Step 2: Cut a candidate.** Dispatch `release-prepare.yml` with `minor` and `prerelease` set, and squash-merge the PR it opens.
   Expected:
   - `release-prepare.yml` refreshes the lockfiles on a fresh runner with an empty Cargo cache, and the PR's `--locked` checks pass.
   - The required checks on the PR start without an approval.
+  - Record how many approvals the App-opened `Release v1.1.0-rc.1` and `Start 1.1.1-dev development` PRs need before they can merge. If either needs two, put that in the release guide and tell the owner, because decision 4 lets one maintainer release alone.
   - `release.yml` creates the lightweight tag `v1.1.0-rc.1` on the squash commit and a GitHub prerelease, and opens `Start 1.1.1-dev development`, whose checks also start on their own.
   - `release-tag-guard.yml` passes.
   - Merge the bump PR, then cut a second candidate the same way. Expected: `Release v1.1.0-rc.2`, tagged after it merges, followed by `Start 1.1.1-dev development` again. Merge that bump PR too.
@@ -459,7 +479,8 @@ This task is manual and produces no code. It needs an account or organization wh
   - Push `v9.9.9` by hand. Expected: the creation ruleset rejects it.
   - Try to move or delete `v1.1.0`. Expected: rejected.
   - Disable the creation ruleset, push `v9.9.9` on a commit that says `1.1.2-dev`, then enable the ruleset again. Expected: `release-tag-guard.yml` fails.
-  - Dispatch `release-prepare.yml` on a branch other than `main`. Expected: the `release` environment rejects the job.
+  - Dispatch `release-prepare.yml` on a branch other than `main`. Expected: its job is skipped by `if: github.ref == 'refs/heads/main'`, so nothing runs. A skip doesn't test the environment.
+  - Test the environment separately: on a branch other than `main`, add a throwaway workflow whose only job declares `environment: release` with no `if`, and dispatch it there. Expected: the `release` environment's branch policy rejects the job. Delete the workflow afterwards.
 
 ### Task 11: The first release through the process
 
