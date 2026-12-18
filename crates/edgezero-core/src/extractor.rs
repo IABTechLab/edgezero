@@ -2446,7 +2446,7 @@ mod tests {
             );
             assert!(
                 secret.message().contains("no secret store configured"),
-                "{case}: {secret:?}"
+                "{case}: secret store message"
             );
 
             let config = Config::from_request(&context).await.expect_err(case);
