@@ -2899,14 +2899,17 @@ mod tests {
             let addr = listener.local_addr().expect("address");
             let router = RouterService::builder().post("/json", count_json).build();
             let server = if with_config {
-                AxumDevServer::with_config(
+                let server = AxumDevServer::with_config(
                     App::new(router),
                     AxumDevServerConfig {
                         addr,
                         enable_ctrl_c: false,
                         ..AxumDevServerConfig::default()
                     },
-                )
+                );
+                assert_eq!(server.config.addr, addr);
+                assert!(!server.config.enable_ctrl_c);
+                server
             } else {
                 let server = AxumDevServer::new(App::new(router));
                 assert_eq!(server.config.addr.port(), 8787);

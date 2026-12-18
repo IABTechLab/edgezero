@@ -3672,8 +3672,4 @@ mod tests {
         assert!(chunk_key_generation("app_config", &format!("{base}.x")).is_none());
         assert!(chunk_key_generation("app_config", &base).is_none());
     }
-
-    // Regression for the Value-first rule: a value that IS pointer-kind but
-    // is missing required fields (`chunks`, `data_sha256`, …) must WARN, not
-    // be silently dropped by a failed struct deserialize.
 }

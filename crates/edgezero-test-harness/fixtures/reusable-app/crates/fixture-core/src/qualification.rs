@@ -368,10 +368,8 @@ mod tests {
         let trace = test_trace("normal");
         let mut source = ProbeSource::new(Arc::clone(&trace));
         let mut bytes = 0;
-        {
-            while let Some(chunk) = source.next().await {
-                bytes += chunk.expect("source chunk").len();
-            }
+        while let Some(chunk) = source.next().await {
+            bytes += chunk.expect("source chunk").len();
         }
         assert_eq!(bytes, 3072);
         drop(source);

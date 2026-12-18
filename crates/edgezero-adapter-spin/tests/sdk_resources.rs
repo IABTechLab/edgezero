@@ -34,7 +34,7 @@ mod tests {
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant, dispatch_budget};
     use futures::stream::poll_fn;
     use spin_sdk::wasip3::http::types::{
-        DnsErrorPayload, ErrorCode, FieldSizePayload, HeaderError, RequestOptionsError,
+        DnsErrorPayload, ErrorCode, FieldSizePayload, Fields, HeaderError, RequestOptionsError,
         TlsAlertReceivedPayload,
     };
     use spin_sdk::wasip3::http_compat::BodyWriter;
@@ -406,6 +406,22 @@ mod tests {
                 assert!(released.upgrade().is_none(), "rejected source released");
             }
         }
+    }
+
+    #[test]
+    fn sdk_fields_preserve_duplicate_values() {
+        let fields = Fields::new();
+        fields
+            .append("set-cookie", b"first=1")
+            .expect("first field append");
+        fields
+            .append("set-cookie", b"second=2")
+            .expect("second field append");
+
+        assert_eq!(
+            fields.get("set-cookie"),
+            vec![b"first=1".to_vec(), b"second=2".to_vec()]
+        );
     }
 
     #[test]

@@ -2672,6 +2672,11 @@ mod tests {
                 Err(ResponseEgressResourceInstallError::Closed),
                 "{case}: surviving installer rejected",
             );
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                usize::from(install_first) + 1,
+                "{case}: rejected candidate released before install returns"
+            );
             drop(resource);
             assert_eq!(
                 drops.load(Ordering::SeqCst),

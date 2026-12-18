@@ -797,47 +797,53 @@ mod tests {
 
     #[test]
     fn strips_every_hop_by_hop_field_across_connection_lines() {
-        let source_response = response_builder()
-            .status(StatusCode::OK)
-            .header("connection", "x-first")
-            .header("connection", "x-second, upgrade")
-            .header("x-first", "private")
-            .header("x-second", "private")
-            .header("keep-alive", "timeout=5")
-            .header("proxy-authenticate", "challenge")
-            .header("proxy-authorization", "credential")
-            .header("proxy-connection", "keep-alive")
-            .header("te", "trailers")
-            .header("transfer-encoding", "chunked")
-            .header("upgrade", "websocket")
-            .header("http2-settings", "settings")
-            .body(Body::from("body"))
-            .expect("response");
+        // Static hop-by-hop fields are removed whether or not `Connection` is present.
+        for with_connection in [true, false] {
+            let mut builder = response_builder().status(StatusCode::OK);
+            if with_connection {
+                builder = builder
+                    .header("connection", "x-first")
+                    .header("connection", "x-second, upgrade")
+                    .header("x-first", "private")
+                    .header("x-second", "private");
+            }
+            let source_response = builder
+                .header("keep-alive", "timeout=5")
+                .header("proxy-authenticate", "challenge")
+                .header("proxy-authorization", "credential")
+                .header("proxy-connection", "keep-alive")
+                .header("te", "trailers")
+                .header("transfer-encoding", "chunked")
+                .header("upgrade", "websocket")
+                .header("http2-settings", "settings")
+                .body(Body::from("body"))
+                .expect("response");
 
-        let converted_response = prepare_response_egress(
-            ResponseEgressFramingMode::ExplicitBufferedLength,
-            &Method::GET,
-            source_response,
-        )
-        .expect("prepared response")
-        .into_response();
-        for name in [
-            "connection",
-            "x-first",
-            "x-second",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "proxy-connection",
-            "te",
-            "transfer-encoding",
-            "upgrade",
-            "http2-settings",
-        ] {
-            assert!(
-                !converted_response.headers().contains_key(name),
-                "retained {name}"
-            );
+            let converted_response = prepare_response_egress(
+                ResponseEgressFramingMode::ExplicitBufferedLength,
+                &Method::GET,
+                source_response,
+            )
+            .expect("prepared response")
+            .into_response();
+            for name in [
+                "connection",
+                "x-first",
+                "x-second",
+                "keep-alive",
+                "proxy-authenticate",
+                "proxy-authorization",
+                "proxy-connection",
+                "te",
+                "transfer-encoding",
+                "upgrade",
+                "http2-settings",
+            ] {
+                assert!(
+                    !converted_response.headers().contains_key(name),
+                    "retained {name} (connection header: {with_connection})"
+                );
+            }
         }
     }
 

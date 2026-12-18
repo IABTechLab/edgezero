@@ -116,6 +116,11 @@ mod tests {
         .expect("valid arguments");
         let expanded = expand(&args).expect("logging ignores Rust handler symbols");
         syn::parse2::<syn::Block>(expanded.clone()).expect("logging is a block expression");
+        let rendered = expanded.to_string();
+        assert!(
+            rendered.contains(":: core :: include_bytes !"),
+            "{rendered}"
+        );
         let mut names = Vec::new();
         identifiers(expanded, &mut names);
         assert!(

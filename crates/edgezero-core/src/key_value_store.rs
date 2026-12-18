@@ -108,13 +108,14 @@ macro_rules! key_value_store_contract_tests {
             fn contract_put_and_get() {
                 let store = $factory;
                 run(async {
-                    // First, on a fresh store: a backend must accept deleting a key it never saw.
+                    // A fresh store must answer reads before anything is written, and
+                    // must accept deleting a key it never saw.
+                    assert_eq!(store.get_bytes("missing").await.unwrap(), None);
+                    assert!(!store.exists("k").await.unwrap());
                     store
                         .delete("missing")
                         .await
                         .expect("deleting a never-written key succeeds");
-                    assert_eq!(store.get_bytes("missing").await.unwrap(), None);
-                    assert!(!store.exists("k").await.unwrap());
                     store.put_bytes("k", Bytes::from("v")).await.unwrap();
                     assert_eq!(store.get_bytes("k").await.unwrap(), Some(Bytes::from("v")));
                     assert!(store.exists("k").await.unwrap());
