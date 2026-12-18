@@ -1,6 +1,6 @@
 #![expect(
-    clippy::mod_module_files,
-    reason = "keep each adapter CLI root and its subcommands together under cli/"
+    clippy::self_named_module_files,
+    reason = "the workspace denies both contradictory module-file conventions; retain its self-named-file convention"
 )]
 #![expect(
     clippy::arbitrary_source_item_ordering,
@@ -48,11 +48,11 @@ mod run;
 static AXUM_TEMPLATE_REGISTRATIONS: &[TemplateRegistration] = &[
     TemplateRegistration {
         name: "axum_Cargo_toml",
-        contents: include_str!("../templates/Cargo.toml.hbs"),
+        contents: include_str!("templates/Cargo.toml.hbs"),
     },
     TemplateRegistration {
         name: "axum_src_main_rs",
-        contents: include_str!("../templates/src/main.rs.hbs"),
+        contents: include_str!("templates/src/main.rs.hbs"),
     },
 ];
 

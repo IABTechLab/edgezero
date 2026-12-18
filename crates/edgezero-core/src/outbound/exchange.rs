@@ -100,7 +100,6 @@ impl OutboundTime {
     /// # Errors
     /// Returns timer failures unchanged, or typed Internal for an observed clock regression.
     /// Expiry itself is successful wait completion; the caller classifies its governing budget.
-    #[must_use]
     #[inline]
     pub fn wait_until(&self, deadline: Deadline) -> OutboundFuture<()> {
         let mut paired = Some(self.clone());
@@ -296,10 +295,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for FakeTimer {
         fn drop(&mut self) {
             let mut state = self.state.lock().expect("timer drop");
@@ -347,10 +342,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for ReleaseCount {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);

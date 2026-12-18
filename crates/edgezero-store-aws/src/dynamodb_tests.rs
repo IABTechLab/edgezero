@@ -175,10 +175,6 @@ impl DynamoFixture {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for DynamoFixture {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
@@ -408,7 +404,7 @@ pub(super) fn loopback_client(
     // the service endpoint is explicit in the DynamoDB config. There is no
     // profile, web-identity, IMDS, environment-credential, or endpoint lookup.
     let shared = runtime.block_on(
-        aws_config::defaults(BehaviorVersion::v2026_01_12())
+        aws_config::defaults(BehaviorVersion::v2026_11_17())
             .region(Region::new(REGION))
             .credentials_provider(Credentials::new(
                 "fixture-access-key",
@@ -641,7 +637,7 @@ fn empty_expired_query_page_with_last_evaluated_key_is_not_filled() {
         .runtime
         .block_on(store.store.list_keys_page("p/", None, 1))
         .unwrap();
-    assert!(first.keys.is_empty());
+    assert!(first.keys.is_empty(), "{:?}", first.keys);
     assert!(first.cursor.is_some());
     assert_eq!(
         store
@@ -717,7 +713,7 @@ fn query_at_exact_limit_can_require_one_final_empty_page() {
             .list_keys_page("p/", Some(cursor), 1)
             .await
             .unwrap();
-        assert!(second.keys.is_empty());
+        assert!(second.keys.is_empty(), "{:?}", second.keys);
         assert!(second.cursor.is_none());
     });
     let queries: Vec<_> = store

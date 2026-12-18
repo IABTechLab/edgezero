@@ -10,7 +10,7 @@ use edgezero_adapter::registry::{ProvisionOutcome, ProvisionStores};
 /// Local-mode `provision` arm.
 ///
 /// Axum's baseline `axum.toml` is written by
-/// `Adapter::synthesise_baseline_manifest` (see `cli/mod.rs`); the
+/// `Adapter::synthesise_baseline_manifest` (see `cli.rs`); the
 /// merge path here doesn't touch the manifest because Axum has no
 /// per-machine identifiers to weave in on re-provision. Once
 /// synthesised, operator edits (custom host / port / `crate_dir`)

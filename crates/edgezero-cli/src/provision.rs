@@ -1804,10 +1804,6 @@ serve = "echo"
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "Drop::pin_drop has a default; this test guard uses ordinary drop"
-    )]
     impl Drop for CwdGuard {
         fn drop(&mut self) {
             // Best-effort cwd restore during unwind or normal drop.

@@ -533,7 +533,6 @@ impl Stream for NativeSource {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for NativeResourceRelease {
     fn drop(&mut self) {
         match self.kind {
@@ -645,14 +644,12 @@ fn bind_source(
 }
 
 /// Tracks source destruction after the SDK owner drops, without claiming its polls are reads.
-#[must_use]
 #[inline]
 pub fn own_sdk_source(source: BodyStream, recorder: Option<NativeBodyRecorder>) -> BodyStream {
     bind_source(source, recorder, false)
 }
 
 /// Observes an exact SDK stream, before any cooperative or deadline wrapper can yield Pending.
-#[must_use]
 #[inline]
 pub fn observe_sdk_stream(source: BodyStream, recorder: Option<NativeBodyRecorder>) -> BodyStream {
     bind_source(source, recorder, true)
@@ -682,7 +679,6 @@ mod tests {
             (0, None)
         }
     }
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Source {
         fn drop(&mut self) {
             assert_eq!(
@@ -940,7 +936,6 @@ mod tests {
             }
         }
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Operation {
             fn drop(&mut self) {
                 assert_eq!(self.witness.snapshot().operation_releases, 0);
