@@ -79,7 +79,6 @@ impl ValidationDiagnostic {
 /// Bounded safe summary of a validation failure. It does not retain its source.
 #[derive(Clone, Debug, Default)]
 pub struct ValidationReport {
-    field_path: String,
     diagnostics: Vec<ValidationDiagnostic>,
 }
 
@@ -106,14 +105,6 @@ impl ValidationReport {
         walker.report
     }
 
-    /// Public field path, empty for sanitized validator failures.
-    /// Approved operator locations are available through [`Self::diagnostics`].
-    #[must_use]
-    #[inline]
-    pub fn field_path(&self) -> &str {
-        &self.field_path
-    }
-
     /// Explicitly approved operator diagnostics, in deterministic path order.
     #[must_use]
     #[inline]
@@ -125,25 +116,14 @@ impl ValidationReport {
     #[must_use]
     #[inline]
     pub fn public_message(&self) -> String {
-        if self.field_path.is_empty() {
-            "app config failed validation".to_owned()
-        } else {
-            format!(
-                "app config failed validation for field `{}`",
-                self.field_path
-            )
-        }
+        "app config failed validation".to_owned()
     }
 
     /// Safe operator text suitable for CLI errors and application logs.
     #[must_use]
     #[inline]
     pub fn operator_message(&self) -> String {
-        let mut output = if self.diagnostics.is_empty() {
-            self.public_message()
-        } else {
-            "app config failed validation".to_owned()
-        };
+        let mut output = self.public_message();
         for diagnostic in &self.diagnostics {
             output.push_str("; ");
             output.push_str(&diagnostic.field_path);
@@ -236,7 +216,7 @@ impl Walker<'_> {
                         for rule in &self.rules {
                             if error.code.as_ref() == rule.code
                                 && path_matches(path, rule.path)
-                                && let Some(field_path) = render_path(path, Some(rule.path))
+                                && let Some(field_path) = render_path(path, rule.path)
                             {
                                 if !self.report.diagnostics.iter().any(|diagnostic| {
                                     diagnostic.field_path == field_path
@@ -290,18 +270,11 @@ fn path_matches(actual: &[ActualSegment<'_>], approved: &[ValidationPathSegment]
             )
 }
 
-fn render_path(
-    actual: &[ActualSegment<'_>],
-    approved: Option<&[ValidationPathSegment]>,
-) -> Option<String> {
+fn render_path(actual: &[ActualSegment<'_>], approved: &[ValidationPathSegment]) -> Option<String> {
     let mut result = String::new();
-    for (position, segment) in actual.iter().enumerate() {
-        match segment {
-            ActualSegment::Field(_) => {
-                let name = match approved.and_then(|parts| parts.get(position)) {
-                    Some(ValidationPathSegment::Field(name)) => name,
-                    Some(ValidationPathSegment::Each) | None => "<redacted>",
-                };
+    for (segment, pattern) in actual.iter().zip(approved) {
+        match (segment, pattern) {
+            (ActualSegment::Field(_), ValidationPathSegment::Field(name)) => {
                 if !result.is_empty() {
                     result.push('.');
                 }
@@ -310,11 +283,12 @@ fn render_path(
                 }
                 result.push_str(name);
             }
-            ActualSegment::Index(index) => {
+            (ActualSegment::Index(index), ValidationPathSegment::Each) => {
                 result.push('[');
                 result.push_str(&index.to_string());
                 result.push(']');
             }
+            _ => return None,
         }
         if result.len() > MAX_PATH_BYTES {
             return None;
@@ -534,7 +508,6 @@ mod tests {
         );
         let fallback = ValidationReport::from_errors(&refusal("unknown"), RULES);
         assert_eq!(fallback.operator_message(), fallback.public_message());
-        assert!(fallback.field_path().is_empty());
     }
 
     #[test]
@@ -813,7 +786,6 @@ mod tests {
         }
         let report = ValidationReport::from_errors(&errors, RULES);
         assert!(report.diagnostics().is_empty());
-        assert!(report.field_path().len() <= MAX_PATH_BYTES);
         assert!(!format!("{report:?}").contains("CANARY"));
     }
 }

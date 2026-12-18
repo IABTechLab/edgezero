@@ -364,11 +364,10 @@ impl EdgeError {
     #[inline]
     pub fn config_validation(report: ValidationReport) -> Self {
         if report.diagnostics().is_empty() {
-            let field_path = report.field_path().to_owned();
             Self::store_extraction(
                 StoreExtractionReason::Validation,
                 report.public_message(),
-                Some(field_path),
+                None,
             )
         } else {
             Self::ConfigValidation { report }
