@@ -4,7 +4,7 @@
 
 **Goal:** Ship four reusable composite actions that keep a Cargo workspace's version equal to its release and candidate tags, compute each version from a `patch`, `minor` or `major` choice, and move the base branch to the next patch `-dev` version after every tag, then adopt them and document the policy in EdgeZero.
 
-**Architecture:** The actions are bash scripts in composite actions under `.github/actions/`, next to the deploy actions. Shared functions live in `.github/actions/version-core/scripts/version-lib.sh`. Git does the tag and branch work. The GitHub REST API, called with `curl`, handles only pull requests and releases. EdgeZero calls the actions by local path from three thin workflows. Downstream projects pin them by EdgeZero commit SHA or tag.
+**Architecture:** The actions are bash scripts in composite actions under `.github/actions/`, next to the deploy actions. Version functions live in `.github/actions/version-core/scripts/version-lib.sh`. It sources `deploy-core/scripts/common.sh` for the helpers every action uses, including the GitHub REST helper that Task 0 moves out of `require-github-environment`. Git does the tag and branch work. The GitHub REST API handles only pull requests and releases. EdgeZero calls the actions by local path from three thin workflows. Downstream projects pin them by EdgeZero commit SHA or tag.
 
 **Tech Stack:** bash, git, `cargo metadata`, curl, jq, GitHub Actions composite actions, actionlint, ShellCheck, zizmor, yq (for the pin checker), VitePress for the docs. One Rust change in `edgezero-cli` (clap).
 
@@ -14,7 +14,7 @@
 
 **Delivery:**
 
-- Tasks 1 to 3 form the first implementation PR.
+- Tasks 0 to 3 form the first implementation PR.
 - Task 7 is the repository settings, done by an org admin before the second PR merges.
 - Tasks 4 to 6, 8 and 9 form the second implementation PR. It merges after the fork trial in Task 10.
 - Task 11 is the first release through the process, after which #584 closes.
@@ -25,7 +25,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 
 - Scripts start with `#!/usr/bin/env bash` and `set -euo pipefail`.
 - No `sed -i` and no `sort -V`. Scripts must behave the same with GNU tools (Ubuntu runners) and BSD tools (macOS).
-- Environment variables use the prefix `EDGEZERO__VERSION__`. `EDGEZERO__RELEASE__` belongs to the application-release actions.
+- The GitHub API settings are `require-github-environment`'s `EDGEZERO__GITHUB__API_URL`, `EDGEZERO__GITHUB__REPOSITORY` and `EDGEZERO__GITHUB__TOKEN`. Every other variable uses the prefix `EDGEZERO__VERSION__`. `EDGEZERO__RELEASE__` belongs to the application-release actions.
 - Release version: `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`. Development version: the same with `-dev` appended.
 - Candidate version: `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.([1-9][0-9]*)$`.
 - Tags are lightweight and are `v` plus a release or candidate version. "Newest release tag" considers only release tags. "Newest tag" considers release and candidate tags in semver order. Tags without a leading `v`, and tags matching neither pattern, are ignored everywhere.
@@ -41,17 +41,21 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 - The default commit author is `github-actions[bot]` with email `41898282+github-actions[bot]@users.noreply.github.com`.
 - Every `uses:` is pinned to a version tag or a full SHA. `.github/actions/deploy-core/tests/check-action-pins.sh` enforces this.
 - Checkouts use `persist-credentials: false`. Inputs reach scripts through `env:` and are never interpolated into `run:`. zizmor must stay clean.
-- Composite steps run `exec "$GITHUB_ACTION_PATH/scripts/<name>.sh"`, as `require-github-environment` does. Each script finds its siblings from its own path, never from `GITHUB_ACTION_PATH`: `script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"`. It sources `$script_dir/../../version-core/scripts/version-lib.sh` and `$script_dir/../../deploy-core/scripts/common.sh`.
-- Step outputs are written only with `append_output <name> "<value>"` from `deploy-core/scripts/common.sh`. `test_action_output_contracts` greps each step script for that exact call.
-- Another action runs `set-workspace-version.sh` only as `env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY -u EDGEZERO__VERSION__GITHUB_TOKEN "$script_dir/../../set-workspace-version/scripts/set-workspace-version.sh" <version>`, so its `version` output cannot overwrite the caller's.
+- Composite steps run `exec "$GITHUB_ACTION_PATH/scripts/<name>.sh"`, as `require-github-environment` does. Each script finds its siblings from its own path, never from `GITHUB_ACTION_PATH`, with `SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)` as every existing action script does. It sources only `$SCRIPT_DIR/../../version-core/scripts/version-lib.sh`. That library sets `VERSION_CORE_DIR` from its own path and sources `$VERSION_CORE_DIR/../../deploy-core/scripts/common.sh`, the way `fastly-common/scripts/common.sh` does, and leaves the caller's `SCRIPT_DIR` alone.
+- Use the `deploy-core/scripts/common.sh` helpers instead of new code: `fail` and `notice` for annotations, `warning` from Task 0, `require_cmd` for `git`, `curl`, `jq` and `cargo`, `require_input_matching` for action inputs, `canonical_path` for paths, and `github_api` for REST calls. Step outputs are written only with `append_output <name> "<value>"`. `test_action_output_contracts` greps each step script for that exact call.
+- Another action runs `set-workspace-version.sh` only through `vc_run_set_workspace_version <version>` from Task 2. That runs it under `env -u` for `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY` and `EDGEZERO__GITHUB__TOKEN`, so the child's `version` output cannot overwrite the caller's. The five `GITHUB_*` names are the list `exec_with_cleared_provider_env` in `build-app-cli/scripts/common.sh` strips.
 - Credentials:
   - every `ls-remote`, `fetch` and `push` goes through `vc_git`, which sets `http.$GITHUB_SERVER_URL/.extraheader` for that one command through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`.
   - the token and its base64 header value never appear in any command's arguments or in `.git/config`.
   - `vc_init_credentials` registers both with `::add-mask::` and fails if any `http.*.extraheader` is configured. Each action calls it before its first remote command.
-  - `curl` gets the token on standard input: `printf 'Authorization: Bearer %s\n' "$token" | curl --header @- ...`.
+  - `curl` runs only inside `github_api`, which sends the token on standard input: `printf 'Authorization: Bearer %s\n' "$token" | curl --header @- ...`.
 - A parent check after a `--depth 1` fetch reads the `parent` lines of `git cat-file commit`, because `git rev-list --parents` shows none for such a commit.
-- Workspace-root comparisons resolve both paths with `pwd -P`.
+- Workspace-root comparisons resolve both paths with `canonical_path`, which follows symlinks.
 - Tests use no network and no credentials. They run against a path-only fixture workspace and a local bare remote, with `curl` and a logging `git` shim placed first on `PATH`. Every clone made by a test uses a `file://` URL. Every test that relies on a shallow clone asserts `git rev-parse --is-shallow-repository` prints `true` first.
+- Tests reuse Task 0's files:
+  - each `tests/run.sh` sources `deploy-core/tests/harness.sh`, ends with `finish_tests`, and links `deploy-core/tests/fake-github-curl.sh` as `curl`.
+  - the harness's `fail` counts and `common.sh`'s `fail` exits, so tests call library functions in a child shell, `bash -c 'source "$1"; shift; "$@"' _ <library> <function> <args>`, as `deploy-core/tests/run.sh` does.
+  - each runner exports `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, so a developer's signing, hooks and default branch reach neither the fixture nor the actions' own commits. Fixture commits use the fixed dates and `Test <test@example.com>` identity of `setup-rust-build-cache/tests/make-fixture.sh`.
 - No `Co-Authored-By` trailers or AI bylines in commits or PR bodies.
 
 ## Review Focus
@@ -60,21 +64,70 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 2. **A stale release PR.** `main` moved after the PR opened, or someone pressed **Update branch**. A re-run must rebuild the branch on the new tip and cut the changelog again, and a PR that is still current must be left alone. Owner: Task 4.
 3. **Irregular and candidate tags in the version computation.** `v0.0.12-rc-axum.202611.1`, `v1.08.0` and `ts-axum-rc-20261111` must never become the newest tag, and `rc.10` must sort above `rc.9`. Owner: Task 1.
 4. **Shallow checkout without tags.** The default `actions/checkout` fetches no tags. A check against local tags would pass vacuously, so every check reads remote tags. Owner: Tasks 1 and 5.
-5. **The token leaking.** It must never reach a command's arguments, `.git/config` or a log line, and must be sent only to `GITHUB_SERVER_URL`. Owner: Task 1, with a check in each action's tests.
+5. **The token leaking.** It must never reach a command's arguments, `.git/config` or a log line, and must be sent only to `GITHUB_SERVER_URL`. Owner: Tasks 0 and 1, with a check in each action's tests.
 
 ---
+
+### Task 0: Shared GitHub API helper and test files
+
+The release actions need a GitHub REST call, test assertions and a fake GitHub `curl`. `deploy-core` and `require-github-environment` already have each of them. This task moves those pieces where every action can use them and moves the existing callers onto them. No action's inputs or outputs change, and `require-github-environment` still fails in the same cases.
+
+**Files:**
+- Create: `.github/actions/deploy-core/tests/harness.sh`
+- Create: `.github/actions/deploy-core/tests/fake-github-curl.sh`
+- Modify: `.github/actions/deploy-core/scripts/common.sh`
+- Modify: `.github/actions/deploy-core/tests/run.sh`
+- Modify: `.github/actions/require-github-environment/scripts/require-environment.sh`
+- Modify: `.github/actions/require-github-environment/tests/run.sh`
+
+**Interfaces:**
+- Produces:
+  - `harness.sh` holds the counters, `pass`, `skip`, `fail`, `assert_succeeds`, `assert_fails`, `assert_fails_with`, `assert_equals` and `section`, moved unchanged from the top of `deploy-core/tests/run.sh`. It adds `finish_tests`, which prints the `Passed: %d  Failed: %d  Skipped: %d` line from that file's `main` and returns 1 if any test failed.
+  - `warning <message>` in `common.sh` prints `::warning::<message>` to stderr, escaped the way `notice` escapes.
+  - `github_api <method> <path> [body-file]` in `common.sh` requests `$EDGEZERO__GITHUB__API_URL/repos/$EDGEZERO__GITHUB__REPOSITORY/<path>`. `EDGEZERO__GITHUB__API_URL` defaults to `https://api.github.com`.
+    - it first checks the repository, token and URL the way `require-environment.sh` lines 15-20 do.
+    - it sends the token on standard input with the `curl` flags `require-environment.sh` uses, plus `--request <method>`, and for a body `--data-binary @<body-file>` with `Content-Type: application/json`. The URL is the last argument.
+    - it prints the response body and returns 0 for 2xx, 4 for 404 and 5 for 422. Any other status, or a `curl` failure, calls `fail` naming the method, path and status.
+  - `fake-github-curl.sh`, linked into a test's `bin` directory as `curl`:
+    - it reads the method from `--request` (default `GET`), the URL from its last argument and the body from the `--data-binary @` file.
+    - it appends `METHOD URL BODY` to `$FAKE_GH_LOG`. It also appends `ARGV-LEAK` when any argument contains `$EDGEZERO__GITHUB__TOKEN`, and `NO-AUTH` when standard input is not `Authorization: Bearer $EDGEZERO__GITHUB__TOKEN`.
+    - `<key>` is the method followed by the URL's path and query, with `/` as `_`. It writes `$FAKE_GH_DIR/<key>.json` to the `--output` file and prints the status from `<key>.status`, as `--write-out '%{http_code}'` does. A missing `.status` means 404.
+    - when `<key>.exit` exists, it prints nothing and exits with the code in it, like a network failure.
+
+- [ ] **Step 1: Move the harness.** Cut the "Tiny assertion harness" block from `deploy-core/tests/run.sh` into `harness.sh`, source it there, and end `main` with `finish_tests`.
+  Run: `bash .github/actions/deploy-core/tests/run.sh`
+  Expected: the same `Passed`, `Failed` and `Skipped` counts as on the base commit.
+- [ ] **Step 2: Write the failing tests.** Add a `test_github_api` section to `deploy-core/tests/run.sh`. Put the fake first on `PATH`, and make each call through `bash -c 'source "$1"; shift; "$@"' _ "$CORE_SCRIPTS/common.sh" github_api ...`.
+  - `200 prints the body and returns 0`, `404 returns 4` and `422 returns 5`
+  - `403 fails naming the status`, and `a curl exit of 7 fails`
+  - `POST sends the body file`: the log line has the method, the URL and the body.
+  - `the token goes only to standard input`: the log has no `ARGV-LEAK` and no `NO-AUTH`.
+  - `a line-breaking token, a bad repository or a non-https API URL fails before curl runs`: the log stays empty.
+  - `warning escapes like notice`: `warning $'a\nb'` prints `::warning::a%0Ab`.
+  - In `test_no_inline_action_scripts`, add `no action run: line contains ${{`, checked over every `.github/actions/*/action.yml`. It replaces a per-action check in the later tasks.
+- [ ] **Step 3: Run them and confirm they fail.**
+  Run: `bash .github/actions/deploy-core/tests/run.sh`
+  Expected: the `github_api` and `warning` tests fail. The `${{` check passes already, because no action interpolates in `run:` today.
+- [ ] **Step 4: Implement `warning` and `github_api`,** then run the dispatcher again. Expected: every test passes.
+- [ ] **Step 5: Move `require-environment.sh` onto `github_api`.** It keeps its environment-name check, its 404 message and its check of the response's `name`. Run its existing tests unchanged first. Their inline fake still works, because it reads the last argument as the URL.
+  Run: `bash .github/actions/require-github-environment/tests/run.sh`
+  Expected: `GitHub Environment preflight tests passed`.
+- [ ] **Step 6: Move its tests onto the shared files.** Replace the inline fake with `fake-github-curl.sh` and one canned response per case: success, missing, forbidden, malformed, mismatch and network. Keep the exact `%2F` URL assertion, checked against `$FAKE_GH_LOG`, and turn the checks into harness assertions.
+  Run: `bash .github/actions/require-github-environment/tests/run.sh && bash .github/actions/deploy-core/tests/run.sh`, then the `ShellCheck action scripts` command from `deploy-action.yml`.
+  Expected: all exit 0, and the first prints every case as `ok`.
+- [ ] **Step 7: Commit.**
+  `git add .github/actions/deploy-core .github/actions/require-github-environment && git commit -m "Share the GitHub API helper and test harness across actions"`
 
 ### Task 1: `version-core` library
 
 **Files:**
 - Create: `.github/actions/version-core/scripts/version-lib.sh`
 - Create: `.github/actions/version-core/tests/make-fixture.sh`
-- Create: `.github/actions/version-core/tests/fake-curl.sh`
 - Create: `.github/actions/version-core/tests/git-shim.sh`
 - Create: `.github/actions/version-core/tests/run.sh`
 
 **Interfaces:**
-- Produces. Every function is in `version-lib.sh`. A function returns non-zero and prints `::error::<reason>` to stderr on failure.
+- Produces. Every function is in `version-lib.sh`. A function reports a fatal error with `fail`. The codes a caller acts on, 3 from `vc_push_lease` and 5 from `vc_open_pr`, are returned without a message.
   - `vc_is_release_version <v>`, `vc_is_dev_version <v>` and `vc_is_candidate_version <v>` each return 0 when `v` matches that pattern. `vc_release_core <v>` prints the `X.Y.Z` part of any of them.
   - `vc_version_gt <a> <b>` returns 0 when release version `a` is greater than `b`.
   - `vc_semver_gt <a> <b>` returns 0 when release-or-candidate version `a` sorts above `b` in semver order.
@@ -84,12 +137,12 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `vc_write_workspace_version <manifest> <version>` replaces only that line, through a temporary file and `mv`.
   - `vc_check_inheritance <root>` reads each member's `manifest_path` from `cargo metadata --no-deps` and fails, naming each member whose `[package]` section has neither `version.workspace = true` nor `version = { workspace = true }`.
   - `vc_check_members <root> <version>` checks every package from `cargo metadata --no-deps` and fails, naming each one that reports another version.
-  - `vc_lockfile_workspaces <root>` prints the relative directories to refresh, one per line. It prints `::warning::skipping <path>: not a workspace root` to stderr for every skipped file.
+  - `vc_lockfile_workspaces <root>` prints the relative directories to refresh, one per line. It calls `warning "skipping <path>: not a workspace root"` for every skipped file.
   - `vc_refresh_lockfiles <root>` runs `cargo metadata --format-version 1 >/dev/null`, without `--offline`, in each of those directories.
   - `vc_preflight_changelog <file> <version> <current_version>` runs the spec's changelog preflight checks and writes nothing.
   - `vc_cut_changelog <file> <version> <date>` does the spec's changelog cut, including the link definitions.
   - `vc_changelog_section <file> <heading>` prints the body under `## [<heading>]` up to the next `## [`. `<heading>` is a version or `Unreleased`.
-  - `vc_init_credentials` emits `::add-mask::` for `EDGEZERO__VERSION__GITHUB_TOKEN` and its encoded header value, and fails if any `http.*.extraheader` is configured.
+  - `vc_init_credentials` emits `::add-mask::` for `EDGEZERO__GITHUB__TOKEN` and its encoded header value, and fails if any `http.*.extraheader` is configured.
   - `vc_git <git args...>` runs git with the scoped header injected through the environment.
   - `vc_remote_version_tags` prints the release and candidate versions tagged on `origin`, without the `v`, one per line, using `vc_git ls-remote --tags` and dropping `^{}` entries and every tag that matches neither pattern.
   - `vc_newest_release_tag` and `vc_newest_tag` print the greatest release version, or the greatest release-or-candidate version, from that list, or nothing.
@@ -98,10 +151,10 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `vc_manifest_at_ref <ref-or-sha>` runs `vc_git fetch --depth 1 origin <ref-or-sha>` and prints `Cargo.toml` from `FETCH_HEAD`. `vc_file_at_ref <ref-or-sha> <path>` does the same for any path.
   - `vc_commit_parents <commit>` prints the SHAs on the `parent` lines of `git cat-file commit <commit>`, one per line.
   - `vc_push_lease <local-ref> <remote-ref> <expected-sha>` pushes with `--force-with-lease=<remote-ref>:<expected-sha>`. An empty SHA means the ref must be absent. It returns 3 when the lease rejects the push.
-  - `vc_github_api <method> <path> [json]` prints the response body. It returns 0 for 2xx, 4 for 404, 5 for 422 and 1 otherwise. It reads `EDGEZERO__VERSION__API_URL`, `EDGEZERO__VERSION__REPOSITORY` and `EDGEZERO__VERSION__GITHUB_TOKEN`.
   - `vc_find_open_pr <branch>` requests `pulls?state=open&head=<owner>:<branch>` and prints `<number> <url>` of the returned PR whose `head.ref` is `<branch>` and whose `head.repo.full_name` is the repository, or nothing.
   - `vc_list_release_prs <base>` requests `pulls?state=open&base=<base>&per_page=100&page=<n>` from page 1 until a page has fewer than 100 entries, and prints `<number> <head.ref> <url>` for each PR whose `head.repo.full_name` is the repository and whose `head.ref` starts with `release/v`.
   - `vc_open_pr <branch> <base> <title> <body>` prints the new PR's `<number> <url>`. It returns 5 on 422. `vc_update_pr_body <number> <body>` sends `PATCH pulls/<number>`.
+  - These four PR functions call `github_api` from Task 0 and make no `curl` call of their own.
 - `make-fixture.sh <dir>` creates the following:
   - `<dir>/.tool-versions`, copied from the repository. Under asdf, `cargo` in a directory without one fails to pick a toolchain, so every clone goes under `<dir>/`.
   - `<dir>/remote.git`, a bare remote.
@@ -112,11 +165,11 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
     - `crates/beta/Cargo.lock`, a committed copy of an older root lockfile. Cargo never writes a lockfile there.
     - `CHANGELOG.md` with `## [Unreleased]`, one entry, then `## [0.0.9] - 2026-01-01`, ending with `[Unreleased]: https://example.invalid/compare/v0.0.9...HEAD` and `[0.0.9]: https://example.invalid/releases/tag/v0.0.9`.
   - The root and nested lockfiles come from `cargo generate-lockfile` and are committed.
-- The test runner links `fake-curl.sh` and `git-shim.sh` into a temporary `bin` directory as `curl` and `git`, placed first on `PATH`. Their `.sh` names put them under the ShellCheck globs.
-- `fake-curl.sh` serves canned responses from `$FAKE_GH_DIR/<METHOD><path and query, with / as _>.json` and `.status`, where a missing file means 404. It appends `METHOD URL BODY` to `$FAKE_GH_LOG`, and `ARGV-LEAK` when any argument contains the token.
+- The test runner links Task 0's `fake-github-curl.sh` and this task's `git-shim.sh` into a temporary `bin` directory as `curl` and `git`, placed first on `PATH`. The `.sh` name puts the shim under the ShellCheck globs.
 - `git-shim.sh` appends each call's arguments and its `GIT_CONFIG_KEY_0` value to `$FAKE_GIT_LOG`, plus `ARGV-LEAK` when any argument contains the token or its encoding. Before a `push` it runs `$FAKE_GIT_BEFORE_PUSH` when that is set, so tests can move a remote ref between a lookup and a push. Then it runs the real git, found through `$FAKE_GIT_REAL`.
 
-- [ ] **Step 1: Write the failing tests in `tests/run.sh`.** Use the pass and fail counters from `require-github-environment/tests/run.sh`. Each test runs in a fresh fixture.
+- [ ] **Step 1: Write the failing tests in `tests/run.sh`.** Follow the test rules in Global Constraints. Each test runs in a fresh fixture.
+  - `sourcing version-lib keeps the caller's SCRIPT_DIR`, as `test_fastly_release_action_wiring` checks for `fastly-common`.
   - `version patterns`: release accepts `1.2.3` and rejects `v1.2.3`, `1.2` and `01.2.3`. Dev accepts `1.2.3-dev`. Candidate accepts `1.2.3-rc.1` and `1.2.3-rc.12`, and rejects `1.2.3-rc`, `1.2.3-rc.0`, `1.2.3-rc.01`, `1.2.3-rc-axum.1`, `1.2.3-beta.1` and `1.2.3-dev`.
   - `version_gt compares numerically` checks that `1.10.0 > 1.9.0`, that `1.0.0 > 1.0.0` is false, and that `1.8.0 > 1.7.0` succeeds without an octal error.
   - `semver order`: each of `1.4.0`, `1.4.1`, `1.5.0-rc.1`, `1.5.0-rc.2`, `1.5.0-rc.10`, `1.5.0` is `vc_semver_gt` every earlier one and no later one.
@@ -157,7 +210,6 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `init_credentials masks the token and its encoding`: stdout has `::add-mask::<token>` and `::add-mask::<base64 of x-access-token:<token>>`.
   - `init_credentials fails when an extraheader is configured`
   - `push_lease refuses when the remote ref moved`: it returns 3, and the remote ref keeps the other commit.
-  - `github_api maps 404 to 4 and 422 to 5, and never puts the token in curl's arguments`
   - `find_open_pr filters by owner and checks the head repository`: the logged URL contains `head=<owner>:release/v1.1.0`. A served PR whose `head.repo.full_name` is a fork prints nothing.
   - `list_release_prs follows pages and filters`: page 1 has 100 entries, among them a fork's `release/v1.0.2` and the repository's `feature/x`; page 2 has the repository's `release/v1.1.0`. The output is exactly the `release/v1.1.0` line, and the log has requests for `page=1` and `page=2` only.
 
@@ -165,7 +217,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   Run: `bash .github/actions/version-core/tests/run.sh`
   Expected: failures, with `version-lib.sh: No such file`.
 
-- [ ] **Step 3: Implement `version-lib.sh` with the signatures above.** Track TOML sections with `awk`: on each line matching `^\[`, record the current section, and replace `^version = ` only inside `[workspace.package]`. To detect a path entry in a lockfile, read it in blank-line-separated records (`awk 'BEGIN{RS=""}'`) and match a record that has `name = "<member>"` and no `source = ` line. A directory counts as a workspace root when `workspace_root` from `cargo metadata --no-deps` run there equals `$(cd <dir> && pwd -P)`. `vc_newest_tag` folds the tag list with `vc_semver_gt`; it does not sort.
+- [ ] **Step 3: Implement `version-lib.sh` with the signatures above.** Track TOML sections with `awk`: on each line matching `^\[`, record the current section, and replace `^version = ` only inside `[workspace.package]`. To detect a path entry in a lockfile, read it in blank-line-separated records (`awk 'BEGIN{RS=""}'`) and match a record that has `name = "<member>"` and no `source = ` line. A directory counts as a workspace root when `workspace_root` from `cargo metadata --no-deps` run there equals `canonical_path <dir>`. `vc_newest_tag` folds the tag list with `vc_semver_gt`; it does not sort.
 
 - [ ] **Step 4: Run the tests on macOS and confirm they pass.**
   Run: `bash .github/actions/version-core/tests/run.sh`
@@ -183,13 +235,15 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 - Modify: `.github/actions/deploy-core/tests/run.sh` in four places:
   - add `test_version_release_actions()` next to `test_release_producer_and_environment_preflight()`. It runs the `version-core` tests and each action's `tests/run.sh` that exists. Call it right after the call to `test_release_producer_and_environment_preflight`.
   - add a `set-workspace-version public surface` assertion to `test_action_public_surface()`, with the inputs, required flags, defaults and outputs from the spec's actions table.
-  - add `set-workspace-version` to the action list in `test_workspace_step_scrub()`.
+  - add `set-workspace-version` to the first two action lists in `test_workspace_step_scrub()`, the `BASH_ENV` and `ENV` list and the Fastly-alias list, as `require-github-environment` is. The third list is only for actions with a `Prepare action workspace` step.
   - Tasks 4 to 6 add their actions in the same three places.
+- Modify: `.github/actions/version-core/scripts/version-lib.sh`. Add `vc_run_set_workspace_version`.
 
 **Interfaces:**
 - Consumes: from Task 1, `vc_is_release_version`, `vc_is_dev_version`, `vc_is_candidate_version`, `vc_read_workspace_version`, `vc_write_workspace_version`, `vc_check_inheritance`, `vc_check_members`, `vc_preflight_changelog`, `vc_refresh_lockfiles` and `vc_cut_changelog`.
 - Produces:
-  - `set-workspace-version.sh <version>`, run from the repository root. It reads `EDGEZERO__VERSION__CHANGELOG` (default `CHANGELOG.md`, where empty means skip) and `EDGEZERO__VERSION__RELEASE_DATE` (default today's UTC date). Task 3 runs it by hand. Tasks 4 and 5 run it in the `env -u` form from Global Constraints.
+  - `set-workspace-version.sh <version>`, run from the repository root. It reads `EDGEZERO__VERSION__CHANGELOG` (default `CHANGELOG.md`, where empty means skip) and `EDGEZERO__VERSION__RELEASE_DATE` (default today's UTC date). Task 3 runs it by hand. Tasks 4 and 5 run it through `vc_run_set_workspace_version`.
+  - `vc_run_set_workspace_version <version>` runs `$VERSION_CORE_DIR/../../set-workspace-version/scripts/set-workspace-version.sh <version>` under the `env -u` list from Global Constraints.
   - The action has inputs `version` (required) and `changelog` (default `CHANGELOG.md`), and output `version`, written with `append_output version`.
 
 - [ ] **Step 1: Write the failing tests in `tests/run.sh`.**
@@ -203,7 +257,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
   - `a member with a literal version equal to the current one fails before anything is written`
   - `changelog '' skips the cut`
   - `runs from a checkout with GITHUB_ACTION_PATH unset`
-  - `action.yml passes inputs through env only`: `yq '.runs.steps[].run' action.yml` contains no `${{`.
+  - `the nested call hides the outputs and the token`: `GITHUB_OUTPUT` names a file, `EDGEZERO__GITHUB__TOKEN` is set, and a `cargo` shim first on `PATH` logs `${EDGEZERO__GITHUB__TOKEN-unset}` and runs the real `cargo`. After `vc_run_set_workspace_version 1.0.2-dev`, the file is empty and the shim logged only `unset`.
 
 - [ ] **Step 2: Run them and confirm they fail.**
   Run: `bash .github/actions/set-workspace-version/tests/run.sh`
@@ -279,12 +333,12 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
 - Modify: `.github/actions/deploy-core/tests/run.sh` in the three places from Task 2.
 
 **Interfaces:**
-- Consumes: `set-workspace-version.sh` from Task 2. From Task 1: `vc_init_credentials`, `vc_is_dev_version`, `vc_newest_tag`, `vc_newest_release_tag`, `vc_next_version`, `vc_next_candidate_number`, `vc_release_core`, `vc_version_gt`, `vc_remote_version_tags`, `vc_remote_ref_sha`, `vc_manifest_at_ref`, `vc_commit_parents`, `vc_find_open_pr`, `vc_list_release_prs`, `vc_open_pr`, `vc_update_pr_body`, `vc_push_lease` and `vc_changelog_section`.
+- Consumes: `vc_run_set_workspace_version` from Task 2. From Task 1: `vc_init_credentials`, `vc_is_dev_version`, `vc_newest_tag`, `vc_newest_release_tag`, `vc_next_version`, `vc_next_candidate_number`, `vc_release_core`, `vc_version_gt`, `vc_remote_version_tags`, `vc_remote_ref_sha`, `vc_manifest_at_ref`, `vc_commit_parents`, `vc_find_open_pr`, `vc_list_release_prs`, `vc_open_pr`, `vc_update_pr_body`, `vc_push_lease` and `vc_changelog_section`.
 - Produces:
   - Inputs: `bump` (required: `patch`, `minor` or `major`), `prerelease` (default `false`), `github-token`, `base-branch` (default `main`), `changelog`, `git-user-name` and `git-user-email`.
   - Outputs: `version` and `pr-url`, written with `append_output`.
 
-- [ ] **Step 1: Write the failing tests.** Use the Task 1 fixture, cloned from `file://` with `--depth 1 --no-tags`, the fake `curl` and the git shim. The remote's `main` says `1.0.2-dev`, its changelog has one entry under `[Unreleased]`, and the remote has the tag `v1.0.1`, unless a test says otherwise.
+- [ ] **Step 1: Write the failing tests.** Use the Task 1 fixture, cloned from `file://` with `--depth 1 --no-tags`, Task 0's fake `curl` and the git shim. The remote's `main` says `1.0.2-dev`, its changelog has one entry under `[Unreleased]`, and the remote has the tag `v1.0.1`, unless a test says otherwise.
   - `minor opens Release v1.1.0`: the remote has branch `release/v1.1.0` with one commit titled `Release v1.1.0`, whose parent is `main`'s tip, whose `Cargo.toml` says `1.1.0` and whose changelog has the cut. The log has `POST .../pulls` with `"base":"main"`, and the body's first line is `minor: v1.0.1 to 1.1.0`. The `version` output is `1.1.0`.
   - `patch gives 1.0.2 and major gives 2.0.0`, each in a fresh fixture.
   - `prerelease minor opens Release v1.1.0-rc.1 without cutting the changelog`: the PR body has the `[Unreleased]` entry.
@@ -304,7 +358,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   - `the nested call leaves the step outputs alone`: after `minor opens Release v1.1.0`, the file at `GITHUB_OUTPUT` has exactly two lines, `version=1.1.0` and `pr-url=<the PR URL>`.
 - [ ] **Step 2: Run them and confirm they fail.**
   Run: `bash .github/actions/open-release-pr/tests/run.sh`
-- [ ] **Step 3: Implement the script and `action.yml` in the spec's order.** A PR is current when the branch tip, fetched with `--depth 1`, has exactly one parent from `vc_commit_parents` and it equals `vc_remote_ref_sha refs/heads/<base>`.
+- [ ] **Step 3: Implement the script and `action.yml` in the spec's order.** `action.yml` sets `EDGEZERO__GITHUB__API_URL` from `github.api_url`, `EDGEZERO__GITHUB__REPOSITORY` from `github.repository` and `EDGEZERO__GITHUB__TOKEN` from the `github-token` input, as `require-github-environment/action.yml` does. A PR is current when the branch tip, fetched with `--depth 1`, has exactly one parent from `vc_commit_parents` and it equals `vc_remote_ref_sha refs/heads/<base>`.
 - [ ] **Step 4: Run the tests and confirm they pass,** then run `bash .github/actions/deploy-core/tests/run.sh`.
 - [ ] **Step 5: Commit.**
   `git add .github/actions && git commit -m "Add open-release-pr action"`
@@ -318,7 +372,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
 - Modify: `.github/actions/deploy-core/tests/run.sh` in the three places from Task 2.
 
 **Interfaces:**
-- Consumes: `set-workspace-version.sh`, the Task 1 functions used in Task 4, and `vc_is_release_version`, `vc_is_candidate_version`, `vc_next_dev_version`, `vc_file_at_ref` and `vc_github_api`.
+- Consumes: `vc_run_set_workspace_version`, the Task 1 functions used in Task 4, `vc_is_release_version`, `vc_is_candidate_version`, `vc_next_dev_version` and `vc_file_at_ref`, and `github_api` from Task 0.
 - Produces:
   - Inputs: `github-token`, `create-release` (default `true`), `base-branch` (default `main`), `changelog`, `git-user-name` and `git-user-email`.
   - Outputs: `version`, `tag`, `tag-created` (`true` or `false`) and `next-version-pr-url`, each written with `append_output`.
@@ -354,7 +408,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   - `the nested bump leaves the step outputs alone`: after a run that opens `Start 1.1.1-dev development`, the only `version=` line in the file at `GITHUB_OUTPUT` is `version=1.1.0`, and it has `tag=v1.1.0`, `tag-created=true` and a `next-version-pr-url=` line.
 - [ ] **Step 2: Run them and confirm they fail.**
   Run: `bash .github/actions/finish-release/tests/run.sh`
-- [ ] **Step 3: Implement the five steps in the spec's order.** Each step checks whether its result exists before acting. Step 4 reads the changelog with `vc_file_at_ref v<V> <changelog>`.
+- [ ] **Step 3: Implement the five steps in the spec's order.** `action.yml` sets the three `EDGEZERO__GITHUB__` variables as in Task 4. Each step checks whether its result exists before acting. Step 4 reads the changelog with `vc_file_at_ref v<V> <changelog>`.
 - [ ] **Step 4: Run the tests and confirm they pass,** then run `bash .github/actions/deploy-core/tests/run.sh`.
 - [ ] **Step 5: Commit.**
   `git add .github/actions && git commit -m "Add finish-release action"`
@@ -411,6 +465,7 @@ This task is done by an org admin, before Task 8's workflows merge. It produces 
 The two token-minting jobs:
 - declare `environment: release` and `if: github.ref == 'refs/heads/main'`.
 - set workflow permissions to `contents: read`, because the App token carries the write access.
+- do not run `require-github-environment`. Its preflight job guards an environment name built from inputs. Here the name is fixed, and the App key lives only in that environment, so a missing environment leaves the token step without a key, and it fails before any write.
 - get the token from `actions/create-github-app-token` pinned to a full SHA, with `client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}` (its `app-id` input is deprecated), `private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}`, `permission-contents: write` and `permission-pull-requests: write`.
 
 - [ ] **Step 1: Write the three workflows.**
