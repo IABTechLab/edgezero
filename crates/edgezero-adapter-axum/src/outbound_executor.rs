@@ -79,10 +79,6 @@ impl Default for AxumOutboundExecutor {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop is unstable and conflicts with drop"
-)]
 impl Drop for AxumOutboundExecutor {
     #[inline]
     fn drop(&mut self) {

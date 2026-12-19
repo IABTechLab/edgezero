@@ -510,11 +510,8 @@ mod tests {
             "{key}=\"app_config\"\r\n# {key}=disabled\r\nTOKEN=\"first\r\n{key}=PRIVATE_CONTINUATION\r\nlast\"\r\nOTHER=PRIVATE_SIBLING\r\n"
         );
         fs::write(&path, &body).unwrap();
-        assert!(
-            preserved_name_conflicts(&path, &[format!("{key}=app_config")])
-                .unwrap()
-                .is_empty()
-        );
+        let conflicts = preserved_name_conflicts(&path, &[format!("{key}=app_config")]).unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
         assert_eq!(fs::read_to_string(path).unwrap(), body);
     }
 
@@ -539,7 +536,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("missing");
         let path = parent.join(".env");
-        assert!(preserved_name_conflicts(&path, &[]).unwrap().is_empty());
+        let conflicts = preserved_name_conflicts(&path, &[]).unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
         assert!(!parent.exists());
     }
     #[cfg(unix)]

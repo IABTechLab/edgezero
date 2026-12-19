@@ -331,11 +331,17 @@ pub(crate) fn entry_list_json(items: &[(String, String, String)]) -> String {
 /// An RFC-3339 stamp `secs` in the past (the shape Fastly returns).
 #[cfg(unix)]
 pub(crate) fn stamp_secs_ago(secs: u64) -> String {
-    let delta = chrono::Duration::seconds(i64::try_from(secs).unwrap_or(0));
-    let now = chrono::Utc::now();
-    now.checked_sub_signed(delta)
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration, OffsetDateTime};
+
+    let delta = Duration::seconds(i64::try_from(secs).unwrap_or(0));
+    let now = OffsetDateTime::now_utc();
+    now.checked_sub(delta)
         .unwrap_or(now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        .replace_nanosecond(0)
+        .expect("zero is a valid nanosecond")
+        .format(&Rfc3339)
+        .expect("UTC stamps format as RFC 3339")
 }
 
 /// Every chunk of `envelope` as the listing would return it: REAL keys and

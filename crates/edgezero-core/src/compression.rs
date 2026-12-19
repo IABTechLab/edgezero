@@ -28,12 +28,15 @@ const _: fn(PartialBuffer<&[u8]>) = consume_pinned_compression_core;
 ///
 /// The source audit in
 /// `docs/audits/2026-09-27-brotli-decoder-memory-accounting.md` derives a
-/// 3,442,530-byte allocation-payload subtotal for the boxed decoder state,
-/// Huffman storage, context maps, and bridge buffer in the pinned decoder
-/// graph. The 16 MiB accounting reservation leaves conservative headroom for
-/// wrapper objects and allocator overhead that are not claimed as exact heap
-/// bounds. The ring allocation is charged separately as `2^WBITS`; dependency
-/// upgrades must repeat the audit before changing either pin or charge.
+/// 13,610,932-byte allocation-payload subtotal for the boxed decoder state,
+/// Huffman storage, context maps, bridge buffer, and the ring buffer's
+/// regrowth copy in the pinned decoder graph. The 16 MiB accounting
+/// reservation leaves 3,166,284 bytes (about 3.0 MiB) of headroom for wrapper
+/// objects and allocator overhead that are not claimed as exact heap bounds.
+/// That margin is thin: a decoder upgrade that grows the Huffman growth copy
+/// or the ring slack can exceed the charge. The final ring
+/// allocation is charged separately as `2^WBITS`; dependency upgrades must
+/// repeat the audit before changing either pin or charge.
 #[expect(
     clippy::decimal_literal_representation,
     reason = "the decimal byte count is the reviewed public contract"
@@ -190,7 +193,6 @@ pub fn brotli_decoder_memory_charge(window_bits: u8) -> Result<u64, EdgeError> {
 }
 
 /// Decode a stream of gzip-compressed chunks into plain bytes.
-#[must_use]
 #[inline]
 pub fn decode_gzip_stream(stream: BodyStream, max_decoder_bytes: u64) -> BodyStream {
     stream! {
@@ -235,7 +237,6 @@ pub fn decode_gzip_stream(stream: BodyStream, max_decoder_bytes: u64) -> BodyStr
 }
 
 /// Decode one RFC 1950 zlib-wrapped DEFLATE stream into plain bytes.
-#[must_use]
 #[inline]
 pub fn decode_deflate_stream(stream: BodyStream, max_decoder_bytes: u64) -> BodyStream {
     stream! {
@@ -312,7 +313,6 @@ fn enforce_flate_decoder_memory(max_decoder_bytes: u64, coding: &str) -> Result<
 }
 
 /// Decode a stream of brotli-compressed chunks into plain bytes.
-#[must_use]
 #[inline]
 pub fn decode_brotli_stream(
     mut source: BodyStream,
@@ -557,7 +557,11 @@ mod tests {
     use super::*;
     use crate::error::BudgetSource;
     use crate::http::{HeaderMap, HeaderValue};
-    use brotli::{BrotliState, CompressorWriter, HuffmanCode, enc::StandardAlloc};
+    use brotli::{
+        BrotliState, CompressorWriter, HuffmanCode,
+        enc::{BrotliEncoderParams, StandardAlloc},
+    };
+    use brotli_decompressor::dictionary::kBrotliMaxDictionaryWordLength;
     use bytes::Bytes;
     use flate2::{
         Compression,
@@ -574,10 +578,6 @@ mod tests {
 
     struct DropSignal(Rc<Cell<usize>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropSignal {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -722,9 +722,22 @@ mod tests {
 
         const HUFFMAN_CODE_BYTES: u64 = 4;
         const MAX_BLOCK_TYPES_OR_TREES: u64 = 256;
-        const MAX_HUFFMAN_TABLE_ENTRIES: u64 = 1_080;
+        // A group's code array grows to at least half again its length, and only
+        // while shorter than 256 worst-case tables, so it stays below 1.5 * 256.
+        const MAX_GROWN_TABLES: u64 = 384;
+        // Per-alphabet table bounds from the pinned decoder's private Huffman module.
+        const CONTEXT_MAP_TABLE_ENTRIES: u64 = 646;
+        const BLOCK_TYPE_TABLE_ENTRIES: u64 = 632;
+        const BLOCK_LENGTH_TABLE_ENTRIES: u64 = 396;
+        const TREE_TABLE_SLACK_ENTRIES: u64 = 376;
+        const LITERAL_ALPHABET: u64 = 256;
+        const INSERT_AND_COPY_ALPHABET: u64 = 704;
+        // RFC 7932 distance alphabet at NPOSTFIX 3 and NDIRECT 120; the strict
+        // decoder never uses the larger large-window alphabet.
+        const DISTANCE_ALPHABET: u64 = 16 + 120 + (24 << 4);
         const DECODER_STATE_RESERVE_BYTES: u64 = 0x0001_0000;
-        const RING_FIXED_SLACK_BYTES: u64 = 42 + 24;
+        const RING_WRITE_AHEAD_SLACK_BYTES: u64 = 542;
+        const MAX_STRICT_WINDOW_BITS: u32 = 24;
 
         let decode_buffer_bytes = u64::try_from(BUFFER_SIZE).expect("buffer size fits u64");
 
@@ -737,13 +750,32 @@ mod tests {
                 <= DECODER_STATE_RESERVE_BYTES
         );
 
-        let context_map_table = MAX_HUFFMAN_TABLE_ENTRIES * HUFFMAN_CODE_BYTES;
-        let block_trees = 2 * 3 * MAX_HUFFMAN_TABLE_ENTRIES * HUFFMAN_CODE_BYTES;
+        let tree_table_entries = [
+            LITERAL_ALPHABET + TREE_TABLE_SLACK_ENTRIES,
+            INSERT_AND_COPY_ALPHABET + TREE_TABLE_SLACK_ENTRIES,
+            DISTANCE_ALPHABET + TREE_TABLE_SLACK_ENTRIES,
+        ];
+        assert_eq!(tree_table_entries, [632, 1_080, 896]);
+        let largest_tree_table = tree_table_entries.into_iter().max().expect("three groups");
+
+        let context_map_table = CONTEXT_MAP_TABLE_ENTRIES * HUFFMAN_CODE_BYTES;
+        let block_trees =
+            3 * (BLOCK_TYPE_TABLE_ENTRIES + BLOCK_LENGTH_TABLE_ENTRIES) * HUFFMAN_CODE_BYTES;
         let context_modes = MAX_BLOCK_TYPES_OR_TREES;
         let context_maps = MAX_BLOCK_TYPES_OR_TREES * 64 + MAX_BLOCK_TYPES_OR_TREES * 4;
         let huffman_group_indices = 3 * MAX_BLOCK_TYPES_OR_TREES * 4;
-        let huffman_group_codes =
-            3 * MAX_BLOCK_TYPES_OR_TREES * MAX_HUFFMAN_TABLE_ENTRIES * HUFFMAN_CODE_BYTES;
+        let huffman_group_codes = tree_table_entries
+            .into_iter()
+            .map(|entries| MAX_GROWN_TABLES * entries * HUFFMAN_CODE_BYTES)
+            .sum::<u64>();
+        // The array being grown stays live, below 256 worst-case tables, until copied.
+        let huffman_growth_copy =
+            MAX_BLOCK_TYPES_OR_TREES * largest_tree_table * HUFFMAN_CODE_BYTES;
+        // Old and new ring allocations both carry the slack while the ring regrows.
+        let ring_slack =
+            2 * (RING_WRITE_AHEAD_SLACK_BYTES + u64::from(kBrotliMaxDictionaryWordLength));
+        // The ring regrows to the window from at most half of it.
+        let ring_growth_copy = 1_u64 << (MAX_STRICT_WINDOW_BITS - 1);
         let audited_payload_bytes = DECODER_STATE_RESERVE_BYTES
             + context_map_table
             + block_trees
@@ -751,10 +783,13 @@ mod tests {
             + context_maps
             + huffman_group_indices
             + huffman_group_codes
+            + huffman_growth_copy
             + decode_buffer_bytes
-            + RING_FIXED_SLACK_BYTES;
+            + ring_slack
+            + ring_growth_copy;
 
-        assert_eq!(audited_payload_bytes, 3_442_530);
+        assert_eq!(ring_slack, 1_132);
+        assert_eq!(audited_payload_bytes, 13_610_932);
         assert!(audited_payload_bytes <= BROTLI_DECODER_FIXED_CHARGE_BYTES);
     }
 
@@ -1125,6 +1160,36 @@ mod tests {
     fn decode_brotli_rejects_trailing_data() {
         let mut encoded = brotli(b"one");
         encoded.extend_from_slice(b"trailing");
+        let result = block_on(
+            decode_brotli_stream(source(vec![Ok(Bytes::from(encoded))]), 24, 1_u64 << 25)
+                .try_collect::<Vec<_>>(),
+        );
+        assert!(matches!(
+            result,
+            Err(EdgeError::BadGateway {
+                reason: BadGatewayReason::Decode(BadGatewayDecodeReason::Brotli),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn decode_brotli_rejects_large_window_stream_within_caps() {
+        let params = BrotliEncoderParams {
+            large_window: true,
+            lgwin: 16,
+            ..BrotliEncoderParams::default()
+        };
+        let mut encoded = Vec::new();
+        let mut compressor = CompressorWriter::with_params(&mut encoded, 4096, &params);
+        compressor.write_all(b"large window").unwrap();
+        drop(compressor);
+        assert_eq!(encoded.first(), Some(&0x11));
+        assert_eq!(
+            parse_brotli_prefix(&encoded).unwrap(),
+            BrotliPrefix::WindowBits(16)
+        );
+
         let result = block_on(
             decode_brotli_stream(source(vec![Ok(Bytes::from(encoded))]), 24, 1_u64 << 25)
                 .try_collect::<Vec<_>>(),

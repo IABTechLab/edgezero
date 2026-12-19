@@ -264,7 +264,7 @@ pub(super) fn wrangler_main_relpath(manifest_rel: &Path, crate_rel: Option<&str>
 /// note in the spec).
 ///
 /// The `name` field spells the adapter crate's Cargo package name.
-/// The caller in `cli/mod.rs` reads this from the `Cargo.toml`
+/// The caller in `cli.rs` reads this from the `Cargo.toml`
 /// adjacent to the adapter manifest (honouring the operator's
 /// `[adapters.cloudflare.adapter].crate` rename) and falls back
 /// to the scaffold convention `<app_name>-adapter-cloudflare`
@@ -275,7 +275,7 @@ pub(super) fn wrangler_main_relpath(manifest_rel: &Path, crate_rel: Option<&str>
 /// legal name — including values with TOML-significant characters
 /// like `"`, `\`, or newlines — is escaped correctly.
 pub(super) fn synthesise_wrangler_toml(crate_name: &str, main_rel: &str) -> String {
-    use toml_edit::{Array, DocumentMut, value};
+    use toml_edit::{DocumentMut, value};
 
     let mut doc = DocumentMut::new();
     doc.decor_mut().set_prefix("# edgezero-provision: v1\n");
@@ -291,16 +291,9 @@ pub(super) fn synthesise_wrangler_toml(crate_name: &str, main_rel: &str) -> Stri
     // crate root this is just `build/worker/shim.mjs`; for a NESTED manifest
     // it prefixes enough `../` to climb back to the crate root.
     doc.insert("main", value(main_rel));
-    doc.insert("compatibility_date", value("2024-01-01"));
-    let mut flags = Array::new();
-    for flag in [
-        "enable_request_signal",
-        "enable_weak_ref",
-        "cache_option_enabled",
-    ] {
-        flags.push(flag);
-    }
-    doc.insert("compatibility_flags", value(flags));
+    // The workerd that Wrangler 4.172.1 bundles. This date enables `enable_request_signal`,
+    // `enable_weak_ref` and `cache_option_enabled` by default.
+    doc.insert("compatibility_date", value("2026-12-07"));
 
     // `[build] command = "worker-build --release"`: `main` points at
     // `build/worker/shim.mjs`, the wasm-bindgen glue that ONLY `worker-build`
@@ -552,8 +545,7 @@ mod tests {
         let expected = "# edgezero-provision: v1\n\
              name = \"demo-adapter-cloudflare\"\n\
              main = \"build/worker/shim.mjs\"\n\
-             compatibility_date = \"2024-01-01\"\n\
-             compatibility_flags = [\"enable_request_signal\", \"enable_weak_ref\", \"cache_option_enabled\"]\n\
+             compatibility_date = \"2026-12-07\"\n\
              \n\
              [build]\n\
              command = \"worker-build --release\"\n";
