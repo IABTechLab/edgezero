@@ -23,7 +23,8 @@ handler = "my_app_core::handlers::echo"
 
 An optional `class` is opaque application metadata for ingress admission. It is available through
 `RouteMetadata::class()` for matched and method-not-allowed resolutions and does not change the
-route's stable identity.
+route's stable identity. A `HEAD` request served by a GET route sees that GET route's class (see
+[HTTP Methods](#http-methods)).
 
 You can also build routes programmatically using convenience methods:
 
@@ -116,9 +117,18 @@ RouterService::builder()
     .build()
 ```
 
+GET routes also answer `HEAD`. When no `HEAD` route matches the path, EdgeZero runs the matching GET
+route and sends its status and headers without the body. Routes are matched one method at a time,
+so a matching `HEAD` route always wins, even when its pattern is broader than the GET route's: with
+`HEAD /{*rest}` and `GET /users/{id}`, `HEAD /users/1` runs the `HEAD` handler. A `HEAD` request
+served by a GET route carries that route's metadata, so admission policies, middleware and
+`RequestContext::route_metadata()` see `GET` and the GET route's class. `IngressHead::method()` and
+`RequestContext::method()` still report `HEAD`.
+
 EdgeZero automatically returns `405 Method Not Allowed` for requests that match a path but use an
 unsupported method. The response includes an `Allow` header containing the sorted, deduplicated
-method set registered for that path.
+method set registered for that path, plus `HEAD` wherever `GET` is allowed.
+`RouteResolution::MethodNotAllowed { allowed }` lists only the registered routes.
 
 ## Introspection Routes
 

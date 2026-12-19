@@ -3077,6 +3077,73 @@ mod tests {
     }
 
     #[test]
+    fn head_on_get_route_carries_get_metadata_through_ingress() {
+        let admissions = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&admissions);
+        let router = RouterService::builder()
+            .route_with_class(
+                "/users/{id}",
+                Method::GET,
+                "auction",
+                |ctx: RequestContext| async move {
+                    let metadata = ctx.route_metadata().expect("route metadata");
+                    let route = format!(
+                        "{} {} {}",
+                        metadata.method(),
+                        metadata.pattern(),
+                        metadata.class().expect("route class")
+                    );
+                    Ok::<_, EdgeError>(
+                        response_builder()
+                            .status(StatusCode::OK)
+                            .header("x-route", route)
+                            .body(Body::from("get body"))
+                            .expect("response"),
+                    )
+                },
+            )
+            .post("/submit", |_ctx: RequestContext| async move {
+                Ok::<_, EdgeError>("unexpected")
+            })
+            .build();
+        let mut app = App::new(router);
+        app.set_ingress_admission_policy(move |head| {
+            recorder
+                .lock()
+                .expect("admissions")
+                .push((head.method().clone(), head.route_resolution().clone()));
+            AdmissionDecision::Admit {
+                completion: ResponseEgressCompletion::empty(),
+                grant: IngressGrant::empty(),
+                read_deadline: head.read_deadline_after(Duration::from_secs(1)),
+            }
+        });
+
+        let response = dispatch_request(&app, Method::HEAD, "/users/7", Body::empty());
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-route"], "GET /users/{id} auction");
+        assert_eq!(response.body().as_bytes().expect("buffered"), b"");
+
+        let wrong_method = dispatch_request(&app, Method::HEAD, "/submit", Body::empty());
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(wrong_method.headers()["allow"], "POST");
+
+        let observed = admissions.lock().expect("admissions");
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].0, Method::HEAD);
+        let RouteResolution::Matched(metadata) = &observed[0].1 else {
+            panic!("expected HEAD to resolve to the GET route");
+        };
+        assert_eq!(metadata.method(), Method::GET);
+        assert_eq!(metadata.pattern(), "/users/{id}");
+        assert_eq!(metadata.class(), Some("auction"));
+        assert!(matches!(
+            observed[1].1,
+            RouteResolution::MethodNotAllowed { .. }
+        ));
+    }
+
+    #[test]
     fn geo_owned_outcome_survives_public_request_mutation() {
         use crate::geo::{GeoOutcome, GeoProviderId, GeoStatus, GeoUnavailableReason};
         use crate::params::PathParams;

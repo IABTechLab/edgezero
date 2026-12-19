@@ -194,6 +194,8 @@ pub type RouteInfo = RouteMetadata;
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RouteResolution {
+    /// A HEAD request with no matching HEAD route resolves to the GET route that serves it, so
+    /// this metadata can report `GET` while the request method is HEAD.
     Matched(RouteMetadata),
     /// `allowed` lists only explicitly registered routes. The 405 `Allow` header also
     /// advertises HEAD wherever GET is allowed, because GET routes answer HEAD.
@@ -1065,6 +1067,12 @@ mod tests {
         assert_eq!(metadata.id().method(), Method::GET);
         assert_eq!(metadata.id().pattern(), "/users/{id}");
         assert_eq!(metadata.class(), Some("auction"));
+
+        let head = router.resolve(&Method::HEAD, "/users/42");
+        let RouteResolution::Matched(head_metadata) = head.resolution() else {
+            panic!("expected HEAD to resolve to the GET route");
+        };
+        assert_eq!(head_metadata, metadata);
 
         let rejected = router.resolve(&Method::DELETE, "/users/99");
         let RouteResolution::MethodNotAllowed { allowed } = rejected.resolution() else {

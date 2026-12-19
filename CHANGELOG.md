@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### HEAD requests on GET routes
+
+- **Behavior change:** on every adapter, a GET route now answers `HEAD` with the GET handler's
+  status and headers and no body, instead of `405`. A matching `HEAD` route still takes
+  precedence, even one with a broader pattern than the GET route's.
+- A `HEAD` request served by a GET route resolves to that route's metadata. Admission policies
+  (`IngressHead::route_resolution()`), middleware and `RequestContext::route_metadata()` therefore
+  see `GET` and the GET route's class, while `IngressHead::method()` and
+  `RequestContext::method()` report `HEAD`.
+- `405` responses list `HEAD` in `Allow` wherever `GET` is allowed.
+  `RouteResolution::MethodNotAllowed { allowed }` still lists only registered routes.
+
 ### Toolchain and dependency upgrades
 
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
