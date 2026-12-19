@@ -33,15 +33,22 @@ The macro:
 
 ### Path Parameters
 
-Extract typed parameters from the URL path:
+Extract typed parameters from the URL path into a struct whose fields are named
+after the route's `{name}` segments. A bare scalar such as `Path<u64>` is not
+supported:
 
 ```rust
 use edgezero_core::extractor::Path;
 
-// Single parameter
+// Single parameter: /users/{id}
+#[derive(serde::Deserialize)]
+struct UserPath {
+    id: u64,
+}
+
 #[action]
-async fn get_user(Path(id): Path<u64>) -> Text<String> {
-    Text::new(format!("User ID: {}", id))
+async fn get_user(Path(params): Path<UserPath>) -> Text<String> {
+    Text::new(format!("User ID: {}", params.id))
 }
 
 // Multiple parameters via struct
@@ -788,11 +795,11 @@ You can use multiple extractors in a single handler:
 ```rust
 #[action]
 async fn update_user(
-    Path(id): Path<u64>,
+    Path(path): Path<UserPath>,
     Query(params): Query<UpdateOptions>,
     Json(body): Json<UpdateUser>,
 ) -> Text<String> {
-    Text::new(format!("Updated user {} with name {}", id, body.name))
+    Text::new(format!("Updated user {} with name {}", path.id, body.name))
 }
 ```
 
