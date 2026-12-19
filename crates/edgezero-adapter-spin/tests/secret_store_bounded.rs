@@ -58,7 +58,7 @@ mod tests {
         for error in errors {
             match error {
                 variables::Error::Undefined(message) | variables::Error::InvalidName(message) => {
-                    assert!(message.is_empty());
+                    assert_eq!(message, "");
                 }
                 variables::Error::Other => {}
             }

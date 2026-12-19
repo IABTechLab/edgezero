@@ -1309,7 +1309,7 @@ mod tests {
         // source path Cargo actually produces (`spin_server.wasm`),
         // not the scaffold-convention `demo_app_adapter_spin.wasm`.
         // The synth takes the crate name verbatim; the caller in
-        // `cli/mod.rs` is responsible for resolving it from the
+        // `cli.rs` is responsible for resolving it from the
         // Cargo.toml — this test pins the synth half of the invariant.
         let out = synthesise_spin_toml(
             "spin-server",

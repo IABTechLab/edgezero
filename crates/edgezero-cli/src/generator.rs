@@ -261,7 +261,7 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
 
 fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     let mut deps = BTreeMap::new();
-    deps.insert("bytes".to_owned(), "bytes = \"=1.12.1\"".to_owned());
+    deps.insert("bytes".to_owned(), "bytes = \"=1.12.2\"".to_owned());
     deps.insert("anyhow".to_owned(), "anyhow = \"1\"".to_owned());
     deps.insert(
         "futures".to_owned(),
@@ -284,7 +284,7 @@ fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     );
     deps.insert(
         "worker".to_owned(),
-        "worker = { version = \"=0.8.5\", default-features = false, features = [\"http\"] }"
+        "worker = { version = \"=0.9.0\", default-features = false, features = [\"http\"] }"
             .to_owned(),
     );
     deps.insert("fastly".to_owned(), "fastly = \"=0.13.3\"".to_owned());
@@ -686,7 +686,7 @@ fn build_base_data(
 /// Per-adapter pins are added ONLY when the operator selected
 /// that adapter at `edgezero new` time.
 fn build_tool_versions(adapter_ids: &[String]) -> String {
-    let mut lines = vec!["rust 1.98.1".to_owned()];
+    let mut lines = vec!["rust 1.100.1".to_owned()];
     let mut notes = Vec::new();
     for blueprint in scaffold::registered_blueprints() {
         if adapter_ids
@@ -1496,7 +1496,7 @@ git = "https://example.invalid/spin-sdk-test"
         // produces a stable file containing exactly the
         // rust-toolchain pin and a trailing newline.
         let out = build_tool_versions(&[]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
@@ -1505,8 +1505,8 @@ git = "https://example.invalid/spin-sdk-test"
         // version we tested wrangler against (the same nodejs the
         // repo's own `.tool-versions` pins).
         let out = build_tool_versions(&["cloudflare".to_owned()]);
-        assert!(out.contains("nodejs 24.20.0"), "must pin nodejs: {out}");
-        assert!(out.contains("rust 1.98.1"), "always pin rust: {out}");
+        assert!(out.contains("nodejs 26.15.0"), "must pin nodejs: {out}");
+        assert!(out.contains("rust 1.100.1"), "always pin rust: {out}");
         assert!(
             !out.contains("fastly"),
             "no fastly pin without fastly adapter: {out}"
@@ -1522,9 +1522,9 @@ git = "https://example.invalid/spin-sdk-test"
         // project doesn't end up with a fastly-CLI install
         // requirement.
         let out = build_tool_versions(&["fastly".to_owned()]);
-        assert!(out.contains("fastly 17.2.0"), "must pin fastly: {out}");
-        assert!(out.contains("viceroy 0.22.0"), "must pin viceroy: {out}");
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("fastly 17.3.0"), "must pin fastly: {out}");
+        assert!(out.contains("viceroy 0.23.0"), "must pin viceroy: {out}");
+        assert!(out.contains("rust 1.100.1"));
         assert!(
             !out.contains("nodejs"),
             "no nodejs pin without cloudflare adapter: {out}"
@@ -1537,15 +1537,15 @@ git = "https://example.invalid/spin-sdk-test"
         // needed — same as the "no adapters" shape but exercised
         // through the realistic axum-only case.
         let out = build_tool_versions(&["axum".to_owned()]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
     fn build_tool_versions_pins_spin_runtime() {
         let out = build_tool_versions(&["spin".to_owned()]);
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("rust 1.100.1"));
         assert!(
-            out.contains("spin 4.1.0"),
+            out.contains("spin 4.3.1"),
             "must pin the verified Spin runtime: {out}"
         );
     }
@@ -1566,11 +1566,11 @@ git = "https://example.invalid/spin-sdk-test"
         let out = build_tool_versions(&adapters);
         // Each pin appears exactly once.
         for pin in [
-            "nodejs 24.20.0",
-            "fastly 17.2.0",
-            "spin 4.1.0",
-            "viceroy 0.22.0",
-            "rust 1.98.1",
+            "nodejs 26.15.0",
+            "fastly 17.3.0",
+            "spin 4.3.1",
+            "viceroy 0.23.0",
+            "rust 1.100.1",
         ] {
             assert_eq!(
                 out.matches(pin).count(),
@@ -2229,7 +2229,7 @@ git = "https://example.invalid/spin-sdk-test"
         );
         assert!(
             cargo_toml.contains(concat!(
-                "worker = { version = \"=0.8.5\", default-features = false, ",
+                "worker = { version = \"=0.9.0\", default-features = false, ",
                 "features = [\"http\"] }",
             )),
             "generated Cloudflare adapter must use the current SDK release"
@@ -2443,17 +2443,21 @@ git = "https://example.invalid/spin-sdk-test"
         )
         .expect("read Cloudflare wrangler.toml");
         let parsed: toml::Value = toml::from_str(&manifest).expect("parse Wrangler manifest");
+        let date = parsed
+            .get("compatibility_date")
+            .and_then(toml::Value::as_str)
+            .expect("Cloudflare compatibility date");
         let flags = parsed
             .get("compatibility_flags")
             .and_then(toml::Value::as_array)
-            .expect("Cloudflare compatibility flags");
-        for required in [
-            "enable_request_signal",
-            "enable_weak_ref",
-            "cache_option_enabled",
+            .map_or(&[][..], Vec::as_slice);
+        for (required, default_from) in [
+            ("enable_request_signal", "2026-11-17"),
+            ("enable_weak_ref", "2025-05-05"),
+            ("cache_option_enabled", "2024-11-11"),
         ] {
             assert!(
-                flags.iter().any(|flag| flag.as_str() == Some(required)),
+                date >= default_from || flags.iter().any(|flag| flag.as_str() == Some(required)),
                 "generated Cloudflare manifest must enable {required}"
             );
         }

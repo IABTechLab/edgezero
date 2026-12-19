@@ -15,8 +15,9 @@ mod tests {
     use bytes::Bytes;
     use edgezero_adapter_spin::outbound::SpinOutboundClient;
     use edgezero_adapter_spin::outbound::test_support::{
-        map_spin_dispatch_error, map_spin_host_error, map_spin_preparation_header, request_fields,
-        request_options, request_target_errors, request_timeout_settings, set_timeout_option,
+        describes_request_body, map_spin_dispatch_error, map_spin_host_error,
+        map_spin_preparation_header, request_fields, request_options, request_target_errors,
+        request_timeout_settings, set_timeout_option,
     };
     use edgezero_core::error::{BadGatewayReason, BudgetSource, EdgeError};
     use edgezero_core::error_detail::{
@@ -452,7 +453,11 @@ mod tests {
         assert!(parts.body.is_stream());
         let fields = request_fields(&parts.method, &parts.body, &mut parts.headers).unwrap();
         assert_eq!(fields.get("content-length"), vec![b"4096".to_vec()]);
-        assert!(fields.get("transfer-encoding").is_empty());
+        assert!(
+            fields.get("transfer-encoding").is_empty(),
+            "{:?}",
+            fields.get("transfer-encoding")
+        );
     }
 
     #[test]
@@ -612,7 +617,11 @@ mod tests {
             &mut HeaderMap::new(),
         )
         .unwrap();
-        assert!(fields.get("content-length").is_empty());
+        assert!(
+            fields.get("content-length").is_empty(),
+            "{:?}",
+            fields.get("content-length")
+        );
     }
 
     #[test]
@@ -631,7 +640,11 @@ mod tests {
         assert!(!parts.headers.contains_key("transfer-encoding"));
         let fields = request_fields(&parts.method, &parts.body, &mut parts.headers).unwrap();
         assert_eq!(fields.get("content-length"), vec![b"3".to_vec()]);
-        assert!(fields.get("transfer-encoding").is_empty());
+        assert!(
+            fields.get("transfer-encoding").is_empty(),
+            "{:?}",
+            fields.get("transfer-encoding")
+        );
         for method in [Method::DELETE, Method::OPTIONS] {
             let mut empty_request =
                 OutboundRequest::new(method, "http://example.com/".parse().unwrap())
@@ -648,8 +661,16 @@ mod tests {
                 &mut empty_parts.headers,
             )
             .unwrap();
-            assert!(empty_fields.get("content-length").is_empty());
-            assert!(empty_fields.get("transfer-encoding").is_empty());
+            assert!(
+                empty_fields.get("content-length").is_empty(),
+                "{:?}",
+                empty_fields.get("content-length")
+            );
+            assert!(
+                empty_fields.get("transfer-encoding").is_empty(),
+                "{:?}",
+                empty_fields.get("transfer-encoding")
+            );
         }
     }
 
@@ -1088,6 +1109,26 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn only_request_body_codes_keep_request_completion_failures_in_upload() {
+        let body_codes: Vec<ErrorCode> = known_error_codes()
+            .into_iter()
+            .map(|(code, _expected)| code)
+            .filter(describes_request_body)
+            .collect();
+        assert!(
+            matches!(
+                body_codes.as_slice(),
+                [
+                    ErrorCode::HttpRequestBodySize(Some(1)),
+                    ErrorCode::HttpRequestTrailerSectionSize(Some(1)),
+                    ErrorCode::HttpRequestTrailerSize(_),
+                ]
+            ),
+            "{body_codes:?}"
+        );
     }
 
     #[test]
