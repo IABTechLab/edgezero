@@ -95,7 +95,7 @@ pub fn response_with_body(status: StatusCode, body: Body) -> Result<Response, Ed
 
     let mut builder = response_builder().status(status);
 
-    if let Body::Once(bytes) = &body
+    if let Some(bytes) = body.as_bytes()
         && !bytes.is_empty()
     {
         builder = builder
@@ -151,7 +151,11 @@ mod tests {
     fn unit_type_sets_no_content() {
         let response = ().into_response().expect("response");
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(response.body().as_bytes().expect("buffered").is_empty());
+        assert!(
+            response.body().as_bytes().expect("buffered").is_empty(),
+            "{:?}",
+            response.body().as_bytes().expect("buffered")
+        );
     }
 
     #[test]

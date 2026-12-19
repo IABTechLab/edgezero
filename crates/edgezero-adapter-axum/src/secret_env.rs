@@ -8,8 +8,8 @@ const PREFIX: &str = "EDGEZERO__SECRETS__";
 /// Environment variable that holds Axum secret `key`.
 ///
 /// The variable is `EDGEZERO__SECRETS__` followed by `key` in ASCII
-/// uppercase. Axum has a single secret namespace, so the store name is not
-/// part of the variable.
+/// uppercase. Axum's environment-backed secret store shares one namespace,
+/// so the store name is not part of the variable.
 ///
 /// # Errors
 /// Returns a message naming `key` when it is empty or contains anything

@@ -1,4 +1,5 @@
-use crate::args::NewArgs;
+use crate::args::{NewArgs, ProvisionArgs};
+use crate::provision::run_provision;
 use crate::scaffold::{
     ResolvedDependency, ScaffoldError, register_templates, resolve_dep_line, sanitize_crate_name,
     write_tmpl,
@@ -6,7 +7,7 @@ use crate::scaffold::{
 use edgezero_adapter::scaffold;
 use edgezero_adapter::scaffold::AdapterBlueprint;
 use handlebars::Handlebars;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::{self, Write as _};
@@ -41,6 +42,19 @@ pub enum GeneratorError {
     /// The target output directory already exists; refusing to overwrite.
     #[error("directory '{}' already exists", .0.display())]
     OutputDirExists(PathBuf),
+    /// The scaffold's per-adapter local-provision step failed. Emitted
+    /// when [`generate_new`] calls [`crate::run_provision`] for each
+    /// adapter declared in the newly generated `edgezero.toml` and one
+    /// of those calls returns an error. Carries the failing adapter's
+    /// id so operators can tell WHICH adapter's synthesise / line
+    /// writer blew up without having to re-run the loop by hand.
+    ///
+    /// The wrapped payload is a `String` (matching `run_provision`'s
+    /// error type) rather than a `Box<dyn Error>`; that lets us name
+    /// it as a distinct field (`reason`, not `source`) so thiserror
+    /// doesn't try to treat it as a nested `std::error::Error`.
+    #[error("scaffold provision failed for adapter `{adapter}`: {reason}")]
+    ProvisionFailed { adapter: String, reason: String },
     /// A template under the workspace scaffold could not be rendered or
     /// written. Wraps [`ScaffoldError`] for context.
     #[error(transparent)]
@@ -217,7 +231,7 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
 
     let adapter_artifacts = collect_adapter_data(&layout, &repo_root, &mut workspace_dependencies)?;
 
-    let mut data_map = build_base_data(
+    let mut data_value = build_base_data(
         &layout,
         &core_crate_line,
         &cli_crate_line,
@@ -225,15 +239,16 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
         &workspace_dependencies,
     );
 
-    for context in &adapter_artifacts.contexts {
-        for (key, value) in &context.data_entries {
-            data_map.insert(key.clone(), Value::String(value.clone()));
+    if let Some(data_map) = data_value.as_object_mut() {
+        for context in &adapter_artifacts.contexts {
+            for (key, value) in &context.data_entries {
+                data_map.insert(key.clone(), json!(value));
+            }
         }
     }
 
-    let data_value = Value::Object(data_map);
-
     render_templates(&layout, &adapter_artifacts.contexts, &data_value)?;
+    provision_all_selected_adapters(&layout.out_dir, &adapter_artifacts.adapter_ids)?;
     initialize_git_repo(&layout.out_dir);
 
     log::info!(
@@ -246,7 +261,7 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
 
 fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     let mut deps = BTreeMap::new();
-    deps.insert("bytes".to_owned(), "bytes = \"1\"".to_owned());
+    deps.insert("bytes".to_owned(), "bytes = \"=1.12.2\"".to_owned());
     deps.insert("anyhow".to_owned(), "anyhow = \"1\"".to_owned());
     deps.insert(
         "futures".to_owned(),
@@ -269,10 +284,10 @@ fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     );
     deps.insert(
         "worker".to_owned(),
-        "worker = { version = \"0.8\", default-features = false, features = [\"http\"] }"
+        "worker = { version = \"=0.9.0\", default-features = false, features = [\"http\"] }"
             .to_owned(),
     );
-    deps.insert("fastly".to_owned(), "fastly = \"0.13\"".to_owned());
+    deps.insert("fastly".to_owned(), "fastly = \"=0.13.3\"".to_owned());
     deps.insert("once_cell".to_owned(), "once_cell = \"1\"".to_owned());
     deps.insert(
         "tokio".to_owned(),
@@ -281,7 +296,7 @@ fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     deps.insert("tracing".to_owned(), "tracing = \"0.1\"".to_owned());
     deps.insert(
         "spin-sdk".to_owned(),
-        "spin-sdk = { version = \"7\", default-features = false }".to_owned(),
+        "spin-sdk = { version = \"=8.0.0\", default-features = false }".to_owned(),
     );
     // Core depends on `validator` for `#[derive(Validate)]` on the
     // generated `<Name>Config` struct. Pinned to the same
@@ -460,27 +475,31 @@ fn render_manifest_section(
     crate_name: &str,
     crate_dir_rel: &str,
 ) -> Result<String, fmt::Error> {
-    let build_cmd = blueprint
-        .commands
-        .build
-        .replace("{crate}", crate_name)
-        .replace("{crate_dir}", crate_dir_rel);
-    let serve_cmd = blueprint
-        .commands
-        .serve
-        .replace("{crate}", crate_name)
-        .replace("{crate_dir}", crate_dir_rel);
-    let deploy_cmd = blueprint
-        .commands
-        .deploy
-        .replace("{crate}", crate_name)
-        .replace("{crate_dir}", crate_dir_rel);
+    // The declared adapter manifest path and its parent directory. For the
+    // flat generated layout `{manifest_dir}` equals `{crate_dir}`, but the
+    // Spin commands reference `{manifest}` / `{manifest_dir}` so they stay
+    // correct if the manifest is ever nested below the crate root.
+    let manifest_rel = format!("{crate_dir_rel}/{}", blueprint.manifest.manifest_filename);
+    let expand = |template: &str| {
+        template
+            .replace("{crate}", crate_name)
+            .replace("{manifest_dir}", crate_dir_rel)
+            .replace("{manifest}", &manifest_rel)
+            .replace("{crate_dir}", crate_dir_rel)
+    };
+    let build_cmd = expand(blueprint.commands.build);
+    let serve_cmd = expand(blueprint.commands.serve);
+    let deploy_cmd = expand(blueprint.commands.deploy);
 
     let mut out = String::new();
     writeln!(
         out,
-        "[adapters.{}.adapter]\ncrate = \"crates/{}\"\nmanifest = \"crates/{}/{}\"\n",
-        blueprint.id, crate_name, crate_name, blueprint.manifest.manifest_filename,
+        "[adapters.{}.adapter]\ncrate = \"crates/{}\"\nmanifest = \"crates/{}/{}\"\n{}",
+        blueprint.id,
+        crate_name,
+        crate_name,
+        blueprint.manifest.manifest_filename,
+        blueprint.manifest.adapter_defaults,
     )?;
     writeln!(
         out,
@@ -497,19 +516,27 @@ fn render_manifest_section(
             .join(", ");
         writeln!(out, "features = [{joined}]")?;
     }
-    out.push('\n');
-    writeln!(
-        out,
-        "[adapters.{}.commands]\nbuild = \"{}\"\ndeploy = \"{}\"\nserve = \"{}\"\n",
-        blueprint.id, build_cmd, deploy_cmd, serve_cmd,
-    )?;
+    // Adapters whose build/serve must honour their own manifest (Axum reads
+    // `axum.toml`) opt out of the shell `commands` block, which would
+    // otherwise take precedence over the manifest-aware registry dispatch.
+    if blueprint.commands.emit_commands {
+        out.push('\n');
+        writeln!(
+            out,
+            "[adapters.{}.commands]\nbuild = \"{}\"\ndeploy = \"{}\"\nserve = \"{}\"\n",
+            blueprint.id, build_cmd, deploy_cmd, serve_cmd,
+        )?;
+    }
 
     out.push('\n');
     writeln!(out, "[adapters.{}.logging]", blueprint.id)?;
     let endpoint_value = if blueprint.id == "fastly" {
         Some(format!("{}_log", layout.project_mod))
     } else {
-        blueprint.logging.endpoint.map(str::to_owned)
+        blueprint
+            .logging
+            .endpoint
+            .map(|endpoint| expand(endpoint).replace("{project_mod}", &layout.project_mod))
     };
     if let Some(endpoint) = endpoint_value {
         writeln!(out, "endpoint = \"{endpoint}\"")?;
@@ -564,7 +591,7 @@ fn build_base_data(
     cli_crate_line: &str,
     artifacts: &AdapterArtifacts,
     workspace_dependencies: &BTreeMap<String, String>,
-) -> Map<String, Value> {
+) -> Value {
     let mut data = Map::new();
     data.insert("name".into(), Value::String(layout.name.clone()));
     data.insert("proj_core".into(), Value::String(layout.core_name.clone()));
@@ -622,12 +649,33 @@ fn build_base_data(
         Value::String(workspace_dep_lines),
     );
 
+    let mut ignore_patterns: Vec<&str> = scaffold::registered_blueprints()
+        .into_iter()
+        .filter(|blueprint| {
+            artifacts
+                .adapter_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(blueprint.id))
+        })
+        .flat_map(|blueprint| blueprint.local_ignore_patterns.iter().copied())
+        .collect();
+    ignore_patterns.sort_unstable();
+    ignore_patterns.dedup();
+    data.insert(
+        "adapter_local_ignore_patterns".into(),
+        Value::String(ignore_patterns.join("\n")),
+    );
+
     data.insert(
         "tool_versions_contents".into(),
         Value::String(build_tool_versions(&artifacts.adapter_ids)),
     );
 
-    data
+    data.insert(
+        "native_image_example".into(),
+        Value::Bool(artifacts.adapter_ids.iter().any(|id| id == "fastly")),
+    );
+    Value::Object(data)
 }
 
 /// Render the `.tool-versions` body for a scaffolded project,
@@ -636,47 +684,31 @@ fn build_base_data(
 /// `asdf install` reads this file to pin per-tool versions. Every
 /// generated project gets `rust` pinned (it's a Rust workspace).
 /// Per-adapter pins are added ONLY when the operator selected
-/// that adapter at `edgezero new` time:
-///
-/// - `cloudflare` → `nodejs` (wrangler is a Node binary).
-/// - `fastly` → `fastly` (the Fastly CLI we shell out to for
-///   provision + config push) plus `viceroy` (what
-///   `fastly compute serve` uses for local emulation).
-/// - `spin` → no asdf pin; the Spin CLI is install-flow-managed
-///   (<https://spinframework.dev/install>). A header comment points
-///   the operator at the URL when `spin` is in the adapter set so
-///   they don't wonder why everything else is pinned but spin.
-/// - `axum` → no extra pin (uses the host Rust toolchain only).
-///
-/// Versions are pulled from this repo's own `.tool-versions` (see
-/// the repo root). When we bump those, we bump these.
+/// that adapter at `edgezero new` time.
 fn build_tool_versions(adapter_ids: &[String]) -> String {
-    let has = |id: &str| adapter_ids.iter().any(|adapter| adapter == id);
-    let mut lines: Vec<String> = Vec::new();
-    if has("cloudflare") {
-        lines.push("nodejs 24.20.0".to_owned());
+    let mut lines = vec!["rust 1.100.1".to_owned()];
+    let mut notes = Vec::new();
+    for blueprint in scaffold::registered_blueprints() {
+        if adapter_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(blueprint.id))
+        {
+            lines.extend(blueprint.tool_pins.iter().map(|pin| (*pin).to_owned()));
+            notes.extend(
+                blueprint
+                    .install_notes
+                    .iter()
+                    .map(|note| format!("# {note}\n")),
+            );
+        }
     }
-    if has("fastly") {
-        lines.push("fastly 16.0.0".to_owned());
-        lines.push("viceroy 0.21.0".to_owned());
-    }
-    lines.push("rust 1.98.1".to_owned());
-    // Sort + dedup so the file is stable regardless of adapter
-    // declaration order (and asdf doesn't care).
     lines.sort();
     lines.dedup();
     let mut body = lines.join("\n");
-    if has("spin") {
-        body.push_str(concat!(
-            "\n\n# Spin is not asdf-managed in this scaffold; install via\n",
-            "# https://spinframework.dev/install\n",
-            "# Requires Spin 4.1 or newer: spin-sdk 7 imports\n",
-            "# wasi:http/types@0.3.0, which Spin 4.0.x does not provide.\n",
-            "# On an older runtime the component builds and its tests\n",
-            "# pass, then the wasm linker rejects it at startup.\n",
-        ));
-    } else {
+    body.push('\n');
+    if !notes.is_empty() {
         body.push('\n');
+        body.extend(notes);
     }
     body
 }
@@ -711,7 +743,7 @@ fn render_templates(
     data_value: &Value,
 ) -> Result<(), GeneratorError> {
     let mut hbs = Handlebars::new();
-    register_templates(&mut hbs);
+    register_templates(&mut hbs).map_err(ScaffoldError::from)?;
 
     log::info!("[edgezero] writing workspace files");
     write_root_files(&hbs, layout, data_value)?;
@@ -784,6 +816,48 @@ fn render_templates(
     Ok(())
 }
 
+/// Run `run_provision --local` once per adapter declared in the
+/// newly generated project's manifest.
+///
+/// This is the scaffold-time counterpart of the operator running
+/// `edgezero provision --adapter <id> --local` after the fact: it
+/// drives each adapter's `synthesise_baseline_manifest` +
+/// local-provision writers so a fresh `edgezero new` output has its
+/// per-adapter local files populated (wrangler.toml, .dev.vars,
+/// spin.toml, runtime-config.toml, spin's `.env`, axum's
+/// `.edgezero/.env`, fastly's `[local_server.*]` entries) without a
+/// second command.
+///
+/// Uses the UNTYPED [`run_provision`] on purpose. The generator has
+/// no downstream `C` type in scope — typed-secret placeholders
+/// (`SPIN_VARIABLE_*` etc.) land later, when the operator first runs
+/// the generated downstream CLI's `provision` (which routes through
+/// `run_provision_typed`).
+///
+/// `ProvisionArgs` is `#[non_exhaustive]`. We build it via
+/// `Default::default()` + per-field assignment (using `clone_from`
+/// where the source is a reference, per `assigning_clones`) rather
+/// than struct-update syntax so a future field addition doesn't
+/// silently regress the default-value contract.
+fn provision_all_selected_adapters(
+    project_root: &Path,
+    adapter_ids: &[String],
+) -> Result<(), GeneratorError> {
+    let manifest_path = project_root.join("edgezero.toml");
+    for adapter_id in adapter_ids {
+        let mut prov_args = ProvisionArgs::default();
+        prov_args.adapter.clone_from(adapter_id);
+        prov_args.local = true;
+        prov_args.dry_run = false;
+        prov_args.manifest.clone_from(&manifest_path);
+        run_provision(&prov_args).map_err(|reason| GeneratorError::ProvisionFailed {
+            adapter: adapter_id.clone(),
+            reason,
+        })?;
+    }
+    Ok(())
+}
+
 fn initialize_git_repo(out_dir: &Path) {
     log::info!("[edgezero] initializing git repository");
     match Command::new("git")
@@ -808,16 +882,108 @@ fn initialize_git_repo(out_dir: &Path) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "keep test fixture types together with the cases that exercise them"
+)]
 mod tests {
     use super::*;
-    use crate::test_support::path_mutation_guard;
-    use edgezero_core::app_config::app_name_prefix;
-    use edgezero_core::test_env::PathPrepend as PathOverride;
-    use std::path::Path;
+    #[cfg(unix)]
+    use crate::shared_test_guards::path_mutation_guard;
+    use edgezero_adapter::cli_support::validate_spin_outbound_host_contract;
+    use edgezero_core::Capability;
+    use edgezero_core::app_config::{AppConfigMeta, SecretField, app_name_prefix};
+    use edgezero_core::manifest::ManifestLoader;
+    use edgezero_core::test_env::{PathPrepend as PathOverride, env_lock};
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
     // `super::*` re-exports `env` and `fs` from outer `use` lines, so they're
     // already in scope here.
+
+    #[test]
+    fn custom_blueprint_owns_tool_pins_notes_and_logging_templates() {
+        const CHILD: &str = "EDGEZERO_CUSTOM_BLUEPRINT_TEST";
+        if env::var_os(CHILD).is_none() {
+            let test = format!(
+                "{}::custom_blueprint_owns_tool_pins_notes_and_logging_templates",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "selected test did not execute: {stdout}"
+            );
+            return;
+        }
+        let base = scaffold::registered_blueprints()
+            .into_iter()
+            .next()
+            .unwrap();
+        let custom = Box::leak(Box::new(AdapterBlueprint {
+            local_ignore_patterns: &["*.custom-state"],
+            id: "custom-blueprint",
+            tool_pins: &["custom-tool 8.9.0"],
+            install_notes: &["Install custom tooling here"],
+            logging: scaffold::LoggingDefaults {
+                endpoint: Some("{project_mod}/{crate}/{crate_dir}/{manifest}/{manifest_dir}"),
+                level: "info",
+                echo_stdout: None,
+            },
+            commands: base.commands,
+            crate_suffix: base.crate_suffix,
+            dependencies: base.dependencies,
+            dependency_crate: base.dependency_crate,
+            dependency_repo_path: base.dependency_repo_path,
+            display_name: base.display_name,
+            extra_dirs: base.extra_dirs,
+            files: base.files,
+            manifest: scaffold::ManifestSpec {
+                adapter_defaults: "component = \"custom-component\"\n",
+                ..base.manifest
+            },
+            readme: base.readme,
+            run_module: base.run_module,
+            template_registrations: base.template_registrations,
+        }));
+        scaffold::register_adapter_blueprint(custom);
+        let tools = build_tool_versions(&[custom.id.to_owned()]);
+        assert!(
+            tools.contains("custom-tool 8.9.0") && tools.contains("# Install custom tooling here"),
+            "{tools}"
+        );
+        let dir = TempDir::new().unwrap();
+        let layout = ProjectLayout::new(&NewArgs {
+            name: "custom-app".to_owned(),
+            dir: Some(dir.path().to_string_lossy().into_owned()),
+        })
+        .unwrap();
+        let section =
+            render_manifest_section(&layout, custom, "custom-crate", "crates/custom").unwrap();
+        let manifest: toml::Value = toml::from_str(&section).unwrap();
+        assert_eq!(
+            manifest["adapters"][custom.id]["adapter"]["component"].as_str(),
+            Some("custom-component")
+        );
+        assert!(
+            section.contains("custom_app/custom-crate/crates/custom/crates/custom/"),
+            "{section}"
+        );
+        assert!(
+            !section.contains('{'),
+            "unexpanded logging template: {section}"
+        );
+    }
 
     #[test]
     fn upper_camel_from_sanitized_covers_derivation_rules() {
@@ -874,73 +1040,426 @@ mod tests {
 
     // ---------- build_tool_versions ----------
 
+    fn dependency_requirement<'manifest>(
+        dependencies: &'manifest toml::Value,
+        name: &str,
+    ) -> Option<&'manifest str> {
+        let dependency = dependencies.get(name)?;
+        dependency
+            .as_str()
+            .or_else(|| dependency.get("version")?.as_str())
+    }
+
+    fn dependency_git_source<'manifest>(
+        dependencies: &'manifest toml::Value,
+        name: &str,
+    ) -> (
+        Option<&'manifest toml::Value>,
+        Option<&'manifest toml::Value>,
+    ) {
+        let dependency = dependencies.get(name);
+        (
+            dependency.and_then(|value| value.get("git")),
+            dependency.and_then(|value| value.get("rev")),
+        )
+    }
+
+    fn workspace_dependencies(manifest: &str) -> toml::Value {
+        let parsed: toml::Value = toml::from_str(manifest).expect("valid Cargo manifest");
+        parsed["workspace"]["dependencies"].clone()
+    }
+
     #[test]
     fn seeded_dependencies_track_the_edgezero_workspace() {
-        // The seeds above are hardcoded, but a generated crate takes
-        // `edgezero-core` as a path/version dependency and re-derives
-        // `#[derive(Validate)]` against whatever `validator` the workspace
-        // resolves. If the two majors drift apart the generated app fails to
-        // compile with a confusing "trait bound not satisfied" error, so the
-        // shared crates are checked against the root manifest here.
-        let root_manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"));
-        let seeds = seed_workspace_dependencies();
-        for crate_name in ["validator", "axum", "fastly", "worker", "simple_logger"] {
-            let want = root_manifest
-                .lines()
-                .find(|line| line.starts_with(&format!("{crate_name} = ")))
-                .unwrap_or_else(|| panic!("root Cargo.toml must declare {crate_name}"));
-            let want_version = extract_version(want)
-                .unwrap_or_else(|| panic!("no version in root {crate_name} line: {want}"));
-            let got = seeds
-                .get(crate_name)
-                .unwrap_or_else(|| panic!("scaffold must seed {crate_name}"));
-            let got_version = extract_version(got)
-                .unwrap_or_else(|| panic!("no version in seeded {crate_name} line: {got}"));
+        let root = workspace_dependencies(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../Cargo.toml"
+        )));
+        for name in [
+            "bytes",
+            "validator",
+            "axum",
+            "fastly",
+            "worker",
+            "simple_logger",
+            "spin-sdk",
+        ] {
+            let seeds = seed_workspace_dependencies();
+            let seed: toml::Value = toml::from_str(&seeds[name]).expect("valid dependency seed");
+            let want = dependency_requirement(&root, name).expect("root dependency version");
             assert_eq!(
-                got_version, want_version,
-                "scaffold seeds {crate_name} {got_version}, workspace uses {want_version}"
+                dependency_requirement(&seed, name),
+                Some(want),
+                "{name} seed drifted"
             );
+            if name == "spin-sdk" {
+                assert_eq!(
+                    dependency_git_source(&seed, name),
+                    dependency_git_source(&root, name),
+                    "{name} seed source drifted"
+                );
+            }
         }
+    }
 
-        // `spin-sdk` is spelled `~7.0` in the workspace and `7` in the seed,
-        // so only the major is comparable. It is worth comparing anyway: a
-        // major mismatch here is the one that survives every compile-time
-        // check and dies at `spin up` with a WIT linker error.
-        let want_spin = root_manifest
-            .lines()
-            .find(|line| line.starts_with("spin-sdk = "))
-            .and_then(extract_version)
-            .map(major_of)
-            .expect("root Cargo.toml must declare spin-sdk");
-        let got_spin = seeds
-            .get("spin-sdk")
-            .and_then(|line| extract_version(line))
-            .map(major_of)
-            .expect("scaffold must seed spin-sdk");
+    #[test]
+    fn spin_seed_uses_the_published_executor_repair() {
+        let seeds = seed_workspace_dependencies();
+        let seed: toml::Value = toml::from_str(&seeds["spin-sdk"]).unwrap();
+        assert_eq!(dependency_requirement(&seed, "spin-sdk"), Some("=8.0.0"));
+        assert_eq!(dependency_git_source(&seed, "spin-sdk"), (None, None));
+    }
+
+    #[test]
+    fn independent_dependencies_track_the_edgezero_workspace() {
+        let root = workspace_dependencies(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../Cargo.toml"
+        )));
+        for (manifest, needs_validator) in [
+            (
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../examples/app-demo/Cargo.toml"
+                )),
+                true,
+            ),
+            (
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml"
+                )),
+                false,
+            ),
+        ] {
+            let dependencies = workspace_dependencies(manifest);
+            for name in ["validator", "fastly", "worker", "spin-sdk"] {
+                if name == "validator" && !needs_validator {
+                    continue; // The reusable fixture does not derive app configuration.
+                }
+                assert_eq!(
+                    dependency_requirement(&dependencies, name),
+                    dependency_requirement(&root, name),
+                    "{name} differs in an independent workspace"
+                );
+                if name == "spin-sdk" {
+                    assert_eq!(
+                        dependency_git_source(&dependencies, name),
+                        dependency_git_source(&root, name),
+                        "{name} source differs in an independent workspace"
+                    );
+                }
+            }
+        }
+        let smoke = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.github/actions/deploy-fastly/tests/make-smoke-fixture.sh"
+        ));
+        let marker = "cat >crates/fixture-app-cli/Cargo.toml <<'TOML'\n";
+        let manifest = smoke
+            .split_once(marker)
+            .expect("fixture manifest heredoc")
+            .1
+            .split_once("\nTOML")
+            .expect("fixture manifest end")
+            .0;
+        let parsed: toml::Value = toml::from_str(manifest).expect("valid fixture Cargo manifest");
         assert_eq!(
-            got_spin, want_spin,
-            "scaffold seeds spin-sdk major {got_spin}, workspace uses {want_spin}"
+            dependency_requirement(&parsed["dependencies"], "validator"),
+            dependency_requirement(&root, "validator"),
+            "deploy fixture validator differs"
+        );
+        let spin: toml::Value = toml::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-spin/Cargo.toml"
+        )))
+        .expect("valid fixture member manifest");
+        assert_eq!(
+            spin["dependencies"]["spin-sdk"]["workspace"].as_bool(),
+            Some(true)
         );
     }
 
-    /// Leading major from a requirement string, ignoring any range
-    /// operator — `~7.0`, `^7.1`, `7` and `=7.0.1` all yield `7`.
-    fn major_of(version: &str) -> &str {
-        version
-            .trim_start_matches(['~', '^', '=', '>', '<', ' '])
-            .split('.')
-            .next()
-            .unwrap_or(version)
+    #[test]
+    fn dependency_requirement_preserves_exact_pins_and_table_order() {
+        let parsed: toml::Value = toml::from_str(
+            r#"
+# validator = "wrong"
+validator = { features = ["derive"], version = "0.21" } # 99.0
+spin-sdk = "=7.0.0"
+unpinned = { path = "somewhere" }
+"#,
+        )
+        .expect("valid dependency fixture");
+        assert_eq!(dependency_requirement(&parsed, "validator"), Some("0.21"));
+        assert_eq!(dependency_requirement(&parsed, "spin-sdk"), Some("=7.0.0"));
+        assert_ne!(dependency_requirement(&parsed, "spin-sdk"), Some("7"));
+        assert_eq!(dependency_requirement(&parsed, "unpinned"), None);
+        assert_eq!(dependency_requirement(&parsed, "absent"), None);
     }
 
-    /// Pull the `version = "X"` (or bare `crate = "X"`) value out of a
-    /// dependency line, for comparing a seeded pin against the workspace.
-    fn extract_version(line: &str) -> Option<&str> {
-        let after = line.split_once("version = \"").map_or_else(
-            || line.split_once("= \"").map(|(_, rest)| rest),
-            |(_, rest)| Some(rest),
-        )?;
-        after.split_once('"').map(|(version, _)| version)
+    fn locked_package<'value>(
+        lock: &'value toml::Value,
+        name: &str,
+    ) -> Result<&'value toml::Value, String> {
+        let entries = lock
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| "missing lock packages".to_owned())?;
+        let mut matches = entries
+            .iter()
+            .filter(|entry| entry["name"].as_str() == Some(name));
+        let entry = matches
+            .next()
+            .ok_or_else(|| format!("missing {name} lock entry"))?;
+        if matches.next().is_some() {
+            return Err(format!("duplicate {name} lock entry"));
+        }
+        if entry.get("version").and_then(toml::Value::as_str).is_none() {
+            return Err(format!("missing {name} lock version"));
+        }
+        Ok(entry)
+    }
+
+    fn fidelity_dependency_contract(
+        root: &toml::Value,
+        root_lock: &toml::Value,
+        fixture: &toml::Value,
+        fixture_lock: &toml::Value,
+    ) -> Result<(), String> {
+        let dependencies = fixture
+            .get("dependencies")
+            .ok_or_else(|| "missing fixture dependencies".to_owned())?;
+        for name in ["fastly", "worker", "wasm-bindgen", "spin-sdk"] {
+            let expected = locked_package(root_lock, name)?;
+            let actual = locked_package(fixture_lock, name)?;
+            let requirement = dependency_requirement(dependencies, name)
+                .and_then(|value| value.strip_prefix('='))
+                .map(str::trim);
+            if requirement != expected["version"].as_str() {
+                return Err(format!(
+                    "{name} requires the exact workspace-locked version"
+                ));
+            }
+            for field in ["version", "source", "checksum"] {
+                if actual.get(field) != expected.get(field) {
+                    return Err(format!("{name} lock {field} differs"));
+                }
+            }
+        }
+        if dependency_git_source(dependencies, "spin-sdk")
+            != dependency_git_source(root, "spin-sdk")
+        {
+            return Err("Spin SDK Git source or revision differs".to_owned());
+        }
+        let builder = fixture
+            .get("package")
+            .and_then(|package| package.get("metadata"))
+            .and_then(|metadata| metadata.get("request-fidelity"))
+            .and_then(|metadata| metadata.get("worker-build"))
+            .and_then(toml::Value::as_str);
+        if builder != locked_package(root_lock, "worker")?["version"].as_str() {
+            return Err("worker-build metadata differs".to_owned());
+        }
+        Ok(())
+    }
+
+    fn fidelity_contract_inputs() -> (toml::Value, toml::Value, toml::Value, toml::Value) {
+        (
+            workspace_dependencies(include_str!("../../../Cargo.toml")),
+            toml::from_str(include_str!("../../../Cargo.lock")).expect("workspace lock"),
+            toml::from_str(include_str!(
+                "../../../crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml"
+            ))
+            .expect("fidelity manifest"),
+            toml::from_str(include_str!(
+                "../../../crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.lock"
+            ))
+            .expect("fidelity lock"),
+        )
+    }
+
+    #[test]
+    fn request_fidelity_dependencies_track_the_edgezero_workspace() {
+        let (root, root_lock, fixture, fixture_lock) = fidelity_contract_inputs();
+        fidelity_dependency_contract(&root, &root_lock, &fixture, &fixture_lock)
+            .expect("fidelity dependency identities");
+    }
+
+    #[test]
+    fn request_fidelity_dependency_contract_rejects_missing_duplicate_and_drifted_pins() {
+        let (root, root_lock, fixture, fixture_lock) = fidelity_contract_inputs();
+        for name in ["fastly", "worker", "wasm-bindgen", "spin-sdk"] {
+            for requirement in [None, Some("^99.0.0"), Some("=99.0.0"), Some("^0.13.1")] {
+                let mut changed = fixture.clone();
+                if let Some(value) = requirement {
+                    changed["dependencies"][name]["version"] =
+                        toml::Value::String(value.to_owned());
+                    changed["dependencies"][name]
+                        .as_table_mut()
+                        .unwrap()
+                        .insert(
+                            "test_version".to_owned(),
+                            toml::Value::String(format!(
+                                "={}",
+                                locked_package(&root_lock, name).unwrap()["version"]
+                                    .as_str()
+                                    .unwrap()
+                            )),
+                        );
+                } else {
+                    changed["dependencies"].as_table_mut().unwrap().remove(name);
+                }
+                assert!(
+                    fidelity_dependency_contract(&root, &root_lock, &changed, &fixture_lock)
+                        .is_err(),
+                    "{name}: {requirement:?}"
+                );
+            }
+            for change_root in [false, true] {
+                for field in ["version", "source", "checksum", "missing", "duplicate"] {
+                    let mut root_changed = root_lock.clone();
+                    let mut fixture_changed = fixture_lock.clone();
+                    let lock = if change_root {
+                        &mut root_changed
+                    } else {
+                        &mut fixture_changed
+                    };
+                    let entries = lock["package"].as_array_mut().unwrap();
+                    let index = entries
+                        .iter()
+                        .position(|entry| entry["name"].as_str() == Some(name))
+                        .unwrap();
+                    match field {
+                        "missing" => {
+                            entries.remove(index);
+                        }
+                        "duplicate" => {
+                            entries.push(entries[index].clone());
+                        }
+                        _ => {
+                            entries[index]
+                                .as_table_mut()
+                                .unwrap()
+                                .insert(field.to_owned(), toml::Value::String("drift".to_owned()));
+                        }
+                    }
+                    assert!(
+                        fidelity_dependency_contract(
+                            &root,
+                            &root_changed,
+                            &fixture,
+                            &fixture_changed
+                        )
+                        .is_err(),
+                        "{name}: root={change_root}, {field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn request_fidelity_dependency_contract_rejects_missing_metadata_and_foreign_sources() {
+        let (root, root_lock, fixture, fixture_lock) = fidelity_contract_inputs();
+        for key in ["git", "rev"] {
+            let mut changed = fixture.clone();
+            changed["dependencies"]["spin-sdk"]
+                .as_table_mut()
+                .unwrap()
+                .insert(
+                    key.to_owned(),
+                    toml::Value::String("foreign-source".to_owned()),
+                );
+            assert!(
+                fidelity_dependency_contract(&root, &root_lock, &changed, &fixture_lock).is_err()
+            );
+        }
+        for key in ["worker-build", "request-fidelity"] {
+            let mut changed = fixture.clone();
+            if key == "worker-build" {
+                changed["package"]["metadata"]["request-fidelity"]
+                    .as_table_mut()
+                    .unwrap()
+                    .remove(key);
+            } else {
+                changed["package"]["metadata"]
+                    .as_table_mut()
+                    .unwrap()
+                    .remove(key);
+            }
+            assert!(
+                fidelity_dependency_contract(&root, &root_lock, &changed, &fixture_lock).is_err()
+            );
+        }
+        for text in [
+            "[dependencies]\nworker = \"=0.8.5\"\nworker = \"^0.8.5\"",
+            "[package.metadata.request-fidelity]\nworker-build = \"0.8.5\"\nworker-build = \"0.8.5\"",
+        ] {
+            toml::from_str::<toml::Value>(text).expect_err("duplicate dependency or tool pin");
+        }
+    }
+
+    #[test]
+    fn dependency_git_source_detects_drift_without_changing_version_checks() {
+        let pinned: toml::Value = toml::from_str(
+            r#"
+spin-sdk = { version = "=8.0.0", git = "https://example.invalid/spin-sdk-test", rev = "0123456789abcdef0123456789abcdef01234567" }
+"#,
+        )
+        .expect("valid pinned dependency");
+        let source = dependency_git_source(&pinned, "spin-sdk");
+        assert_eq!(
+            source,
+            (pinned["spin-sdk"].get("git"), pinned["spin-sdk"].get("rev"))
+        );
+        let reordered: toml::Value = toml::from_str(
+            r#"
+[spin-sdk]
+rev = "0123456789abcdef0123456789abcdef01234567"
+version = "=8.0.0"
+git = "https://example.invalid/spin-sdk-test"
+"#,
+        )
+        .expect("valid reordered dependency");
+        assert_eq!(dependency_git_source(&reordered, "spin-sdk"), source);
+        for (field, replacement) in [
+            (
+                "git",
+                Some("https://github.com/spinframework/spin-rust-sdk"),
+            ),
+            ("rev", Some("89abcdef0123456789abcdef0123456789abcdef01")),
+            ("git", None),
+            ("rev", None),
+        ] {
+            let mut drifted = pinned.clone();
+            let dependency = drifted["spin-sdk"]
+                .as_table_mut()
+                .expect("dependency table");
+            if let Some(value) = replacement {
+                dependency.insert(field.to_owned(), toml::Value::String(value.to_owned()));
+            } else {
+                dependency.remove(field);
+            }
+            assert_eq!(
+                dependency_requirement(&drifted, "spin-sdk"),
+                dependency_requirement(&pinned, "spin-sdk"),
+                "source drift must not change the version fixture"
+            );
+            assert_ne!(
+                dependency_git_source(&drifted, "spin-sdk"),
+                source,
+                "{field}"
+            );
+        }
+        let registry: toml::Value = toml::from_str("spin-sdk = \"=8.0.0\"").unwrap();
+        assert_eq!(
+            dependency_requirement(&registry, "spin-sdk"),
+            dependency_requirement(&pinned, "spin-sdk")
+        );
+        assert_eq!(dependency_git_source(&registry, "spin-sdk"), (None, None));
+        assert_ne!(dependency_git_source(&registry, "spin-sdk"), source);
+        assert_eq!(dependency_git_source(&registry, "absent"), (None, None));
     }
 
     #[test]
@@ -953,8 +1472,12 @@ mod tests {
         // has to touch both files.
         let repo_tool_versions =
             include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tool-versions"));
-        let got = build_tool_versions(&["cloudflare".to_owned(), "fastly".to_owned()]);
-        for tool in ["rust", "nodejs", "fastly", "viceroy"] {
+        let got = build_tool_versions(&[
+            "cloudflare".to_owned(),
+            "fastly".to_owned(),
+            "spin".to_owned(),
+        ]);
+        for tool in ["rust", "nodejs", "fastly", "viceroy", "spin"] {
             let want = repo_tool_versions
                 .lines()
                 .find(|line| line.starts_with(&format!("{tool} ")))
@@ -973,7 +1496,7 @@ mod tests {
         // produces a stable file containing exactly the
         // rust-toolchain pin and a trailing newline.
         let out = build_tool_versions(&[]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
@@ -982,8 +1505,8 @@ mod tests {
         // version we tested wrangler against (the same nodejs the
         // repo's own `.tool-versions` pins).
         let out = build_tool_versions(&["cloudflare".to_owned()]);
-        assert!(out.contains("nodejs 24.20.0"), "must pin nodejs: {out}");
-        assert!(out.contains("rust 1.98.1"), "always pin rust: {out}");
+        assert!(out.contains("nodejs 26.15.0"), "must pin nodejs: {out}");
+        assert!(out.contains("rust 1.100.1"), "always pin rust: {out}");
         assert!(
             !out.contains("fastly"),
             "no fastly pin without fastly adapter: {out}"
@@ -999,9 +1522,9 @@ mod tests {
         // project doesn't end up with a fastly-CLI install
         // requirement.
         let out = build_tool_versions(&["fastly".to_owned()]);
-        assert!(out.contains("fastly 16.0.0"), "must pin fastly: {out}");
-        assert!(out.contains("viceroy 0.21.0"), "must pin viceroy: {out}");
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("fastly 17.3.0"), "must pin fastly: {out}");
+        assert!(out.contains("viceroy 0.23.0"), "must pin viceroy: {out}");
+        assert!(out.contains("rust 1.100.1"));
         assert!(
             !out.contains("nodejs"),
             "no nodejs pin without cloudflare adapter: {out}"
@@ -1014,24 +1537,16 @@ mod tests {
         // needed — same as the "no adapters" shape but exercised
         // through the realistic axum-only case.
         let out = build_tool_versions(&["axum".to_owned()]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
-    fn build_tool_versions_spin_adds_install_hint_comment_not_asdf_pin() {
-        // Spin is install-flow-managed (not consistently asdf-
-        // managed in our toolchain), so don't write a brittle pin
-        // we can't honour — explain why with an inline hint so the
-        // operator isn't left guessing.
+    fn build_tool_versions_pins_spin_runtime() {
         let out = build_tool_versions(&["spin".to_owned()]);
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("rust 1.100.1"));
         assert!(
-            !out.contains("spin "),
-            "must NOT pin spin via asdf shape: {out}"
-        );
-        assert!(
-            out.contains("spinframework.dev/install"),
-            "must point operators at the spin install URL: {out}"
+            out.contains("spin 4.3.1"),
+            "must pin the verified Spin runtime: {out}"
         );
     }
 
@@ -1051,10 +1566,11 @@ mod tests {
         let out = build_tool_versions(&adapters);
         // Each pin appears exactly once.
         for pin in [
-            "nodejs 24.20.0",
-            "fastly 16.0.0",
-            "viceroy 0.21.0",
-            "rust 1.98.1",
+            "nodejs 26.15.0",
+            "fastly 17.3.0",
+            "spin 4.3.1",
+            "viceroy 0.23.0",
+            "rust 1.100.1",
         ] {
             assert_eq!(
                 out.matches(pin).count(),
@@ -1062,8 +1578,6 @@ mod tests {
                 "`{pin}` must appear exactly once in: {out}"
             );
         }
-        // Spin install hint present.
-        assert!(out.contains("spinframework.dev/install"));
         // Stable order (alphabetical).
         let pin_block = out.split("\n\n").next().expect("pin block").to_owned();
         let lines: Vec<&str> = pin_block.lines().collect();
@@ -1108,6 +1622,195 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(&git_path, perms).expect("chmod");
         }
+    }
+
+    fn with_generated_demo_app(assertions: impl FnOnce(&Path)) {
+        let _process_lock = path_mutation_guard().lock().expect("process env lock");
+        let _lock = env_lock().lock().expect("env lock");
+        let temp = TempDir::new().expect("temp dir");
+        let bin_dir = temp.path().join("bin");
+        write_git_stub(&bin_dir);
+        let _path_guard = PathOverride::new(&bin_dir);
+
+        let args = NewArgs {
+            name: "demo-app".into(),
+            dir: Some(temp.path().to_string_lossy().into_owned()),
+        };
+        generate_new(&args).expect("scaffold succeeds");
+        assertions(&temp.path().join("demo-app"));
+    }
+
+    #[cfg(feature = "edgezero-adapter-fastly")]
+    #[test]
+    fn generated_fastly_manifest_preserves_project_log_endpoint() {
+        with_generated_demo_app(|project| {
+            let document: toml::Value =
+                toml::from_str(&fs::read_to_string(project.join("edgezero.toml")).unwrap())
+                    .unwrap();
+            let endpoint = document
+                .get("adapters")
+                .and_then(|value| value.get("fastly"))
+                .and_then(|value| value.get("logging"))
+                .and_then(|value| value.get("endpoint"))
+                .and_then(toml::Value::as_str);
+            assert_eq!(endpoint, Some("demo_app_log"));
+        });
+    }
+
+    #[test]
+    fn generated_readme_links_canonical_documentation() {
+        with_generated_demo_app(|project_dir| {
+            let readme = fs::read_to_string(project_dir.join("README.md")).expect("read README.md");
+            for page in ["capabilities", "blob-app-config-migration"] {
+                assert!(
+                    readme.contains(&format!(
+                        "https://iabtechlab.github.io/edgezero/guide/{page}"
+                    )),
+                    "generated README must link to the canonical {page} guide"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn generated_manifest_declares_outbound_http_optional() {
+        with_generated_demo_app(|project_dir| {
+            let source =
+                fs::read_to_string(project_dir.join("edgezero.toml")).expect("read manifest");
+            let manifest = ManifestLoader::load_from_str(&source);
+            assert_eq!(
+                manifest.manifest().capabilities.optional,
+                [Capability::OutboundHttp, Capability::OutboundImageOptimizer]
+            );
+            let hosts = manifest
+                .manifest()
+                .capabilities
+                .outbound
+                .hosts
+                .as_deref()
+                .expect("generated outbound hosts");
+            assert_eq!(hosts, ["https://*:*"]);
+            let image = manifest
+                .manifest()
+                .triggers
+                .http
+                .iter()
+                .find(|route| route.id.as_deref() == Some("image-demo"))
+                .expect("Fastly image route");
+            assert_eq!(image.adapters, ["fastly"]);
+
+            let readme = fs::read_to_string(project_dir.join("README.md")).expect("read README.md");
+            assert!(
+                readme.contains("may fail at runtime"),
+                "generated README must explain optional capability behavior"
+            );
+            assert!(
+                readme.contains("promote `outbound-http` to `required`"),
+                "generated README must explain how to require outbound success"
+            );
+        });
+    }
+
+    #[test]
+    fn generated_image_example_matches_fastly_adapter_selection() {
+        let temp = TempDir::new().expect("temp dir");
+        let layout = ProjectLayout::new(&NewArgs {
+            name: "demo-app".into(),
+            dir: Some(temp.path().to_string_lossy().into_owned()),
+        })
+        .expect("project layout");
+        let mut hbs = Handlebars::new();
+        register_templates(&mut hbs).expect("registered templates");
+
+        for (adapter_ids, image_expected) in [
+            (vec!["axum"], false),
+            (vec!["fastly"], true),
+            (vec!["axum", "cloudflare", "fastly", "spin"], true),
+        ] {
+            let artifacts = AdapterArtifacts {
+                adapter_ids: adapter_ids.into_iter().map(str::to_owned).collect(),
+                contexts: Vec::new(),
+                manifest_sections: String::new(),
+                readme_adapter_crates: String::new(),
+                readme_adapter_dev: String::new(),
+                workspace_members: Vec::new(),
+            };
+            let data = build_base_data(&layout, "", "", &artifacts, &BTreeMap::new());
+            let handlers = hbs
+                .render("core_src_handlers_rs", &data)
+                .expect("render handlers");
+            for image_code in [
+                "OutboundImageFormat",
+                "OutboundImageOptimizerOptions",
+                "OutboundImageOptimizerRegion",
+                "pub async fn image_demo(",
+                "fn image_demo_request(",
+                "fn image_demo_uses_default_cache_and_preserves_outbound_limits(",
+            ] {
+                assert_eq!(
+                    handlers.contains(image_code),
+                    image_expected,
+                    "image code `{image_code}` must match adapters {:?}",
+                    artifacts.adapter_ids
+                );
+            }
+            let source = hbs
+                .render("root_edgezero_toml", &data)
+                .expect("render manifest");
+            let manifest: toml::Value = toml::from_str(&source).expect("parse manifest");
+            let image_route = manifest["triggers"]["http"]
+                .as_array()
+                .expect("HTTP routes")
+                .iter()
+                .find(|route| route["id"].as_str() == Some("image-demo"));
+            assert_eq!(image_route.is_some(), image_expected);
+            if let Some(route) = image_route {
+                assert_eq!(route["path"].as_str(), Some("/image-demo"));
+                assert_eq!(
+                    route["handler"].as_str(),
+                    Some("demo_app_core::handlers::image_demo")
+                );
+                assert_eq!(route["adapters"][0].as_str(), Some("fastly"));
+                assert_eq!(
+                    route["adapters"].as_array().expect("route adapters").len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_spin_hosts_default_to_https_only() {
+        with_generated_demo_app(|project_dir| {
+            let app_manifest_path = project_dir.join("edgezero.toml");
+            let spin_manifest_path = project_dir.join("crates/demo-app-adapter-spin/spin.toml");
+            let source = fs::read_to_string(&spin_manifest_path).expect("read spin.toml");
+            let manifest: toml::Value = toml::from_str(&source).expect("parse spin.toml");
+            let hosts = manifest
+                .get("component")
+                .and_then(|components| components.get("demo-app-adapter-spin"))
+                .and_then(|component| component.get("allowed_outbound_hosts"))
+                .and_then(toml::Value::as_array)
+                .expect("allowed outbound hosts");
+            assert_eq!(hosts.len(), 1);
+            assert_eq!(hosts[0].as_str(), Some("https://*:*"));
+            assert!(
+                hosts.iter().all(|host| {
+                    host.as_str()
+                        .is_some_and(|value| !value.starts_with("http://"))
+                }),
+                "generated Spin manifest must not grant cleartext implicitly"
+            );
+            let app_manifest = ManifestLoader::from_path(&app_manifest_path)
+                .expect("parse generated edgezero.toml");
+            validate_spin_outbound_host_contract(
+                app_manifest.manifest(),
+                &app_manifest_path,
+                &spin_manifest_path,
+                None,
+            )
+            .expect("generated application and selected Spin component must remain aligned");
+        });
     }
 
     fn assert_scaffold_files(project_dir: &Path) {
@@ -1232,7 +1935,7 @@ mod tests {
         );
     }
 
-    fn assert_scaffold_workspace(project_dir: &Path) {
+    fn assert_scaffold_workspace(project_dir: &Path, real_git: Option<&Path>) {
         let cargo_toml =
             fs::read_to_string(project_dir.join("Cargo.toml")).expect("read Cargo.toml");
         for member in [
@@ -1249,6 +1952,7 @@ mod tests {
         }
         assert!(cargo_toml.contains("[workspace.lints.clippy]"));
         assert!(cargo_toml.contains("blanket_clippy_restriction_lints = \"allow\""));
+        assert_scaffold_sdk_dependencies(&cargo_toml);
 
         // Generated from a checkout: edgezero crates must resolve to local
         // path dependencies, not the Git fallback (whose `edgezero-cli` has
@@ -1264,6 +1968,27 @@ mod tests {
 
         let manifest =
             fs::read_to_string(project_dir.join("edgezero.toml")).expect("read edgezero.toml");
+        let manifest_value: toml::Value = toml::from_str(&manifest).expect("parse edgezero.toml");
+        assert_eq!(
+            manifest_value
+                .get("capabilities")
+                .and_then(|capabilities| capabilities.get("optional"))
+                .and_then(toml::Value::as_array)
+                .and_then(|values| values.first())
+                .and_then(toml::Value::as_str),
+            Some("outbound-http"),
+            "generated manifest must explicitly opt into portable outbound HTTP"
+        );
+        assert_eq!(
+            manifest_value
+                .get("capabilities")
+                .and_then(|capabilities| capabilities.get("outbound"))
+                .and_then(|outbound| outbound.get("hosts"))
+                .and_then(toml::Value::as_array)
+                .and_then(|values| values.first())
+                .and_then(toml::Value::as_str),
+            Some("https://*:*")
+        );
         assert!(manifest.contains("[adapters.cloudflare.adapter]"));
         assert!(manifest.contains("[adapters.fastly.adapter]"));
         assert!(
@@ -1271,18 +1996,96 @@ mod tests {
             "edgezero.toml should include spin adapter section"
         );
 
+        // Axum and Spin omit the shell `commands` block so build/serve/deploy
+        // route through the registry adapter, which reads the declared
+        // manifest dynamically (Axum's axum.toml, Spin's declared spin.toml)
+        // instead of a static shell override that bakes the path or bypasses
+        // the manifest.
+        assert!(
+            !manifest.contains("[adapters.axum.commands]"),
+            "axum must not emit a shell commands block: {manifest}"
+        );
+        assert!(
+            !manifest.contains("[adapters.spin.commands]"),
+            "spin must not emit a shell commands block: {manifest}"
+        );
+
         let gitignore =
             fs::read_to_string(project_dir.join(".gitignore")).expect("read .gitignore");
         assert!(gitignore.contains("target/"));
+
+        // Provision-owned manifests are regenerated by `provision
+        // --local`, so teammates must not commit somebody else's
+        // per-machine ids / operator-set defaults. All five adapter
+        // manifests are provision-generated; `axum.toml` joined the
+        // list when Axum's `synthesise_baseline_manifest` was wired
+        // up.
+        for entry in [
+            "axum.toml",
+            "fastly.toml",
+            "spin.toml",
+            "wrangler.toml",
+            "runtime-config.toml",
+            ".edgezero/",
+            ".wrangler/",
+            ".spin/",
+            ".dev.vars",
+            ".env",
+        ] {
+            assert!(
+                gitignore.contains(entry),
+                ".gitignore missing provision-owned entry `{entry}`: {gitignore}"
+            );
+        }
+
+        // Regression: the scaffold's `bin/` pattern is broad enough
+        // to also match Cargo's `src/bin/` directories, which are
+        // LEGITIMATE Rust source (one file per binary target). The
+        // repo-root `.gitignore` re-includes them via
+        // `!**/src/bin/`; the scaffold-emitted `.gitignore` MUST do
+        // the same or a downstream project can't check in a
+        // `crates/<name>/src/bin/tool.rs`. Verify with
+        // `git check-ignore` against a real path so a future
+        // refactor of the pattern still exercises git's semantics
+        // (a substring check on the gitignore text is not enough —
+        // ordering matters, `!**/src/bin/**` must FOLLOW `bin/`).
+        assert!(
+            gitignore.contains("!**/src/bin/"),
+            ".gitignore must re-include Cargo `src/bin/` dirs \
+             (broad `bin/` pattern above blocks them otherwise): {gitignore}"
+        );
+        assert_scaffold_src_bin_not_ignored(project_dir, real_git);
+
         let clippy = fs::read_to_string(project_dir.join("clippy.toml")).expect("read clippy.toml");
         assert!(clippy.contains("allow-expect-in-tests = true"));
 
-        // The generated manifests must keep the package-metadata contract: the
-        // root declares the five shared fields once, and EVERY member inherits
-        // all five rather than hardcoding them. Asserted structurally (not with
-        // `contains`) so template drift cannot silently reintroduce a crate that
-        // pins its own `version`/`edition` or drops `publish`.
-        let root: toml::Value = toml::from_str(&cargo_toml).expect("parse root Cargo.toml");
+        // Regression: the pre-fix `fastly.toml.hbs` template shipped a
+        // literal `service_id = ""` line. `write_baseline_to_disk` skips
+        // existing files, so the scaffold-then-provision flow left the
+        // empty string in place — bypassing the synthesiser's "omit
+        // service_id until deployed" invariant. Assert no
+        // scaffolded/provisioned fastly.toml carries an empty
+        // `service_id` after `edgezero new`.
+        let fastly_toml_path = project_dir.join("crates/demo-app-adapter-fastly/fastly.toml");
+        if fastly_toml_path.exists() {
+            let fastly_toml = fs::read_to_string(&fastly_toml_path).expect("read fastly.toml");
+            assert!(
+                !fastly_toml.contains("service_id = \"\""),
+                "fastly.toml must not carry an empty service_id placeholder \
+                 (synthesise_fastly_toml omits it when None): {fastly_toml}"
+            );
+        }
+
+        assert_scaffold_package_metadata(project_dir, &cargo_toml);
+    }
+
+    /// The generated manifests must keep the package-metadata contract: the
+    /// root declares the five shared fields once, and EVERY member inherits
+    /// all five rather than hardcoding them. Asserted structurally (not with
+    /// `contains`) so template drift cannot silently reintroduce a crate that
+    /// pins its own `version`/`edition` or drops `publish`.
+    fn assert_scaffold_package_metadata(project_dir: &Path, cargo_toml: &str) {
+        let root: toml::Value = toml::from_str(cargo_toml).expect("parse root Cargo.toml");
         let shared = root
             .get("workspace")
             .and_then(|ws| ws.get("package"))
@@ -1348,6 +2151,108 @@ mod tests {
         }
     }
 
+    /// Init a temporary git repo in `project_dir`, plant a
+    /// `crates/demo-app-cli/src/bin/tool.rs` file, and check the git
+    /// verdict on it (via `git check-ignore -v` output parsing —
+    /// exit 0 means "matched a pattern" for BOTH ignores and
+    /// re-includes, so we inspect the printed rule and require it
+    /// to start with `!`, i.e. a negation / re-include). Passes
+    /// only when the scaffold `.gitignore`'s broad `bin/` pattern is
+    /// followed by an `!**/src/bin/` re-include that wins.
+    fn assert_scaffold_src_bin_not_ignored(project_dir: &Path, real_git: Option<&Path>) {
+        use std::process::Command;
+
+        // Skip only when we couldn't resolve real git in the test's
+        // pre-stub context. On CI runners git is always present, so
+        // this fallback exists purely for defensive local behaviour
+        // and is loudly noted via `eprintln!` so a silent skip
+        // doesn't hide the regression the test guards against.
+        let Some(git) = real_git else {
+            // Fall back to the string-match assertion above when the
+            // real git binary can't be resolved (defensive local
+            // behaviour; CI runners always ship git). No stderr /
+            // stdout emission here because the workspace-wide
+            // print_stderr / print_stdout restrictions apply to test
+            // code too, and the string-match already fires the
+            // regression signal if the re-include line is missing.
+            return;
+        };
+
+        let init = Command::new(git)
+            .args(["init", "--quiet"])
+            .current_dir(project_dir)
+            .status()
+            .expect("git init runs");
+        assert!(init.success(), "git init failed with status {init}");
+
+        // Plant the file so `git check-ignore` has a real path to
+        // reason about (it doesn't require the file to exist, but
+        // creating it makes the test scenario faithful).
+        let bin_dir = project_dir.join("crates/demo-app-cli/src/bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir src/bin");
+        fs::write(bin_dir.join("tool.rs"), "fn main() {}\n").expect("plant tool.rs");
+
+        let probe = "crates/demo-app-cli/src/bin/tool.rs";
+        let output = Command::new(git)
+            .args(["check-ignore", "-v", probe])
+            .current_dir(project_dir)
+            .output()
+            .expect("git check-ignore runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // Two outcomes count as "not ignored":
+        //   (a) exit=1 — no rule in .gitignore matched at all
+        //   (b) exit=0 with a `!`-prefixed re-include rule that
+        //       won. `git check-ignore -v` prints the matched rule
+        //       inline: `.gitignore:LINE:PATTERN\tPATH` — a
+        //       re-include's pattern begins with `!`.
+        // Anything else means the ignore pattern won.
+        let matched_line = stdout.lines().next().unwrap_or("");
+        let is_reinclude = matched_line
+            .split('\t')
+            .next()
+            .and_then(|prefix| prefix.rsplit(':').next())
+            .is_some_and(|pattern| pattern.starts_with('!'));
+
+        assert!(
+            !output.status.success() || is_reinclude,
+            "`git check-ignore {probe}` reports the path AS ignored by a non-negation \
+             rule — the scaffold .gitignore's `bin/` pattern is swallowing Cargo's \
+             `src/bin/` directories. Matched rule: {matched_line:?}"
+        );
+    }
+
+    fn assert_scaffold_sdk_dependencies(cargo_toml: &str) {
+        assert!(
+            cargo_toml.contains("fastly = \"=0.13.3\""),
+            "generated Fastly adapter must use the current SDK release line"
+        );
+        assert!(
+            cargo_toml.contains(concat!(
+                "worker = { version = \"=0.9.0\", default-features = false, ",
+                "features = [\"http\"] }",
+            )),
+            "generated Cloudflare adapter must use the current SDK release"
+        );
+        let generated = workspace_dependencies(cargo_toml);
+        let root = workspace_dependencies(include_str!("../../../Cargo.toml"));
+        assert_eq!(
+            dependency_requirement(&generated, "spin-sdk"),
+            dependency_requirement(&root, "spin-sdk"),
+            "generated Spin adapter must use the current SDK version"
+        );
+        assert_eq!(
+            dependency_git_source(&generated, "spin-sdk"),
+            dependency_git_source(&root, "spin-sdk"),
+            "generated Spin adapter must use the exact SDK source and revision"
+        );
+        assert_eq!(
+            generated["spin-sdk"]["default-features"].as_bool(),
+            Some(false),
+            "generated Spin adapter must keep SDK default features disabled"
+        );
+    }
+
     fn assert_scaffold_crate_lints(project_dir: &Path) {
         for crate_dir in [
             "crates/demo-app-core",
@@ -1374,9 +2279,287 @@ mod tests {
     /// templates shipped a production `.expect(...)` in the `stream` handler,
     /// infallible `IntoResponse` test usage, and adapter host stubs that
     /// tripped `print_stderr` / `exit`.
-    fn assert_generated_sources_are_lint_clean(project_dir: &Path) {
+    fn fallback_initializer_block(core_lib: &str) -> &str {
+        const VARIANT: &str = "AdmissionDecision::ReadBodyBeforeFallback";
+        let variant_start = core_lib
+            .find(VARIANT)
+            .expect("fallback decision initializer");
+        let after_variant = core_lib
+            .get(variant_start..)
+            .expect("fallback decision start boundary");
+        let open_brace = after_variant
+            .find('{')
+            .and_then(|offset| variant_start.checked_add(offset))
+            .expect("fallback decision opening brace");
+        let mut depth = 0_usize;
+
+        let after_open_brace = core_lib
+            .get(open_brace..)
+            .expect("fallback opening brace boundary");
+        for (offset, character) in after_open_brace.char_indices() {
+            match character {
+                '{' => depth = depth.checked_add(1).expect("fallback brace depth"),
+                '}' => {
+                    depth = depth.checked_sub(1).expect("balanced fallback braces");
+                    if depth == 0 {
+                        let block_end = open_brace
+                            .checked_add(offset)
+                            .and_then(|end| end.checked_add(character.len_utf8()))
+                            .expect("fallback initializer end");
+                        return core_lib
+                            .get(variant_start..block_end)
+                            .expect("fallback initializer boundaries");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        panic!("fallback decision closing brace");
+    }
+
+    fn normalize_source_whitespace(source: &str) -> String {
+        source.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn assert_generated_fallback_policy(core_lib: &str) {
+        let fallback = normalize_source_whitespace(fallback_initializer_block(core_lib));
+        assert!(
+            core_lib.contains("FALLBACK_INGRESS_BODY_BYTES: usize = 4 * 1024")
+                && fallback.contains("completion: ResponseEgressCompletion::empty()")
+                && fallback.contains("grant: IngressGrant::empty()")
+                && fallback.contains("max_body_bytes: FALLBACK_INGRESS_BODY_BYTES")
+                && fallback.contains(concat!(
+                    "on_exceeded: BufferedIngressResponse::text( ",
+                    "StatusCode::PAYLOAD_TOO_LARGE, ",
+                    "\"request body too large\\n\", ),",
+                ))
+                && fallback.contains(concat!(
+                    "on_timeout: BufferedIngressResponse::text( ",
+                    "StatusCode::REQUEST_TIMEOUT, ",
+                    "\"request timeout\\n\", ),",
+                )),
+            "generated admission policy must bound fallback reads with exact terminal responses",
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "generated admission policy must bound fallback reads with exact terminal responses"
+    )]
+    fn generated_fallback_policy_rejects_swapped_terminal_mappings() {
+        assert_generated_fallback_policy(
+            r#"AdmissionDecision::ReadBodyBeforeFallback {
+                completion: ResponseEgressCompletion::empty(),
+                grant: IngressGrant::empty(),
+                max_body_bytes: FALLBACK_INGRESS_BODY_BYTES,
+                on_exceeded: BufferedIngressResponse::text(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request timeout\n",
+                ),
+                on_timeout: BufferedIngressResponse::text(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large\n",
+                ),
+            }
+            const FALLBACK_INGRESS_BODY_BYTES: usize = 4 * 1024;
+            on_exceeded: BufferedIngressResponse::text(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large\n",
+                ),
+            on_timeout: BufferedIngressResponse::text(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request timeout\n",
+                ),"#,
+        );
+    }
+
+    fn assert_generated_axum_entrypoint(project_dir: &Path) {
+        let axum_cargo =
+            fs::read_to_string(project_dir.join("crates/demo-app-adapter-axum/Cargo.toml"))
+                .expect("read generated axum Cargo.toml");
+        let parsed: toml::Value =
+            toml::from_str(&axum_cargo).expect("parse generated Axum Cargo.toml");
+        let features = parsed
+            .get("features")
+            .and_then(toml::Value::as_table)
+            .expect("generated native features");
+        for feature in [
+            "aws-appconfig-agent",
+            "aws-secrets-manager",
+            "aws-dynamodb",
+            "aws-dynamodb-records",
+            "celld-kv",
+            "celld-records",
+        ] {
+            assert!(
+                features.get("celld-config").is_none(),
+                "the store service has no config provider"
+            );
+            assert_eq!(
+                features.get(feature),
+                Some(&toml::Value::Array(vec![toml::Value::String(format!(
+                    "edgezero-adapter-axum/{feature}"
+                ))])),
+                "incorrect generated native forwarding for {feature}"
+            );
+        }
+        assert_eq!(
+            features.get("default"),
+            Some(&toml::Value::Array(Vec::new())),
+            "native providers must be opt-in"
+        );
+        assert_eq!(
+            features.get("aws-stores"),
+            Some(&toml::Value::Array(vec![
+                toml::Value::String("aws-appconfig-agent".to_owned()),
+                toml::Value::String("aws-secrets-manager".to_owned())
+            ])),
+            "AWS alias membership must not acquire other providers"
+        );
+        let axum_main =
+            fs::read_to_string(project_dir.join("crates/demo-app-adapter-axum/src/main.rs"))
+                .expect("read axum main.rs");
+        assert!(
+            !axum_main.contains("process::exit")
+                && !axum_main.contains("EdgeZeroAxumService")
+                && !axum_main.contains("into_axum_response")
+                && axum_main.contains("run_generated_app::<demo_app_core::App>()"),
+            "generated Axum entrypoint must use the connection-owning runner",
+        );
+    }
+
+    fn assert_generated_cloudflare_entrypoint(project_dir: &Path) {
+        let entrypoint =
+            fs::read_to_string(project_dir.join("crates/demo-app-adapter-cloudflare/src/lib.rs"))
+                .expect("read Cloudflare lib.rs");
+        assert!(
+            entrypoint.contains("run_app::<demo_app_core::App>(req, env, ctx).await")
+                && !entrypoint.contains("from_core_response"),
+            "generated Cloudflare entrypoint must use the context-owning runner",
+        );
+        let manifest = fs::read_to_string(
+            project_dir.join("crates/demo-app-adapter-cloudflare/wrangler.toml"),
+        )
+        .expect("read Cloudflare wrangler.toml");
+        let parsed: toml::Value = toml::from_str(&manifest).expect("parse Wrangler manifest");
+        let date = parsed
+            .get("compatibility_date")
+            .and_then(toml::Value::as_str)
+            .expect("Cloudflare compatibility date");
+        let flags = parsed
+            .get("compatibility_flags")
+            .and_then(toml::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for (required, default_from) in [
+            ("enable_request_signal", "2026-11-17"),
+            ("enable_weak_ref", "2025-05-05"),
+            ("cache_option_enabled", "2024-11-11"),
+        ] {
+            assert!(
+                date >= default_from || flags.iter().any(|flag| flag.as_str() == Some(required)),
+                "generated Cloudflare manifest must enable {required}"
+            );
+        }
+    }
+
+    fn assert_generated_fastly_entrypoint(project_dir: &Path) {
+        let entrypoint =
+            fs::read_to_string(project_dir.join("crates/demo-app-adapter-fastly/src/main.rs"))
+                .expect("read fastly main.rs");
+        assert!(
+            entrypoint.contains("reason ="),
+            "adapter attributes must carry a reason for allow_attributes_without_reason",
+        );
+        assert!(
+            !entrypoint.contains("#[fastly::main]")
+                && !entrypoint.contains("Request")
+                && !entrypoint.contains("Response")
+                && entrypoint.contains("pub fn main() -> Result<(), fastly::Error>")
+                && entrypoint.contains("run_app::<demo_app_core::App>()"),
+            "generated Fastly entrypoint must let EdgeZero own request receipt and response delivery",
+        );
+    }
+
+    fn assert_generated_spin_entrypoint(project_dir: &Path) {
+        let entrypoint =
+            fs::read_to_string(project_dir.join("crates/demo-app-adapter-spin/src/lib.rs"))
+                .expect("read Spin lib.rs");
+        assert!(
+            !entrypoint.contains("IntoResponse")
+                && !entrypoint.contains("SpinFullResponse")
+                && !entrypoint.contains("FullBody")
+                && entrypoint.contains("anyhow::Result<edgezero_adapter_spin::SpinResponse>")
+                && entrypoint.contains("run_app::<demo_app_core::App>(req)"),
+            "generated Spin entrypoint must return EdgeZero's raw WASIp3 response type",
+        );
+    }
+
+    fn assert_generated_core_lifecycle(project_dir: &Path) {
+        let core_lib = fs::read_to_string(project_dir.join("crates/demo-app-core/src/lib.rs"))
+            .expect("read core lib.rs");
+        assert!(
+            core_lib.contains("configure = crate::configure_app"),
+            "generated app macro must install the lifecycle configuration callback",
+        );
+        assert!(
+            core_lib.contains("fn configure_app(app: &mut EdgeZeroApp) -> Result<(), EdgeError>")
+                && core_lib.contains("Ok(())"),
+            "generated lifecycle configuration must propagate initialization failures",
+        );
+        assert!(
+            core_lib.contains("set_ingress_admission_policy"),
+            "generated app must configure ingress admission",
+        );
+        let memory_behavior_tests = [
+            "platform_memory_startup_accepts_fit",
+            "platform_memory_startup_preserves_primary_excess",
+            "platform_memory_startup_preserves_stack_excess",
+            "platform_memory_startup_keeps_indeterminate_distinct_from_fit",
+            "platform_memory_startup_preserves_validation_error",
+            "platform_memory_validation_accounts_for_both_stack_shapes",
+        ];
+        assert!(
+            core_lib.contains("platform_memory_startup(app.platform())")
+                && core_lib.contains("platform.validate_memory_envelope(envelope)")
+                && core_lib.contains("MemoryEnvelopeValidation::Fits")
+                && core_lib.contains("MemoryEnvelopeValidation::Exceeds")
+                && core_lib.contains("MemoryEnvelopeValidation::Indeterminate")
+                && core_lib.contains("PlatformMemoryStartupError::UnsupportedValidationOutcome")
+                && memory_behavior_tests
+                    .into_iter()
+                    .all(|test_name| core_lib.contains(test_name))
+                && !core_lib.contains("Semaphore")
+                && !core_lib.contains("set_ingress_concurrency"),
+            "generated app must carry typed memory startup behavior without adding a concurrency gate",
+        );
+        assert!(
+            core_lib.contains("completion: ResponseEgressCompletion::empty()")
+                && core_lib.contains("grant: IngressGrant::empty()")
+                && !core_lib.contains("ResponsePermit")
+                && !core_lib.contains("AdmissionLease")
+                && !core_lib.contains("ResponseEgressCompletion::late_bound")
+                && !core_lib.contains("set_detached_response_egress_decision_factory"),
+            "generated apps must use the minimal core-owned lifecycle defaults",
+        );
+        assert!(
+            core_lib.contains(
+                "EdgeZeroApp::build::<super::App>(edgezero_core::PlatformMetadata::default())"
+            ),
+            "generated tests must handle fallible application assembly",
+        );
+        assert_generated_fallback_policy(&core_lib);
+    }
+
+    fn assert_generated_outbound_handler(project_dir: &Path) {
         let handlers = fs::read_to_string(project_dir.join("crates/demo-app-core/src/handlers.rs"))
             .expect("read handlers.rs");
+        assert!(
+            handlers.contains("ctx.take_ingress_grant().is_some()")
+                && !handlers.contains("AdmissionLease")
+                && !handlers.contains("install_response_permit"),
+            "generated admission handler must demonstrate one-time grant consumption without a fake permit",
+        );
         assert!(
             handlers.contains("pub async fn stream() -> Result<Response, EdgeError>"),
             "stream handler must be fallible, not panic via expect()",
@@ -1389,28 +2572,264 @@ mod tests {
             handlers.contains(".into_response()"),
             "handler tests must use the fallible IntoResponse pattern",
         );
-
-        let axum_main =
-            fs::read_to_string(project_dir.join("crates/demo-app-adapter-axum/src/main.rs"))
-                .expect("read axum main.rs");
         assert!(
-            !axum_main.contains("process::exit"),
-            "axum host entrypoint must return Result, not call process::exit",
+            handlers.contains("HttpClient::with_client(TestOutboundClient::default())"),
+            "generated tests must execute the portable outbound client",
+        );
+        assert!(
+            handlers.contains("fn generated_outbound_http_smoke()"),
+            "generated core must contain the outbound smoke sentinel",
+        );
+        for required in [
+            ".response_decoding(ResponseDecoding::Original)",
+            ".with_proxy_marker(false)",
+            ".cache_policy(",
+            ".max_request_body_bytes(",
+            ".max_encoded_response_bytes(",
+            ".max_decoded_response_bytes(",
+            ".max_response_bytes(",
+            ".max_response_header_bytes(",
+            ".max_response_header_count(",
+            ".max_chunk_bytes(",
+            ".max_brotli_window_bits(",
+            ".max_decoder_bytes(",
+            ".timeout(",
+            "send_all_until(",
+            "map_err(|failure| failure.into_parts().0)",
+            "OutboundBatchTermination::Completed",
+            "OutboundBatchTermination::Cutoff",
+            "OutboundBatch::from_driver",
+            "OutboundBatchDriverEvent::Item {",
+            "OutboundCollectedSlot::AlreadyDelivered",
+            "OutboundCollectedSlot::Resolved",
+            "OutboundCollectedSlot::Unresolved",
+            "OutboundPreparedBatch",
+            "BodyPayload::Stream",
+            "let (payload, body_owner) = response.into_body().into_parts();",
+            "fn progress(&self) -> Rc<dyn OutboundProgressRuntime>",
+            "Rc::new(IndependentOutboundProgress)",
+            "OutboundDispatchRequest",
+            "OutboundHead::new",
+            "request.into_parts()",
+            "batch.into_slots()",
+            "OutboundExchangeOwner::new",
+            "let completed_at = self.time.clock().now();",
+            "time: OutboundTime",
+            "self.time.clone()",
+            "generated_outbound_client_retains_its_clock_in_responses",
+            "scripted_batch_preserves_receipts_through_mixed_collection",
+            "scripted_batch_cutoff_retains_only_earlier_completions",
+            "scripted_batch_expired_cutoff_keeps_preflight_outcomes",
+            "OutboundBatchDriverEvent::Cutoff",
+            "OutboundBatch::cutoff(context)",
+            "FanoutSlotOutcome::Unresolved",
+            "OutboundCachePolicy::Bypass",
+            "slot.elapsed",
+        ] {
+            assert!(
+                handlers.contains(required),
+                "generated outbound example must contain `{required}`",
+            );
+        }
+        assert!(
+            !handlers.contains(".send_all("),
+            "generated outbound example must not retain the removed send_all API",
+        );
+        assert!(
+            !handlers.contains("max_brotli_decoder_bytes")
+                && !handlers.contains("MAX_BROTLI_DECODER_BYTES"),
+            "generated outbound example must use the generalized decoder budget",
+        );
+        assert!(
+            handlers.contains("ResponseEgressDeadline::after(RESPONSE_EGRESS_BUDGET)")
+                && !handlers.contains(concat!("ResponseEgressDeadline::", "new(")),
+            "generated responses must use an egress-start-relative deadline",
+        );
+        assert!(
+            handlers.contains(".variable(\"API_BASE_URL\")"),
+            "generated handlers must read runtime variables through the request context",
+        );
+    }
+
+    fn assert_generated_route_and_provider_manifests(project_dir: &Path) {
+        let manifest =
+            fs::read_to_string(project_dir.join("edgezero.toml")).expect("read edgezero.toml");
+        assert!(
+            manifest.contains("[[environment.variables]]\nname = \"API_BASE_URL\""),
+            "generated manifest must declare the upstream runtime variable",
+        );
+        assert!(
+            manifest.contains("path = \"/admission\"")
+                && manifest.contains("class = \"diagnostic\""),
+            "generated manifest must wire the admission diagnostic class",
+        );
+        assert!(
+            manifest.contains("path = \"/fanout\"") && manifest.contains("class = \"outbound\""),
+            "generated manifest must wire the outbound fanout class",
         );
 
-        let fastly_main =
-            fs::read_to_string(project_dir.join("crates/demo-app-adapter-fastly/src/main.rs"))
-                .expect("read fastly main.rs");
+        let spin_manifest =
+            fs::read_to_string(project_dir.join("crates/demo-app-adapter-spin/spin.toml"))
+                .expect("read spin.toml");
         assert!(
-            fastly_main.contains("reason ="),
-            "adapter attributes must carry a reason for allow_attributes_without_reason",
+            spin_manifest.contains("allowed_outbound_hosts = [\"https://*:*\"]"),
+            "generated Spin hosts must default to HTTPS only",
         );
+    }
+
+    /// Walker regression guarding the class of bug that shipped
+    /// `service_id = ""` in `fastly.toml.hbs` for months undetected.
+    ///
+    /// Every `*.toml.hbs` scaffold template that goes through
+    /// `provision --local` is checked for empty-string placeholders on
+    /// keys that provision would upsert. A `key = ""` line at the top
+    /// of the template gets past `write_baseline_to_disk` (skips
+    /// existing files) and reaches the emitted project's manifest
+    /// unchanged -- the synthesiser's "omit key until real" invariant
+    /// is silently bypassed. Any template that intentionally ships a
+    /// blank value must comment the line (`# key = ""`) or add an
+    /// exception below with an explicit reason.
+    ///
+    /// Rule: for every non-comment, non-blank line of the form
+    /// `<key> = ""` (double or single quotes, optional whitespace),
+    /// flag it. `authors = [""]` (empty-string-in-array, standard Cargo
+    /// idiom) is allowed because `[...]` is the containing token, not
+    /// `""`.
+    #[test]
+    fn adapter_hbs_templates_have_no_empty_string_placeholders() {
+        // Resolve the workspace root from CARGO_MANIFEST_DIR
+        // (crates/edgezero-cli) -> ../..
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .to_path_buf();
+
+        let mut offenders: Vec<String> = Vec::new();
+        let crates_dir = workspace_root.join("crates");
+        walk_toml_templates(&crates_dir, &mut |path, body| {
+            for (idx, raw_line) in body.lines().enumerate() {
+                let trimmed = raw_line.trim_start();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                // `key = ""` or `key = ''` (permit optional spaces
+                // around the =). Bail on any array / table forms.
+                let empty_double = trimmed.contains("= \"\"") || trimmed.ends_with("=\"\"");
+                let empty_single = trimmed.contains("= ''") || trimmed.ends_with("=''");
+                if empty_double || empty_single {
+                    offenders.push(format!(
+                        "{}:{} — `{}`",
+                        path.display(),
+                        idx + 1,
+                        raw_line.trim_end()
+                    ));
+                }
+            }
+        });
+
+        assert!(
+            offenders.is_empty(),
+            "Template hygiene violation: `key = \"\"` lines below would ship as empty placeholders through `provision --local` because write_baseline_to_disk skips existing files. Comment the line, remove it, or fill in a real default:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Depth-first walk of every `*.toml.hbs` file under `root`. Skips
+    /// `target/` and `.git/` on principle even though they shouldn't
+    /// contain templates. Reads each hit into memory and invokes
+    /// `visit(path, body)`. Non-toml `.hbs` files are ignored -- only
+    /// TOML has the "root scalar becomes nested under a header on
+    /// re-emit" class of bug and only TOML has empty-placeholder
+    /// semantics we care about.
+    fn walk_toml_templates(root: &Path, visit: &mut dyn FnMut(&Path, &str)) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if path.is_dir() {
+                if name_str == "target" || name_str == ".git" {
+                    continue;
+                }
+                walk_toml_templates(&path, visit);
+                continue;
+            }
+            if name_str.ends_with(".toml.hbs")
+                && let Ok(body) = fs::read_to_string(&path)
+            {
+                visit(&path, &body);
+            }
+        }
+    }
+
+    /// Hard-cutoff guard: NO scaffold template may reclaim a
+    /// provision-owned adapter manifest. The synthesiser is the single
+    /// writer for `axum.toml` / `wrangler.toml` / `fastly.toml` /
+    /// `spin.toml` / `runtime-config.toml`; a `*.toml.hbs` reintroducing
+    /// one would resurrect the templated-manifest path the cutoff removed
+    /// (and could ship stale/placeholder values the synthesiser omits).
+    #[test]
+    fn no_template_reclaims_a_provision_owned_manifest() {
+        const FORBIDDEN: &[&str] = &[
+            "axum.toml.hbs",
+            "wrangler.toml.hbs",
+            "fastly.toml.hbs",
+            "spin.toml.hbs",
+            "runtime-config.toml.hbs",
+        ];
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .to_path_buf();
+
+        let mut offenders: Vec<String> = Vec::new();
+        walk_toml_templates(&workspace_root.join("crates"), &mut |path, _body| {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && FORBIDDEN.contains(&name)
+            {
+                offenders.push(path.display().to_string());
+            }
+        });
+        assert!(
+            offenders.is_empty(),
+            "scaffold templates must not reclaim a provision-owned manifest (the synthesiser is \
+             the single writer); offenders: {offenders:?}"
+        );
+    }
+
+    fn assert_generated_sources_are_lint_clean(project_dir: &Path) {
+        assert_generated_core_lifecycle(project_dir);
+        assert_generated_outbound_handler(project_dir);
+        assert_generated_route_and_provider_manifests(project_dir);
+        assert_generated_axum_entrypoint(project_dir);
+        assert_generated_cloudflare_entrypoint(project_dir);
+        assert_generated_fastly_entrypoint(project_dir);
+        assert_generated_spin_entrypoint(project_dir);
     }
 
     #[test]
     fn generate_new_scaffolds_workspace_layout() {
-        let _path_lock = path_mutation_guard().lock().expect("path guard");
+        // Serialise PATH mutation against config.rs's push-shim tests
+        // (both run in the same edgezero-cli test binary and mutate
+        // `$PATH`). The shared `PathPrepend` guard does its own
+        // `unsafe env::set_var`; holding this crate-wide mutex for the
+        // override's lifetime keeps the two callsites from interleaving
+        // their PATH restores.
+        #[cfg(unix)]
+        let _path_lock = path_mutation_guard()
+            .lock()
+            .expect("PATH mutation guard poisoned");
+
         let temp = TempDir::new().expect("temp dir");
+        // Resolve the REAL git binary BEFORE the PATH stub goes in
+        // so `assert_scaffold_workspace`'s git-check-ignore probe
+        // can bypass the stub script that swallows all git calls.
+        let real_git = resolve_real_git_path();
+
         let bin_dir = temp.path().join("bin");
         write_git_stub(&bin_dir);
         let _path_guard = PathOverride::new(&bin_dir);
@@ -1424,10 +2843,29 @@ mod tests {
 
         let project_dir = temp.path().join("demo-app");
         assert_scaffold_files(&project_dir);
-        assert_scaffold_workspace(&project_dir);
+        assert_scaffold_workspace(&project_dir, real_git.as_deref());
         assert_scaffold_app_config(&project_dir);
         assert_scaffold_crate_lints(&project_dir);
         assert_scaffold_cli_full_command_set(&project_dir);
+    }
+
+    /// Look up the current-PATH `git` binary and return an absolute
+    /// path. Returns None on platforms where `which` isn't available
+    /// or the lookup fails - the caller then skips the git-based
+    /// probe so the surrounding test still runs.
+    fn resolve_real_git_path() -> Option<PathBuf> {
+        use std::process::Command;
+        let output = Command::new("which").arg("git").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let path = String::from_utf8(output.stdout).ok()?;
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
     }
 
     /// The scaffolded `<name>-cli` must
@@ -1511,10 +2949,13 @@ mod tests {
         );
 
         // Typed dispatch — the whole reason a downstream CLI
-        // exists. Raw push/validate would defeat the point.
+        // exists. Raw push/validate would defeat the point. Provision
+        // routes through the typed variant so #[secret] fields on the
+        // downstream config reach adapter provision_typed impls.
         for call in [
             "run_config_push_typed::<DemoAppConfig>",
             "run_config_validate_typed::<DemoAppConfig>",
+            "run_provision_typed::<DemoAppConfig>",
             "edgezero_cli::run_auth",
             "edgezero_cli::run_config_gc",
             "edgezero_cli::run_provision",
@@ -1529,5 +2970,268 @@ mod tests {
                 "<name>-cli main.rs must dispatch via `{call}`: {main}"
             );
         }
+        // Negative: the untyped variant must not survive template
+        // regeneration — the whole point was to eliminate the
+        // bypass where scaffolded CLIs would silently skip typed
+        // secret writeback.
+        assert!(
+            !main.contains("edgezero_cli::run_provision(&args)"),
+            "<name>-cli main.rs must NOT call untyped run_provision: {main}"
+        );
+    }
+
+    /// after `generate_new` returns, every adapter declared
+    /// in the generated `edgezero.toml` must have already run its
+    /// local-mode `provision`, so the Cloudflare and Spin per-crate
+    /// files (synthesised platform manifests + `.env`-style line
+    /// writers) exist on disk without a second command.
+    #[test]
+    fn generate_new_provisions_cloudflare_and_spin_scaffold_artifacts() {
+        let temp = TempDir::new().expect("temp dir");
+
+        let args = NewArgs {
+            name: "demo-app".into(),
+            dir: Some(temp.path().to_string_lossy().into_owned()),
+        };
+
+        generate_new(&args).expect("scaffold succeeds");
+
+        let project_dir = temp.path().join("demo-app");
+        let cf_crate = project_dir.join("crates/demo-app-adapter-cloudflare");
+        let spin_crate = project_dir.join("crates/demo-app-adapter-spin");
+        let axum_crate = project_dir.join("crates/demo-app-adapter-axum");
+
+        let tracked: toml::Value =
+            toml::from_str(&fs::read_to_string(project_dir.join("edgezero.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            tracked["adapters"]["spin"]["adapter"]["allowed_outbound_hosts"][0].as_str(),
+            Some("https://*:*")
+        );
+        let spin: toml::Value =
+            toml::from_str(&fs::read_to_string(spin_crate.join("spin.toml")).unwrap()).unwrap();
+        assert!(
+            spin["component"]
+                .as_table()
+                .unwrap()
+                .values()
+                .all(|component| component["allowed_outbound_hosts"][0].as_str()
+                    == Some("https://*:*"))
+        );
+
+        assert!(
+            cf_crate.join("wrangler.toml").exists(),
+            "cloudflare wrangler.toml must be synthesised at scaffold time"
+        );
+        assert!(
+            cf_crate.join(".dev.vars").exists(),
+            "cloudflare .dev.vars must be created at scaffold time (line writer)"
+        );
+        assert!(
+            spin_crate.join("spin.toml").exists(),
+            "spin spin.toml must be synthesised at scaffold time"
+        );
+        assert!(
+            spin_crate.join("runtime-config.toml").exists(),
+            "spin runtime-config.toml must be synthesised at scaffold time"
+        );
+        assert!(
+            spin_crate.join(".env").exists(),
+            "spin per-crate .env must be created at scaffold time (line writer)"
+        );
+
+        // Regression: ALL FIVE adapter manifests are now generated
+        // ONLY by scaffold-time provision — the scaffold templates
+        // were removed to prevent divergence with the synthesisers
+        // (`write_baseline_to_disk` skips existing files, so a
+        // scaffold-written manifest would silently override the
+        // synth output at `edgezero new` while the synth output
+        // would win on a clean clone). Assert each manifest exists
+        // AND carries the `# edgezero-provision: v1` header the
+        // synthesiser emits (proving it came from provision and
+        // not a scaffold template).
+        for manifest in [
+            axum_crate.join("axum.toml"),
+            cf_crate.join("wrangler.toml"),
+            fastly_crate_path(&project_dir).join("fastly.toml"),
+            spin_crate.join("spin.toml"),
+            spin_crate.join("runtime-config.toml"),
+        ] {
+            let body = fs::read_to_string(&manifest)
+                .unwrap_or_else(|err| panic!("read {}: {err}", manifest.display()));
+            assert!(
+                body.starts_with("# edgezero-provision: v1\n"),
+                "scaffolded {} must carry the synthesiser's `# edgezero-provision: v1` \
+                 header, proving it came from provision and not a scaffold template: \
+                 {body}",
+                manifest.display()
+            );
+        }
+
+        // Byte-equality regression: for every generated manifest,
+        // deleting the scaffold artefact and re-running
+        // `provision --local` must reproduce the ORIGINAL bytes.
+        // That is exactly the "single source of truth" invariant:
+        // `edgezero new`'s provision loop and a clean-clone
+        // `provision --local` write identical output. The
+        // scaffold/synthesis divergence — most severely on Spin, where
+        // the scaffold template pointed at `<crate>_adapter_spin.wasm`
+        // and the synth pointed at `<app>.wasm` (a non-existent
+        // artefact) — is exactly what this asserts against.
+        assert_regenerated_manifests_match_baseline(&project_dir);
+    }
+
+    fn fastly_crate_path(project_dir: &Path) -> PathBuf {
+        project_dir.join("crates/demo-app-adapter-fastly")
+    }
+
+    /// Mirrors the scaffolded `<Name>Config` struct so the clean-clone
+    /// regeneration below can drive the TYPED provision entry point --
+    /// the one a generated `<app>-cli` actually calls. Fields match
+    /// `templates/app/name.toml.hbs`; `#[secret] api_token` ships
+    /// commented out in the scaffold, so there are no secret fields.
+    #[derive(Debug, serde::Deserialize, serde::Serialize, validator::Validate)]
+    #[serde(deny_unknown_fields)]
+    struct ScaffoldConfig {
+        #[validate(length(min = 1_u64))]
+        greeting: String,
+        service: ScaffoldServiceConfig,
+    }
+
+    #[derive(Debug, serde::Deserialize, serde::Serialize, validator::Validate)]
+    #[serde(deny_unknown_fields)]
+    struct ScaffoldServiceConfig {
+        timeout_ms: u64,
+    }
+
+    impl AppConfigMeta for ScaffoldConfig {
+        fn secret_fields() -> Vec<SecretField> {
+            Vec::new()
+        }
+    }
+
+    /// For each provision-generated adapter manifest, snapshot the
+    /// scaffold-time bytes, delete the file, re-run
+    /// `provision --adapter <id> --local`, and assert the bytes
+    /// come back byte-identical.
+    ///
+    /// Drives the TYPED entry point (`run_provision_typed`), which is
+    /// what a generated `<app>-cli` invokes -- the untyped path skips
+    /// the app-config load, typed validation, and `provision_typed`
+    /// dispatch, so using it here would leave the generated project's
+    /// real provisioning flow untested from clean-clone state.
+    fn assert_regenerated_manifests_match_baseline(project_dir: &Path) {
+        let manifest_path = project_dir.join("edgezero.toml");
+
+        for (adapter_id, files) in [
+            ("axum", vec!["crates/demo-app-adapter-axum/axum.toml"]),
+            (
+                "cloudflare",
+                vec!["crates/demo-app-adapter-cloudflare/wrangler.toml"],
+            ),
+            ("fastly", vec!["crates/demo-app-adapter-fastly/fastly.toml"]),
+            (
+                "spin",
+                vec![
+                    "crates/demo-app-adapter-spin/spin.toml",
+                    "crates/demo-app-adapter-spin/runtime-config.toml",
+                ],
+            ),
+        ] {
+            let baselines: Vec<(PathBuf, String)> = files
+                .iter()
+                .map(|rel| {
+                    let full = project_dir.join(rel);
+                    let bytes = fs::read_to_string(&full)
+                        .unwrap_or_else(|err| panic!("read {}: {err}", full.display()));
+                    (full, bytes)
+                })
+                .collect();
+
+            for (full, _) in &baselines {
+                fs::remove_file(full)
+                    .unwrap_or_else(|err| panic!("delete {}: {err}", full.display()));
+            }
+
+            let mut prov_args = ProvisionArgs::default();
+            let owned_id = (*adapter_id).to_owned();
+            prov_args.adapter.clone_from(&owned_id);
+            prov_args.local = true;
+            prov_args.dry_run = false;
+            prov_args.manifest.clone_from(&manifest_path);
+            crate::run_provision_typed::<ScaffoldConfig>(&prov_args).unwrap_or_else(|err| {
+                panic!("typed regenerate provision for `{adapter_id}` failed: {err}")
+            });
+
+            for (full, baseline) in &baselines {
+                let regenerated = fs::read_to_string(full)
+                    .unwrap_or_else(|err| panic!("re-read {}: {err}", full.display()));
+                assert_eq!(
+                    &regenerated,
+                    baseline,
+                    "clean-clone regenerated {} must match scaffold-time bytes exactly \
+                     (single-source invariant): scaffold={baseline:?} regenerated={regenerated:?}",
+                    full.display()
+                );
+            }
+        }
+    }
+
+    /// after `generate_new` returns, the axum adapter's
+    /// local-state directory (`.edgezero/`) and its `.env`
+    /// placeholder file must already exist at the project root,
+    /// courtesy of the scaffold-time provision loop dispatching to
+    /// the axum adapter's local writer.
+    #[test]
+    fn generate_new_provisions_axum_dot_edgezero_env() {
+        let temp = TempDir::new().expect("temp dir");
+
+        let args = NewArgs {
+            name: "demo-app".into(),
+            dir: Some(temp.path().to_string_lossy().into_owned()),
+        };
+
+        generate_new(&args).expect("scaffold succeeds");
+
+        let project_dir = temp.path().join("demo-app");
+        assert!(
+            project_dir.join(".edgezero").is_dir(),
+            ".edgezero/ must exist post-scaffold when axum is in the adapter set"
+        );
+        assert!(
+            project_dir.join(".edgezero/.env").exists(),
+            ".edgezero/.env must be seeded by axum's local provision writer"
+        );
+    }
+
+    /// when any adapter's provision call fails, the error
+    /// bubbles out of the loop with the failing adapter's id, so
+    /// operators can tell WHICH adapter blew up. Exercised via a
+    /// direct call to the helper with a project root that has no
+    /// `edgezero.toml` — `run_provision`'s manifest loader fails
+    /// immediately and the loop wraps the error in
+    /// `GeneratorError::ProvisionFailed { adapter, .. }`.
+    #[test]
+    fn provision_all_selected_adapters_surfaces_adapter_name_on_failure() {
+        let temp = TempDir::new().expect("temp dir");
+        let project_root = temp.path();
+        // Deliberately do NOT create edgezero.toml — `run_provision`
+        // will fail at `ManifestLoader::from_path`.
+        let err = provision_all_selected_adapters(project_root, &["axum".to_owned()])
+            .expect_err("provision must fail without a manifest");
+        let GeneratorError::ProvisionFailed { adapter, reason } = &err else {
+            panic!("expected ProvisionFailed, got {err:?}");
+        };
+        assert_eq!(adapter, "axum", "must name the failing adapter");
+        assert!(
+            !reason.is_empty(),
+            "wrapped reason must carry the underlying error"
+        );
+        // Display string also carries the adapter name.
+        let msg = err.to_string();
+        assert!(
+            msg.contains("axum"),
+            "Display must surface failing adapter name: {msg}"
+        );
     }
 }

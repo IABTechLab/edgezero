@@ -1,9 +1,9 @@
 {
   "fastly": {
-    "version": "16.0.0",
+    "version": "17.3.0",
     "linux_amd64": {
-      "url": "https://github.com/fastly/cli/releases/download/v16.0.0/fastly_v16.0.0_linux-amd64.tar.gz",
-      "sha256": "b1b89112f1f1291ff275393779ffdacba8724ac64091bda0fa6000ae06308459"
+      "url": "https://github.com/fastly/cli/releases/download/v17.3.0/fastly_v17.3.0_linux-amd64.tar.gz",
+      "sha256": "d620cb99c9d8c48cb7573aa91830999a6a9713861dc53653c1a003120ea5c94e"
     }
   },
   "rust_target": "wasm32-wasip1"
