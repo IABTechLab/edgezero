@@ -61,7 +61,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 ## Review Focus
 
 1. **A `Cargo.toml` push that did not set the version,** while the tag is still missing. It must fail without tagging, and re-running the run of the push that set it must tag the right commit, whether the PR was squashed, rebased or merged. Owner: Task 5.
-2. **A stale release PR.** `main` moved after the PR opened, or someone pressed **Update branch**. A re-run must rebuild the branch on the new tip and cut the changelog again, and a PR that is still current must be left alone. Owner: Task 4.
+2. **A stale release PR.** `main` moved after the PR opened, or someone pressed **Update branch**. A re-run must rebuild the branch on the new tip and cut the changelog again. A PR that is still current gets no push, only its body written again, so a body update that failed is repaired. A branch that another push moved is accepted only if it is current. Owner: Task 4.
 3. **Irregular and candidate tags in the version computation.** `v0.0.12-rc-axum.202611.1`, `v1.08.0` and `ts-axum-rc-20261111` must never become the newest tag, and `rc.10` must sort above `rc.9`. Owner: Task 1.
 4. **Shallow checkout without tags.** The default `actions/checkout` fetches no tags. A check against local tags would pass vacuously, so every check reads remote tags. Owner: Tasks 1 and 5.
 5. **The token leaking.** It must never reach a command's arguments, `.git/config` or a log line, and must be sent only to `GITHUB_SERVER_URL`. Owner: Tasks 0 and 1, with a check in each action's tests.
@@ -289,10 +289,12 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
 - [ ] **Step 1: Write the failing tests.**
   - `version_flag_prints_package_version`: `Args::try_parse_from(["edgezero", "--version"])` gives `Err(e)` with `e.kind() == clap::error::ErrorKind::DisplayVersion`, and `e.to_string()` contains `env!("CARGO_PKG_VERSION")`.
   - `healthcheck_keeps_its_service_version_flag`: `Args::try_parse_from(["edgezero", "healthcheck", "--adapter", "fastly", "--service-id", "svc", "--domain", "example.com", "--version", "3"])` is `Ok`, its command is `Command::Healthcheck(args)`, and `args.version == "3"`.
-- [ ] **Step 2: Run them and confirm the first fails.**
-  Run: `cargo test -p edgezero-cli version_flag_prints_package_version healthcheck_keeps_its_service_version_flag`
-  Expected: `version_flag_prints_package_version` fails, because the kind is `UnknownArgument`. The healthcheck test passes before and after.
-- [ ] **Step 3: Add `version` to the command attribute.** Run the tests again. Expected: both pass.
+- [ ] **Step 2: Run them one at a time and confirm the first fails.** `cargo test` takes one name filter, so each test gets its own command. `args` is a module of the library only, so each command runs one test, in the library's test binary.
+  Run: `cargo test -p edgezero-cli version_flag_prints_package_version`
+  Expected: `0 passed; 1 failed`, because the kind is `UnknownArgument`.
+  Run: `cargo test -p edgezero-cli healthcheck_keeps_its_service_version_flag`
+  Expected: `1 passed; 0 failed`.
+- [ ] **Step 3: Add `version` to the command attribute.** Run the same two commands again. Expected: each prints `1 passed; 0 failed`.
 - [ ] **Step 4: Run the script.**
   Run: `.github/actions/set-workspace-version/scripts/set-workspace-version.sh 1.0.2-dev`
   Then run `git diff --stat`. Expected: `Cargo.toml` plus exactly the six lockfiles named in the spec.
@@ -333,7 +335,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
 - Modify: `.github/actions/deploy-core/tests/run.sh` in the three places from Task 2.
 
 **Interfaces:**
-- Consumes: `vc_run_set_workspace_version` from Task 2. From Task 1: `vc_init_credentials`, `vc_is_dev_version`, `vc_newest_tag`, `vc_newest_release_tag`, `vc_next_version`, `vc_next_candidate_number`, `vc_release_core`, `vc_version_gt`, `vc_remote_version_tags`, `vc_remote_ref_sha`, `vc_manifest_at_ref`, `vc_commit_parents`, `vc_find_open_pr`, `vc_list_release_prs`, `vc_open_pr`, `vc_update_pr_body`, `vc_push_lease` and `vc_changelog_section`.
+- Consumes: `vc_run_set_workspace_version` from Task 2. From Task 1: `vc_init_credentials`, `vc_is_dev_version`, `vc_newest_tag`, `vc_newest_release_tag`, `vc_next_version`, `vc_next_candidate_number`, `vc_release_core`, `vc_version_gt`, `vc_remote_version_tags`, `vc_remote_ref_sha`, `vc_manifest_at_ref`, `vc_file_at_ref`, `vc_commit_parents`, `vc_find_open_pr`, `vc_list_release_prs`, `vc_open_pr`, `vc_update_pr_body`, `vc_push_lease` and `vc_changelog_section`.
 - Produces:
   - Inputs: `bump` (required: `patch`, `minor` or `major`), `prerelease` (default `false`), `github-token`, `base-branch` (default `main`), `changelog`, `git-user-name` and `git-user-email`.
   - Outputs: `version` and `pr-url`, written with `append_output`.
@@ -348,17 +350,19 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   - `rejects a bump outside patch, minor and major`: `1.1.0` fails, and nothing is pushed or posted.
   - `rejects a base that is not a development version`: with `main` at `1.1.0`, and again at `1.1.0-rc.1`, the run fails naming that version, and nothing is pushed or posted.
   - `fails while another release PR is open`: the prefix lookup serves an open PR from `release/v1.0.2`. A `minor` run fails naming that PR, with no push.
-  - `returns a current PR and changes nothing`: the remote has `release/v1.1.0` from an earlier run, and the fake serves its open PR. The log has the `head=<owner>:release/v1.1.0` lookup, and no `POST`, `PATCH` or `push`.
+  - `returns a current PR without pushing`: the remote has `release/v1.1.0` from an earlier run, and the fake serves its open PR. The log has the `head=<owner>:release/v1.1.0` lookup and one `PATCH .../pulls/<number>` whose body equals the earlier run's, and no `POST` or `push`.
   - `refreshes a PR that main moved past`: after `release/v1.1.0` and its PR exist, a commit that adds a second `[Unreleased]` entry is pushed to `main`. The run pushes with the lease on the old branch SHA. The new branch's only parent is the new tip, its `[1.1.0]` section has both entries, the log has `PATCH .../pulls/<number>` with the new body and no `POST`, and the job summary says the branch was rebuilt.
+  - `a failed body update is repaired by the next run`: in the setup of the previous test, the fake answers `PATCH .../pulls/<number>` with 500. The run pushes the rebuilt branch and then fails. Run again with the `PATCH` answered 200. The second run's log has no `push` and no `POST`, its `PATCH` body has both entries, and the `pr-url` output is the same PR's URL.
   - `refreshes a PR updated with Update branch`: a merge commit from `main` is pushed on top of `release/v1.1.0`. The run rebuilds the branch as in the previous test.
   - `re-run after a failed PR request replaces the branch and opens the PR`: the remote already has `release/v1.1.0` and there is no open PR. Expect a push with the lease on the existing SHA and one `POST .../pulls`.
-  - `a branch that moves after the lookup is not overwritten`: `FAKE_GIT_BEFORE_PUSH` pushes another commit to `release/v1.1.0`. The push is rejected, the remote keeps that commit, and the run returns the PR the fake serves on the second lookup.
+  - `a competing current branch is accepted`: in the setup of `refreshes a PR that main moved past`, `FAKE_GIT_BEFORE_PUSH` pushes to `release/v1.1.0`, from a second clone, a rebuild like the action's: one commit whose only parent is `main`'s new tip, whose `Cargo.toml` says `1.1.0` and whose `[1.1.0]` section has both entries. The lease rejects this run's push. The remote keeps the other commit, the log has a `PATCH` whose body has both entries and no `POST`, and the `pr-url` output is the PR the fake serves on the second lookup.
+  - `a branch moved without a rebuild fails and keeps the commit`: in the same setup, `FAKE_GIT_BEFORE_PUSH` pushes another commit on top of the old `release/v1.1.0`. The lease rejects this run's push. The run fails with a message that names `release/v1.1.0`, the new SHA and `run the workflow again`. The remote keeps that commit, and the log has no `POST` or `PATCH`.
   - `a 422 on the PR request returns the PR found on the second lookup`
   - `the token stays out of arguments and .git/config`: the git shim and fake `curl` logs have no `ARGV-LEAK`, and `git config --get-regexp extraheader` prints nothing.
   - `the nested call leaves the step outputs alone`: after `minor opens Release v1.1.0`, the file at `GITHUB_OUTPUT` has exactly two lines, `version=1.1.0` and `pr-url=<the PR URL>`.
 - [ ] **Step 2: Run them and confirm they fail.**
   Run: `bash .github/actions/open-release-pr/tests/run.sh`
-- [ ] **Step 3: Implement the script and `action.yml` in the spec's order.** `action.yml` sets `EDGEZERO__GITHUB__API_URL` from `github.api_url`, `EDGEZERO__GITHUB__REPOSITORY` from `github.repository` and `EDGEZERO__GITHUB__TOKEN` from the `github-token` input, as `require-github-environment/action.yml` does. A PR is current when the branch tip, fetched with `--depth 1`, has exactly one parent from `vc_commit_parents` and it equals `vc_remote_ref_sha refs/heads/<base>`.
+- [ ] **Step 3: Implement the script and `action.yml` in the spec's order.** `action.yml` sets `EDGEZERO__GITHUB__API_URL` from `github.api_url`, `EDGEZERO__GITHUB__REPOSITORY` from `github.repository` and `EDGEZERO__GITHUB__TOKEN` from the `github-token` input, as `require-github-environment/action.yml` does. A PR is current when the branch tip, fetched with `--depth 1`, has exactly one parent from `vc_commit_parents` and it equals `vc_remote_ref_sha refs/heads/<base>`. Step 9 reads the branch SHA, the base tip and the PR again before applying that check. One function builds the body for steps 5 and 8 from the first line `<choice>: <T> to <V>` and a changelog file. Step 5 passes it the changelog from `vc_file_at_ref <branch SHA> <changelog>`.
 - [ ] **Step 4: Run the tests and confirm they pass,** then run `bash .github/actions/deploy-core/tests/run.sh`.
 - [ ] **Step 5: Commit.**
   `git add .github/actions && git commit -m "Add open-release-pr action"`
@@ -454,6 +458,9 @@ This task is done by an org admin, before Task 8's workflows merge. It produces 
   Expected: the two branch rulesets plus the two tag rulesets.
   Run: `gh api repos/IABTechLab/edgezero/environments/release --jq .deployment_branch_policy` and `gh api repos/IABTechLab/edgezero/environments/release/deployment-branch-policies --jq '.branch_policies[].name'`
   Expected: `custom_branch_policies` is `true`, and the only policy is `main`.
+- [ ] **Step 5: Apply the approval count from the fork trial.** This step waits for Task 10 step 2. If the App's PRs needed one approval there, change nothing. If they needed two, untick **Require an additional approval for unattributed Copilot pull requests** in the `main` ruleset, as spec decision 4 says. That keeps the owner's one-maintainer choice, and it also drops the extra approval for Copilot's unattributed PRs.
+  Run: `gh api repos/IABTechLab/edgezero/rulesets/13333642 --jq '.rules[] | select(.type == "pull_request") | .parameters.require_extra_approval_for_unattributed_changes'`
+  Expected: `true` after a one-approval trial, `false` after a two-approval trial.
 
 ### Task 8: EdgeZero release workflows
 
@@ -515,12 +522,12 @@ This task is manual and produces no code. It needs an account or organization wh
   Expected:
   - `release-prepare.yml` refreshes the lockfiles on a fresh runner with an empty Cargo cache, and the PR's `--locked` checks pass.
   - The required checks on the PR start without an approval.
-  - Record how many approvals the App-opened `Release v1.1.0-rc.1` and `Start 1.1.1-dev development` PRs need before they can merge. If either needs two, put that in the release guide and tell the owner, because decision 4 lets one maintainer release alone.
+  - Record how many approvals the App-opened `Release v1.1.0-rc.1` and `Start 1.1.1-dev development` PRs need before they can merge. GitHub documents `require_extra_approval_for_unattributed_changes` only for PRs Copilot opens without a person, so expect one. If either needs two, untick the setting in the fork's ruleset and check that the next App PR then merges with one approval. Record that in the second PR's description, so Task 7 step 5 makes the same change on EdgeZero and the release guide states it.
   - `release.yml` creates the lightweight tag `v1.1.0-rc.1` on the squash commit and a GitHub prerelease, and opens `Start 1.1.1-dev development`, whose checks also start on their own.
   - `release-tag-guard.yml` passes.
   - Merge the bump PR, then cut a second candidate the same way. Expected: `Release v1.1.0-rc.2`, tagged after it merges, followed by `Start 1.1.1-dev development` again. Merge that bump PR too.
 - [ ] **Step 3: Refresh a stale release PR.** Dispatch `release-prepare.yml` with `minor`. It opens `Release v1.1.0`. Merge another PR that adds a changelog entry, so the release PR falls behind `main`. Dispatch `release-prepare.yml` with `minor` again.
-  Expected: the same PR is rebuilt on the new tip, its `[1.1.0]` section has the new entry, and dispatching once more changes nothing. Squash-merge it. `release.yml` tags `v1.1.0`, creates a release whose notes equal the section, and opens `Start 1.1.1-dev development` from the replaced branch.
+  Expected: the same PR is rebuilt on the new tip, its `[1.1.0]` section has the new entry, and dispatching once more pushes nothing and leaves the PR's body as it was. Squash-merge it. `release.yml` tags `v1.1.0`, creates a release whose notes equal the section, and opens `Start 1.1.1-dev development` from the replaced branch.
 - [ ] **Step 4: Re-run.**
   - Re-run `release.yml`. Expected: no new tag, release or PR.
   - Before merging the bump PR, dispatch `release-prepare.yml` with `patch`. Expected: it fails because `main` says `1.1.0`, and nothing is pushed. Then merge the bump PR.
@@ -535,7 +542,7 @@ This task is manual and produces no code. It needs an account or organization wh
   - Try to move or delete `v1.1.0`. Expected: rejected.
   - Disable the creation ruleset, push `v9.9.9` on a commit that says `1.1.2-dev`, then enable the ruleset again. Expected: `release-tag-guard.yml` fails.
   - Dispatch `release-prepare.yml` on a branch other than `main`. Expected: its job is skipped by `if: github.ref == 'refs/heads/main'`, so nothing runs. A skip doesn't test the environment.
-  - Test the environment separately: on a branch other than `main`, add a throwaway workflow whose only job declares `environment: release` with no `if`, and dispatch it there. Expected: the `release` environment's branch policy rejects the job. Delete the workflow afterwards.
+  - Test the environment separately, with a push trigger, because `workflow_dispatch` runs only workflows that already exist on the default branch. Create a branch `env-probe` from the fork's `main`, and add a throwaway workflow that runs `on: push` for `env-probe` only, whose only job declares `environment: release` with no `if`. Push the branch. Expected: the run fails at the `release` environment's branch policy before any step of the job runs. Delete the branch afterwards.
 
 ### Task 11: The first release through the process
 
