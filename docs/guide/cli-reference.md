@@ -804,6 +804,10 @@ exit, see [`build`](#results)), and on a crash. Treat it as a failure.
 `--help` is handled by clap before `--format` is read: it prints clap's text to
 stdout and exits `0`, with no envelope.
 
+With stdout closed (`>&-`), writes to it are silently dropped, so a command
+that succeeds still exits `0` with no envelope. Keep stdout open when you
+need the result.
+
 The routing relies on the EdgeZero logger (`edgezero_cli::init_cli_logger()`).
 A downstream CLI that installs a different logger, such as `simple_logger`,
 which writes every level to stdout, will put log lines on stdout and break the
@@ -824,13 +828,13 @@ one-document rule.
 The `result` above is shortened; the full shape of each command's result is
 listed under [Results](#results).
 
-| Key              | Type           | Meaning                                                                                                                                                                                                                                      |
-| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version` | integer        | Version of the JSON surface. Currently `1`.                                                                                                                                                                                                  |
-| `command`        | string         | The command, spelled as typed: `active-version`, `auth status`, `build`, `config gc`, `config validate`, `deploy`, `healthcheck`, `provision`, `rollback`.                                                                                   |
-| `ok`             | boolean        | `true` exactly when the process exits `0`.                                                                                                                                                                                                   |
-| `result`         | object or null | Never null when `ok` is `true`. When `ok` is `false` it holds the partial result if the command still measured something (an unhealthy healthcheck, a partly failed `config gc`, an unauthenticated `auth status`), and is `null` otherwise. |
-| `error`          | object or null | `null` exactly when `ok` is `true`; otherwise `{ "message": string }`, the same message printed to stderr.                                                                                                                                   |
+| Key              | Type           | Meaning                                                                                                                                                                                                                                                                                                                                      |
+| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version` | integer        | Version of the JSON surface. Currently `1`.                                                                                                                                                                                                                                                                                                  |
+| `command`        | string         | The command, spelled as typed: `active-version`, `auth status`, `build`, `config gc`, `config validate`, `deploy`, `healthcheck`, `provision`, `rollback`.                                                                                                                                                                                   |
+| `ok`             | boolean        | `true` exactly when the process exits `0`.                                                                                                                                                                                                                                                                                                   |
+| `result`         | object or null | Never null when `ok` is `true`. When `ok` is `false` it holds the partial result if the command still measured something (an unhealthy healthcheck, a partly failed `config gc`, an unauthenticated `auth status`, a `deploy` that failed after a version existed, a `provision` that failed after some steps ran), and is `null` otherwise. |
+| `error`          | object or null | `null` exactly when `ok` is `true`; otherwise `{ "message": string }`, the same message printed to stderr.                                                                                                                                                                                                                                   |
 
 Every key listed for a result is always present: an unknown value is `null`,
 never a missing key, and an empty list is `[]`. Durations are whole seconds in
@@ -992,6 +996,10 @@ A transport failure (curl exiting non-zero) does not reset `status_code`: `503`
 then a connection error reports `503`. curl's `000` does, giving `null`; the
 text output prints that as `status-code=0`, as before.
 
+A missing `curl` is a transport failure on every attempt, not a missing
+result: the probe reports `healthy: false`, `status_code: null` and the
+attempts it made, and `error.message` says `curl` was not found.
+
 **`rollback`**
 
 | Key              | Type    | Nullable | Meaning                                                          |
@@ -1003,10 +1011,11 @@ text output prints that as `status-code=0`, as before.
 
 **`provision`**
 
-| Key       | Type    | Nullable | Meaning                         |
-| --------- | ------- | -------- | ------------------------------- |
-| `dry_run` | boolean | no       | Whether `--dry-run` was passed. |
-| `entries` | array   | no       | One entry per step, in order.   |
+| Key       | Type    | Nullable | Meaning                                                                                 |
+| --------- | ------- | -------- | --------------------------------------------------------------------------------------- |
+| `dry_run` | boolean | no       | Whether `--dry-run` was passed.                                                         |
+| `local`   | boolean | no       | Whether `--local` was passed: the entries describe local files, not platform resources. |
+| `entries` | array   | no       | One entry per step, in order.                                                           |
 
 Each entry:
 
@@ -1020,9 +1029,20 @@ Each entry:
 | `message`        | string | no       | The line `text` mode prints. It may span several lines and is meant for people, not parsing. |
 
 A dry run's `would_create` pairs with a real run's `created` or
-`already_present`. The Fastly and Spin dry runs report the plan without
-checking the current state, so a store that already exists still shows
-`would_create`.
+`already_present`. The Spin dry run reports the plan without checking the
+current state, so a label that is already present still shows `would_create`.
+Cloudflare reports a namespace restored from the tracked
+`[adapters.cloudflare.deployed]` id, or a local id it will not promote, as
+`already_present`: no namespace is created.
+
+With `--local`, every entry is a `note` with `store: null`, one per line the
+text output prints. For `--local --dry-run` those are the lines of the preview
+report, which goes to stderr under `--format json`.
+
+A provision that fails after some steps ran gives `ok: false` with the entries
+produced so far: a store that failed after earlier ones were created, or a
+failed `edgezero.toml` writeback. Identifiers already created are written to
+`edgezero.toml` before the error is reported.
 
 **`config gc`**
 
@@ -1041,7 +1061,9 @@ checking the current state, so a store that already exists still shows
 | `warnings`          | array   | no       | Warnings about the store's contents.                                                                                                  |
 
 If any delete failed, the command gives `ok: false` with the result present,
-and `error.message` carries the recovery commands.
+and `error.message` carries the recovery commands. A key whose delete failed
+is listed in `failed` and also in `stranded` or `uncertain`, with the rest of
+its generation: the arrays overlap.
 
 **`config validate`**
 
@@ -1061,7 +1083,9 @@ failing check in `error.message`.
 
 - **1**: initial version. Before its first release, v1 was narrowed:
   `provision.entries[].action` lost `updated` / `would_update`, and
-  `store.logical` became non-null.
+  `store.logical` became non-null. It also gained `provision.local` and the
+  `config validate` `bindings` mode (`store_bindings`, with `app_config` and
+  `app_name` nullable).
 
 ## Environment Variables
 

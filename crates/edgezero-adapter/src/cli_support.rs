@@ -473,7 +473,7 @@ pub fn run_native_cli(program: &str, args: &[&str], install_hint: &str) -> Resul
     }
 }
 
-/// [`run_native_cli`] for a session probe (`wrangler whoami`, …): a non-zero
+/// [`run_native_cli`] for a session probe (`fastly profile list`, …): a non-zero
 /// exit is a RESULT (`Unauthenticated`, carrying the same message
 /// `run_native_cli` would return), not an error.
 ///

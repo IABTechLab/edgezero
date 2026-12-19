@@ -2921,6 +2921,107 @@ ids = ["default"]
         );
     }
 
+    /// `--format json` keeps what a failed provision already did: the
+    /// baseline it wrote is still in the result, with `ok: false`.
+    #[test]
+    fn local_partial_failure_keeps_its_entries_in_the_json_result() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().expect("temp dir");
+        fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(&manifest_path, FAKE_MANIFEST_BODY).expect("write manifest");
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
+        reset_fake_state();
+        register_adapter(&FAKE_ADAPTER);
+        PROVISION_SHOULD_ERROR.store(true, Ordering::SeqCst);
+
+        let args = ProvisionArgs {
+            format: OutputFormat::Json,
+            adapter: "__test_bootstrap_fake__".to_owned(),
+            dry_run: false,
+            local: true,
+            manifest: manifest_path,
+        };
+        let rendered =
+            output::render_envelope(CommandName::Provision, &provision(&args)).expect("renders");
+        let envelope: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
+        assert_eq!(envelope["ok"], serde_json::json!(false), "{envelope}");
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(message.contains("base store failed"), "{message}");
+        assert_eq!(envelope["result"]["local"], serde_json::json!(true));
+        assert_eq!(envelope["result"]["dry_run"], serde_json::json!(false));
+        let entries = envelope["result"]["entries"]
+            .as_array()
+            .expect("entries survive the failure");
+        assert!(
+            entries.iter().any(|entry| {
+                entry["action"] == "note"
+                    && entry["store"].is_null()
+                    && entry["message"]
+                        .as_str()
+                        .is_some_and(|line| line.contains("wrote baseline"))
+            }),
+            "the baseline written before the failure is reported: {entries:?}"
+        );
+    }
+
+    /// A local dry run's entries are the preview report's lines, with the
+    /// staged tempdir rewritten to the project path.
+    #[test]
+    fn local_dry_run_json_entries_are_the_sanitised_preview() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().expect("temp dir");
+        fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(&manifest_path, FAKE_MANIFEST_BODY).expect("write manifest");
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
+        reset_fake_state();
+        register_adapter(&FAKE_ADAPTER);
+
+        let args = ProvisionArgs {
+            format: OutputFormat::Json,
+            adapter: "__test_bootstrap_fake__".to_owned(),
+            dry_run: true,
+            local: true,
+            manifest: manifest_path,
+        };
+        let rendered =
+            output::render_envelope(CommandName::Provision, &provision(&args)).expect("renders");
+        let envelope: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
+        assert_eq!(envelope["ok"], serde_json::json!(true), "{envelope}");
+        let messages: Vec<&str> = envelope["result"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["message"].as_str().expect("message"))
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|line| line.contains("would write baseline")),
+            "the preview's would-write lines are the entries: {messages:?}"
+        );
+        // The staged root is a sibling of the project under the temp dir, so
+        // every temp-dir path in an entry must be the project's.
+        let project = temp.path().to_string_lossy().into_owned();
+        let temp_root = env::temp_dir().to_string_lossy().into_owned();
+        for line in &messages {
+            for (at, _) in line.match_indices(&temp_root) {
+                assert!(
+                    line.get(at..)
+                        .is_some_and(|rest| rest.starts_with(&project)),
+                    "a staged tempdir path leaked into an entry: {line}"
+                );
+            }
+        }
+        assert!(
+            !temp.path().join("crates/spin/spin.toml").exists(),
+            "a dry run writes nothing"
+        );
+    }
+
     #[test]
     fn provision_local_bootstrap_is_a_no_op_when_manifest_already_present() {
         let _lock = manifest_guard().lock().expect("manifest guard");

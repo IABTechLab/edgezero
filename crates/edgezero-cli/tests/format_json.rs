@@ -64,7 +64,7 @@ ids = ["app_config"]
 "#;
 
     /// An app whose axum session probe succeeds, and a cloudflare adapter
-    /// with no override (its probe is the native `wrangler whoami`).
+    /// with no override (its probe is `wrangler whoami --json`).
     const AUTH_MANIFEST: &str = r#"
 [app]
 name = "demo-app"
@@ -372,6 +372,64 @@ crate = "crates/demo-cloudflare"
                 }],
                 "local": false
             })
+        );
+    }
+
+    /// `--local` writes local files only; its lines are `note` entries, and
+    /// a dry run's preview goes to stderr, never stdout.
+    #[test]
+    fn json_local_provision_reports_notes_and_keeps_stdout_clean() {
+        let dir = project_with(&MANIFEST.replace(
+            "crate = \"crates/demo-axum\"",
+            "crate = \"crates/demo-axum\"\nmanifest = \"crates/demo-axum/axum.toml\"",
+        ));
+        fs::create_dir_all(dir.path().join("crates/demo-axum")).expect("adapter crate dir");
+        fs::write(
+            dir.path().join("crates/demo-axum/Cargo.toml"),
+            "[package]\nname = \"demo-axum\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("adapter crate manifest");
+        for dry_run in [true, false] {
+            let mut args = vec![
+                "provision",
+                "--adapter",
+                "axum",
+                "--local",
+                "--format",
+                "json",
+            ];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let output = edgezero(dir.path(), &args, None);
+            assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+            let envelope = sole_json_document(&output);
+            let result = &envelope["result"];
+            assert_eq!(result["local"], json!(true));
+            assert_eq!(result["dry_run"], json!(dry_run));
+            let entries = result["entries"].as_array().expect("entries");
+            assert!(!entries.is_empty(), "dry_run={dry_run}: {envelope}");
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| entry["action"] == "note" && entry["store"].is_null()),
+                "local lines are notes: {entries:?}"
+            );
+            if dry_run {
+                assert!(
+                    !dir.path().join(".edgezero").exists(),
+                    "a dry run writes nothing"
+                );
+                let first = entries[0]["message"].as_str().expect("message");
+                assert!(
+                    stderr_of(&output).contains(first),
+                    "the preview still reaches stderr"
+                );
+            }
+        }
+        assert!(
+            dir.path().join(".edgezero/.env").exists(),
+            "the real run wrote the local env file"
         );
     }
 
@@ -805,6 +863,129 @@ crate = "crates/demo-cloudflare"
             .as_str()
             .expect("error message");
         assert!(message.contains("FASTLY_API_TOKEN"), "{message}");
+    }
+
+    /// A failing manifest deploy command reports no version, so no result.
+    #[test]
+    fn failing_manifest_deploy_command_has_no_result() {
+        let manifest = FASTLY_MANIFEST.replace(
+            "echo 'SUCCESS: Deployed package (service SVC1, version 12)'",
+            "exit 3",
+        );
+        let dir = project_with(&manifest);
+        let mut args = DEPLOY.to_vec();
+        args.extend(["--format", "json"]);
+        let output = edgezero(dir.path(), &args, None);
+        assert_eq!(output.status.code(), Some(1_i32));
+        let envelope = sole_json_document(&output);
+        assert_eq!(envelope["ok"], json!(false));
+        assert_eq!(envelope["result"], json!(null));
+        let message = envelope["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(message.contains("exited with status"), "{message}");
+    }
+
+    /// A deploy that relies on `FASTLY_SERVICE_ID` instead of `--service-id`
+    /// succeeds but reports no service or version (see the CLI reference).
+    #[test]
+    fn deploy_with_the_service_id_from_the_environment() {
+        let dir = project_with(FASTLY_MANIFEST);
+        let curl = fake_curl_script(
+            "case \" $* \" in *\" --config \"*) cat >/dev/null; \
+             printf '%s\\n200' '[{\"number\":12,\"active\":true,\"locked\":true,\"staging\":false,\"deployed\":true,\"environments\":[]}]'; exit 0;; esac",
+        );
+        let mut command = command(
+            dir.path(),
+            &["deploy", "--adapter", "fastly", "--format", "json"],
+        );
+        prepend_path(&mut command, curl.path());
+        let output = command
+            .env("FASTLY_API_TOKEN", "t")
+            .env("FASTLY_SERVICE_ID", "SVC1")
+            .output()
+            .expect("run edgezero");
+        assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+        let envelope = sole_json_document(&output);
+        assert_eq!(envelope["ok"], json!(true));
+        // Only `--service-id` reaches the result; the deploy still succeeds.
+        assert_eq!(
+            envelope["result"],
+            json!({
+                "adapter": "fastly", "package_sha256": null, "service_id": null,
+                "staging": false, "version": null, "version_state": null,
+            })
+        );
+    }
+
+    /// A non-Fastly deploy reports the adapter and nothing it cannot know.
+    #[test]
+    fn non_fastly_deploy_reports_an_empty_result() {
+        let dir = project_with(&MANIFEST.replace(
+            "build = \"echo child-wrote-to-stdout\"",
+            "build = \"echo child-wrote-to-stdout\"\ndeploy = \"echo child-deployed\"",
+        ));
+        let output = edgezero(
+            dir.path(),
+            &["deploy", "--adapter", "axum", "--format", "json"],
+            None,
+        );
+        assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+        let envelope = sole_json_document(&output);
+        assert_eq!(
+            envelope["result"],
+            json!({
+                "adapter": "axum", "package_sha256": null, "service_id": null,
+                "staging": false, "version": null, "version_state": null,
+            })
+        );
+        assert!(stderr_of(&output).contains("child-deployed"));
+    }
+
+    /// Without `curl` every probe is a transport failure: still a result,
+    /// with no status code.
+    #[test]
+    fn healthcheck_without_curl_reports_every_attempt() {
+        let dir = project();
+        let empty = TempDir::new().expect("empty PATH dir");
+        let mut args = HEALTHCHECK.to_vec();
+        args.extend(["--format", "json"]);
+        let output = command(dir.path(), &args)
+            .env("PATH", empty.path())
+            .output()
+            .expect("run edgezero");
+        assert_eq!(output.status.code(), Some(1_i32));
+        let envelope = sole_json_document(&output);
+        assert_eq!(envelope["ok"], json!(false));
+        assert_eq!(envelope["result"]["healthy"], json!(false));
+        assert_eq!(envelope["result"]["status_code"], json!(null));
+        assert_eq!(envelope["result"]["attempts"], json!(1_i32));
+        let message = envelope["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(message.contains("`curl` not found"), "{message}");
+    }
+
+    /// With stdout closed (`>&-`), writes to it are dropped: the command
+    /// still exits `0`, with no envelope.
+    #[cfg(unix)]
+    #[test]
+    fn closed_stdout_exits_zero_with_no_envelope() {
+        let dir = project();
+        let output = command(dir.path(), &[])
+            .args(["provision", "--adapter", "axum", "--format", "json"])
+            .output()
+            .expect("baseline run");
+        assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("exec \"$0\" provision --adapter axum --format json >&-")
+            .arg(env!("CARGO_BIN_EXE_edgezero"))
+            .current_dir(dir.path())
+            .env("EDGEZERO_MANIFEST", dir.path().join("edgezero.toml"))
+            .output()
+            .expect("run edgezero with stdout closed");
+        assert_eq!(status.status.code(), Some(0_i32), "{status:?}");
     }
 
     #[test]

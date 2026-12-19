@@ -1,9 +1,9 @@
 # Machine-readable CLI output (`--format json`) — Design
 
 - **Issue:** [#383](https://github.com/stackpop/edgezero/issues/383)
-- **Status:** Proposed, awaiting maintainer approval; implemented in
-  [#388](https://github.com/stackpop/edgezero/pull/388) (§13 records what
-  implementation and review changed)
+- **Status:** Approved by the maintainer (aram356) on
+  [#388](https://github.com/stackpop/edgezero/pull/388), 2026-12-19;
+  implemented there (§13 records what implementation and review changed)
 - **Date:** 2026-09-25
 - **Delivery:** a single implementation PR ([#388](https://github.com/stackpop/edgezero/pull/388))
 
@@ -157,7 +157,7 @@ whether it succeeds or fails:
 | `schema_version` | integer | `1` for this spec. See §6.5. |
 | `command` | string | The command path as the user types it: `"active-version"`, `"auth status"`, `"build"`, `"config gc"`, `"config validate"`, `"deploy"`, `"healthcheck"`, `"provision"`, `"rollback"`. |
 | `ok` | boolean | `true` exactly when the process will exit 0. |
-| `result` | object or `null` | Never `null` when `ok` is `true`. When `ok` is `false` it holds the **partial result** if the command produced one (an unhealthy healthcheck, a partially failed gc, an unauthenticated `auth status`, a managed deploy that failed after its draft exists, a legacy deploy that went live without a resolvable version or with a reported version it could not verify), and is `null` otherwise. |
+| `result` | object or `null` | Never `null` when `ok` is `true`. When `ok` is `false` it holds the **partial result** if the command produced one (an unhealthy healthcheck, a partially failed gc, an unauthenticated `auth status`, a managed deploy that failed after its draft exists, a legacy deploy that went live without a resolvable version or with a reported version it could not verify, a provision that failed after some steps ran), and is `null` otherwise. |
 | `error` | object or `null` | `null` exactly when `ok` is `true`. Otherwise `{ "message": string }`. |
 
 **Field conventions**, applied to the envelope and every result:
@@ -189,6 +189,8 @@ Rules:
 - An empty stdout with a non-zero exit means no envelope was produced. That
   happens on usage errors, stub commands, a `build` that rejects a late
   `--format` (§5.2), and panics, and consumers must treat it as failure.
+- With stdout closed (`>&-`), Rust drops writes to it, so a command that
+  succeeds exits `0` with no envelope. The CLI reference says so.
 
 ### 6.3 Where the envelope is written
 
@@ -318,7 +320,7 @@ fn deploy(&self, context: &AdapterDeployContext, args: &[String])
 fn execute(&self, action: AdapterAction, args: &[String]) -> Result<ActionOutcome, String>;
 fn finalize_deploy(&self, context: &AdapterDeployContext, command_output: Option<&str>)
     -> Result<ActionOutcome, String>;
-fn provision(/* unchanged params */) -> Result<ProvisionReport, String>;
+fn provision(/* params from #287: …, deployed, mode, dry_run */) -> Result<ProvisionOutcome, String>;
 fn gc_config_entries(/* unchanged params */) -> Result<GcReport, String>;
 
 // edgezero-cli/src/adapter.rs
@@ -353,7 +355,11 @@ failures, a missing binary. This is what lets the failure envelope carry the
 partial `result` described in §6.1.
 
 ```rust
-pub struct ProvisionReport { pub entries: Vec<ProvisionEntry> }   // + into_messages()
+pub struct ProvisionOutcome {             // from #287; `entries` replaces its status_lines
+    pub deployed: Option<AdapterDeployedState>,
+    pub entries: Vec<ProvisionEntry>,     // + status_lines(): each entry's message
+    pub error: Option<String>,            // a partial failure after some steps ran
+}
 pub struct ProvisionEntry {
     pub action: ProvisionAction,          // AlreadyPresent | Created | NotApplicable | Note
                                           // | WouldCreate
@@ -540,6 +546,11 @@ adapter cannot know the path.
 - `result: null` means EdgeZero has no version to report. A deploy command
   that failed, or a clone request whose response could not be read, may still
   have changed the service.
+- A `Finalize` failure (the deploy went live, but resolving its version
+  failed) reports an empty result: `version: null` and `service_id` from
+  `--service-id`. This is intended: the finalizer's error replaces whatever
+  the deploy step reported, and no adapter's deploy step reports a version on
+  that path today.
 
 ### `healthcheck`
 
@@ -564,6 +575,9 @@ adapter cannot know the path.
   did or the last parsed status was curl's `000`. A transport failure (curl
   exiting non-zero) keeps the previous status. Text mode keeps printing
   `status-code=0` for `000`.
+- A missing `curl` is a transport failure on every attempt, so the result is
+  present (`healthy: false`, `status_code: null`), unlike a missing native CLI
+  for `auth status`, which gives `result: null`.
 
 ### `rollback`
 
@@ -579,7 +593,7 @@ adapter cannot know the path.
 
 ```json
 {
-  "adapter": "fastly", "dry_run": false,
+  "adapter": "fastly", "dry_run": false, "local": false,
   "entries": [
     { "action": "created",
       "store": { "kind": "kv", "logical": "sessions", "platform": "sessions" },
@@ -590,8 +604,19 @@ adapter cannot know the path.
 
 - `action` is one of `created`, `already_present`, `would_create`,
   `not_applicable` or `note`. A dry run's `would_create` pairs with a real
-  run's `created` or `already_present`. The Fastly and Spin dry runs report the
-  plan without checking the current state.
+  run's `created` or `already_present`. The Spin dry run reports the plan
+  without checking the current state; the Fastly dry run checks for an existing
+  `[setup]` block first. Cloudflare reports a namespace restored from its
+  tracked id, or a local id it will not promote, as `already_present`.
+- `local` is `--local` (#287): the entries describe adapter-local files. Every
+  local entry is a `note` with `store: null`, one per line the text output
+  prints; for `--local --dry-run` they are the lines of the preview report,
+  which goes to stderr under `--format json`. A generated CLI's typed
+  `provision --local` reports the same shape.
+- A provision that fails after some steps ran (a later store's failure, or a
+  failed `edgezero.toml` writeback) gives `ok: false` with the entries produced
+  so far. Identifiers already created are written to `edgezero.toml` first, as
+  in text mode.
 - `store` is `null` for adapter-level notes. `store.logical` is the manifest
   id and is never `null`.
 - `message` is the exact line text mode prints. It may span several lines, and
@@ -616,18 +641,25 @@ adapter cannot know the path.
 - `deleted` is `null` on a dry run, and `0` for a real run with nothing to
   reclaim.
 - If any delete failed: `ok: false`, `result` present, and `error.message` set
-  to today's diagnostic, including the recovery commands.
+  to today's diagnostic, including the recovery commands. The failed key is in
+  `failed` and also in `stranded` or `uncertain` with the rest of its
+  generation, so the arrays overlap.
 - The dry-run advisory text goes to stderr and is not part of `result`.
 
 ### `config validate`
 
 ```json
-{ "mode": "typed", "manifest": "edgezero.toml", "app_config": "app-demo.toml", "app_name": "app-demo", "strict": false }
+{ "mode": "typed", "manifest": "edgezero.toml", "app_config": "app-demo.toml", "app_name": "app-demo", "store_bindings": null, "strict": false }
 ```
 
 - `mode` is `raw` in the bundled binary and `typed` in template-generated
-  CLIs.
-- `app_config` is the app-config file both modes read and require.
+  CLIs, or `bindings` for bindings-only validation (`--adapter axum
+  --store-bindings <file>`).
+- `app_config` is the app-config file `raw` and `typed` read and require;
+  `app_name` is the manifest's app name. Both are `null` for `bindings`.
+- `store_bindings` is the validated native store bindings file, `null` unless
+  `bindings`. `strict` is always `false` for `bindings`, which rejects
+  `--strict`.
 - A validation failure gives `ok: false` and `result: null`, with the first
   failing check in `error.message`. Validation stops at the first failure
   today.
@@ -657,7 +689,7 @@ never on string matches (#383), and text tests assert exact bytes.
    `fastly` binaries on `PATH`, and need no network or credentials. The
    harness clears `FASTLY_API_TOKEN`, `FASTLY_SERVICE_ID`, and every
    `EDGEZERO__*` and `DEMO_APP__*` variable. Each JSON test asserts that stdout
-   parses as exactly one JSON value. There are 32 tests, 31 of them outside
+   parses as exactly one JSON value. There are 39 tests, 38 of them outside
    Linux (the envelope-write test needs `/dev/full`). The fakes are `curl`,
    `fastly` and `wrangler`:
    - **build:** child stdout reaches only stderr under JSON; exact text bytes;
@@ -670,23 +702,28 @@ never on string matches (#383), and text tests assert exact bytes.
      built-in probe reads `wrangler whoami --json`
      (`cloudflare_auth_status_reads_whoami_json`).
    - **provision** and **config validate:** the parsed structure, exact text
-     bytes, and a validate failure with `result: null`.
+     bytes, and a validate failure with `result: null`; `provision --local`
+     and `--local --dry-run` report `note` entries with `local: true` and keep
+     the preview off stdout; bindings-only validation.
    - **config gc:** a default dry run (`dry_run: true`, `deleted: null`,
      `older_than_secs: null`) and a real run with nothing to reclaim
      (`deleted: 0`, `older_than_secs: 3600`), both with exact text bytes.
    - **healthcheck:** the exact line-contract bytes; an unhealthy probe's full
      partial result; `version_verified` only when both API checks ran; the
      status code kept after a failed retry
-     (`json_healthcheck_status_code_after_a_failed_retry`).
+     (`json_healthcheck_status_code_after_a_failed_retry`); a missing `curl`.
    - **deploy:** the version read from captured output; a deploy that went live
      without a version keeps its result; a reported version that cannot be
      verified is kept as `unknown`; a staged deploy without
-     `--application-release` failing with `result: null`; exact text bytes.
+     `--application-release` failing with `result: null`; a failing manifest
+     deploy command with `result: null`; a deploy relying on
+     `FASTLY_SERVICE_ID` (`service_id: null`); an Axum deploy; exact text
+     bytes.
    - **rollback** and **active-version:** production and staged rollback, and
      an active version present or absent, each in text and JSON.
    - the bundled `config diff` stub still absorbs `--format json`.
    - a failed envelope write (stdout on `/dev/full`, Linux only) fails the
-     command.
+     command; a closed stdout exits `0` with no envelope.
 4. **Argument parsing** (`args.rs`). Every in-scope command defaults to `Text`
    and accepts `--format json` and `--format=text`. `unified` and `structured`
    are rejected. `build --adapter fastly --format json --release` parses the
@@ -695,7 +732,7 @@ never on string matches (#383), and text tests assert exact bytes.
    the whole `HealthcheckOutcome` for both healthy and unhealthy probes. A
    Cloudflare provision test asserts each entry's `action` and store. The
    existing provision tests keep their text assertions through
-   `ProvisionReport::into_messages()`. The existing gc tests run unchanged,
+   `ProvisionOutcome::status_lines()`. The existing gc tests run unchanged,
    because their harness applies the same failure-diagnostic-to-`Err` mapping
    the CLI uses. `native_auth_status` and `process::status` have unit tests.
    The Fastly managed-deploy outcome mapping is unit-tested for each
@@ -908,3 +945,17 @@ Revision 8 records the changes from the sixth review of #388.
   `DeployedVersion`, the exhaustive `DeployedVersionState`, and the test list.
 - Revision 6 was edited in place by the fifth-review commit. Its bullets now
   also reflect that review.
+
+Revision 9 records the merge with #287 (adapter-owned local provisioning) and
+the seventh review of #388.
+
+- **Status** is Approved: the maintainer approved this spec on #388.
+- **`provision` gains `local`.** `ProvisionOutcome` from #287 now carries
+  typed `ProvisionEntry` values instead of `status_lines`. Local-mode lines,
+  baseline-synthesis lines and the `--local --dry-run` preview are `note`
+  entries, and the preview goes to stderr under `--format json`. A partial
+  failure keeps the entries that ran (§6.1, §8). The Fastly dry run now checks
+  `[setup]` before reporting `would_create`.
+- **`config validate` `bindings` mode** (§8) records the bindings-only result
+  added after revision 8.
+- **A `Finalize` failure** reports an empty result by design (§8 `deploy`).
