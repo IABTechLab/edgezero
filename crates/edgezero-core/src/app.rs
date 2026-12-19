@@ -3088,7 +3088,8 @@ mod tests {
                 |ctx: RequestContext| async move {
                     let metadata = ctx.route_metadata().expect("route metadata");
                     let route = format!(
-                        "{} {} {}",
+                        "{} {} {} {}",
+                        ctx.method(),
                         metadata.method(),
                         metadata.pattern(),
                         metadata.class().expect("route class")
@@ -3121,7 +3122,10 @@ mod tests {
 
         let response = dispatch_request(&app, Method::HEAD, "/users/7", Body::empty());
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["x-route"], "GET /users/{id} auction");
+        assert_eq!(
+            response.headers()["x-route"],
+            "HEAD GET /users/{id} auction"
+        );
         assert_eq!(response.body().as_bytes().expect("buffered"), b"");
 
         let wrong_method = dispatch_request(&app, Method::HEAD, "/submit", Body::empty());

@@ -4512,6 +4512,29 @@ mod integration_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn server_answers_head_on_get_route_without_body() {
+        async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
+            Ok(response_builder()
+                .header("x-request-method", ctx.method().as_str())
+                .body(Body::from("get body"))
+                .expect("response"))
+        }
+
+        let router = RouterService::builder().get("/page", handler).build();
+        let server = start_test_server(router).await;
+
+        let client = reqwest::Client::new();
+        let url = format!("{}/page", server.base_url);
+        let response = send_with_retry(&client, |http_client| http_client.head(url.as_str())).await;
+
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers()["x-request-method"], "HEAD");
+        assert_eq!(response.bytes().await.expect("body"), "");
+
+        server.handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn server_forwards_headers() {
         async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
             let value = ctx

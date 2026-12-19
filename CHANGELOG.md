@@ -10,7 +10,9 @@
 - A `HEAD` request served by a GET route resolves to that route's metadata. Admission policies
   (`IngressHead::route_resolution()`), middleware and `RequestContext::route_metadata()` therefore
   see `GET` and the GET route's class, while `IngressHead::method()` and
-  `RequestContext::method()` report `HEAD`.
+  `RequestContext::method()` report `HEAD`. `ResponseEgressHead::route()` and
+  `ResponseEgressReport::route` also report the GET route and carry no request method; capture
+  `IngressHead::method()` in the admission policy's `ResponseEgressCompletion` to tell them apart.
 - `405` responses list `HEAD` in `Allow` wherever `GET` is allowed.
   `RouteResolution::MethodNotAllowed { allowed }` still lists only registered routes.
 
