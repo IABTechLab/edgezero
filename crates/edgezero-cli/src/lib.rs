@@ -41,6 +41,7 @@ mod diff;
 mod env_file;
 #[cfg(feature = "cli")]
 mod generator;
+#[cfg(feature = "cli")]
 mod manifest_source;
 #[cfg(feature = "cli")]
 mod output;
