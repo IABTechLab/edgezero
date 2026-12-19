@@ -543,7 +543,8 @@ impl ProvisionEntry {
 pub enum ProvisionAction {
     AlreadyPresent,
     Created,
-    /// The platform manages this store itself; nothing to provision.
+    /// Provision has nothing to do for this store: the platform manages it,
+    /// or it needs manual setup the entry's message describes.
     NotApplicable,
     Note,
     WouldCreate,

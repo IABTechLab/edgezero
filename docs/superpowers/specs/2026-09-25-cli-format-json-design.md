@@ -115,7 +115,7 @@ it cannot honour.
 - `build` collects passthrough arguments with `trailing_var_arg`, so
   `--format` has to come before the first passthrough token. A `--format` (or
   `--format=…`) token among the passthrough arguments is rejected with a
-  command-failure exit (§6.4) and an empty stdout, instead of being forwarded and silently printing text.
+  command-failure exit (§6.4) instead of being forwarded and silently printing text. stdout is empty unless `--format json` also came before the passthrough arguments, in which case it holds the failure envelope.
   clap drops a leading `--`, so `build --adapter x -- --format json` is
   rejected too: `build` cannot forward a `--format` to its build command. No
   built-in build command takes one.
@@ -157,7 +157,7 @@ whether it succeeds or fails:
 | `schema_version` | integer | `1` for this spec. See §6.5. |
 | `command` | string | The command path as the user types it: `"active-version"`, `"auth status"`, `"build"`, `"config gc"`, `"config validate"`, `"deploy"`, `"healthcheck"`, `"provision"`, `"rollback"`. |
 | `ok` | boolean | `true` exactly when the process will exit 0. |
-| `result` | object or `null` | Never `null` when `ok` is `true`. When `ok` is `false` it holds the **partial result** if the command produced one (an unhealthy healthcheck, a partially failed gc, an unauthenticated `auth status`, a managed deploy that failed after its draft exists, a legacy deploy that went live without a resolvable version or with a reported version it could not verify, a provision that failed after some steps ran), and is `null` otherwise. |
+| `result` | object or `null` | Never `null` when `ok` is `true`. When `ok` is `false` it holds the **partial result** if the command produced one (an unhealthy healthcheck, a partially failed gc, an unauthenticated `auth status`, a managed deploy that failed after its draft exists, a legacy deploy that went live without a resolvable version or with a reported version it could not verify, a provision whose adapter reported a partial failure or whose `edgezero.toml` writeback failed), and is `null` otherwise. |
 | `error` | object or `null` | `null` exactly when `ok` is `true`. Otherwise `{ "message": string }`. |
 
 **Field conventions**, applied to the envelope and every result:
@@ -218,7 +218,7 @@ output has no `loggedIn` (§8).
 | Command failure | 1 (bundled binary) / 2 (template-generated CLIs) | envelope, `ok: false` |
 | Usage error (reported by clap) | 2 | empty. clap parses before the format is known, and its message goes to stderr as today |
 | Bundled stub (`config push` / `config diff`) | 2 | empty |
-| `build` with `--format` among its passthrough arguments (§5.2) | 1 (bundled binary) / 2 (template-generated CLIs) | empty |
+| `build` with `--format` among its passthrough arguments (§5.2) | 1 (bundled binary) / 2 (template-generated CLIs) | empty, unless `--format json` also came before them: then the failure envelope |
 | `--help` (clap) | 0 | clap's text, not an envelope |
 
 In a generated CLI, exit code 2 covers a command failure, a usage error and an
@@ -313,12 +313,13 @@ pub enum AuthState { Authenticated, NotApplicable, Unauthenticated { reason: Str
 pub struct DeployedVersion { pub number: u64, pub state: DeployedVersionState }
 pub enum DeployedVersionState { Draft, Published, Unknown }
 
-fn preflight_deploy(&self, context: &AdapterDeployContext, args: &[String])
-    -> Result<DeployOwnership, String>;          // from #381, unchanged
-fn deploy(&self, context: &AdapterDeployContext, args: &[String])
+// `exec` / `ctx` (`&AdapterExecContext`) came with #287.
+fn preflight_deploy(&self, context: &AdapterDeployContext, args: &[String], exec)
+    -> Result<DeployOwnership, String>;          // from #381; return type unchanged
+fn deploy(&self, context: &AdapterDeployContext, args: &[String], exec)
     -> Result<ActionOutcome, String>;
-fn execute(&self, action: AdapterAction, args: &[String]) -> Result<ActionOutcome, String>;
-fn finalize_deploy(&self, context: &AdapterDeployContext, command_output: Option<&str>)
+fn execute(&self, action: AdapterAction, args: &[String], ctx) -> Result<ActionOutcome, String>;
+fn finalize_deploy(&self, context: &AdapterDeployContext, command_output: Option<&str>, exec)
     -> Result<ActionOutcome, String>;
 fn provision(/* params from #287: …, deployed, mode, dry_run */) -> Result<ProvisionOutcome, String>;
 fn gc_config_entries(/* unchanged params */) -> Result<GcReport, String>;
@@ -603,7 +604,9 @@ adapter cannot know the path.
 ```
 
 - `action` is one of `created`, `already_present`, `would_create`,
-  `not_applicable` or `note`. A dry run's `would_create` pairs with a real
+  `not_applicable` or `note`. `not_applicable` means provision has nothing to
+  do for the store: the platform manages it, or the message describes manual
+  setup (Spin secrets). A dry run's `would_create` pairs with a real
   run's `created` or `already_present`. The Spin dry run reports the plan
   without checking the current state; the Fastly dry run checks for an existing
   `[setup]` block first. Cloudflare reports a namespace restored from its
@@ -613,14 +616,13 @@ adapter cannot know the path.
   prints; for `--local --dry-run` they are the lines of the preview report,
   which goes to stderr under `--format json`. A generated CLI's typed
   `provision --local` reports the same shape.
-- A provision that fails after some steps ran (a later store's failure, or a
-  failed `edgezero.toml` writeback) gives `ok: false` with the entries produced
-  so far. Identifiers already created are written to `edgezero.toml` first, as
-  in text mode.
-- `store` is `null` for adapter-level notes. `store.logical` is the manifest
-  id and is never `null`.
-- `message` is the exact line text mode prints. It may span several lines, and
-  it is meant for people, not parsing.
+- A provision keeps the entries that ran when it fails after them in two
+  cases: the adapter reports a partial failure (Cloudflare cloud provision,
+  after it created or restored a namespace), or the `edgezero.toml` writeback
+  fails. Identifiers already created are written to `edgezero.toml` first, as
+  in text mode. Other adapter failures (Fastly and Spin cloud provision, every
+  `--local` adapter) give `result: null`, matching text mode, which prints no
+  step lines for them.
 
 ### `config gc`
 
@@ -953,9 +955,14 @@ the seventh review of #388.
 - **`provision` gains `local`.** `ProvisionOutcome` from #287 now carries
   typed `ProvisionEntry` values instead of `status_lines`. Local-mode lines,
   baseline-synthesis lines and the `--local --dry-run` preview are `note`
-  entries, and the preview goes to stderr under `--format json`. A partial
-  failure keeps the entries that ran (§6.1, §8). The Fastly dry run now checks
-  `[setup]` before reporting `would_create`.
+  entries, and the preview goes to stderr under `--format json`. A reported
+  partial failure or a failed `edgezero.toml` writeback keeps the entries that
+  ran (§6.1, §8). The Fastly dry run now checks `[setup]` before reporting
+  `would_create`.
 - **`config validate` `bindings` mode** (§8) records the bindings-only result
   added after revision 8.
 - **A `Finalize` failure** reports an empty result by design (§8 `deploy`).
+- **`not_applicable`** also covers stores that need manual setup (Spin
+  secrets), and **§5.2 / §6.4** say a late `--format` in `build` still writes
+  the failure envelope when `--format json` came first. §7.2 shows the
+  `AdapterExecContext` parameters #287 added.

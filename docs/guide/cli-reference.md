@@ -1019,14 +1019,14 @@ attempts it made, and `error.message` says `curl` was not found.
 
 Each entry:
 
-| Key              | Type   | Nullable | Meaning                                                                                      |
-| ---------------- | ------ | -------- | -------------------------------------------------------------------------------------------- |
-| `action`         | string | no       | `created`, `already_present`, `would_create`, `not_applicable`, or `note`.                   |
-| `store`          | object | yes      | `{ kind, logical, platform }`; `null` for an adapter-level note.                             |
-| `store.kind`     | string | no       | `config`, `kv`, or `secrets`.                                                                |
-| `store.logical`  | string | no       | The manifest id.                                                                             |
-| `store.platform` | string | no       | The platform name the runtime resolves.                                                      |
-| `message`        | string | no       | The line `text` mode prints. It may span several lines and is meant for people, not parsing. |
+| Key              | Type   | Nullable | Meaning                                                                                                                                                                                                  |
+| ---------------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `action`         | string | no       | `created`, `already_present`, `would_create`, `not_applicable`, or `note`. `not_applicable`: provision has nothing to do for the store (the platform manages it, or the message describes manual setup). |
+| `store`          | object | yes      | `{ kind, logical, platform }`; `null` for an adapter-level note.                                                                                                                                         |
+| `store.kind`     | string | no       | `config`, `kv`, or `secrets`.                                                                                                                                                                            |
+| `store.logical`  | string | no       | The manifest id.                                                                                                                                                                                         |
+| `store.platform` | string | no       | The platform name the runtime resolves.                                                                                                                                                                  |
+| `message`        | string | no       | The line `text` mode prints. It may span several lines and is meant for people, not parsing.                                                                                                             |
 
 A dry run's `would_create` pairs with a real run's `created` or
 `already_present`. The Spin dry run reports the plan without checking the
@@ -1039,10 +1039,12 @@ With `--local`, every entry is a `note` with `store: null`, one per line the
 text output prints. For `--local --dry-run` those are the lines of the preview
 report, which goes to stderr under `--format json`.
 
-A provision that fails after some steps ran gives `ok: false` with the entries
-produced so far: a store that failed after earlier ones were created, or a
-failed `edgezero.toml` writeback. Identifiers already created are written to
-`edgezero.toml` before the error is reported.
+A provision keeps the entries that ran when it fails after them, with
+`ok: false`, in two cases: the adapter reported a partial failure (Cloudflare
+cloud provision, after it created or restored a namespace), or the
+`edgezero.toml` writeback failed. Identifiers already created are written to
+`edgezero.toml` before the error is reported. Other adapter failures give
+`result: null`, as text mode prints no step lines for them.
 
 **`config gc`**
 
