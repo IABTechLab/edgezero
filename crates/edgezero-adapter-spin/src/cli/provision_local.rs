@@ -765,7 +765,8 @@ mod tests {
     use super::super::SpinCliAdapter;
     use super::super::run::{synthesise_runtime_config_toml, synthesise_spin_toml};
     use edgezero_adapter::registry::{
-        Adapter as _, ProvisionMode, ProvisionStores, ResolvedStoreId, TypedSecretEntry,
+        Adapter as _, ProvisionAction, ProvisionMode, ProvisionStores, ResolvedStoreId,
+        TypedSecretEntry,
     };
     use edgezero_core::test_env::{EnvOverride, PathPrepend};
     use std::fs;
@@ -1192,6 +1193,7 @@ mod tests {
             out.status_lines()[0].contains("added KV label `sessions`"),
             "got: {out:?}"
         );
+        assert_eq!(out.entries[0].action, ProvisionAction::Created);
         let after = fs::read_to_string(dir.path().join("spin.toml")).expect("read back");
         assert!(
             after.contains("\"sessions\""),

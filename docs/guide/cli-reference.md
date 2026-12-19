@@ -1035,9 +1035,10 @@ Cloudflare reports a namespace restored from the tracked
 `[adapters.cloudflare.deployed]` id, or a local id it will not promote, as
 `already_present`: no namespace is created.
 
-With `--local`, every entry is a `note` with `store: null`, one per line the
-text output prints. For `--local --dry-run` those are the lines of the preview
-report, which goes to stderr under `--format json`.
+With `--local`, every entry is a `note` with `store: null`, one per step line
+the text output prints. For `--local --dry-run` those are the preview's
+"would …" step lines; the per-file diff that follows them stays in the
+preview, which goes to stderr under `--format json`.
 
 A provision keeps the entries that ran when it fails after them, with
 `ok: false`, in two cases: the adapter reported a partial failure (Cloudflare

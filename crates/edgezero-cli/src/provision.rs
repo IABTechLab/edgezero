@@ -501,7 +501,7 @@ where
         return run_provision_inner(args, Some(&entries));
     }
 
-    let (report, dry_run_error) = run_local_dry_run_typed(
+    let (report, steps, dry_run_error) = run_local_dry_run_typed(
         &DryRunTypedRequest {
             adapter,
             ctx: &ctx,
@@ -520,7 +520,7 @@ where
         &args.adapter,
         true,
         true,
-        &ProvisionOutcome::from_status_lines(report.lines().map(str::to_owned).collect()),
+        &ProvisionOutcome::from_status_lines(steps),
     );
     // A partial-failure error from the staged provision must fail the
     // dry-run AFTER the report is logged -- otherwise a broken provision
@@ -533,7 +533,8 @@ where
 
 /// Merge the base + typed provision outcomes produced inside the staging
 /// tempdir, prepend the baseline "wrote …" lines, and render the dry-run
-/// report. Returns the rendered report AND any partial-failure `error`
+/// report. Returns the rendered report, its step lines AND any
+/// partial-failure `error`
 /// the adapters surfaced -- the caller propagates the latter so a
 /// dry-run over a failing provision exits non-zero instead of printing a
 /// report and returning success.
@@ -547,7 +548,7 @@ fn merge_and_render_typed_dry_run(
     // the restriction-lint limit now that the pristine snapshot is threaded.
     roots: (&Path, &Path),
     pristine: Option<&BTreeMap<PathBuf, String>>,
-) -> (String, Option<String>) {
+) -> (String, Vec<String>, Option<String>) {
     let (manifest_root, staged_root) = roots;
     let staged_str = staged_root.to_string_lossy().into_owned();
     let project_str = manifest_root.to_string_lossy().into_owned();
@@ -574,11 +575,12 @@ fn merge_and_render_typed_dry_run(
         context,
     ) {
         Ok(allow_list) => allow_list,
-        Err(error) => return (String::new(), Some(error)),
+        Err(error) => return (String::new(), Vec::new(), Some(error)),
     };
     let report =
         render_dry_run_report(manifest_root, staged_root, &allow_list, &combined, pristine);
-    (report, merged_error)
+    let steps = dry_run_step_lines(manifest_root, staged_root, &combined);
+    (report, steps, merged_error)
 }
 
 /// Stage base and typed provision together, then render before the temporary
@@ -586,7 +588,7 @@ fn merge_and_render_typed_dry_run(
 fn run_local_dry_run_typed(
     req: &DryRunTypedRequest<'_>,
     entries: &[TypedSecretEntry<'_>],
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Vec<String>, Option<String>), String> {
     let &DryRunTypedRequest {
         adapter,
         ctx,
@@ -609,7 +611,7 @@ fn run_local_dry_run_typed(
         &outbound_hosts_for(ctx.manifest(), canonical_adapter_name)?,
     )?;
 
-    let (report, _tempdir) = run_with_staging(
+    let (preview, _tempdir) = run_with_staging(
         manifest_root,
         adapter_crate_rel_path,
         |staged_root, _staged_crate| {
@@ -690,7 +692,7 @@ fn run_local_dry_run_typed(
             ))
         },
     )?;
-    Ok(report)
+    Ok(preview)
 }
 
 /// Pair each declared id in `declaration` with its platform name
@@ -1257,9 +1259,45 @@ fn staged_mode_change(_proj_path: &Path, _staged_path: &Path) -> Option<(u32, u3
     None
 }
 
-/// Render the dry-run report: rewritten status lines + per-file
-/// unified diff. Status-line rewriting (`wrote X` → `would write X`)
-/// uses only the (`project_root`, `staged_root`) prefix swap plus a
+/// A dry run's step lines: each status line with staged-tempdir paths
+/// rewritten back to project-relative AND each verb prefixed with "would ".
+/// They open the dry-run report, and are the `--format json` entries.
+fn dry_run_step_lines(
+    project_root: &Path,
+    staged_root: &Path,
+    outcome: &adapter_registry::ProvisionOutcome,
+) -> Vec<String> {
+    outcome
+        .status_lines()
+        .into_iter()
+        .map(|line| dry_run_step_line(project_root, staged_root, line))
+        .collect()
+}
+
+fn dry_run_step_line(project_root: &Path, staged_root: &Path, line: &str) -> String {
+    let rewritten = line.replace(
+        staged_root.to_string_lossy().as_ref(),
+        project_root.to_string_lossy().as_ref(),
+    );
+    rewritten
+        .replacen("wrote ", "would write ", 1)
+        .replacen("created ", "would create ", 1)
+        .replacen("appended ", "would append ", 1)
+        // Fastly pins a deployed `service_id` into fastly.toml; Cloudflare
+        // upserts a `kv binding` into wrangler.toml; Axum `ensured` the
+        // `.edgezero/.env` file. All were reported in the factual past
+        // tense, so a dry-run read as if the write had already happened --
+        // rewrite them to the conditional too. `ensured` is applied before
+        // `wrote`/`appended` above already ran, so a line carrying both
+        // (`ensured X + appended Y`) gets both verbs rewritten.
+        .replacen("pinned ", "would pin ", 1)
+        .replacen("kv binding ", "would bind kv ", 1)
+        .replacen("ensured ", "would ensure ", 1)
+}
+
+/// Render the dry-run report: the step lines ([`dry_run_step_lines`]) +
+/// per-file unified diff. Status-line rewriting (`wrote X` → `would write
+/// X`) uses only the (`project_root`, `staged_root`) prefix swap plus a
 /// verb-prefix table.
 pub(crate) fn render_dry_run_report(
     project_root: &Path,
@@ -1270,28 +1308,8 @@ pub(crate) fn render_dry_run_report(
 ) -> String {
     let mut out = String::new();
 
-    // Status lines: rewrite staged-tempdir paths back to project-
-    // relative AND prefix each verb with "would ".
-    for line in outcome.status_lines() {
-        let rewritten = line.replace(
-            staged_root.to_string_lossy().as_ref(),
-            project_root.to_string_lossy().as_ref(),
-        );
-        let with_verb = rewritten
-            .replacen("wrote ", "would write ", 1)
-            .replacen("created ", "would create ", 1)
-            .replacen("appended ", "would append ", 1)
-            // Fastly pins a deployed `service_id` into fastly.toml; Cloudflare
-            // upserts a `kv binding` into wrangler.toml; Axum `ensured` the
-            // `.edgezero/.env` file. All were reported in the factual past
-            // tense, so a dry-run read as if the write had already happened --
-            // rewrite them to the conditional too. `ensured` is applied before
-            // `wrote`/`appended` above already ran, so a line carrying both
-            // (`ensured X + appended Y`) gets both verbs rewritten.
-            .replacen("pinned ", "would pin ", 1)
-            .replacen("kv binding ", "would bind kv ", 1)
-            .replacen("ensured ", "would ensure ", 1);
-        out.push_str(&with_verb);
+    for step in dry_run_step_lines(project_root, staged_root, outcome) {
+        out.push_str(&step);
         out.push('\n');
     }
 
@@ -1576,19 +1594,21 @@ fn run_local_dry_run(
     if !report.is_empty() {
         write_preview(&report)?;
     }
-    // Replace the entries with the sanitized report's lines: the report
-    // already includes the rewritten "would write ..." lines with
-    // staged-tempdir paths swapped back to project-relative form. The raw
-    // entries would leak `/var/folders/…` tempdir paths to operators (spec
-    // §"Dry-run": output must NEVER contain raw tempdir paths), and
-    // `run_provision` does not re-log these, since the report above already
-    // showed them. The `deployed` payload is intentionally kept: cloud
+    // Replace the entries with the report's step lines: the rewritten
+    // "would write ..." lines with staged-tempdir paths swapped back to
+    // project-relative form. The raw entries would leak `/var/folders/…`
+    // tempdir paths to operators (spec §"Dry-run": output must NEVER contain
+    // raw tempdir paths), and `run_provision` does not re-log these, since
+    // the report above already showed them. The per-file diff stays in the
+    // report only. The `deployed` payload is intentionally kept: cloud
     // writeback under (false, _) uses it, and local dry-run today always
     // sees `None` there (adapters populate `deployed` only when writing
     // real cloud state).
-    let previewed = adapter_registry::ProvisionOutcome::from_status_lines(
-        report.lines().map(str::to_owned).collect(),
-    );
+    let previewed = adapter_registry::ProvisionOutcome::from_status_lines(dry_run_step_lines(
+        manifest_root,
+        staged_root,
+        &outcome,
+    ));
     let rebuilt = match outcome.deployed {
         Some(state) => previewed.with_deployed(state),
         None => previewed,
@@ -2966,8 +2986,9 @@ ids = ["default"]
         );
     }
 
-    /// A local dry run's entries are the preview report's lines, with the
-    /// staged tempdir rewritten to the project path.
+    /// A local dry run's entries are the preview's step lines, with the
+    /// staged tempdir rewritten to the project path; the diff stays in the
+    /// preview.
     #[test]
     fn local_dry_run_json_entries_are_the_sanitised_preview() {
         let _lock = manifest_guard().lock().expect("manifest guard");
@@ -3002,6 +3023,12 @@ ids = ["default"]
                 .iter()
                 .any(|line| line.contains("would write baseline")),
             "the preview's would-write lines are the entries: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|line| line.starts_with("__test_bootstrap_fake__: would ")),
+            "only step lines, never the preview's diff: {messages:?}"
         );
         // The staged root is a sibling of the project under the temp dir, so
         // every temp-dir path in an entry must be the project's.
@@ -3818,7 +3845,7 @@ ids = ["default"]
         let base = ProvisionOutcome::from_status_lines(vec!["base ok".to_owned()])
             .with_error("kv store `sessions` failed".to_owned());
         let typed = ProvisionOutcome::from_status_lines(vec!["typed ok".to_owned()]);
-        let (_report, error) = merge_and_render_typed_dry_run(
+        let (_report, _steps, error) = merge_and_render_typed_dry_run(
             base,
             typed,
             &[],
@@ -5408,7 +5435,7 @@ ids = ["default"]
         let entries = build_typed_secret_entries::<TypedTestConfig>(&ctx)
             .expect("build typed secret entries");
         let manifest_root = manifest_root_from(&args.manifest);
-        let (report, dry_run_error) = run_local_dry_run_typed(
+        let (report, _steps, dry_run_error) = run_local_dry_run_typed(
             &DryRunTypedRequest {
                 adapter,
                 ctx: &ctx,

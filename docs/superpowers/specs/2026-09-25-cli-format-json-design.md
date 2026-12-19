@@ -612,10 +612,11 @@ adapter cannot know the path.
   `[setup]` block first. Cloudflare reports a namespace restored from its
   tracked id, or a local id it will not promote, as `already_present`.
 - `local` is `--local` (#287): the entries describe adapter-local files. Every
-  local entry is a `note` with `store: null`, one per line the text output
-  prints; for `--local --dry-run` they are the lines of the preview report,
-  which goes to stderr under `--format json`. A generated CLI's typed
-  `provision --local` reports the same shape.
+  local entry is a `note` with `store: null`, one per step line the text
+  output prints. For `--local --dry-run` they are the preview's "would …" step
+  lines; the per-file diff stays in the preview, which goes to stderr under
+  `--format json`. A later, additive change may report the diff. A generated
+  CLI's typed `provision --local` reports the same shape.
 - A provision keeps the entries that ran when it fails after them in two
   cases: the adapter reports a partial failure (Cloudflare cloud provision,
   after it created or restored a namespace), or the `edgezero.toml` writeback
@@ -954,8 +955,9 @@ the seventh review of #388.
 - **Status** is Approved: the maintainer approved this spec on #388.
 - **`provision` gains `local`.** `ProvisionOutcome` from #287 now carries
   typed `ProvisionEntry` values instead of `status_lines`. Local-mode lines,
-  baseline-synthesis lines and the `--local --dry-run` preview are `note`
-  entries, and the preview goes to stderr under `--format json`. A reported
+  baseline-synthesis lines and the `--local --dry-run` preview's step lines
+  are `note` entries; the preview, with its diff, goes to stderr under
+  `--format json`. A reported
   partial failure or a failed `edgezero.toml` writeback keeps the entries that
   ran (§6.1, §8). The Fastly dry run now checks `[setup]` before reporting
   `would_create`.

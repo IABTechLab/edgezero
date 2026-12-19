@@ -420,6 +420,18 @@ crate = "crates/demo-cloudflare"
                     !dir.path().join(".edgezero").exists(),
                     "a dry run writes nothing"
                 );
+                assert!(
+                    entries.iter().all(|entry| {
+                        entry["message"]
+                            .as_str()
+                            .is_some_and(|line| line.starts_with("axum: would "))
+                    }),
+                    "dry-run entries are the step lines, not the preview's diff: {entries:?}"
+                );
+                assert!(
+                    stderr_of(&output).contains("+++ "),
+                    "the diff stays in the stderr preview"
+                );
                 let first = entries[0]["message"].as_str().expect("message");
                 assert!(
                     stderr_of(&output).contains(first),
