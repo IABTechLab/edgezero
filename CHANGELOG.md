@@ -600,6 +600,20 @@ settings, and request records.
   `config validate --adapter axum --store-bindings <path>`. See the
   [native celld stores guide](docs/guide/native-celld-stores.md).
 
+### Typed path parameters (#590)
+
+`Path<T>` now parses numeric and boolean fields from their captured text, so
+`/users/{id}` binds `id: u64` instead of answering 400. Captured values,
+including percent-encoded ones, come out unchanged. Path parameters bind to
+named struct fields; scalar targets such as `Path<String>` or `Path<u64>` were
+never supported, and the routing and handlers guides no longer show them.
+
+#### Breaking changes
+
+- **Path parameter error type.** `PathParams::deserialize` returns
+  `serde_urlencoded::de::Error` instead of `serde_json::Error`. Update callers
+  that name or match the old type.
+
 ### Bounded record update (#535)
 
 `RecordHandle::update` reads a record, asks a caller's planner for its replacement and writes
