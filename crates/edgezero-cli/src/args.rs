@@ -10,6 +10,16 @@ This command requires a typed app-config struct (`C`) and runs from your generat
 CLI, not the bundled `edgezero` binary. Run `<your-app>-cli config push` (or `... diff`) \
 instead. See `<your-app>-cli config push --help`.";
 
+/// Printed after a successful bundled `edgezero provision --local`. The
+/// bundled binary has no typed `C`, so it writes the manifest + store
+/// bindings but NOT the per-`#[secret]` placeholders. This names the
+/// follow-up step the operator runs from their generated CLI.
+pub const PROVISION_TYPED_FOLLOWUP: &str = "\
+The bundled `edgezero` binary wrote the adapter manifest and store bindings, but it has no typed \
+app-config struct, so it did NOT write `#[secret]` placeholders. If your app declares typed \
+secrets, finish provisioning from your generated CLI: `<your-app>-cli provision --adapter <name> \
+--local`.";
+
 #[derive(Parser, Debug)]
 #[command(name = "edgezero", about = "EdgeZero CLI")]
 pub struct Args {
@@ -326,6 +336,12 @@ pub struct ProvisionArgs {
     /// goes to stderr).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
+    /// Switch the flow from cloud-SDK shell-outs to local-file writes.
+    /// Adapter-local manifests, env files, and runtime-config TOML are
+    /// synthesised or merged in place; no cloud CLIs are invoked. See
+    /// spec §"CLI" for the full mode contract.
+    #[arg(long)]
+    pub local: bool,
     /// Path to the manifest (default: `edgezero.toml`).
     #[arg(long, default_value = "edgezero.toml")]
     pub manifest: PathBuf,
@@ -346,6 +362,7 @@ impl Default for ProvisionArgs {
             adapter: String::new(),
             dry_run: false,
             format: OutputFormat::Text,
+            local: false,
             manifest: default_manifest_path(),
         }
     }
@@ -572,13 +589,28 @@ impl Default for ConfigDiffArgs {
 /// `run_config_push_typed::<C>`.  The bundled `edgezero` binary exposes
 /// a `ConfigCmdStubArgs` catch-all instead and redirects to the typed
 /// CLI at runtime.
+/// `no_diff` and `no_env` live
+/// on this struct as top-level public fields to preserve source
+/// compatibility with downstream CLIs that assign those fields directly.
+/// Total bool count is 6 (`dry_run`, `local`, `no_diff`,
+/// `no_env`, `staging`, `yes`), which trips
+/// `clippy::struct_excessive_bools` (threshold 3). The lint
+/// prefers grouping into a sub-struct, but that would break
+/// `args.no_diff = true;` style construction downstream — a
+/// public API break `#[non_exhaustive]` explicitly does NOT
+/// insulate against.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "6 bools by design: source-compat for downstream CLIs that assign \
+              `args.no_diff` / `args.no_env` directly. Each is a distinct CLI flag \
+              (dry_run, local, no_diff, no_env, staging, yes); grouping into a \
+              sub-struct trips E0609 at every existing call site."
+)]
 #[derive(clap::Args, Debug)]
 #[non_exhaustive]
 #[expect(
-    clippy::struct_excessive_bools,
-    reason = "clap args struct: each bool is a distinct CLI flag \
-              (dry_run, local, no_diff, no_env, staging, yes); a state machine \
-              would be inappropriate here"
+    clippy::arbitrary_source_item_ordering,
+    reason = "keep related selection, runtime, and consent flags together in CLI help"
 )]
 pub struct ConfigPushArgs {
     /// Target adapter name.
@@ -609,14 +641,6 @@ pub struct ConfigPushArgs {
     /// Path to the manifest (default: `edgezero.toml`).
     #[arg(long, default_value = "edgezero.toml")]
     pub manifest: PathBuf,
-    /// Skip the inline diff render.
-    #[arg(long)]
-    pub no_diff: bool,
-    /// Skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the
-    /// typed app-config. The default loads the overlay so the runtime
-    /// and the push see the same resolved values.
-    #[arg(long)]
-    pub no_env: bool,
     /// Path to the adapter's runtime configuration file. Currently
     /// only honoured by Spin, which reads
     /// `[key_value_store.<label>]` stanzas to dispatch
@@ -638,6 +662,14 @@ pub struct ConfigPushArgs {
     /// `[stores.config].ids` has length 1).
     #[arg(long)]
     pub store: Option<String>,
+    /// Skip the inline diff render.
+    #[arg(long)]
+    pub no_diff: bool,
+    /// Skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the
+    /// typed app-config. The default loads the overlay so the runtime
+    /// and the push see the same resolved values.
+    #[arg(long)]
+    pub no_env: bool,
     /// Explicit native bindings file. Used only to reject unsupported AWS-bound publication.
     #[arg(long)]
     pub store_bindings: Option<PathBuf>,
@@ -830,14 +862,14 @@ mod tests {
     #[test]
     fn build_args_derives_default() {
         let args = BuildArgs::default();
-        assert!(args.adapter.is_empty());
-        assert!(args.adapter_args.is_empty());
+        assert_eq!(args.adapter, "");
+        assert!(args.adapter_args.is_empty(), "{:?}", args.adapter_args);
     }
 
     #[test]
     fn new_args_derives_default() {
         let args = NewArgs::default();
-        assert!(args.name.is_empty());
+        assert_eq!(args.name, "");
         assert!(args.dir.is_none());
     }
 
@@ -852,7 +884,7 @@ mod tests {
         // erred with a confusing "no such file" message.
         let args = ProvisionArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(!args.dry_run);
     }
 
@@ -864,7 +896,7 @@ mod tests {
         // this crate, and this test confirms Default values are sensible.
         let args = ConfigPushArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(args.app_config.is_none());
         assert!(args.store_bindings.is_none());
         assert!(!args.dry_run);
@@ -1160,6 +1192,30 @@ mod tests {
             .expect_err("`provision` without --adapter must error");
     }
 
+    #[test]
+    fn provision_args_local_flag_defaults_false() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ProvisionArgs,
+        }
+        let cli = Cli::try_parse_from(["bin", "--adapter", "spin"]).unwrap();
+        assert!(!cli.args.local);
+    }
+
+    #[test]
+    fn provision_args_local_flag_parses() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ProvisionArgs,
+        }
+        let cli = Cli::try_parse_from(["bin", "--adapter", "spin", "--local"]).unwrap();
+        assert!(cli.args.local);
+    }
+
     // ── Fastly staging lifecycle arg tests ─────────────────────────────
 
     #[test]
@@ -1192,7 +1248,7 @@ mod tests {
         };
         assert!(deploy.staging);
         assert_eq!(deploy.service_id.as_deref(), Some("SVC123"));
-        assert!(deploy.adapter_args.is_empty());
+        assert!(deploy.adapter_args.is_empty(), "{:?}", deploy.adapter_args);
     }
 
     #[test]
@@ -1465,7 +1521,7 @@ mod tests {
         let Command::Config(ConfigCmd::Push(stub)) = args.cmd else {
             panic!("expected Command::Config(ConfigCmd::Push)");
         };
-        assert!(stub.trailing.is_empty());
+        assert!(stub.trailing.is_empty(), "{:?}", stub.trailing);
     }
 
     /// Bundled binary: `config push` with flags is absorbed by the
@@ -1485,7 +1541,7 @@ mod tests {
             panic!("expected Command::Config(ConfigCmd::Push)");
         };
         // The catch-all absorbs unrecognised flags as trailing tokens.
-        assert!(!stub.trailing.is_empty());
+        assert!(!stub.trailing.is_empty(), "{:?}", stub.trailing);
     }
 
     /// Bundled binary: `config diff` parses to the `Diff` stub variant.
@@ -1526,7 +1582,7 @@ mod tests {
     fn config_diff_args_default_values() {
         let args = ConfigDiffArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(args.app_config.is_none());
         assert!(!args.exit_code);
         assert_eq!(args.format, DiffFormat::Unified);

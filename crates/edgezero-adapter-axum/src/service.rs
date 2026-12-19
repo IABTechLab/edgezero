@@ -1895,10 +1895,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropSignal {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -2044,7 +2040,7 @@ mod tests {
                 io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
             ));
         }
-        assert!(response.is_empty());
+        assert!(response.is_empty(), "{response:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2281,7 +2277,7 @@ mod tests {
                 io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
             ));
         }
-        assert!(response.is_empty());
+        assert!(response.is_empty(), "{response:?}");
         assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
         let captured = records.lock().expect("native records");
         assert_eq!(captured.len(), 1);
@@ -2751,10 +2747,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[expect(
-        clippy::integer_division_remainder_used,
-        reason = "tokio::select! expands to internal randomized branch selection arithmetic"
-    )]
     async fn cancelled_service_releases_pending_fallback_drain_and_grant() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
@@ -3147,8 +3139,7 @@ mod tests {
                     .get_bytes("__EDGEZERO_SERVICE_TEST_SECRET__")
                     .await
                     .unwrap()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned());
                 let response = response_builder()
                     .status(StatusCode::OK)
                     .body(Body::from(val))
@@ -3243,8 +3234,7 @@ mod tests {
                 let id = ctx
                     .path_params()
                     .get("id")
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_default();
+                    .map_or_default(ToOwned::to_owned);
                 let store = ctx
                     .kv_store(&id)
                     .ok_or_else(|| EdgeError::not_found(format!("kv id `{id}` not registered")))?;
@@ -3302,8 +3292,7 @@ mod tests {
                 let id = ctx
                     .path_params()
                     .get("id")
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_default();
+                    .map_or_default(ToOwned::to_owned);
                 let present = ctx.kv_store(&id).is_some();
                 let response = response_builder()
                     .status(StatusCode::OK)

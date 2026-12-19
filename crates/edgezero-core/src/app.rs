@@ -1386,10 +1386,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for GrantDropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -4905,6 +4901,6 @@ mod tests {
         assert_eq!(DefaultHooks::manifest_json(), None);
         assert_eq!(DefaultHooks::stores(), StoresMetadata::default());
         let router = app.into_router();
-        assert!(router.routes().is_empty());
+        assert!(router.routes().is_empty(), "{:?}", router.routes());
     }
 }

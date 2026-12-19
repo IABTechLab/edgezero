@@ -369,7 +369,8 @@ crate = "crates/demo-cloudflare"
                     "action": "not_applicable",
                     "message": "axum KV store `sessions` persists in `.edgezero/kv-<slug>-<hash>.redb`; nothing to provision",
                     "store": {"kind": "kv", "logical": "sessions", "platform": "sessions"}
-                }]
+                }],
+                "local": false
             })
         );
     }
@@ -803,7 +804,7 @@ crate = "crates/demo-cloudflare"
         let message = envelope["error"]["message"]
             .as_str()
             .expect("error message");
-        assert!(message.starts_with("deploy succeeded but"), "{message}");
+        assert!(message.contains("FASTLY_API_TOKEN"), "{message}");
     }
 
     #[test]
@@ -1106,7 +1107,10 @@ crate = "crates/demo-cloudflare"
 
     #[test]
     fn staged_deploy_without_a_release_fails_with_a_json_envelope() {
-        let dir = fastly_project(FASTLY_MANIFEST);
+        let dir = fastly_project(&FASTLY_MANIFEST.replace(
+            "crate = \"crates/demo-fastly\"",
+            "crate = \"crates/demo-fastly\"\nmanifest = \"fastly.toml\"",
+        ));
         // A staged deploy is adapter-managed and needs an immutable release;
         // without one it fails before any provider call, so no result exists.
         let mut command = command(

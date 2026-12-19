@@ -20,7 +20,7 @@ use std::path::Path;
 use edgezero_adapter::process;
 use edgezero_adapter::registry::{
     AuthState, DeployOutcome, DeployedVersionState, GcFailure, GcReport, HealthcheckOutcome,
-    ProvisionAction, ProvisionReport, ProvisionStoreRef, ResolvedStoreId, RollbackOutcome,
+    ProvisionAction, ProvisionOutcome, ProvisionStoreRef, ResolvedStoreId, RollbackOutcome,
     StoreKind,
 };
 use serde::Serialize;
@@ -88,10 +88,6 @@ impl OutputScope {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for OutputScope {
     fn drop(&mut self) {
         if let Some((child_stdout, info)) = self.previous {
@@ -103,7 +99,8 @@ impl Drop for OutputScope {
 
 /// A command failure: the message the binary prints, plus the partial result
 /// when the command still measured something (an unhealthy probe, a partly
-/// failed gc, an unauthenticated session).
+/// failed gc, an unauthenticated session, a deploy that failed after a version
+/// existed, a provision that failed after some steps ran).
 #[derive(Debug)]
 pub(crate) struct Failure<R> {
     message: String,
@@ -310,14 +307,22 @@ pub(crate) struct ProvisionResult {
     adapter: String,
     dry_run: bool,
     entries: Vec<ProvisionEntryResult>,
+    /// `--local`: adapter-local emulator files, not cloud resources.
+    local: bool,
 }
 
 impl ProvisionResult {
-    pub(crate) fn new(adapter: &str, dry_run: bool, report: &ProvisionReport) -> Self {
+    pub(crate) fn new(
+        adapter: &str,
+        dry_run: bool,
+        local: bool,
+        outcome: &ProvisionOutcome,
+    ) -> Self {
         Self {
             adapter: adapter.to_owned(),
             dry_run,
-            entries: report
+            local,
+            entries: outcome
                 .entries
                 .iter()
                 .map(|entry| ProvisionEntryResult {
@@ -804,19 +809,17 @@ mod tests {
     #[test]
     fn provision_result_maps_actions_and_stores() {
         let store = ResolvedStoreId::new("sessions", "prod_sessions");
-        let report = ProvisionReport {
-            entries: vec![
-                ProvisionEntry::for_store(
-                    ProvisionAction::WouldCreate,
-                    StoreKind::Kv,
-                    &store,
-                    "would create".to_owned(),
-                ),
-                ProvisionEntry::note("nothing else".to_owned()),
-            ],
-        };
-        let result =
-            serde_json::to_value(ProvisionResult::new("fastly", true, &report)).expect("serialize");
+        let outcome = ProvisionOutcome::from_entries(vec![
+            ProvisionEntry::for_store(
+                ProvisionAction::WouldCreate,
+                StoreKind::Kv,
+                &store,
+                "would create".to_owned(),
+            ),
+            ProvisionEntry::note("nothing else".to_owned()),
+        ]);
+        let result = serde_json::to_value(ProvisionResult::new("fastly", true, false, &outcome))
+            .expect("serialize");
         assert_eq!(
             result,
             json!({
@@ -826,7 +829,24 @@ mod tests {
                     {"action": "would_create", "message": "would create",
                      "store": {"kind": "kv", "logical": "sessions", "platform": "prod_sessions"}},
                     {"action": "note", "message": "nothing else", "store": null}
-                ]
+                ],
+                "local": false
+            })
+        );
+        let local = serde_json::to_value(ProvisionResult::new(
+            "axum",
+            false,
+            true,
+            &ProvisionOutcome::from_status_lines(vec!["wrote .edgezero/.env".to_owned()]),
+        ))
+        .expect("serialize");
+        assert_eq!(
+            local,
+            json!({
+                "adapter": "axum",
+                "dry_run": false,
+                "entries": [{"action": "note", "message": "wrote .edgezero/.env", "store": null}],
+                "local": true
             })
         );
     }

@@ -381,6 +381,7 @@ pub(crate) fn resolve_runtime_from(
             "application root",
         )?;
         let adapter_name = canonical_adapter.to_ascii_lowercase();
+        crate::assert_adapter_declared_paths_safe(Some(&resolved_manifest.loader), &adapter_name)?;
         let component = config.adapter.component.clone();
         let target = if let Some(command) = command_for(manifest, &adapter_name, action) {
             let platform_manifest = if adapter_name == "spin" {
@@ -502,7 +503,11 @@ mod tests {
             &selected,
             Some(OsString::from("edgezero.toml")),
         );
-        assert!(result.is_err_and(|error| error.contains("outside application root")));
+        assert!(
+            result.is_err_and(|error| error.contains("outside application root")
+                || error.contains("traversal")
+                || error.contains("project-relative"))
+        );
     }
 
     #[test]

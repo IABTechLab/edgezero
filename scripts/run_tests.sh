@@ -44,6 +44,9 @@ run node --test scripts/ci_tooling.test.mjs scripts/qualify_response_egress.test
 section "Workspace Tests"
 run cargo test --workspace --all-targets
 
+section "Core Doctests"
+run cargo test -p edgezero-core --doc
+
 section "Native Test Harness"
 harness_target="${CARGO_TARGET_DIR:-$ROOT_DIR/crates/edgezero-test-harness/target}"
 case "$harness_target" in
