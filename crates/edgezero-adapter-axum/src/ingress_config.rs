@@ -1,5 +1,6 @@
 //! Validated limits for Axum's adapter-owned HTTP/1 listener and parser.
 
+use std::collections::hash_map::RandomState;
 use std::time::Duration;
 
 use edgezero_core::env_config::EnvConfig;
@@ -147,8 +148,8 @@ impl AxumIngressConfig {
 
     /// Conservative requested metadata capacity per parser/cache header map.
     /// Excludes name/value bytes, the fixed map object, allocator overhead and RSS.
-    /// Audited against http 1.4.2 and Rust 1.95.0, including collision-driven growth.
-    /// Not yet repeated on the workspace's Rust 1.98.1.
+    /// Audited against http 1.6.0 and Rust 1.100.1, including collision-driven growth
+    /// and the lazily boxed node holding the duplicate list and adaptive hash state.
     #[must_use]
     #[inline]
     pub fn parser_header_map_allocation_bytes(self) -> usize {
@@ -161,15 +162,16 @@ impl AxumIngressConfig {
             .saturating_add(size_of::<HeaderValue>())
             .saturating_add(word.saturating_mul(8));
         let extra_bytes = size_of::<HeaderValue>().saturating_add(word.saturating_mul(6));
+        let cold_bytes = size_of::<RandomState>().saturating_add(word.saturating_mul(8));
         raw_slots
             .saturating_mul(4)
             .saturating_add(buckets.saturating_mul(bucket_bytes))
             .saturating_add(extras.saturating_mul(extra_bytes))
+            .saturating_add(cold_bytes)
     }
 
     /// Conservative capacity bound per receive backing allocation, not RSS.
-    /// Audited against Hyper 1.12.0, bytes 1.12.1 and Rust 1.95.0.
-    /// Not yet repeated on the workspace's Rust 1.98.1.
+    /// Audited against Hyper 1.13.1, bytes 1.12.2 and Rust 1.100.1.
     #[must_use]
     #[inline]
     pub const fn parser_read_allocation_bytes(self) -> usize {

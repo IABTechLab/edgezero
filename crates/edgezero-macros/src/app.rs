@@ -427,9 +427,7 @@ fn parse_handler_path(handler: &str) -> Result<syn::ExprPath, String> {
     {
         // leave as is
     } else {
-        let crate_name = env::var("CARGO_PKG_NAME")
-            .map(|name| name.replace('-', "_"))
-            .unwrap_or_default();
+        let crate_name = env::var("CARGO_PKG_NAME").map_or_default(|name| name.replace('-', "_"));
         if !crate_name.is_empty() && handler_str.starts_with(&format!("{crate_name}::")) {
             handler_str = format!(
                 "crate::{}",

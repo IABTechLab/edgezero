@@ -317,7 +317,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Timer {
         #[inline]
         fn drop(&mut self) {
@@ -715,7 +714,9 @@ mod tests {
                     .first()
                     .expect("prepared batch")
                     .indices
-                    .is_empty()
+                    .is_empty(),
+                "{:?}",
+                recording.batches.first().expect("prepared batch").indices
             );
             let clock = fixture.clock.0.lock().expect("zero timers");
             assert_eq!(clock.next_id, 0);
