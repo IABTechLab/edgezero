@@ -436,6 +436,10 @@ pub(super) fn create_config_store_entry(
 ) -> Result<(), String> {
     let store_arg = format!("--store-id={store_id}");
     let key_arg = format!("--key={key}");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stdio is fully piped, so the child never writes to our stdout"
+    )]
     let mut child = Command::new("fastly")
         .args([
             "config-store-entry",

@@ -22,9 +22,11 @@ use edgezero_adapter::env_file::{
 };
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
-    Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
-    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    ActionOutcome, Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState,
+    AdapterExecContext, AdapterExecutionTarget, AdapterPushContext, AuthState, AuthStatusOutcome,
+    BuildOutcome, DeployOwnership, GcReport, ProvisionAction, ProvisionEntry, ProvisionMode,
+    ProvisionOutcome, ProvisionStores, ReadConfigEntry, ResolvedStoreId, StoreKind,
+    TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -183,7 +185,7 @@ impl Adapter for AxumCliAdapter {
         action: AdapterAction,
         target: &AdapterExecutionTarget,
         args: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         if !matches!(
             action,
             AdapterAction::Build | AdapterAction::Serve | AdapterAction::Deploy
@@ -222,8 +224,8 @@ impl Adapter for AxumCliAdapter {
         _context: &AdapterDeployContext,
         _output: Option<&str>,
         _exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<ActionOutcome, String> {
+        Ok(ActionOutcome::Empty)
     }
     fn validate_config_key_for_target(
         &self,
@@ -240,7 +242,7 @@ impl Adapter for AxumCliAdapter {
         action: AdapterAction,
         args: &[String],
         ctx: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         match action {
             // The axum adapter is the in-process native dev server —
             // there is no remote auth provider to sign in/out of.
@@ -249,11 +251,20 @@ impl Adapter for AxumCliAdapter {
                 log::info!(
                     "[edgezero] axum has no remote auth surface; `auth` is a no-op for this adapter"
                 );
-                Ok(())
+                Ok(if action == AdapterAction::AuthStatus {
+                    ActionOutcome::AuthStatus(AuthStatusOutcome {
+                        state: AuthState::NotApplicable,
+                    })
+                } else {
+                    ActionOutcome::Empty
+                })
             }
-            AdapterAction::Build => run::build(args, ctx),
-            AdapterAction::Deploy => run::deploy(args),
-            AdapterAction::Serve => run::serve(args, ctx),
+            // `cargo build` picks the artifact path itself; axum does not
+            // track it, so the outcome reports none.
+            AdapterAction::Build => run::build(args, ctx)
+                .map(|()| ActionOutcome::Build(BuildOutcome { artifact: None })),
+            AdapterAction::Deploy => run::deploy(args).map(|()| ActionOutcome::Empty),
+            AdapterAction::Serve => run::serve(args, ctx).map(|()| ActionOutcome::Empty),
             // The Fastly staging lifecycle is Fastly-only.
             AdapterAction::DeployStaging
             | AdapterAction::EmitVersion
@@ -393,7 +404,7 @@ impl Adapter for AxumCliAdapter {
         // declared store id so the operator sees the CLI heard
         // them — same shape `dry_run` would have, since there is
         // nothing to actually perform.
-        let mut out = Vec::with_capacity(
+        let mut entries = Vec::with_capacity(
             stores
                 .kv
                 .len()
@@ -402,8 +413,13 @@ impl Adapter for AxumCliAdapter {
         );
         for store in stores.kv {
             let logical = store.logical.as_str();
-            out.push(format!(
-                "axum KV store `{logical}` persists in `.edgezero/kv-<slug>-<hash>.redb`; nothing to provision"
+            entries.push(ProvisionEntry::for_store(
+                ProvisionAction::NotApplicable,
+                StoreKind::Kv,
+                store,
+                format!(
+                    "axum KV store `{logical}` persists in `.edgezero/kv-<slug>-<hash>.redb`; nothing to provision"
+                ),
             ));
         }
         for store in stores.config {
@@ -412,20 +428,30 @@ impl Adapter for AxumCliAdapter {
             // overlay isn't used for local file paths because the
             // path encoding is the spec's canonical form.
             let logical = store.logical.as_str();
-            out.push(format!(
-                "axum config store `{logical}` reads `.edgezero/local-config-{logical}.json`; nothing to provision"
+            entries.push(ProvisionEntry::for_store(
+                ProvisionAction::NotApplicable,
+                StoreKind::Config,
+                store,
+                format!(
+                    "axum config store `{logical}` reads `.edgezero/local-config-{logical}.json`; nothing to provision"
+                ),
             ));
         }
         for store in stores.secrets {
             let logical = store.logical.as_str();
-            out.push(format!(
-                "axum secret store `{logical}` reads env vars; nothing to provision"
+            entries.push(ProvisionEntry::for_store(
+                ProvisionAction::NotApplicable,
+                StoreKind::Secrets,
+                store,
+                format!("axum secret store `{logical}` reads env vars; nothing to provision"),
             ));
         }
-        if out.is_empty() {
-            out.push("axum has no declared stores to provision".to_owned());
+        if entries.is_empty() {
+            entries.push(ProvisionEntry::note(
+                "axum has no declared stores to provision".to_owned(),
+            ));
         }
-        Ok(ProvisionOutcome::from_status_lines(out))
+        Ok(ProvisionOutcome::from_entries(entries))
     }
 
     fn provision_typed(
@@ -657,7 +683,7 @@ impl Adapter for AxumCliAdapter {
         _push_ctx: &AdapterPushContext<'_>,
         _older_than_secs: u64,
         _dry_run: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<GcReport, String> {
         Err(format!(
             "adapter `{}` does not implement `config gc`",
             self.name()
@@ -1546,11 +1572,11 @@ mod tests {
         );
         assert!(
             outcome
-                .status_lines
+                .status_lines()
                 .iter()
                 .any(|line| line.contains(&env_path.display().to_string())),
             "status line names the .env path: {:?}",
-            outcome.status_lines
+            outcome.status_lines()
         );
         assert!(
             outcome.deployed.is_none(),
@@ -1615,9 +1641,9 @@ mod tests {
             )
             .unwrap();
         assert!(
-            outcome.status_lines.is_empty(),
+            outcome.status_lines().is_empty(),
             "cloud mode emits no status lines: {:?}",
-            outcome.status_lines
+            outcome.status_lines()
         );
         assert!(
             outcome.deployed.is_none(),

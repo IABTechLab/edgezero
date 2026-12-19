@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::Command;
 
 use edgezero_adapter::registry::{
-    AdapterDeployedState, ProvisionOutcome, ProvisionStores, ResolvedStoreId,
+    AdapterDeployedState, ProvisionAction, ProvisionEntry, ProvisionOutcome, ProvisionStores,
+    ResolvedStoreId, StoreKind,
 };
 
 use super::WRANGLER_INSTALL_HINT;
@@ -55,7 +56,7 @@ pub(super) fn provision(
         ));
     }
 
-    let mut out = Vec::new();
+    let mut entries = Vec::new();
     // Track logical -> namespace_id for freshly-created namespaces
     // so the CLI's writeback can persist them under
     // `[adapters.cloudflare.deployed].kv_namespaces.<logical>`.
@@ -76,14 +77,20 @@ pub(super) fn provision(
         preflight_one_kv_store(store, &wrangler_path, deployed)?;
     }
     let mut pending_error: Option<String> = None;
-    for store in stores.kv.iter().chain(stores.config.iter()) {
+    for (kind, store) in stores
+        .kv
+        .iter()
+        .map(|store| (StoreKind::Kv, store))
+        .chain(stores.config.iter().map(|store| (StoreKind::Config, store)))
+    {
         if let Err(err) = provision_one_kv_store(
             store,
+            kind,
             &wrangler_path,
             deployed,
             dry_run,
             &mut created_kv_ns,
-            &mut out,
+            &mut entries,
         ) {
             // A store failed. Durable ids created by EARLIER stores are
             // already in `created_kv_ns`; carry them out so the CLI
@@ -98,13 +105,15 @@ pub(super) fn provision(
         for store in stores.secrets {
             let logical = &store.logical;
             let platform = &store.platform;
-            out.push(format!(
+            entries.push(ProvisionEntry::for_store(ProvisionAction::NotApplicable, StoreKind::Secrets, store, format!(
                 "cloudflare secret `{platform}` (logical id `{logical}`) is runtime-managed via `wrangler secret put`; nothing to provision"
-            ));
+            )));
         }
     }
-    if out.is_empty() {
-        out.push("cloudflare has no declared stores to provision".to_owned());
+    if entries.is_empty() {
+        entries.push(ProvisionEntry::note(
+            "cloudflare has no declared stores to provision".to_owned(),
+        ));
     }
     let created_deployed = if created_kv_ns.is_empty() {
         None
@@ -115,9 +124,10 @@ pub(super) fn provision(
             .insert("kv_namespaces".to_owned(), created_kv_ns);
         Some(state)
     };
+    let provisioned = ProvisionOutcome::from_entries(entries);
     let outcome = match created_deployed {
-        Some(state) => ProvisionOutcome::with_deployed(out, state),
-        None => ProvisionOutcome::from_status_lines(out),
+        Some(state) => provisioned.with_deployed(state),
+        None => provisioned,
     };
     Ok(match pending_error {
         Some(err) => outcome.with_error(err),
@@ -132,11 +142,12 @@ pub(super) fn provision(
 /// `Ok(())`; any writeback failure returns `Err`.
 fn provision_one_kv_store(
     store: &ResolvedStoreId,
+    kind: StoreKind,
     wrangler_path: &Path,
     deployed: Option<&AdapterDeployedState>,
     dry_run: bool,
     created_kv_ns: &mut BTreeMap<String, String>,
-    out: &mut Vec<String>,
+    out: &mut Vec<ProvisionEntry>,
 ) -> Result<(), String> {
     let logical = &store.logical;
     // The Cloudflare KV binding name is what the runtime
@@ -186,9 +197,9 @@ fn provision_one_kv_store(
             // Local matches the committed id: already the team's
             // source of truth, nothing to write back.
             Some(_) => {
-                out.push(format!(
+                out.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, kind, store, format!(
                     "binding `{binding}` (logical id `{logical}`) already provisioned (id={existing_id}, matches tracked); skipping."
-                ));
+                )));
             }
             // No tracked id. The local id is unverified, gitignored,
             // per-machine state -- a stale, deleted, or wrong-account
@@ -199,10 +210,10 @@ fn provision_one_kv_store(
             // state the team's source of truth without any
             // Cloudflare call.
             None => {
-                out.push(format!(
+                out.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, kind, store, format!(
                     "binding `{binding}` (logical id `{logical}`) has a local namespace id (id={existing_id} in {}) but no tracked id; NOT promoting an unverified gitignored id. If it is correct, set `[adapters.cloudflare.deployed].kv_namespaces.{logical}` in edgezero.toml by hand; to recreate, delete the [[kv_namespaces]] entry for binding `{binding}` and re-run provision.",
                     wrangler_path.display()
-                ));
+                )));
             }
         }
         return Ok(());
@@ -223,18 +234,20 @@ fn provision_one_kv_store(
             ));
         }
         check_kv_namespaces_writeback_shape(wrangler_path)?;
+        // The namespace already exists (the team tracks its id), so a
+        // restore reports `AlreadyPresent`: nothing is or would be created.
         if dry_run {
-            out.push(format!(
+            out.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, kind, store, format!(
                 "would restore tracked namespace id {tracked} for binding `{binding}` (logical id `{logical}`) into {}; no new namespace created",
                 wrangler_path.display()
-            ));
+            )));
             return Ok(());
         }
         upsert_kv_namespace(wrangler_path, binding, tracked)?;
-        out.push(format!(
+        out.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, kind, store, format!(
             "restored tracked KV namespace id {tracked} for binding `{binding}` (logical id `{logical}`) into {}; no new namespace created",
             wrangler_path.display()
-        ));
+        )));
         created_kv_ns.insert(logical.clone(), tracked.clone());
         return Ok(());
     }
@@ -255,10 +268,10 @@ fn provision_one_kv_store(
     // BEFORE any account-side mutation.
     check_kv_namespaces_writeback_shape(wrangler_path)?;
     if dry_run {
-        out.push(format!(
+        out.push(ProvisionEntry::for_store(ProvisionAction::WouldCreate, kind, store, format!(
             "would run `wrangler kv namespace create {binding}` and append [[kv_namespaces]] binding = \"{binding}\" to {} (logical id `{logical}`)",
             wrangler_path.display()
-        ));
+        )));
         return Ok(());
     }
     let namespace_id = create_kv_namespace(binding, wrangler_path)?;
@@ -272,10 +285,10 @@ fn provision_one_kv_store(
     // state instead of orphaning the namespace on Cloudflare.
     created_kv_ns.insert(logical.clone(), namespace_id.clone());
     upsert_kv_namespace(wrangler_path, binding, &namespace_id)?;
-    out.push(format!(
+    out.push(ProvisionEntry::for_store(ProvisionAction::Created, kind, store, format!(
         "created KV namespace `{binding}` (logical id `{logical}`, namespace id={namespace_id}); written to {}",
         wrangler_path.display()
-    ));
+    )));
     Ok(())
 }
 
@@ -731,13 +744,15 @@ id = "00112233445566778899aabbccddeeff"
             )
             .expect("dry-run succeeds");
         // 2 KV + 1 config + 1 secret = 4 status lines.
-        assert_eq!(out.status_lines.len(), 4);
-        assert!(out.status_lines[0].contains("would run `wrangler kv namespace create sessions`"));
-        assert!(out.status_lines[1].contains("would run `wrangler kv namespace create cache`"));
+        assert_eq!(out.status_lines().len(), 4);
         assert!(
-            out.status_lines[2].contains("would run `wrangler kv namespace create app_config`")
+            out.status_lines()[0].contains("would run `wrangler kv namespace create sessions`")
         );
-        assert!(out.status_lines[3].contains("runtime-managed via `wrangler secret put`"));
+        assert!(out.status_lines()[1].contains("would run `wrangler kv namespace create cache`"));
+        assert!(
+            out.status_lines()[2].contains("would run `wrangler kv namespace create app_config`")
+        );
+        assert!(out.status_lines()[3].contains("runtime-managed via `wrangler secret put`"));
         // Manifest untouched.
         let after = fs::read_to_string(dir.path().join("wrangler.toml")).expect("read");
         assert_eq!(after, "name = \"demo\"\n", "dry-run mutated wrangler.toml");
@@ -771,17 +786,17 @@ id = "00112233445566778899aabbccddeeff"
                 true,
             )
             .expect("dry-run succeeds");
-        assert_eq!(out.status_lines.len(), 1);
+        assert_eq!(out.status_lines().len(), 1);
         assert!(
-            out.status_lines[0].contains("wrangler kv namespace create prod_config"),
+            out.status_lines()[0].contains("wrangler kv namespace create prod_config"),
             "dry-run uses platform name in the `wrangler` invocation: {out:?}"
         );
         assert!(
-            out.status_lines[0].contains("binding = \"prod_config\""),
+            out.status_lines()[0].contains("binding = \"prod_config\""),
             "dry-run writes platform name as the binding: {out:?}"
         );
         assert!(
-            out.status_lines[0].contains("logical id `app_config`"),
+            out.status_lines()[0].contains("logical id `app_config`"),
             "logical id is preserved for operator wording: {out:?}"
         );
     }
@@ -876,10 +891,10 @@ id = "00112233445566778899aabbccddeeff"
                 true,
             )
             .expect("dry-run succeeds");
-        assert_eq!(out.status_lines.len(), 1);
+        assert_eq!(out.status_lines().len(), 1);
         assert!(
-            out.status_lines[0].contains("already provisioned")
-                && out.status_lines[0].contains("00112233445566778899aabbccddeeff"),
+            out.status_lines()[0].contains("already provisioned")
+                && out.status_lines()[0].contains("00112233445566778899aabbccddeeff"),
             "skip line names the existing id: {out:?}"
         );
         let after = fs::read_to_string(&path).expect("read");
@@ -925,11 +940,11 @@ id = "00112233445566778899aabbccddeeff"
             out.deployed
         );
         assert!(
-            out.status_lines
+            out.status_lines()
                 .iter()
                 .any(|line| line.contains("NOT promoting")),
             "operator is told the local id was not promoted: {:?}",
-            out.status_lines
+            out.status_lines()
         );
     }
 
@@ -1144,9 +1159,9 @@ id = "00112233445566778899aabbccddeeff"
                 true,
             )
             .expect("dry-run succeeds");
-        assert_eq!(out.status_lines.len(), 1);
+        assert_eq!(out.status_lines().len(), 1);
         assert!(
-            out.status_lines[0].contains("would run `wrangler kv namespace create sessions`"),
+            out.status_lines()[0].contains("would run `wrangler kv namespace create sessions`"),
             "placeholder id is treated as unprovisioned: {out:?}"
         );
     }
@@ -1172,7 +1187,7 @@ id = "00112233445566778899aabbccddeeff"
             )
             .expect("no-store provision is fine");
         assert_eq!(
-            out.status_lines,
+            out.status_lines(),
             vec!["cloudflare has no declared stores to provision"]
         );
         // No wrangler was invoked (no stores) => no id to record.
@@ -1410,6 +1425,167 @@ id = "00112233445566778899aabbccddeeff"
         assert!(
             err.contains("provision"),
             "error points at provision: {err}"
+        );
+    }
+
+    #[test]
+    fn provision_report_classifies_each_store() {
+        let dir = tempdir().expect("tempdir");
+        write_wrangler(
+            dir.path(),
+            "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"00112233445566778899aabbccddeeff\"\n",
+        );
+        let kv_ids = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids = vec![ResolvedStoreId::new(TEST_CONFIG_ID, "prod_config")];
+        let secret_ids = ResolvedStoreId::from_logicals(&[TEST_SECRET_ID]);
+        let stores = ProvisionStores {
+            config: &config_ids,
+            kv: &kv_ids,
+            secrets: &secret_ids,
+        };
+        let outcome = CloudflareCliAdapter
+            .provision(
+                dir.path(),
+                Some("wrangler.toml"),
+                None,
+                &stores,
+                None,
+                ProvisionMode::Cloud,
+                true,
+            )
+            .expect("dry-run succeeds");
+        let summary: Vec<_> = outcome
+            .entries
+            .iter()
+            .map(|entry| {
+                let store = entry.store.as_ref().expect("every entry names a store");
+                (
+                    entry.action,
+                    store.kind,
+                    store.logical.as_str(),
+                    store.platform.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    ProvisionAction::AlreadyPresent,
+                    StoreKind::Kv,
+                    TEST_KV_ID,
+                    TEST_KV_ID
+                ),
+                (
+                    ProvisionAction::WouldCreate,
+                    StoreKind::Config,
+                    TEST_CONFIG_ID,
+                    "prod_config"
+                ),
+                (
+                    ProvisionAction::NotApplicable,
+                    StoreKind::Secrets,
+                    TEST_SECRET_ID,
+                    TEST_SECRET_ID
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn restoring_a_tracked_namespace_is_already_present() {
+        let dir = tempdir().expect("tempdir");
+        write_wrangler(dir.path(), "name = \"demo\"\n");
+        let kv_ids = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let stores = ProvisionStores {
+            config: &[],
+            kv: &kv_ids,
+            secrets: &[],
+        };
+        let mut deployed = AdapterDeployedState::default();
+        deployed.sub_tables.insert(
+            "kv_namespaces".to_owned(),
+            BTreeMap::from([(
+                TEST_KV_ID.to_owned(),
+                "00112233445566778899aabbccddeeff".to_owned(),
+            )]),
+        );
+        for dry_run in [true, false] {
+            let outcome = CloudflareCliAdapter
+                .provision(
+                    dir.path(),
+                    Some("wrangler.toml"),
+                    None,
+                    &stores,
+                    Some(&deployed),
+                    ProvisionMode::Cloud,
+                    dry_run,
+                )
+                .expect("restore succeeds");
+            assert_eq!(
+                outcome
+                    .entries
+                    .iter()
+                    .map(|entry| entry.action)
+                    .collect::<Vec<_>>(),
+                vec![ProvisionAction::AlreadyPresent],
+                "dry_run={dry_run}: {outcome:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_status_reads_logged_in_from_whoami_json() {
+        use super::super::auth_status;
+        use edgezero_adapter::registry::AuthState;
+
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let state = |stdout: &str, code| {
+            let fake = fake_wrangler_returning(stdout, "probe stderr", code);
+            let _path = PathPrepend::new(fake.path());
+            auth_status().map(|outcome| outcome.state)
+        };
+
+        assert_eq!(
+            state(r#"{"loggedIn": true, "email": "a@example.com"}"#, 0_i32),
+            Ok(AuthState::Authenticated)
+        );
+        // Logged out: `whoami --json` exits non-zero with `loggedIn: false`.
+        assert!(matches!(
+            state(r#"{"loggedIn": false}"#, 1_i32),
+            Ok(AuthState::Unauthenticated { .. })
+        ));
+        // Plain-text output (e.g. a wrangler without `--json`) is a probe
+        // failure, never "authenticated", even on exit 0.
+        let error = state("You are not authenticated.", 0_i32).expect_err("no state");
+        assert_eq!(
+            error,
+            "`wrangler whoami --json` exited with status 0 without a usable `loggedIn`\n\
+             stdout: You are not authenticated.\nstderr: probe stderr"
+        );
+        // A notice before the JSON does not hide it.
+        assert_eq!(
+            state("Update available!\n{\n  \"loggedIn\": true\n}\n", 0_i32),
+            Ok(AuthState::Authenticated)
+        );
+        // Output after the JSON (an update notice, a debug line, a second
+        // JSON line) does not hide it either.
+        assert_eq!(
+            state(
+                "{\n    \"loggedIn\": true\n}\nUpdate available!\n{\"debug\": 1}\n",
+                0_i32
+            ),
+            Ok(AuthState::Authenticated)
+        );
+        // `loggedIn: true` with a failed exit is not trusted, and the error
+        // does not quote the account details.
+        let untrusted = state(r#"{"loggedIn": true, "email": "a@example.com"}"#, 1_i32)
+            .expect_err("not trusted");
+        assert!(!untrusted.contains("a@example.com"), "{untrusted}");
+        assert!(
+            untrusted.contains("stdout: <whoami JSON omitted>"),
+            "{untrusted}"
         );
     }
 }
