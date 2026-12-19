@@ -257,7 +257,7 @@ The release actions need a GitHub REST call, test assertions and a fake GitHub `
   - `a member with a literal version equal to the current one fails before anything is written`
   - `changelog '' skips the cut`
   - `runs from a checkout with GITHUB_ACTION_PATH unset`
-  - `the nested call hides the outputs and the token`: `GITHUB_OUTPUT` names a file, `EDGEZERO__GITHUB__TOKEN` is set, and a `cargo` shim first on `PATH` logs `${EDGEZERO__GITHUB__TOKEN-unset}` and runs the real `cargo`. After `vc_run_set_workspace_version 1.0.2-dev`, the file is empty and the shim logged only `unset`.
+  - `the nested call leaves the caller's outputs alone`: with `GITHUB_OUTPUT` naming a file, `vc_run_set_workspace_version 1.0.2-dev` leaves the file empty. No test claims the token is hidden from Cargo, because the parent shell still holds it.
 
 - [ ] **Step 2: Run them and confirm they fail.**
   Run: `bash .github/actions/set-workspace-version/tests/run.sh`
