@@ -381,7 +381,8 @@ optional secret is skipped at runtime — see
 annotation with `#[serde(alias)]`, `#[serde(flatten)]`, `#[serde(rename)]`,
 or `#[serde(skip)]` is a compile error, and so is putting any of them on an
 `#[app_config(nested)]` field. Secrets are looked up by the Rust field
-name only, so a value stored under an alias would stay unresolved.
+name only, so with a value stored under an alias an optional secret would
+keep the store key name and a required one would fail extraction.
 `#[serde(rename_all = ...)]` is
 rejected on any struct that carries a `#[secret]` field or an
 `#[app_config(nested)]` child, because `secret_fields()` emits Rust field

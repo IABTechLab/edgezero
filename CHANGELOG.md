@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### AppConfig serde guards
+
+- **Breaking:** `#[derive(AppConfig)]` now reads every option of every `#[serde(...)]` attribute.
+  A rejected option written after an allowed one used to compile, for example
+  `#[serde(default = "...", rename = "x")]` on a `#[secret]` field, `flatten` after `default` on
+  any field, or a container `rename_all` after `bound(...)`. The serde rename then desynced the
+  wire key from `secret_fields()`, and an optional secret silently kept its store key name. These
+  combinations are now compile errors.
+- **Breaking:** `#[serde(alias)]` is rejected on `#[secret]` and `#[app_config(nested)]` fields,
+  because secrets are looked up by the Rust field name only. `alias` on other fields still
+  compiles.
+- A malformed `#[serde(...)]` list is now also reported by the `AppConfig` derive.
+
 ### Toolchain and dependency upgrades
 
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new

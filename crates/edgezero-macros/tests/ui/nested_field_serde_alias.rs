@@ -1,6 +1,6 @@
 //! `#[serde(alias = "...")]` on a `#[app_config(nested)]` field must
 //! error — the secret walk descends by the Rust field name only, so a
-//! child stored under the alias would leave its secrets unresolved.
+//! child stored under the alias would fail extraction.
 
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 struct Child {
