@@ -458,6 +458,8 @@ This task is done by an org admin, before Task 8's workflows merge. It produces 
   Expected: the two branch rulesets plus the two tag rulesets.
   Run: `gh api repos/IABTechLab/edgezero/environments/release --jq .deployment_branch_policy` and `gh api repos/IABTechLab/edgezero/environments/release/deployment-branch-policies --jq '.branch_policies[].name'`
   Expected: `custom_branch_policies` is `true`, and the only policy is `main`.
+  Run: `gh api repos/IABTechLab/edgezero/rulesets/13333642 --jq '.bypass_actors | length'`
+  Expected: `0`. The actions rely on nobody being able to push to `main` without a PR.
 - [ ] **Step 5: Apply the approval count from the fork trial.** This step waits for Task 10 step 2. If the App's PRs needed one approval there, change nothing. If they needed two, untick **Require an additional approval for unattributed Copilot pull requests** in the `main` ruleset, as spec decision 4 says. That keeps the owner's one-maintainer choice, and it also drops the extra approval for Copilot's unattributed PRs.
   Run: `gh api repos/IABTechLab/edgezero/rulesets/13333642 --jq '.rules[] | select(.type == "pull_request") | .parameters.require_extra_approval_for_unattributed_changes'`
   Expected: `true` after a one-approval trial, `false` after a two-approval trial.
@@ -489,14 +491,19 @@ The two token-minting jobs:
 ### Task 9: Release guide and pin notes
 
 **Files:**
-- Create: `docs/guide/release-actions.md`, with the seven topics the spec's Documentation section lists for it. In short:
+- Create: `docs/guide/release-actions.md`, with the nine topics the spec's Documentation section lists for it. In short:
   - cutting a release and choosing `patch`, `minor` or `major` from `[Unreleased]`, with changelog wording done in ordinary PRs first.
   - cutting a candidate.
   - re-running the workflow, not **Update branch**, when `main` moves past a release PR. **Update branch** is safe for a `Start <N> development` PR, which cuts no changelog.
   - that one maintainer may release alone, and how many approvals the App's PRs needed in the fork trial.
   - recovering a tagging run, and what a wrong tag takes to fix.
-  - the calling-repository requirements, including the **Allow GitHub Actions to create and approve pull requests** setting when the token is `GITHUB_TOKEN`; the App and `release` environment setup; and one workflow example per action, pinned by full SHA with the tag in a comment, with the reason.
-  - Trusted Server's adoption in the spec's order. It starts at `1.1.1-dev`, sets up its own App, `release` environment and both tag rulesets, enables publication or creates releases by hand, makes no more hand-made candidate tags, and runs `verify-release-tag` in the `checks` job of `release-build.yml` with `if: ${{ startsWith(github.ref, 'refs/tags/v') }}`. It also relaxes the `phase1.test.mjs` assertion.
+  - the calling-repository requirements, including:
+    - the **Allow GitHub Actions to create and approve pull requests** setting when the token is `GITHUB_TOKEN`.
+    - a base branch whose rules require a PR and have no bypass actors, because `finish-release` tags any push that sets a new version.
+    - every other string that reports the product's version taken from the workspace version at build time, because a refresh replaces any commit pushed to the release branch by hand.
+
+    Then the App and `release` environment setup, and one workflow example per action, pinned by full SHA with the tag in a comment, with the reason.
+  - Trusted Server as the worked example of those requirements. Link to [Trusted Server's adoption spec](https://github.com/IABTechLab/trusted-server/blob/82a614632aef934cc2add01e5058f2fb6cfc85a3/docs/superpowers/specs/2026-12-19-release-versioning-adoption-design.md) (IABTechLab/trusted-server#1904) for its own choices, or to the merged copy on its `main` if there is one by then, rather than repeating them. Name the one choice that changes how an action is called. Trusted Server passes `create-release: ${{ vars.RELEASE_PUBLICATION_ENABLED != 'true' }}`, so exactly one of `finish-release` and its own publisher creates each release.
   - that no tag before the first release through the process contains the actions.
 - Modify: `docs/guide/deploy-github-actions.md` and `docs/guide/deploy-action-adoption.md`. Where `@<ref>` first appears, say once that `<ref>` is the full SHA of a release tag, and link to `versioning.md`.
 - Modify: `docs/.vitepress/config.mts`. Add the page next to the `deploy-github-actions` entry.
@@ -517,6 +524,7 @@ This task is manual and produces no code. It needs an account or organization wh
   - Fork `IABTechLab/edgezero`, push the second PR's branch to the fork's `main`, and make sure the fork has the tag `v1.0.1`.
   - Create a test App with the Task 7 permissions, and install it on the fork.
   - Repeat Task 7 steps 2 and 3 on the fork.
+  - Turn on **Automatically delete head branches**, as `IABTechLab/edgezero` and `IABTechLab/trusted-server` have it. A fork doesn't copy that setting.
   - Copy the `main` ruleset's rules verbatim: `gh api repos/IABTechLab/edgezero/rulesets/13333642 --jq '{name, target, enforcement, conditions, rules}' > main-ruleset.json`, then `gh api -X POST repos/<fork>/rulesets --input main-ruleset.json`. This keeps `require_extra_approval_for_unattributed_changes` and `required_review_thread_resolution`.
 - [ ] **Step 2: Cut a candidate.** Dispatch `release-prepare.yml` with `minor` and `prerelease` set, and squash-merge the PR it opens.
   Expected:
@@ -527,7 +535,7 @@ This task is manual and produces no code. It needs an account or organization wh
   - `release-tag-guard.yml` passes.
   - Merge the bump PR, then cut a second candidate the same way. Expected: `Release v1.1.0-rc.2`, tagged after it merges, followed by `Start 1.1.1-dev development` again. Merge that bump PR too.
 - [ ] **Step 3: Refresh a stale release PR.** Dispatch `release-prepare.yml` with `minor`. It opens `Release v1.1.0`. Merge another PR that adds a changelog entry, so the release PR falls behind `main`. Dispatch `release-prepare.yml` with `minor` again.
-  Expected: the same PR is rebuilt on the new tip, its `[1.1.0]` section has the new entry, and dispatching once more pushes nothing and leaves the PR's body as it was. Squash-merge it. `release.yml` tags `v1.1.0`, creates a release whose notes equal the section, and opens `Start 1.1.1-dev development` from the replaced branch.
+  Expected: the same PR is rebuilt on the new tip, its `[1.1.0]` section has the new entry, and dispatching once more pushes nothing and leaves the PR's body as it was. Squash-merge it. `release.yml` tags `v1.1.0`, creates a release whose notes equal the section, and opens `Start 1.1.1-dev development`. The fork deleted the candidate's merged `release/start-1.1.1-dev`, so this is a new branch. Task 5's tests cover replacing a merged branch that still exists.
 - [ ] **Step 4: Re-run.**
   - Re-run `release.yml`. Expected: no new tag, release or PR.
   - Before merging the bump PR, dispatch `release-prepare.yml` with `patch`. Expected: it fails because `main` says `1.1.0`, and nothing is pushed. Then merge the bump PR.
@@ -537,10 +545,16 @@ This task is manual and produces no code. It needs an account or organization wh
   - Merge a PR that edits `Cargo.toml` without changing the version.
   - Expected: that PR's run fails and names `1.1.1`.
   - Re-run the cancelled run. Expected: it tags the release commit and opens `Start 1.1.2-dev development`.
-- [ ] **Step 6: Check the protections.**
+- [ ] **Step 6: Refresh across a workflow change.** Spec decision 5 leaves open whether GitHub accepts the App's force-push of a release branch onto a `main` that changed a file under `.github/workflows/`. It runs before step 7, whose `v9.9.9` tag can't be deleted and would become the newest release tag. First merge step 5's `Start 1.1.2-dev development` PR, if it is still open.
+  - Dispatch `release-prepare.yml` with `patch`. It opens `Release v1.1.2`.
+  - Merge a PR that changes only a comment in a file under `.github/workflows/`, so the release PR falls behind `main`.
+  - Dispatch `release-prepare.yml` with `patch` again, and record the outcome in the second PR's description. There are two:
+    - **Accepted:** the same PR is rebuilt on the new tip. The question is closed, and nothing changes. Squash-merge it, and record whether `release.yml` then pushes `release/start-1.1.3-dev` and opens its PR. The fork deletes merged branches (step 1), so that push creates a new branch rather than replacing one.
+    - **Refused:** the run fails, and git's output contains `refusing to allow a GitHub App to create or update workflow` and names the missing `workflows` permission. A lease rejection reads differently: `stale info`. Record the message. The second PR does not merge, and the spec goes back to review to choose a fix, as decision 5 says. Close the release PR.
+- [ ] **Step 7: Check the protections.**
   - Push `v9.9.9` by hand. Expected: the creation ruleset rejects it.
   - Try to move or delete `v1.1.0`. Expected: rejected.
-  - Disable the creation ruleset, push `v9.9.9` on a commit that says `1.1.2-dev`, then enable the ruleset again. Expected: `release-tag-guard.yml` fails.
+  - Disable the creation ruleset, push `v9.9.9` on a commit whose `Cargo.toml` says a `-dev` version, then enable the ruleset again. Expected: `release-tag-guard.yml` fails.
   - Dispatch `release-prepare.yml` on a branch other than `main`. Expected: its job is skipped by `if: github.ref == 'refs/heads/main'`, so nothing runs. A skip doesn't test the environment.
   - Test the environment separately, with a push trigger, because `workflow_dispatch` runs only workflows that already exist on the default branch. Create a branch `env-probe` from the fork's `main`, and add a throwaway workflow that runs `on: push` for `env-probe` only, whose only job declares `environment: release` with no `if`. Push the branch. Expected: the run fails at the `release` environment's branch policy before any step of the job runs. Delete the branch afterwards.
 
