@@ -23,7 +23,10 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
-use edgezero_adapter::registry::{AdapterDeployedState, ProvisionOutcome, ProvisionStores};
+use edgezero_adapter::registry::{
+    AdapterDeployedState, ProvisionAction, ProvisionEntry, ProvisionOutcome, ProvisionStores,
+    StoreKind,
+};
 
 use super::{FASTLY_INSTALL_HINT, ManifestLock, atomically_replace_file};
 
@@ -34,6 +37,10 @@ use super::{FASTLY_INSTALL_HINT, ManifestLock, atomically_replace_file};
 ///
 /// Callers in `mod.rs` gate this on `ProvisionMode::Cloud`; Local
 /// mode dispatches to `provision_local::provision`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the preflight, per-store classification and writeback read best as one ordered pass"
+)]
 pub(super) fn provision(
     manifest_root: &Path,
     adapter_manifest_path: Option<&str>,
@@ -99,11 +106,11 @@ pub(super) fn provision(
     // any account mutation, and dry-run predicts the same failure.
     assert_setup_writeback_shape(&fastly_path)?;
 
-    let mut out = Vec::new();
-    for (kind, ids) in [
-        ("kv", stores.kv),
-        ("config", stores.config),
-        ("secret", stores.secrets),
+    let mut entries = Vec::new();
+    for (kind, store_kind, ids) in [
+        ("kv", StoreKind::Kv, stores.kv),
+        ("config", StoreKind::Config, stores.config),
+        ("secret", StoreKind::Secrets, stores.secrets),
     ] {
         for store in ids {
             // Cloud creation selects physical resources; resource links keep
@@ -131,17 +138,30 @@ pub(super) fn provision(
                     line.push('\n');
                     line.push_str(&note);
                 }
-                out.push(line);
-                continue;
-            }
-            if dry_run && !setup_can_represent_mapping {
-                out.push(format!("would run `fastly {kind}-store create --name={name}` for logical id `{logical}`; the selected service requires an explicit resource link under alias `{logical}`"));
+                entries.push(ProvisionEntry::for_store(
+                    ProvisionAction::AlreadyPresent,
+                    store_kind,
+                    store,
+                    line,
+                ));
                 continue;
             }
             if dry_run {
-                out.push(format!(
-                    "would run `fastly {kind}-store create --name={name}` and append [setup.{kind}_stores.{name}] to {} (logical id `{logical}`)",
-                    fastly_path.display()
+                let message = if setup_can_represent_mapping {
+                    format!(
+                        "would run `fastly {kind}-store create --name={name}` and append [setup.{kind}_stores.{name}] to {} (logical id `{logical}`)",
+                        fastly_path.display()
+                    )
+                } else {
+                    format!(
+                        "would run `fastly {kind}-store create --name={name}` for logical id `{logical}`; the selected service requires an explicit resource link under alias `{logical}`"
+                    )
+                };
+                entries.push(ProvisionEntry::for_store(
+                    ProvisionAction::WouldCreate,
+                    store_kind,
+                    store,
+                    message,
                 ));
                 continue;
             }
@@ -195,11 +215,18 @@ pub(super) fn provision(
                 line.push('\n');
                 line.push_str(&note);
             }
-            out.push(line);
+            entries.push(ProvisionEntry::for_store(
+                ProvisionAction::Created,
+                store_kind,
+                store,
+                line,
+            ));
         }
     }
-    if out.is_empty() {
-        out.push("fastly has no declared stores to provision".to_owned());
+    if entries.is_empty() {
+        entries.push(ProvisionEntry::note(
+            "fastly has no declared stores to provision".to_owned(),
+        ));
     }
     // Cloud provision does NOT write back `service_id`. Per spec
     // §"Writeback ownership" (and the plan's "Fastly note"), Fastly's
@@ -214,7 +241,7 @@ pub(super) fn provision(
     // id. Local provision still pins the
     // TRACKED id INTO fastly.toml (the spec-blessed direction); only
     // this reverse auto-capture is removed.
-    Ok(ProvisionOutcome::from_status_lines(out))
+    Ok(ProvisionOutcome::from_entries(entries))
 }
 
 /// Shell out to `fastly <kind>-store create --name=<platform-name>`. The caller
@@ -689,7 +716,7 @@ mod tests {
             !manifest.contains("[setup.kv_stores"),
             "Fastly setup cannot represent physical-to-logical mappings: {manifest}"
         );
-        let message = lines.status_lines.join("\n");
+        let message = lines.status_lines().join("\n");
         assert!(
             message.contains("name=`shared_sessions`")
                 && message.contains("--name=sessions")
@@ -1104,14 +1131,16 @@ mod tests {
         // 1 KV + 1 config + 1 secret + 1 runtime-env create rows, then the
         // convergence rows: one runtime store-name mapping PER declared store
         // (written unconditionally now, even when platform == logical) = 7.
-        assert_eq!(out.status_lines.len(), 3);
-        assert!(out.status_lines[0].contains("would run `fastly kv-store create --name=sessions`"));
+        assert_eq!(out.status_lines().len(), 3);
         assert!(
-            out.status_lines[1]
+            out.status_lines()[0].contains("would run `fastly kv-store create --name=sessions`")
+        );
+        assert!(
+            out.status_lines()[1]
                 .contains("would run `fastly config-store create --name=app_config`")
         );
         assert!(
-            out.status_lines[2].contains("would run `fastly secret-store create --name=default`")
+            out.status_lines()[2].contains("would run `fastly secret-store create --name=default`")
         );
         // Manifest untouched.
         let after = fs::read_to_string(&path).expect("read");
@@ -1224,7 +1253,7 @@ mod tests {
         };
         let outcome = provision(dir.path(), Some("fastly.toml"), &stores, None, true)
             .expect("dry-run provision succeeds");
-        let joined = outcome.status_lines.join("\n");
+        let joined = outcome.status_lines().join("\n");
         assert!(
             joined.contains("skipping"),
             "the store must be skipped: {joined}"
@@ -1425,7 +1454,7 @@ mod tests {
             )
             .expect("no-store provision is fine");
         assert_eq!(
-            out.status_lines,
+            out.status_lines(),
             vec!["fastly has no declared stores to provision"]
         );
     }
@@ -1467,10 +1496,10 @@ mod tests {
             .expect("skip path succeeds without invoking fastly");
         // The declared store is skipped (not re-created); the convergence step
         // still models its runtime store-name mapping.
-        assert_eq!(out.status_lines.len(), 1, "got: {out:?}");
+        assert_eq!(out.status_lines().len(), 1, "got: {out:?}");
         assert!(
-            out.status_lines[0].contains("already declared")
-                && !out.status_lines[0].contains("would run"),
+            out.status_lines()[0].contains("already declared")
+                && !out.status_lines()[0].contains("would run"),
             "declared store skipped, not re-created: {out:?}"
         );
     }
@@ -1506,8 +1535,8 @@ mod tests {
             )
             .expect("dry-run succeeds");
         assert!(
-            out.status_lines[0].contains("already declared")
-                && !out.status_lines[0].contains("would run"),
+            out.status_lines()[0].contains("already declared")
+                && !out.status_lines()[0].contains("would run"),
             "dry-run must report the skip, not a would-create: {out:?}"
         );
     }
@@ -1537,9 +1566,9 @@ mod tests {
             )
             .expect("cloud mode is a no-op, must succeed");
         assert!(
-            outcome.status_lines.is_empty(),
+            outcome.status_lines().is_empty(),
             "cloud outcome status_lines empty: {:?}",
-            outcome.status_lines
+            outcome.status_lines()
         );
         assert!(outcome.deployed.is_none(), "cloud outcome deployed is None");
         let after = fs::read_to_string(&path).expect("read");
