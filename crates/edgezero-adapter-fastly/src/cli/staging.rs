@@ -21,7 +21,11 @@ use super::FASTLY_INSTALL_HINT;
 use super::provision_cloud::SelectedFastlyService;
 use super::push_cloud::{redact_stderr, strict_stdout};
 use super::run::has_non_interactive;
-use edgezero_adapter::registry::{AdapterDeployContext, AdapterExecContext, DeployStoreIds};
+use edgezero_adapter::process;
+use edgezero_adapter::registry::{
+    ActiveVersionOutcome, AdapterDeployContext, AdapterExecContext, DeployOutcome, DeployStoreIds,
+    DeployedVersion, DeployedVersionState, HealthcheckOutcome, RollbackOutcome,
+};
 use edgezero_adapter::release::{VerifiedApplicationRelease, verify_application_release};
 use edgezero_core::env_config::{EnvConfig, merge_env_defaults};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -794,30 +798,143 @@ fn build_managed_deploy_plan(
     })
 }
 
+/// A failure once a draft version exists is still an `Ok` outcome, carrying
+/// that version and the failure, so the caller can inspect or recover it.
 pub(super) fn deploy_managed_with_context(
     context: &AdapterDeployContext,
     args: &[String],
     exec: &AdapterExecContext<'_>,
-) -> Result<(), String> {
+) -> Result<DeployOutcome, String> {
     let plan = build_managed_deploy_plan(context, args, exec)?;
-    execute_managed_deploy_plan(&plan)
+    let mut progress = ManagedProgress::default();
+    let executed = execute_managed_deploy_plan(&plan, &mut progress);
+    managed_deploy_outcome(
+        plan.service_id.clone(),
+        plan.package_sha256.clone(),
+        &progress,
+        executed,
+        |version| {
+            // Only JSON output shows the state; text mode skips the extra call.
+            if context.report_version_state {
+                observed_version_state(&plan.service_id, &plan.token, plan.target, version)
+            } else {
+                DeployedVersionState::Unknown
+            }
+        },
+    )
 }
 
-fn execute_managed_deploy_plan(plan: &ManagedDeployPlan) -> Result<(), String> {
-    execute_managed_deploy_plan_with_emit(plan, &mut |line| log::info!("{line}"))
+/// Maps a managed deploy's result onto its outcome. A failure before the deploy
+/// knows of any draft stays an `Err`: there is no version to report, though a
+/// clone whose response could not be read may still have created one.
+///
+/// A failure before publishing calls `observe`: another actor may have
+/// published the draft, which is often why the deploy failed.
+fn managed_deploy_outcome(
+    service_id: String,
+    package_sha256: String,
+    progress: &ManagedProgress,
+    executed: Result<u64, String>,
+    observe: impl FnOnce(u64) -> DeployedVersionState,
+) -> Result<DeployOutcome, String> {
+    let (number, state, failure) = match executed {
+        Ok(version) => (version, DeployedVersionState::Published, None),
+        Err(error) => {
+            let Some(version) = progress.version else {
+                return Err(error);
+            };
+            let state = if progress.publish_attempted {
+                DeployedVersionState::Unknown
+            } else {
+                observe(version)
+            };
+            (version, state, Some(error))
+        }
+    };
+    Ok(DeployOutcome {
+        failure,
+        package_sha256: Some(package_sha256),
+        service_id: Some(service_id),
+        version: Some(DeployedVersion { number, state }),
+    })
+}
+
+/// Reads back what Fastly reports for `version` on the deploy's `target`.
+/// `Draft` only when Fastly still shows it as an unpublished editable draft.
+fn observed_version_state(
+    service_id: &str,
+    token: &FastlyApiToken,
+    target: PublishTarget,
+    version: u64,
+) -> DeployedVersionState {
+    let listed = fastly_api_get(&format!("/service/{service_id}/version"), token)
+        .and_then(|raw| parse_service_versions(&raw));
+    match listed {
+        Ok(versions) => versions
+            .iter()
+            .find(|candidate| candidate.number == version)
+            .map_or(DeployedVersionState::Unknown, |record| {
+                version_record_state(record, target)
+            }),
+        Err(error) => {
+            log::debug!("[edgezero] could not read back Fastly version {version}: {error}");
+            DeployedVersionState::Unknown
+        }
+    }
+}
+
+/// `Published` only when `record` is live on `target`: active for production,
+/// the active staging version for staging. Anything short of an unlocked,
+/// inactive draft no environment points at is `Unknown`.
+fn version_record_state(
+    record: &ServiceVersionRecord,
+    target: PublishTarget,
+) -> DeployedVersionState {
+    let staged = record.environments.iter().any(|environment| {
+        environment.name == "staging" && environment.active_version == record.number
+    });
+    let published = match target {
+        PublishTarget::Production => record.active,
+        PublishTarget::Staging => staged,
+    };
+    if published {
+        DeployedVersionState::Published
+    } else if !record.active && !record.locked && !staged {
+        DeployedVersionState::Draft
+    } else {
+        DeployedVersionState::Unknown
+    }
+}
+
+/// How far a managed deploy got before it returned.
+#[derive(Debug, Default)]
+struct ManagedProgress {
+    /// The editable draft version, once one exists.
+    version: Option<u64>,
+    /// Whether the stage or activate request was sent.
+    publish_attempted: bool,
+}
+
+/// Returns the staged or activated version.
+fn execute_managed_deploy_plan(
+    plan: &ManagedDeployPlan,
+    progress: &mut ManagedProgress,
+) -> Result<u64, String> {
+    execute_managed_deploy_plan_with_emit(plan, progress, &mut |line| log::info!("{line}"))
 }
 
 fn execute_managed_deploy_plan_with_emit(
     plan: &ManagedDeployPlan,
+    progress: &mut ManagedProgress,
     emit: &mut dyn FnMut(&str),
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let command_context = FastlyCommandContext {
         cwd: plan.command_dir.path(),
         env: &plan.child_env,
     };
     let cwd = &command_context;
     emit(&format!("package-sha256={}", plan.package_sha256));
-    let version = prepare_managed_version(plan, cwd, emit)?;
+    let version = prepare_managed_version(plan, cwd, progress, emit)?;
 
     if let Some(comment) = plan.arguments.comment.as_deref() {
         run_fastly_status(
@@ -888,6 +1005,7 @@ fn execute_managed_deploy_plan_with_emit(
 
     revalidate_managed_draft(plan, version, &expected_links, &expected_configuration, cwd)?;
 
+    progress.publish_attempted = true;
     match plan.target {
         PublishTarget::Staging => run_fastly_status(
             &[
@@ -904,7 +1022,8 @@ fn execute_managed_deploy_plan_with_emit(
             &plan.token,
         )
         .map(|_status| ()),
-    }
+    }?;
+    Ok(version)
 }
 
 struct CapturedFastlyCommand {
@@ -916,6 +1035,7 @@ struct CapturedFastlyCommand {
 fn prepare_managed_version(
     plan: &ManagedDeployPlan,
     cwd: &FastlyCommandContext<'_>,
+    progress: &mut ManagedProgress,
     emit: &mut dyn FnMut(&str),
 ) -> Result<u64, String> {
     let package = plan.release.package().to_str().ok_or_else(|| {
@@ -925,17 +1045,18 @@ fn prepare_managed_version(
     let version = match &plan.version_source {
         EditableVersionSource::CloneActive { active_version } => {
             revalidate_active_source(plan, *active_version, cwd, None)?;
-            clone_managed_source(plan, *active_version, cwd, emit)?
+            clone_managed_source(plan, *active_version, cwd, progress, emit)?
         }
         EditableVersionSource::CloneRetired(snapshot)
         | EditableVersionSource::CloneStaging(snapshot) => {
             revalidate_inactive_source(plan, snapshot, cwd, None)?;
             require_source_configuration(plan, snapshot.version.number)?;
-            clone_managed_source(plan, snapshot.version.number, cwd, emit)?
+            clone_managed_source(plan, snapshot.version.number, cwd, progress, emit)?
         }
         EditableVersionSource::InitialDraft(snapshot) => {
             revalidate_initial_draft_before_update(plan, snapshot, cwd)?;
             let version = snapshot.version.number;
+            progress.version = Some(version);
             emit(&format!("version={version}"));
             version
         }
@@ -978,6 +1099,7 @@ fn clone_managed_source(
     plan: &ManagedDeployPlan,
     source_version: u64,
     cwd: &FastlyCommandContext<'_>,
+    progress: &mut ManagedProgress,
     emit: &mut dyn FnMut(&str),
 ) -> Result<u64, String> {
     let raw = fastly_api_put_capture(
@@ -988,6 +1110,7 @@ fn clone_managed_source(
         &plan.token,
     )?;
     let version = parse_cloned_version(&raw, &plan.service_id, source_version)?;
+    progress.version = Some(version);
     emit(&format!("version={version}"));
 
     match &plan.version_source {
@@ -2516,18 +2639,19 @@ where
 /// Run `fastly <args>` in `cwd`, inheriting stdio, and map a non-zero
 /// exit to an error.
 fn run_fastly_status(fastly_args: &[String], cwd: &FastlyCommandContext<'_>) -> Result<(), String> {
-    let status = Command::new("fastly")
-        .args(fastly_args)
-        .current_dir(cwd.cwd)
-        .envs(cwd.env.iter().map(|(key, value)| (key, value)))
-        .status()
-        .map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                format!("`fastly` not found on PATH; {FASTLY_INSTALL_HINT}")
-            } else {
-                format!("failed to run fastly CLI: {err}")
-            }
-        })?;
+    let status = process::status(
+        Command::new("fastly")
+            .args(fastly_args)
+            .current_dir(cwd.cwd)
+            .envs(cwd.env.iter().map(|(key, value)| (key, value))),
+    )
+    .map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            format!("`fastly` not found on PATH; {FASTLY_INSTALL_HINT}")
+        } else {
+            format!("failed to run fastly CLI: {err}")
+        }
+    })?;
     if status.success() {
         Ok(())
     } else {
@@ -2552,6 +2676,10 @@ fn run_fastly_status(fastly_args: &[String], cwd: &FastlyCommandContext<'_>) -> 
 fn curl_config_capture(config: &str, environment: &[(String, String)]) -> Result<String, String> {
     let connect_timeout = FASTLY_API_CONNECT_TIMEOUT_SECS.to_string();
     let max_time = FASTLY_API_MAX_TIME_SECS.to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stdio is fully piped, so the child never writes to our stdout"
+    )]
     let mut child = Command::new("curl")
         .envs(environment.iter().map(|(key, value)| (key, value)))
         .args([
@@ -2782,6 +2910,7 @@ pub(super) fn legacy_deploy_context(args: &[String], staging: bool) -> AdapterDe
         application_manifest_path: None,
         application_release_root: None,
         execution_target: None,
+        report_version_state: false,
         service_id: arg_value(args, "--service-id").map(str::to_owned),
         stores: DeployStoreIds::default(),
         staging,
@@ -2828,25 +2957,24 @@ pub(super) fn resolve_deploy_manifest_path(
 ///
 /// Distinguishes "confirmed no active version" from an operational failure: a
 /// service with no active version yet (a first-ever deploy) is NOT an error — it
-/// emits an empty `version=` line and succeeds, so the caller records an empty
-/// rollback target. Only a real failure (API/auth error, or a version list that
-/// cannot be parsed) returns `Err`, so the caller can fail closed instead of
-/// silently proceeding without a rollback target.
+/// reports `version: None` (an empty `version=` line) and succeeds, so the caller
+/// records an empty rollback target. Only a real failure (API/auth error, or a
+/// version list that cannot be parsed) returns `Err`, so the caller can fail
+/// closed instead of silently proceeding without a rollback target.
 ///
-/// `--require-active` flips the no-active-version case to an error: it is passed
-/// by the production-`deploy` version fallback, where a version was JUST
-/// activated, so "no active version" is not a valid first-deploy state but an
-/// operational failure the CLI must not report as success.
-pub(super) fn emit_active_version(args: &[String]) -> Result<(), String> {
+/// `finalize_deploy` calls [`emit_active_version_with_token`] with
+/// `require_active` set instead: a version was JUST activated there, so "no
+/// active version" is an operational failure, not a valid first-deploy state.
+pub(super) fn emit_active_version(args: &[String]) -> Result<ActiveVersionOutcome, String> {
     let service_id = resolve_service_id(args)?;
     validate_service_id(&service_id)?;
-    emit_active_version_for(&service_id, arg_flag(args, "--require-active"))
+    emit_active_version_for(&service_id, false)
 }
 
 pub(super) fn emit_active_version_for(
     service_id: &str,
     require_active: bool,
-) -> Result<(), String> {
+) -> Result<ActiveVersionOutcome, String> {
     emit_active_version_with_token(service_id, require_active, &require_token()?)
 }
 
@@ -2854,23 +2982,19 @@ pub(super) fn emit_active_version_with_token(
     service_id: &str,
     require_active: bool,
     token: &FastlyApiToken,
-) -> Result<(), String> {
+) -> Result<ActiveVersionOutcome, String> {
     let json = fastly_api_get(&format!("/service/{service_id}/version"), token)?;
-    if let Some(version) = active_version_or_require(&json, require_active, service_id)? {
-        log::info!("version={version}");
-    } else {
-        // Confirmed no active version (first-ever deploy), and it was not
-        // required. Emit an explicit empty line so the caller records an empty
-        // rollback target and succeeds — distinct from a failure (`Err`).
-        log::info!("version=");
-        log::info!(
-            "service {service_id} has no active version yet; emitting an empty rollback target"
-        );
-    }
-    Ok(())
+    // `None` = confirmed no active version (first-ever deploy) and it was not
+    // required: the CLI emits an explicit empty `version=` so the caller records
+    // an empty rollback target and succeeds — distinct from a failure (`Err`).
+    let version = active_version_or_require(&json, require_active, service_id)?;
+    Ok(ActiveVersionOutcome {
+        service_id: service_id.to_owned(),
+        version,
+    })
 }
 
-/// Resolve the active version and apply the `--require-active` policy.
+/// Resolve the active version and apply the `require_active` policy.
 ///
 /// `Ok(Some(n))` — a version is active. `Ok(None)` — no active version and
 /// `require_active` is false (a first-ever `active-version` call; the caller
@@ -2931,8 +3055,9 @@ fn version_active_verdict(
 
 /// `healthcheck --adapter fastly ...`: probe the domain
 /// (production) or the version's staging IP (`--staging`), retrying up
-/// to `--retry` times. Emits `status-code` / `healthy` and returns
-/// `Err` (non-zero exit) when unhealthy after retries.
+/// to `--retry` times. An unhealthy probe is still `Ok`, with `failure`
+/// set; the CLI emits `status-code` / `healthy` and turns that into a
+/// non-zero exit.
 ///
 /// `--domain`, `--service-id` and `--version` are REQUIRED and validated
 /// on BOTH the production and the staging path. GitHub Actions' `required:
@@ -2944,7 +3069,7 @@ fn version_active_verdict(
 /// On the PRODUCTION path the probe reaches whatever version is live, so when a
 /// token is available `version` is verified ACTIVE before and after the probe
 /// (see [`verify_version_active`]); without a token the check is service-level.
-pub(super) fn healthcheck(args: &[String]) -> Result<(), String> {
+pub(super) fn healthcheck(args: &[String]) -> Result<HealthcheckOutcome, String> {
     let domain =
         arg_value(args, "--domain").ok_or_else(|| "healthcheck requires --domain".to_owned())?;
     validate_domain(domain)?;
@@ -3018,29 +3143,49 @@ pub(super) fn healthcheck(args: &[String]) -> Result<(), String> {
 
     let curl_args = build_curl_probe_args(domain, path, staging_ip.as_deref(), timeout);
     let delay = Duration::from_secs(retry_delay);
-    let outcome = probe_with_retries(retry, || curl_status(&curl_args), || thread::sleep(delay));
-    match outcome {
+    let mut attempts = 0_u32;
+    let outcome = probe_with_retries(
+        retry,
+        || {
+            attempts = attempts.saturating_add(1);
+            curl_status(&curl_args)
+        },
+        || thread::sleep(delay),
+    );
+    // The CLI emits `status-code=<N>` / `healthy=<bool>` from this outcome, and
+    // turns an unhealthy one into a non-zero exit.
+    // `version_verified` means BOTH checks ran, so it is true only on the
+    // healthy arm, the one that runs the "after probing" check.
+    let (version_verified, status_code, failure) = match outcome {
         Ok(code) => {
             // Confirm `version` is STILL active, so a deploy that activated a newer
             // version during the probe+retries is not reported as a healthy `version`.
             if let Some(token) = production_token.as_ref() {
                 verify_version_active(&service_id, version, token, "after probing")?;
             }
-            log::info!("status-code={code}");
-            log::info!("healthy=true");
-            Ok(())
+            (production_token.is_some(), Some(code), None)
         }
-        Err((last_code, msg)) => {
-            if let Some(code) = last_code {
-                log::info!("status-code={code}");
-            }
-            log::info!("healthy=false");
-            Err(format!(
+        Err((last_code, msg)) => (
+            false,
+            last_code,
+            Some(format!(
                 "healthcheck for {domain} failed after {} attempt(s): {msg}",
                 retry.max(1)
-            ))
-        }
-    }
+            )),
+        ),
+    };
+    Ok(HealthcheckOutcome {
+        attempts,
+        domain: domain.to_owned(),
+        failure,
+        path: path.to_owned(),
+        service_id,
+        staging: is_staging,
+        staging_ip,
+        status_code,
+        version,
+        version_verified,
+    })
 }
 
 /// Run a single `curl` health probe, returning the HTTP status. A
@@ -3073,7 +3218,7 @@ fn curl_status(args: &[String]) -> Result<u16, String> {
 /// `rollback --adapter fastly ...`: production activates the explicit
 /// `--rollback-to` version (Fastly cannot infer a previous version);
 /// staging deactivates `<version>`.
-pub(super) fn rollback(args: &[String]) -> Result<(), String> {
+pub(super) fn rollback(args: &[String]) -> Result<RollbackOutcome, String> {
     let service_id = resolve_service_id(args)?;
     validate_service_id(&service_id)?;
     let version_str =
@@ -3101,6 +3246,12 @@ pub(super) fn rollback(args: &[String]) -> Result<(), String> {
                 "[edgezero] Fastly version {version} is an unpublished draft; staging rollback has nothing to deactivate"
             ),
         }
+        Ok(RollbackOutcome {
+            rolled_back_to: None,
+            service_id,
+            staging: true,
+            version,
+        })
     } else {
         // Production rollback re-activates an EXPLICIT target. Fastly's version
         // list has no field distinguishing a previously-live version from a
@@ -3129,9 +3280,14 @@ pub(super) fn rollback(args: &[String]) -> Result<(), String> {
             &format!("/service/{service_id}/version/{previous}/activate"),
             &token,
         )?;
-        log::info!("rolled-back-to={previous}");
+        // The CLI emits `rolled-back-to=<N>`.
+        Ok(RollbackOutcome {
+            rolled_back_to: Some(previous),
+            service_id,
+            staging: false,
+            version,
+        })
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3142,7 +3298,7 @@ mod tests {
     use super::super::run::build_compute_deploy_args;
     #[cfg(unix)]
     use super::*;
-    use edgezero_adapter::registry::{Adapter as _, DeployOwnership};
+    use edgezero_adapter::registry::{ActionOutcome, Adapter as _, DeployOwnership};
     #[cfg(unix)]
     use edgezero_adapter::registry::{ProvisionMode, ProvisionStores, ResolvedStoreId};
     #[cfg(unix)]
@@ -3315,6 +3471,17 @@ printf '[]\n200'
             Err((Some(500), "unhealthy HTTP status 500".to_owned()))
         );
         assert_eq!(calls, 1_i32);
+    }
+
+    #[test]
+    fn probe_with_retries_reports_the_last_code_of_a_mixed_run() {
+        let mut codes = [503_u16, 0].into_iter();
+        let result = probe_with_retries(2, || Ok(codes.next().expect("two probes")), || {});
+        assert_eq!(
+            result,
+            Err((Some(0), "unhealthy HTTP status 0".to_owned())),
+            "a `503` then `000` run reports the `000`, as `main` does"
+        );
     }
 
     #[test]
@@ -3826,26 +3993,197 @@ printf '[]\n200'
             ..AdapterDeployContext::default()
         };
 
-        FastlyCliAdapter
+        let outcome = FastlyCliAdapter
             .finalize_deploy(
                 &context,
                 Some("version=8"),
                 &edgezero_adapter::registry::AdapterExecContext::new(),
             )
             .expect("active version finalization");
+        assert_eq!(
+            outcome,
+            ActionOutcome::Deploy(DeployOutcome {
+                service_id: Some("SVC1".to_owned()),
+                version: Some(DeployedVersion {
+                    number: 8,
+                    state: DeployedVersionState::Published,
+                }),
+                ..DeployOutcome::default()
+            }),
+            "finalization reports the verified service version"
+        );
         assert!(
             marker.exists(),
             "finalization must consult the exact service"
         );
 
-        let error = FastlyCliAdapter
+        let unverified = FastlyCliAdapter
             .finalize_deploy(
                 &context,
                 Some("version=9"),
                 &edgezero_adapter::registry::AdapterExecContext::new(),
             )
-            .expect_err("a version from another service or deployment must fail closed");
+            .expect("an unverified version is still reported");
+        let ActionOutcome::Deploy(DeployOutcome {
+            failure: Some(error),
+            version:
+                Some(DeployedVersion {
+                    number: 9,
+                    state: DeployedVersionState::Unknown,
+                }),
+            ..
+        }) = unverified
+        else {
+            panic!("a version from another service or deployment must fail closed: {unverified:?}");
+        };
         assert!(error.contains('8') && error.contains('9'), "{error}");
+    }
+
+    #[test]
+    fn managed_deploy_outcome_keeps_a_created_version_on_failure() {
+        let outcome = |progress: &ManagedProgress, executed, observed| {
+            managed_deploy_outcome(
+                "SVC1".to_owned(),
+                "abc".to_owned(),
+                progress,
+                executed,
+                |_version| observed,
+            )
+        };
+        let state = |result: Result<DeployOutcome, String>| {
+            result
+                .expect("outcome")
+                .version
+                .map(|version| version.state)
+        };
+
+        let preflight = ManagedProgress::default();
+        assert_eq!(
+            outcome(
+                &preflight,
+                Err("clone failed".to_owned()),
+                DeployedVersionState::Draft
+            ),
+            Err("clone failed".to_owned()),
+            "a failure before any draft exists reports nothing"
+        );
+
+        let drafted = ManagedProgress {
+            version: Some(42),
+            publish_attempted: false,
+        };
+        assert_eq!(
+            outcome(
+                &drafted,
+                Err("link create failed".to_owned()),
+                DeployedVersionState::Draft
+            ),
+            Ok(DeployOutcome {
+                failure: Some("link create failed".to_owned()),
+                package_sha256: Some("abc".to_owned()),
+                service_id: Some("SVC1".to_owned()),
+                version: Some(DeployedVersion {
+                    number: 42,
+                    state: DeployedVersionState::Draft,
+                }),
+            })
+        );
+        assert_eq!(
+            state(outcome(
+                &drafted,
+                Err("Fastly version 42 is no longer an unpublished editable draft".to_owned()),
+                DeployedVersionState::Published
+            )),
+            Some(DeployedVersionState::Published),
+            "a draft another actor published is not reported as a draft"
+        );
+
+        let publishing = ManagedProgress {
+            version: Some(42),
+            publish_attempted: true,
+        };
+        let unknown = outcome(
+            &publishing,
+            Err("activate timed out".to_owned()),
+            DeployedVersionState::Draft,
+        );
+        assert_eq!(
+            unknown
+                .as_ref()
+                .ok()
+                .and_then(|deployed| deployed.failure.as_deref()),
+            Some("activate timed out")
+        );
+        assert_eq!(
+            state(unknown),
+            Some(DeployedVersionState::Unknown),
+            "a publish attempt is never read back as a draft"
+        );
+
+        let published = outcome(&publishing, Ok(42), DeployedVersionState::Draft).expect("outcome");
+        assert_eq!(
+            published.version.map(|version| version.state),
+            Some(DeployedVersionState::Published)
+        );
+        assert_eq!(published.failure, None);
+    }
+
+    #[test]
+    fn version_record_state_reports_published_only_on_the_deploy_target() {
+        use PublishTarget::{Production, Staging};
+        let staging_env = |active_version: u64| -> ServiceEnvironmentRecord {
+            serde_json::from_str(&format!(
+                r#"{{"name":"staging","active_version":{active_version},"service_id":"SVC1"}}"#
+            ))
+            .expect("environment")
+        };
+        let record = |active, locked, environments| ServiceVersionRecord {
+            active,
+            locked,
+            environments,
+            number: 42,
+        };
+        let draft = record(false, false, Vec::new());
+        let activated = record(true, true, Vec::new());
+        let staged = record(false, true, vec![staging_env(42)]);
+        // An environment record pointing at another version does not stage 42.
+        let stale_env = record(false, false, vec![staging_env(41)]);
+        let retired = record(false, true, Vec::new());
+
+        for target in [Production, Staging] {
+            assert_eq!(
+                version_record_state(&draft, target),
+                DeployedVersionState::Draft
+            );
+            assert_eq!(
+                version_record_state(&stale_env, target),
+                DeployedVersionState::Draft,
+                "{target:?}"
+            );
+            assert_eq!(
+                version_record_state(&retired, target),
+                DeployedVersionState::Unknown,
+                "{target:?}"
+            );
+        }
+        assert_eq!(
+            version_record_state(&activated, Production),
+            DeployedVersionState::Published
+        );
+        assert_eq!(
+            version_record_state(&staged, Staging),
+            DeployedVersionState::Published
+        );
+        assert_eq!(
+            version_record_state(&activated, Staging),
+            DeployedVersionState::Unknown,
+            "activated, not staged, is not published for --staging"
+        );
+        assert_eq!(
+            version_record_state(&staged, Production),
+            DeployedVersionState::Unknown,
+            "staged, not activated, is not published for production"
+        );
     }
 
     #[test]
@@ -4023,6 +4361,7 @@ printf '[]\n200'
             adapter_manifest_path: Some(manifest),
             application_manifest_path: None,
             application_release_root: None,
+            report_version_state: false,
             service_id: Some("SVC1".to_owned()),
             staging: true,
             stores: DeployStoreIds {
@@ -5289,7 +5628,7 @@ printf '[]\n200'
         assert_eq!(active_version_or_require(active, true, "svc"), Ok(Some(5)));
 
         // No active version: tolerated for `active-version` (first deploy), but an
-        // ERROR for the production-deploy fallback (`--require-active`), which
+        // ERROR for the production-deploy fallback (`require_active`), which
         // must never report a deploy with no resolvable version.
         assert_eq!(active_version_or_require(none, false, "svc"), Ok(None));
         active_version_or_require(none, true, "svc")
@@ -5351,5 +5690,235 @@ printf '[]\n200'
             parse_staging_ip(json, "example.com")
                 .expect_err("ambiguous or malformed domain inventory must fail closed");
         }
+    }
+
+    /// A fake `curl` that answers every health probe with HTTP `code`,
+    /// written as curl's three-digit `%{http_code}` (`0` prints `000`).
+    #[cfg(unix)]
+    fn fake_curl(code: u16) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().expect("tempdir");
+        let script_path = dir.path().join("curl");
+        fs::write(&script_path, format!("#!/bin/sh\necho {code:03}\n")).expect("write script");
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod +x");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthcheck_reports_a_structured_outcome() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        // No token: the production probe is service-level (no API calls).
+        let _token = EnvOverride::remove(FASTLY_API_TOKEN_ENV);
+        let args = |retry: &str| -> Vec<String> {
+            [
+                "--domain",
+                "app.example.com",
+                "--service-id",
+                "SVC1",
+                "--version",
+                "7",
+                "--retry",
+                retry,
+                "--retry-delay",
+                "0",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        };
+
+        let healthy_curl = fake_curl(200);
+        let healthy_path = PathPrepend::new(healthy_curl.path());
+        let healthy = healthcheck(&args("3")).expect("probe runs");
+        assert_eq!(
+            healthy,
+            HealthcheckOutcome {
+                attempts: 1,
+                domain: "app.example.com".to_owned(),
+                failure: None,
+                path: "/".to_owned(),
+                service_id: "SVC1".to_owned(),
+                staging: false,
+                staging_ip: None,
+                status_code: Some(200),
+                version: 7,
+                version_verified: false,
+            }
+        );
+        drop(healthy_path);
+
+        let unhealthy_curl = fake_curl(503);
+        let unhealthy_path = PathPrepend::new(unhealthy_curl.path());
+        let unhealthy =
+            healthcheck(&args("2")).expect("an unhealthy probe is an outcome, not an error");
+        assert!(!unhealthy.healthy());
+        assert_eq!(unhealthy.attempts, 2);
+        assert_eq!(unhealthy.status_code, Some(503));
+        let failure = unhealthy
+            .failure
+            .expect("an unhealthy outcome carries its reason");
+        assert!(
+            failure.contains("failed after 2 attempt(s)"),
+            "keeps the pre-existing message: {failure}"
+        );
+        drop(unhealthy_path);
+
+        // curl's `000` (no HTTP response) stays the text output's
+        // `status-code=0`; the JSON result maps it to `null`.
+        let silent_curl = fake_curl(0);
+        let _silent_path = PathPrepend::new(silent_curl.path());
+        let silent = healthcheck(&args("1")).expect("a silent probe is an outcome");
+        assert!(!silent.healthy());
+        assert_eq!(silent.status_code, Some(0));
+        let silent_failure = silent.failure.expect("carries its reason");
+        assert!(
+            silent_failure.contains("unhealthy HTTP status 0"),
+            "{silent_failure}"
+        );
+    }
+
+    /// `version_verified` claims the version was ACTIVE before AND after the
+    /// probe, so it is true only when both API checks actually ran: an
+    /// unhealthy probe skips the "after" check and must report `false`.
+    #[cfg(unix)]
+    #[test]
+    fn healthcheck_version_verified_only_when_both_checks_ran() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let _token = EnvOverride::set(FASTLY_API_TOKEN_ENV, "test-token");
+        let args: Vec<String> = [
+            "--domain",
+            "app.example.com",
+            "--service-id",
+            "SVC1",
+            "--version",
+            "7",
+            "--retry",
+            "1",
+            "--retry-delay",
+            "0",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        // A fake `curl` serving the versions API (`--config -`, version 7
+        // active) and answering health probes with `code`; each API call is
+        // logged so the test can count the checks.
+        let fake_curl_with_api = |code: u16| {
+            let dir = tempdir().expect("tempdir");
+            let log = dir.path().join("api.log");
+            let script = format!(
+                "#!/bin/sh
+                 case \" $* \" in *\" --config \"*) cat >/dev/null; echo get >> '{log}'; \
+                 printf '%s\\n200' '[{{\"number\":7,\"active\":true,\"locked\":true,\"staging\":false,\"deployed\":true,\"environments\":[]}}]'; exit 0;; esac
+                 echo {code}
+",
+                log = log.display()
+            );
+            let script_path = dir.path().join("curl");
+            fs::write(&script_path, script).expect("write script");
+            let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).expect("chmod +x");
+            (dir, log)
+        };
+        let api_calls = |log: &Path| fs::read_to_string(log).unwrap_or_default().lines().count();
+
+        let (unhealthy_curl, unhealthy_log) = fake_curl_with_api(503);
+        let unhealthy_path = PathPrepend::new(unhealthy_curl.path());
+        let unhealthy = healthcheck(&args).expect("an unhealthy probe is an outcome");
+        assert!(!unhealthy.healthy());
+        assert!(
+            !unhealthy.version_verified,
+            "the after-probe check never ran on an unhealthy probe"
+        );
+        assert_eq!(api_calls(&unhealthy_log), 1, "only the before-probe check");
+        drop(unhealthy_path);
+
+        let (healthy_curl, healthy_log) = fake_curl_with_api(200);
+        let _path = PathPrepend::new(healthy_curl.path());
+        let healthy = healthcheck(&args).expect("probe runs");
+        assert!(healthy.healthy());
+        assert!(healthy.version_verified, "both checks ran and passed");
+        assert_eq!(api_calls(&healthy_log), 2, "before and after the probe");
+    }
+
+    /// Drives the readback through the versions API, so a deploy that stops
+    /// reading Fastly back cannot pass on a hard-coded state.
+    #[cfg(unix)]
+    #[test]
+    fn observed_version_state_reads_the_versions_api() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let fake_api = |body: &str, status: u16| {
+            let dir = tempdir().expect("tempdir");
+            let script_path = dir.path().join("curl");
+            fs::write(
+                &script_path,
+                format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n{status}' '{body}'\n"),
+            )
+            .expect("write script");
+            let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).expect("chmod +x");
+            dir
+        };
+        let observe = |body: &str, status: u16, target: PublishTarget| {
+            let curl = fake_api(body, status);
+            let _path = PathPrepend::new(curl.path());
+            observed_version_state(
+                "SVC1",
+                &FastlyApiToken {
+                    value: "test-token".to_owned(),
+                    env: Vec::new(),
+                },
+                target,
+                42,
+            )
+        };
+        let version = |active: bool, locked: bool, environments: &str| {
+            format!(
+                r#"[{{"number":41,"active":false,"locked":true,"environments":[]}},{{"number":42,"active":{active},"locked":{locked},"environments":[{environments}]}}]"#
+            )
+        };
+        let staged_env = r#"{"name":"staging","active_version":42,"service_id":"SVC1"}"#;
+
+        assert_eq!(
+            observe(&version(false, false, ""), 200, PublishTarget::Production),
+            DeployedVersionState::Draft
+        );
+        assert_eq!(
+            observe(&version(true, true, ""), 200, PublishTarget::Production),
+            DeployedVersionState::Published
+        );
+        assert_eq!(
+            observe(&version(true, true, ""), 200, PublishTarget::Staging),
+            DeployedVersionState::Unknown
+        );
+        assert_eq!(
+            observe(
+                &version(false, true, staged_env),
+                200,
+                PublishTarget::Staging
+            ),
+            DeployedVersionState::Published
+        );
+        assert_eq!(
+            observe(
+                r#"[{"number":41,"active":true,"locked":true,"environments":[]}]"#,
+                200,
+                PublishTarget::Production
+            ),
+            DeployedVersionState::Unknown,
+            "a version the list does not show is unknown"
+        );
+        assert_eq!(
+            observe("[]", 503, PublishTarget::Production),
+            DeployedVersionState::Unknown,
+            "a failed read is unknown"
+        );
     }
 }
