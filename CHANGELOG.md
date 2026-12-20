@@ -11,6 +11,8 @@
   Their host build is a stub, so Cargo 1.100's `unused_dependencies` lint no longer warns about
   them. New projects no longer get `once_cell` or the Fastly adapter's `log`. Projects generated
   earlier can make the same move by hand.
+- Scaffolded workspaces deny Cargo's `unused_workspace_dependencies` lint, as EdgeZero's own
+  workspace does, so a `[workspace.dependencies]` entry that no member uses fails the build.
 - Node.js moves to `26.15.0` (the active LTS line) for docs, wrangler and scaffolded Cloudflare
   projects; the docs toolchain moves to the newest releases of its dev dependencies.
 - Fastly CLI moves to `17.3.0` in `.tool-versions`, scaffolded Fastly projects and the deploy

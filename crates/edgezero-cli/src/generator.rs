@@ -1968,6 +1968,7 @@ git = "https://example.invalid/spin-sdk-test"
                 "workspace Cargo.toml should include {member}"
             );
         }
+        assert!(cargo_toml.contains("unused_workspace_dependencies = \"deny\""));
         assert!(cargo_toml.contains("[workspace.lints.clippy]"));
         assert!(cargo_toml.contains("blanket_clippy_restriction_lints = \"allow\""));
         assert_scaffold_sdk_dependencies(&cargo_toml);

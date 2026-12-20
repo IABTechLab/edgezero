@@ -122,6 +122,16 @@ Cloudflare and Spin adapter crates move the same way, and Spin's
 doesn't use them. Once nothing inherits `once_cell`, remove it from
 `[workspace.dependencies]` as well.
 
+New scaffolds also deny Cargo's `unused_workspace_dependencies` lint,
+so a `[workspace.dependencies]` entry that no member uses fails the
+build. To get the same check, add this table to your root
+`Cargo.toml`:
+
+```toml
+[workspace.lints.cargo]
+unused_workspace_dependencies = "deny"
+```
+
 ## Verifying
 
 The mismatch this page describes is a compile error, so a clean build

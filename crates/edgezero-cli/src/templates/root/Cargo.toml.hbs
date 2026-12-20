@@ -21,6 +21,9 @@ debug = 1
 codegen-units = 1
 lto = "fat"
 
+[workspace.lints.cargo]
+unused_workspace_dependencies = "deny"
+
 [workspace.lints.clippy]
 # Strict gate matching the EdgeZero workspace. The allow-list below tracks
 # the entries the EdgeZero demo legitimately needs -- extend it lazily when
