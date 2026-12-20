@@ -158,7 +158,7 @@ Fastly extends origin response surrogate keys without a TTL/stale override. Orig
 `private`/`no-store` remains origin policy; tags are not permission to cache a private response.
 A tag list must contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e`
 and are separated by ASCII spaces. Shared preflight enforces
-[Fastly’s limits](https://www.fastly.com/documentation/reference/http/http-headers/Surrogate-Key/):
+[Fastly's limits](https://www.fastly.com/documentation/reference/http/http-headers/Surrogate-Key/):
 at most 1,024 bytes per key and 16,384 bytes for the application-supplied value, including
 all spaces. Empty, malformed or oversized lists return `BadRequest` before body polling or
 provider I/O. EdgeZero preserves spacing and duplicate keys.

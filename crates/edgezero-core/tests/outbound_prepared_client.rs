@@ -467,15 +467,23 @@ mod tests {
         let fixture = Fixture::new();
         let client = fixture.client(false);
         let polls = Arc::new(AtomicUsize::new(0));
-        for keys in [
-            b"".as_slice(),
-            b"   ",
-            b"bad-\xff",
-            b"first caf\xc3\xa9 last",
-            b"first bad\tkey last",
-            "x".repeat(1025).as_bytes(),
-            format!("first {} last", "x".repeat(1025)).as_bytes(),
-            format!("{} ", surrogate_keys_at_limits()).as_bytes(),
+        let invalid_list = "surrogate keys must be a non-empty space-separated list";
+        let oversized_key = "surrogate key exceeds 1024 bytes";
+        for (keys, expected) in [
+            (b"".as_slice(), invalid_list),
+            (b"   ", invalid_list),
+            (b"bad-\xff", invalid_list),
+            (b"first caf\xc3\xa9 last", invalid_list),
+            (b"first bad\tkey last", invalid_list),
+            ("x".repeat(1025).as_bytes(), oversized_key),
+            (
+                format!("first {} last", "x".repeat(1025)).as_bytes(),
+                oversized_key,
+            ),
+            (
+                format!("{} ", surrogate_keys_at_limits()).as_bytes(),
+                "surrogate key list exceeds 16384 bytes",
+            ),
         ] {
             let request = || {
                 OutboundRequest::get("https://origin.example.com/resource")
@@ -493,7 +501,7 @@ mod tests {
             };
             let check = |error: &EdgeError| {
                 assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-                assert!(error.message().contains("surrogate"));
+                assert!(error.message().contains(expected), "{}", error.message());
             };
 
             check(&block_on(client.send(streamed())).expect_err("malformed send"));
