@@ -3498,6 +3498,9 @@ mod bounded_ingress_tests {
         timeout(Duration::from_secs(2), read).await.unwrap();
     }
 
+    // `run_owned` admits by `tasks.len()`, not by this counter. They agree because the connection
+    // guard drops inside the same `FuturesUnordered::poll_next` that has already unlinked the
+    // finished task, so a zero count means the next accept sees the freed slot.
     async fn wait_for_connection_release(diagnostics: &NativeDiagnosticsHandle) {
         timeout(Duration::from_secs(2), async {
             while diagnostics.snapshot().active_connections != 0 {
@@ -3640,7 +3643,11 @@ mod bounded_ingress_tests {
                         .await
                         .expect("original input deadline must wake the pending hook")
                         .expect("timeout response");
-                    assert!(wire.starts_with(b"HTTP/1.1 408"), "hook response: {:?}", String::from_utf8_lossy(&wire));
+                    assert!(
+                        wire.starts_with(b"HTTP/1.1 408"),
+                        "hook response: {:?}",
+                        String::from_utf8_lossy(&wire)
+                    );
                     assert_eq!(probes.hook_reads.load(Ordering::SeqCst), index + 1);
                     drop(pending_body);
                     // Reading the response to EOF or dropping a keep-alive client does not
