@@ -1,4 +1,4 @@
-//! #559: a name/value option before `rename` must not end the scan early.
+//! A name/value option before `rename` must not end the scan early.
 
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 struct Config {

@@ -1,4 +1,4 @@
-//! #559: `rename` in a second, separate `#[serde]` attribute is still rejected.
+//! `rename` in a second, separate `#[serde]` attribute is still rejected.
 
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 struct Config {

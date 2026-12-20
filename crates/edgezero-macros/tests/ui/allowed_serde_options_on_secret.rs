@@ -1,4 +1,4 @@
-//! #559: allowed serde options (in any order, across attributes) still compile.
+//! Allowed serde options (in any order, across attributes) still compile.
 
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 #[serde(deny_unknown_fields, default = "Config::new")]

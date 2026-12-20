@@ -1,4 +1,4 @@
-//! #559: the all-field guard sees `flatten` after a name/value option.
+//! The all-field guard sees `flatten` after a name/value option.
 
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 struct Config {

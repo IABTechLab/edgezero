@@ -75,7 +75,7 @@ struct Vaulted {
     vault: String,
 }
 
-// #559: allowed serde options on optional and nested secrets leave the
+// Allowed serde options on optional and nested secrets leave the
 // secrets resolvable under the Rust field name `secret_fields()` reports.
 #[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
 #[serde(deny_unknown_fields)]

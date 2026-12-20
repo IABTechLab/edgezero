@@ -241,7 +241,7 @@ mod tests {
         cases.compile_fail("tests/ui/key_in_named_store_sibling_not_store_ref.rs");
         cases.compile_fail("tests/ui/key_in_named_store_sibling_not_string.rs");
         // Spec 4.2 + 12.1: the serde-shape bans apply to EVERY
-        // field, not just `#[secret]`-annotated ones. These three
+        // field, not just `#[secret]`-annotated ones. These
         // fixtures pin the universal coverage the secret_*.rs
         // glob alone doesn't exercise.
         cases.compile_fail("tests/ui/non_secret_with_serde_flatten.rs");
@@ -256,6 +256,7 @@ mod tests {
         cases.compile_fail("tests/ui/app_config_nested_self_cycle.rs");
         cases.compile_fail("tests/ui/app_config_unknown_option.rs");
         cases.compile_fail("tests/ui/nested_field_serde_rename.rs");
+        cases.compile_fail("tests/ui/nested_field_serde_alias.rs");
         cases.compile_fail("tests/ui/nested_parent_rename_all.rs");
         cases.pass("tests/ui/secret_with_store_ref_named.rs");
         cases.pass("tests/ui/allowed_serde_options_on_secret.rs");
