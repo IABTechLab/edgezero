@@ -8,7 +8,9 @@
 )]
 
 use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use ctor::ctor;
 use edgezero_adapter::cli_support;
@@ -16,9 +18,10 @@ use edgezero_adapter::cli_support::run_native_cli;
 use edgezero_adapter::env_file::{EDGEZERO_PROVISION_HEADER, append_lines_dedup_with_header};
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
-    Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
-    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    ActionOutcome, Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState,
+    AdapterExecContext, AdapterExecutionTarget, AdapterPushContext, AuthState, AuthStatusOutcome,
+    BuildOutcome, DeployOwnership, GcReport, ProvisionMode, ProvisionOutcome, ProvisionStores,
+    ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -159,6 +162,9 @@ pub(super) const TARGET_TRIPLE: &str = "wasm32-unknown-unknown";
 pub(super) const WRANGLER_INSTALL_HINT: &str =
     "install the Cloudflare CLI (`npm install -g wrangler`) and try again";
 
+/// How much of each wrangler stream a failed `auth status` probe quotes.
+const WHOAMI_EXCERPT_CHARS: usize = 400;
+
 struct CloudflareCliAdapter;
 
 #[expect(
@@ -209,7 +215,7 @@ impl Adapter for CloudflareCliAdapter {
         action: AdapterAction,
         target: &AdapterExecutionTarget,
         args: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         if !matches!(
             action,
             AdapterAction::Build | AdapterAction::Serve | AdapterAction::Deploy
@@ -249,8 +255,8 @@ impl Adapter for CloudflareCliAdapter {
         _context: &AdapterDeployContext,
         _output: Option<&str>,
         _exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<ActionOutcome, String> {
+        Ok(ActionOutcome::Empty)
     }
     fn validate_config_key_for_target(
         &self,
@@ -271,28 +277,31 @@ impl Adapter for CloudflareCliAdapter {
         action: AdapterAction,
         args: &[String],
         ctx: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         match action {
             // `wrangler` is the native sign-in surface for Cloudflare
             // Workers. EdgeZero stores no credentials — this is a thin
             // shell-out.
             AdapterAction::AuthLogin => {
                 run_native_cli("wrangler", &["login"], WRANGLER_INSTALL_HINT)
+                    .map(|()| ActionOutcome::Empty)
             }
             AdapterAction::AuthLogout => {
                 run_native_cli("wrangler", &["logout"], WRANGLER_INSTALL_HINT)
+                    .map(|()| ActionOutcome::Empty)
             }
-            AdapterAction::AuthStatus => {
-                run_native_cli("wrangler", &["whoami"], WRANGLER_INSTALL_HINT)
-            }
+            AdapterAction::AuthStatus => auth_status().map(ActionOutcome::AuthStatus),
             AdapterAction::Build => run::build(args, ctx).map(|artifact| {
                 log::info!(
                     "[edgezero] Cloudflare build artifact -> {}",
                     artifact.display()
                 );
+                ActionOutcome::Build(BuildOutcome {
+                    artifact: Some(artifact),
+                })
             }),
-            AdapterAction::Deploy => run::deploy(args, ctx),
-            AdapterAction::Serve => run::serve(args, ctx),
+            AdapterAction::Deploy => run::deploy(args, ctx).map(|()| ActionOutcome::Empty),
+            AdapterAction::Serve => run::serve(args, ctx).map(|()| ActionOutcome::Empty),
             // The Fastly staging lifecycle is Fastly-only.
             AdapterAction::DeployStaging
             | AdapterAction::EmitVersion
@@ -586,7 +595,7 @@ impl Adapter for CloudflareCliAdapter {
         _push_ctx: &AdapterPushContext<'_>,
         _older_than_secs: u64,
         _dry_run: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<GcReport, String> {
         Err(format!(
             "adapter `{}` does not implement `config gc`",
             self.name()
@@ -652,6 +661,97 @@ impl Adapter for CloudflareCliAdapter {
             run::synthesise_wrangler_toml(&crate_name, &main_rel),
         )])
     }
+}
+
+/// `auth status`. Plain `wrangler whoami` exits 0 even when logged out, so
+/// this reads `loggedIn` from `wrangler whoami --json` instead of the exit
+/// status. Output that is not that JSON is a probe failure, not a state, as is
+/// `loggedIn: true` from a wrangler that exited non-zero.
+fn auth_status() -> Result<AuthStatusOutcome, String> {
+    let output = Command::new("wrangler")
+        .args(["whoami", "--json"])
+        // wrangler colours stderr even when piped; keep escapes out of errors.
+        .env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "0")
+        // `WRANGLER_LOG=debug` would print debug lines to stdout after the JSON.
+        .env("WRANGLER_LOG", "log")
+        .output()
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                format!("`wrangler` not found on PATH; {WRANGLER_INSTALL_HINT}")
+            } else {
+                format!("failed to spawn `wrangler`: {err}")
+            }
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_whoami(&stdout, output.status.success()).ok_or_else(|| {
+        let status = output
+            .status
+            .code()
+            .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
+        let mut lines = vec![format!(
+            "`wrangler whoami --json` exited with {status} without a usable `loggedIn`"
+        )];
+        // Parsed whoami JSON carries the account email and ids; keep it out of
+        // CI logs.
+        let quoted_stdout = if whoami_json(&stdout).is_some() {
+            "<whoami JSON omitted>"
+        } else {
+            stdout.trim()
+        };
+        for (stream, text) in [("stdout", quoted_stdout), ("stderr", stderr.trim())] {
+            if !text.is_empty() {
+                let excerpt: String = text.chars().take(WHOAMI_EXCERPT_CHARS).collect();
+                let ellipsis = if excerpt.len() < text.len() {
+                    "..."
+                } else {
+                    ""
+                };
+                lines.push(format!("{stream}: {excerpt}{ellipsis}"));
+            }
+        }
+        lines.join("\n")
+    })
+}
+
+/// The first JSON value in `wrangler whoami --json` output that has a boolean
+/// `loggedIn`. Each line starting with `{` (wrangler indents nested objects) is
+/// a candidate, and only its first JSON value is read, so a notice before the
+/// JSON or a line after it does not hide it.
+fn whoami_json(stdout: &str) -> Option<serde_json::Value> {
+    stdout.lines().enumerate().find_map(|(index, line)| {
+        if !line.starts_with('{') {
+            return None;
+        }
+        let rest = stdout.lines().skip(index).collect::<Vec<_>>().join("\n");
+        let value = serde_json::Deserializer::from_str(&rest)
+            .into_iter::<serde_json::Value>()
+            .next()?
+            .ok()?;
+        value.get("loggedIn")?.as_bool()?;
+        Some(value)
+    })
+}
+
+/// The session state in `wrangler whoami --json` output, if it reports one.
+fn parse_whoami(stdout: &str, success: bool) -> Option<AuthStatusOutcome> {
+    let whoami = whoami_json(stdout)?;
+    let state = if whoami.get("loggedIn")?.as_bool()? {
+        if !success {
+            return None;
+        }
+        if let Some(email) = whoami.get("email").and_then(serde_json::Value::as_str) {
+            log::info!("[edgezero] wrangler is logged in as {email}");
+        }
+        AuthState::Authenticated
+    } else {
+        AuthState::Unauthenticated {
+            reason: "`wrangler whoami --json` reports loggedIn: false; run `wrangler login`"
+                .to_owned(),
+        }
+    };
+    Some(AuthStatusOutcome { state })
 }
 
 /// Wrangler's config parser accepts `[a-z0-9_][a-z0-9_-]*` as a Worker `name`.
@@ -750,11 +850,11 @@ mod tests {
         );
         assert!(
             outcome
-                .status_lines
+                .status_lines()
                 .iter()
                 .any(|line| line.contains(&dev_vars_path.display().to_string())),
             "status line names the .dev.vars path: {:?}",
-            outcome.status_lines
+            outcome.status_lines()
         );
         assert!(
             outcome.deployed.is_none(),
@@ -872,9 +972,9 @@ mod tests {
             )
             .expect("provision_typed Cloud succeeds");
         assert!(
-            outcome.status_lines.is_empty(),
+            outcome.status_lines().is_empty(),
             "cloud mode emits no status lines: {:?}",
-            outcome.status_lines
+            outcome.status_lines()
         );
         assert!(
             outcome.deployed.is_none(),
