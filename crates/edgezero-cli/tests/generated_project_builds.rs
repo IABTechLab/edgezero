@@ -309,8 +309,9 @@ mod tests {
         );
 
         // Cargo's own lints sit outside `-D warnings`; deny them here so the
-        // host and wasm checks below fail on any dependency the scaffold
-        // declares but does not use.
+        // host and wasm checks below fail on the unused dependencies Cargo
+        // reports. Cargo skips `[dev-dependencies]`, so an unused
+        // dev-dependency still passes.
         let root_manifest = project.join("Cargo.toml");
         let mut manifest = fs::read_to_string(&root_manifest).expect("read generated Cargo.toml");
         manifest.push_str(
