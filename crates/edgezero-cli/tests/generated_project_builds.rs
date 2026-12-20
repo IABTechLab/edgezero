@@ -308,24 +308,16 @@ mod tests {
             "generated workspace should pass `edgezero config validate --strict`",
         );
 
-        // Cargo's own lints sit outside `-D warnings`. The scaffold denies
-        // `unused_workspace_dependencies`; deny `unused_dependencies` here too
-        // so the host and wasm checks below fail on the unused dependencies
-        // Cargo reports. Cargo skips `[dev-dependencies]`, so an unused
+        // Cargo's own lints sit outside `-D warnings`; deny them here so the
+        // host and wasm checks below fail on the unused dependencies Cargo
+        // reports. Cargo skips `[dev-dependencies]`, so an unused
         // dev-dependency still passes.
         let root_manifest = project.join("Cargo.toml");
-        let generated = fs::read_to_string(&root_manifest).expect("read generated Cargo.toml");
-        let cargo_lints = "[workspace.lints.cargo]\n";
-        assert!(
-            generated.contains(cargo_lints),
-            "generated Cargo.toml should ship `[workspace.lints.cargo]`",
+        let mut manifest = fs::read_to_string(&root_manifest).expect("read generated Cargo.toml");
+        manifest.push_str(
+            "\n[workspace.lints.cargo]\nunused_dependencies = \"deny\"\nunused_workspace_dependencies = \"deny\"\n",
         );
-        let denied = generated.replacen(
-            cargo_lints,
-            &format!("{cargo_lints}unused_dependencies = \"deny\"\n"),
-            1,
-        );
-        fs::write(&root_manifest, denied).expect("deny Cargo's unused-dependency lints");
+        fs::write(&root_manifest, manifest).expect("deny Cargo's unused-dependency lints");
 
         assert_cargo_success(
             &project,
