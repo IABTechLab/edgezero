@@ -390,6 +390,17 @@ settings, and request records.
   See the [KV migration guidance](docs/guide/kv.md#retention-longer-than-one-year)
   for explicit retention-policy handling.
 
+### Spin-only runtime config for config commands
+
+- **Behavior change:** `config push` and `config diff` accept `--runtime-config` only with
+  `--adapter spin`. With Axum, Cloudflare or Fastly the option used to be accepted and ignored.
+  It now fails before the manifest, the runtime file or any provider is read, with
+  ``--runtime-config is only supported with --adapter spin (got `--adapter <name>`)``.
+  Generated CLIs and the demo exit `2`; direct callers of `run_config_push_typed` and
+  `run_config_diff_typed` get the same error. Drop the option from non-Spin invocations.
+  `--app-config` still works with every adapter, and Spin's explicit and default runtime-config
+  paths are unchanged.
+
 ### KV-backed Geo
 
 - Axum can opt into lookup from a pinned KV dataset with the `geo-kv` feature. Off is still
