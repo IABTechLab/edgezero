@@ -19,6 +19,10 @@
 mod fallback_tcp;
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test harness runs `cargo` with inherited stdio to show build output; the `--format json` stdout policy does not apply"
+)]
 mod tests {
     use std::env;
     use std::fs;
@@ -66,8 +70,7 @@ mod tests {
             .args(["target", "list", "--installed"])
             .current_dir(project)
             .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default()
+            .map_or_default(|out| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// Run the generated `scaffold-probe-cli` with `args` in `project`.

@@ -68,7 +68,7 @@ use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
 use crate::geo::{self, NativeGeo};
 use crate::ingress_config::AxumIngressConfig;
 use crate::ja4::{Ja4Selection, TrustedJa4Header};
-use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
+use crate::key_value_store::{KvOpenFailure, PersistentKvStore, RecordsUpgradeRequired};
 use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeStoreSource};
 use crate::outbound::AxumOutboundClient;
 use crate::response::EgressConnection;
@@ -473,10 +473,6 @@ impl Signals {
         }
     }
 
-    #[expect(
-        clippy::integer_division_remainder_used,
-        reason = "tokio select branch arithmetic"
-    )]
     async fn next(&mut self) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
@@ -567,6 +563,22 @@ fn stable_store_name_hash(store_name: &str) -> u64 {
     hash
 }
 
+/// Anchor a `.edgezero`-relative store path at the project root (the
+/// ancestor holding `edgezero.toml`), the SAME directory `config push` /
+/// provision write `.edgezero` into, so the runtime and the CLI agree
+/// regardless of launch cwd -- a registry `serve` launches this binary with
+/// cwd = the adapter crate, NOT the project root, so a bare relative
+/// `.edgezero` would land KV state in the crate dir. Falls back to the
+/// cwd-relative path in a deployed binary with no `edgezero.toml` alongside,
+/// matching [`AxumConfigStore::local_path`].
+fn anchor_at_project_root(relative: PathBuf) -> PathBuf {
+    use crate::config_store::find_project_root_dir;
+    match find_project_root_dir() {
+        Some(root) => root.join(relative),
+        None => relative,
+    }
+}
+
 #[cfg(test)]
 fn kv_handle_from_path(kv_path: &Path) -> Result<KvHandle, KvOpenFailure> {
     kv_handle_from_path_with_records(kv_path, None)
@@ -590,10 +602,13 @@ fn kv_handle_from_path_with_records(
     Ok(KvHandle::new(kv_store))
 }
 
-/// Keeps a record-bound open's unavailable storage distinct from its format checks.
+/// Keeps a record-bound open's unavailable storage and pre-redb-5 tables distinct from its
+/// format checks.
 fn record_open_failure(error: KvError) -> KvOpenFailure {
     if matches!(error, KvError::Unavailable) {
         KvOpenFailure::Unavailable
+    } else if matches!(&error, KvError::Internal(source) if source.is::<RecordsUpgradeRequired>()) {
+        KvOpenFailure::UpgradeRequired
     } else {
         KvOpenFailure::Initialize(error)
     }
@@ -615,10 +630,6 @@ async fn serve_with_stores(
 ) -> anyhow::Result<()> {
     struct ShutdownOnDrop(Option<ShutdownSender<()>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for ShutdownOnDrop {
         fn drop(&mut self) {
             if let Some(sender) = self.0.take() {
@@ -795,10 +806,6 @@ where
     }))
 }
 
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio select branch arithmetic"
-)]
 #[expect(
     clippy::too_many_arguments,
     reason = "one lifecycle owner carries the validated ingress policy and stop sources"
@@ -991,10 +998,6 @@ fn announce_ready(
     Ok(())
 }
 
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio select branch arithmetic"
-)]
 async fn drain_tasks(
     tasks: &mut Connections,
     after_response: &AfterResponseTracker,
@@ -1787,7 +1790,7 @@ fn build_kv_registry(
             by_id.insert((*id).to_owned(), handle.clone());
             continue;
         }
-        let kv_path = kv_store_path(&store_name);
+        let kv_path = anchor_at_project_root(kv_store_path(&store_name));
         let layout = requirements.get(*id);
         let handle = match kv_handle_from_path_with_records(&kv_path, layout) {
             Ok(handle) => handle,
@@ -3191,12 +3194,33 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn kv_handle_opens_a_symlinked_persistent_volume() {
+        use std::os::unix::fs::symlink;
+        use tempfile::tempdir;
+        // Direct runtime storage supports a symlinked persistent volume;
+        // CLI provisioning enforces its own project containment checks.
+        let temp = tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let dot = temp.path().join(".edgezero");
+        symlink(&outside, &dot).expect("symlink .edgezero");
+        let kv_path = dot.join("kv-sessions-0000000000000000.redb");
+        let _handle =
+            kv_handle_from_path(&kv_path).expect("runtime may use a symlinked persistent volume");
+        assert!(
+            outside.join("kv-sessions-0000000000000000.redb").is_file(),
+            "the database must be created on the persistent volume"
+        );
+    }
+
     #[test]
     fn resolve_addr_defaults_without_env_config() {
         let empty: [(&str, &str); 0] = [];
         let resolution = resolve_addr(&EnvConfig::from_vars(empty));
         assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -3207,7 +3231,7 @@ mod tests {
         ]);
         let resolution = resolve_addr(&env);
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 3000)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -3215,7 +3239,7 @@ mod tests {
         let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__HOST", "0.0.0.0")]);
         let resolution = resolve_addr(&env);
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 8787)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -3431,20 +3455,12 @@ mod bounded_ingress_tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Server {
         fn drop(&mut self) {
             self.task.abort();
@@ -4965,6 +4981,128 @@ mod record_preparation_tests {
     }
 
     #[test]
+    fn records_written_before_redb_5_report_an_upgrade_and_keep_the_file() {
+        type LegacyRow<'row> = (
+            &'row [u8],
+            Option<redb::Legacy<&'row str>>,
+            u64,
+            Option<u128>,
+        );
+        const LEGACY_ROWS: redb::TableDefinition<&str, LegacyRow<'static>> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const STATE: redb::TableDefinition<&str, (u64, &str, u32)> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        let root = tempfile::tempdir().unwrap();
+        let options = options().with_data_dir(root.path()).unwrap();
+        let path = root.path().join(kv_store_file_name(
+            &options.env_config().store_name("kv", "first"),
+        ));
+        let legacy = redb::Database::create(&path).unwrap();
+        let write = legacy.begin_write().unwrap();
+        write
+            .open_table(LEGACY_ROWS)
+            .unwrap()
+            .insert("group/key", (b"value".as_slice(), Some("etag"), 1, None))
+            .unwrap();
+        write
+            .open_table(STATE)
+            .unwrap()
+            .insert("state", (1, "groups", 1))
+            .unwrap();
+        write.commit().unwrap();
+        drop(legacy);
+        let plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        let Err(error) = block_on(build_production_stores_with_records(
+            metadata(),
+            &options,
+            plan,
+            &requirements(),
+        )) else {
+            panic!("a records file from before redb 5 must not open");
+        };
+        assert_eq!(
+            error.to_string(),
+            "startup KV: first: file format upgrade required"
+        );
+        let reopened = redb::Database::create(&path).unwrap();
+        let read = redb::ReadableDatabase::begin_read(&reopened).unwrap();
+        let rows = read.open_table(LEGACY_ROWS).unwrap();
+        assert_eq!(
+            redb::ReadableTable::get(&rows, "group/key")
+                .unwrap()
+                .unwrap()
+                .value(),
+            (b"value".as_slice(), Some("etag"), 1, None),
+            "a failed open must not reset existing records"
+        );
+    }
+
+    #[test]
+    fn records_tables_of_another_type_are_unavailable_not_an_upgrade() {
+        type CurrentRow<'row> = (&'row [u8], Option<&'row str>, u64, Option<u128>);
+        const CURRENT_ROWS: redb::TableDefinition<&str, CurrentRow<'static>> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const OTHER_ROWS: redb::TableDefinition<&str, u64> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const STATE: redb::TableDefinition<&str, (u64, &str, u32)> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        const OTHER_STATE: redb::TableDefinition<&str, u64> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        for mismatched in ["rows", "state"] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options().with_data_dir(root.path()).unwrap();
+            let path = root.path().join(kv_store_file_name(
+                &options.env_config().store_name("kv", "first"),
+            ));
+            let db = redb::Database::create(&path).unwrap();
+            let write = db.begin_write().unwrap();
+            if mismatched == "rows" {
+                write
+                    .open_table(OTHER_ROWS)
+                    .unwrap()
+                    .insert("group/key", 1)
+                    .unwrap();
+                write
+                    .open_table(STATE)
+                    .unwrap()
+                    .insert("state", (1, "groups", 1))
+                    .unwrap();
+            } else {
+                write
+                    .open_table(CURRENT_ROWS)
+                    .unwrap()
+                    .insert("group/key", (b"value".as_slice(), Some("etag"), 1, None))
+                    .unwrap();
+                write
+                    .open_table(OTHER_STATE)
+                    .unwrap()
+                    .insert("state", 1)
+                    .unwrap();
+            }
+            write.commit().unwrap();
+            drop(db);
+            let plan =
+                NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                    .unwrap();
+            let Err(error) = block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                plan,
+                &requirements(),
+            )) else {
+                panic!("a {mismatched} table of another type must not open");
+            };
+            assert_eq!(
+                error.to_string(),
+                "startup KV: first: database unavailable",
+                "a {mismatched} table of another type is not a redb upgrade"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_record_id_fails_before_opening_local_files() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
@@ -5158,10 +5296,6 @@ mod native_store_tests {
         reads: Arc<AtomicUsize>,
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for ProbeConfig {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);

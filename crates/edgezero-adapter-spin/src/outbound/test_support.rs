@@ -81,6 +81,14 @@ pub fn map_spin_host_error(
     super::map_spin_host_error(error, deadline, cause, observed_at, phase)
 }
 
+/// Exposes which request-completion codes keep the request-body upload phase.
+#[cfg(all(feature = "spin", feature = "test-utils"))]
+#[must_use]
+#[inline]
+pub fn describes_request_body(error: &ErrorCode) -> bool {
+    super::describes_request_body(error)
+}
+
 /// Exercises classification with actual explicit connect-setting acceptance.
 #[cfg(all(feature = "spin", feature = "test-utils"))]
 #[must_use]

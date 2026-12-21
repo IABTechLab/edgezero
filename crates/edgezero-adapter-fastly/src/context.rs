@@ -66,7 +66,6 @@ pub(crate) mod observation {
     }
 
     #[cfg(any(feature = "fastly", test))]
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Guard {
         fn drop(&mut self) {
             // The provider family may survive in an accepted response body; its weak link
@@ -147,7 +146,6 @@ pub(crate) mod observation {
     }
 
     #[cfg(any(feature = "fastly", test))]
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Registration<'_> {
         fn drop(&mut self) {
             // Declared outside the backend cache call so logging cannot reenter its mutex.

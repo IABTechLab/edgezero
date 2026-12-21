@@ -282,7 +282,6 @@ impl OutboundHead {
     /// # Errors
     /// Returns original source/timer failures, typed policy limits or the selected timeout.
     #[inline]
-    #[must_use]
     pub fn finish(self) -> OutboundFuture<OutboundResponse> {
         let previous = self.context.entered_at;
         self.finish_from(previous)
@@ -681,7 +680,6 @@ impl OwnedPayload {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for OwnedPayload {
     fn drop(&mut self) {
         self.release();
@@ -1030,10 +1028,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "Drop::pin_drop is unstable and conflicts with drop"
-    )]
     impl Drop for TimerLease {
         fn drop(&mut self) {
             let mut state = self.0.lock().expect("unregister");
@@ -1042,10 +1036,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "Drop::pin_drop is unstable and conflicts with drop"
-    )]
     impl Drop for SourceLease {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -1775,7 +1765,7 @@ mod tests {
                     .unwrap();
                 assert!(Arc::ptr_eq(&identity.0, &original));
             } else {
-                assert!(result.unwrap().body().as_bytes().unwrap().is_empty());
+                assert_eq!(result.unwrap().body().as_bytes().unwrap(), b"");
             }
             assert_eq!(checkpoint_calls.get(), 1);
         }

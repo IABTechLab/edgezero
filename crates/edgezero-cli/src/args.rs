@@ -10,6 +10,16 @@ This command requires a typed app-config struct (`C`) and runs from your generat
 CLI, not the bundled `edgezero` binary. Run `<your-app>-cli config push` (or `... diff`) \
 instead. See `<your-app>-cli config push --help`.";
 
+/// Printed after a successful bundled `edgezero provision --local`. The
+/// bundled binary has no typed `C`, so it writes the manifest + store
+/// bindings but NOT the per-`#[secret]` placeholders. This names the
+/// follow-up step the operator runs from their generated CLI.
+pub const PROVISION_TYPED_FOLLOWUP: &str = "\
+The bundled `edgezero` binary wrote the adapter manifest and store bindings, but it has no typed \
+app-config struct, so it did NOT write `#[secret]` placeholders. If your app declares typed \
+secrets, finish provisioning from your generated CLI: `<your-app>-cli provision --adapter <name> \
+--local`.";
+
 #[derive(Parser, Debug)]
 #[command(name = "edgezero", about = "EdgeZero CLI")]
 pub struct Args {
@@ -130,6 +140,11 @@ pub struct ConfigGcArgs {
     /// with `--yes` -- a single run cannot both preview and delete.
     #[arg(long, conflicts_with = "yes")]
     pub dry_run: bool,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
     /// Path to `edgezero.toml`.
     #[arg(long, default_value = "edgezero.toml")]
     pub manifest: PathBuf,
@@ -173,6 +188,7 @@ impl Default for ConfigGcArgs {
         Self {
             adapter: String::new(),
             dry_run: false,
+            format: OutputFormat::Text,
             manifest: PathBuf::from("edgezero.toml"),
             no_env: false,
             older_than: None,
@@ -221,11 +237,17 @@ pub enum AuthSub {
         #[arg(long)]
         adapter: String,
     },
-    /// Show the current session (`wrangler whoami` / `fastly profile
+    /// Show the current session (`wrangler whoami --json` / `fastly profile
     /// list` / `spin cloud info`).
+    #[non_exhaustive]
     Status {
         #[arg(long)]
         adapter: String,
+        /// Output format: `text` (default, the human-readable output) or
+        /// `json` (a single versioned JSON envelope on stdout; everything else
+        /// goes to stderr).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 }
 
@@ -236,9 +258,15 @@ pub struct BuildArgs {
     /// Target adapter name.
     #[arg(long = "adapter", required = true)]
     pub adapter: String,
-    /// Arguments passed through to the adapter build command.
+    /// Arguments passed through to the adapter build command. `--format`
+    /// must come before the first passthrough token.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub adapter_args: Vec<String>,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
 }
 
 /// Arguments for the `deploy` command.
@@ -260,6 +288,11 @@ pub struct DeployArgs {
     /// the selected adapter validates its own release metadata.
     #[arg(long)]
     pub application_release: Option<PathBuf>,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
     /// Platform service id the deploy targets. Consumed by the Fastly
     /// staging lifecycle: production deploy passes it
     /// through to `fastly compute deploy` and resolves the activated
@@ -298,6 +331,17 @@ pub struct ProvisionArgs {
     /// without performing them.
     #[arg(long)]
     pub dry_run: bool,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+    /// Switch the flow from cloud-SDK shell-outs to local-file writes.
+    /// Adapter-local manifests, env files, and runtime-config TOML are
+    /// synthesised or merged in place; no cloud CLIs are invoked. See
+    /// spec §"CLI" for the full mode contract.
+    #[arg(long)]
+    pub local: bool,
     /// Path to the manifest (default: `edgezero.toml`).
     #[arg(long, default_value = "edgezero.toml")]
     pub manifest: PathBuf,
@@ -317,6 +361,8 @@ impl Default for ProvisionArgs {
         Self {
             adapter: String::new(),
             dry_run: false,
+            format: OutputFormat::Text,
+            local: false,
             manifest: default_manifest_path(),
         }
     }
@@ -346,6 +392,11 @@ pub struct HealthcheckArgs {
     /// contract always threads it.
     #[arg(long, required = true)]
     pub domain: String,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
     /// URL path to probe on the domain (must begin with '/'). Applies to
     /// production and staging alike — staging reroutes the same URL to the
     /// resolved staging IP. Defaults to '/'.
@@ -383,6 +434,11 @@ pub struct RollbackArgs {
     /// Target adapter name.
     #[arg(long = "adapter", required = true)]
     pub adapter: String,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
     /// Production only: the version to re-activate. Fastly exposes no
     /// metadata to tell a previously-live version from a staged one, so
     /// the rollback target CANNOT be inferred; it is captured before the
@@ -410,9 +466,31 @@ pub struct ActiveVersionArgs {
     /// Target adapter name.
     #[arg(long = "adapter", required = true)]
     pub adapter: String,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
     /// Platform service id whose active version to resolve. Required.
     #[arg(long, required = true)]
     pub service_id: String,
+}
+
+/// Output format for the commands with a machine-readable mode
+/// (`active-version`, `auth status`, `build`, `config gc`, `config validate`,
+/// `deploy`, `healthcheck`, `provision`, `rollback`).
+///
+/// Distinct from [`DiffFormat`]: `config diff`'s `structured` / `unified`
+/// renderings are diff-specific and meaningless here.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OutputFormat {
+    /// A single versioned JSON envelope on stdout; all other output goes to
+    /// stderr.
+    Json,
+    /// Human-readable output (the default).
+    #[default]
+    Text,
 }
 
 /// Output format for `config diff`.
@@ -511,13 +589,28 @@ impl Default for ConfigDiffArgs {
 /// `run_config_push_typed::<C>`.  The bundled `edgezero` binary exposes
 /// a `ConfigCmdStubArgs` catch-all instead and redirects to the typed
 /// CLI at runtime.
+/// `no_diff` and `no_env` live
+/// on this struct as top-level public fields to preserve source
+/// compatibility with downstream CLIs that assign those fields directly.
+/// Total bool count is 6 (`dry_run`, `local`, `no_diff`,
+/// `no_env`, `staging`, `yes`), which trips
+/// `clippy::struct_excessive_bools` (threshold 3). The lint
+/// prefers grouping into a sub-struct, but that would break
+/// `args.no_diff = true;` style construction downstream — a
+/// public API break `#[non_exhaustive]` explicitly does NOT
+/// insulate against.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "6 bools by design: source-compat for downstream CLIs that assign \
+              `args.no_diff` / `args.no_env` directly. Each is a distinct CLI flag \
+              (dry_run, local, no_diff, no_env, staging, yes); grouping into a \
+              sub-struct trips E0609 at every existing call site."
+)]
 #[derive(clap::Args, Debug)]
 #[non_exhaustive]
 #[expect(
-    clippy::struct_excessive_bools,
-    reason = "clap args struct: each bool is a distinct CLI flag \
-              (dry_run, local, no_diff, no_env, staging, yes); a state machine \
-              would be inappropriate here"
+    clippy::arbitrary_source_item_ordering,
+    reason = "keep related selection, runtime, and consent flags together in CLI help"
 )]
 pub struct ConfigPushArgs {
     /// Target adapter name.
@@ -548,14 +641,6 @@ pub struct ConfigPushArgs {
     /// Path to the manifest (default: `edgezero.toml`).
     #[arg(long, default_value = "edgezero.toml")]
     pub manifest: PathBuf,
-    /// Skip the inline diff render.
-    #[arg(long)]
-    pub no_diff: bool,
-    /// Skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the
-    /// typed app-config. The default loads the overlay so the runtime
-    /// and the push see the same resolved values.
-    #[arg(long)]
-    pub no_env: bool,
     /// Path to the adapter's runtime configuration file. Currently
     /// only honoured by Spin, which reads
     /// `[key_value_store.<label>]` stanzas to dispatch
@@ -577,6 +662,14 @@ pub struct ConfigPushArgs {
     /// `[stores.config].ids` has length 1).
     #[arg(long)]
     pub store: Option<String>,
+    /// Skip the inline diff render.
+    #[arg(long)]
+    pub no_diff: bool,
+    /// Skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the
+    /// typed app-config. The default loads the overlay so the runtime
+    /// and the push see the same resolved values.
+    #[arg(long)]
+    pub no_env: bool,
     /// Explicit native bindings file. Used only to reject unsupported AWS-bound publication.
     #[arg(long)]
     pub store_bindings: Option<PathBuf>,
@@ -618,6 +711,11 @@ pub struct ConfigValidateArgs {
     /// resolved from the manifest's `[app].name`, next to the manifest).
     #[arg(long)]
     pub app_config: Option<PathBuf>,
+    /// Output format: `text` (default, the human-readable output) or
+    /// `json` (a single versioned JSON envelope on stdout; everything else
+    /// goes to stderr).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
     /// Path to the manifest (default: `edgezero.toml`).
     #[arg(long, default_value = "edgezero.toml")]
     pub manifest: PathBuf,
@@ -642,6 +740,7 @@ impl Default for ConfigValidateArgs {
         Self {
             adapter: None,
             app_config: None,
+            format: OutputFormat::Text,
             manifest: default_manifest_path(),
             no_env: false,
             store_bindings: None,
@@ -701,6 +800,46 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
 mod tests {
     use super::*;
 
+    /// Every command with a machine-readable mode, without `--format`.
+    const FORMAT_COMMANDS: [&[&str]; 9] = [
+        &[
+            "edgezero",
+            "active-version",
+            "--adapter",
+            "fastly",
+            "--service-id",
+            "SVC1",
+        ],
+        &["edgezero", "auth", "status", "--adapter", "fastly"],
+        &["edgezero", "build", "--adapter", "fastly"],
+        &["edgezero", "config", "gc", "--adapter", "fastly"],
+        &["edgezero", "config", "validate"],
+        &["edgezero", "deploy", "--adapter", "fastly"],
+        &[
+            "edgezero",
+            "healthcheck",
+            "--adapter",
+            "fastly",
+            "--domain",
+            "app.example.com",
+            "--service-id",
+            "SVC1",
+            "--version",
+            "7",
+        ],
+        &["edgezero", "provision", "--adapter", "fastly"],
+        &[
+            "edgezero",
+            "rollback",
+            "--adapter",
+            "fastly",
+            "--service-id",
+            "SVC1",
+            "--version",
+            "7",
+        ],
+    ];
+
     /// Thin wrapper so `ConfigDiffArgs` (a `clap::Args`) can be
     /// tested via real clap parsing. `ConfigDiffArgs` is `#[non_exhaustive]`
     /// so it cannot be constructed with struct-literal syntax outside this
@@ -723,14 +862,14 @@ mod tests {
     #[test]
     fn build_args_derives_default() {
         let args = BuildArgs::default();
-        assert!(args.adapter.is_empty());
-        assert!(args.adapter_args.is_empty());
+        assert_eq!(args.adapter, "");
+        assert!(args.adapter_args.is_empty(), "{:?}", args.adapter_args);
     }
 
     #[test]
     fn new_args_derives_default() {
         let args = NewArgs::default();
-        assert!(args.name.is_empty());
+        assert_eq!(args.name, "");
         assert!(args.dir.is_none());
     }
 
@@ -745,7 +884,7 @@ mod tests {
         // erred with a confusing "no such file" message.
         let args = ProvisionArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(!args.dry_run);
     }
 
@@ -757,7 +896,7 @@ mod tests {
         // this crate, and this test confirms Default values are sensible.
         let args = ConfigPushArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(args.app_config.is_none());
         assert!(args.store_bindings.is_none());
         assert!(!args.dry_run);
@@ -809,6 +948,7 @@ mod tests {
         let Command::Build(BuildArgs {
             adapter,
             adapter_args,
+            ..
         }) = args.cmd
         else {
             panic!("expected Command::Build");
@@ -1014,7 +1154,7 @@ mod tests {
         let args = Args::try_parse_from(["edgezero", "auth", "status", "--adapter", "spin"])
             .expect("parse `auth status --adapter spin`");
         let Command::Auth(AuthArgs {
-            sub: AuthSub::Status { adapter },
+            sub: AuthSub::Status { adapter, .. },
         }) = args.cmd
         else {
             panic!("expected Command::Auth(AuthSub::Status)");
@@ -1052,6 +1192,30 @@ mod tests {
             .expect_err("`provision` without --adapter must error");
     }
 
+    #[test]
+    fn provision_args_local_flag_defaults_false() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ProvisionArgs,
+        }
+        let cli = Cli::try_parse_from(["bin", "--adapter", "spin"]).unwrap();
+        assert!(!cli.args.local);
+    }
+
+    #[test]
+    fn provision_args_local_flag_parses() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ProvisionArgs,
+        }
+        let cli = Cli::try_parse_from(["bin", "--adapter", "spin", "--local"]).unwrap();
+        assert!(cli.args.local);
+    }
+
     // ── Fastly staging lifecycle arg tests ─────────────────────────────
 
     #[test]
@@ -1084,7 +1248,7 @@ mod tests {
         };
         assert!(deploy.staging);
         assert_eq!(deploy.service_id.as_deref(), Some("SVC123"));
-        assert!(deploy.adapter_args.is_empty());
+        assert!(deploy.adapter_args.is_empty(), "{:?}", deploy.adapter_args);
     }
 
     #[test]
@@ -1357,7 +1521,7 @@ mod tests {
         let Command::Config(ConfigCmd::Push(stub)) = args.cmd else {
             panic!("expected Command::Config(ConfigCmd::Push)");
         };
-        assert!(stub.trailing.is_empty());
+        assert!(stub.trailing.is_empty(), "{:?}", stub.trailing);
     }
 
     /// Bundled binary: `config push` with flags is absorbed by the
@@ -1377,7 +1541,7 @@ mod tests {
             panic!("expected Command::Config(ConfigCmd::Push)");
         };
         // The catch-all absorbs unrecognised flags as trailing tokens.
-        assert!(!stub.trailing.is_empty());
+        assert!(!stub.trailing.is_empty(), "{:?}", stub.trailing);
     }
 
     /// Bundled binary: `config diff` parses to the `Diff` stub variant.
@@ -1418,7 +1582,7 @@ mod tests {
     fn config_diff_args_default_values() {
         let args = ConfigDiffArgs::default();
         assert_eq!(args.manifest, PathBuf::from("edgezero.toml"));
-        assert!(args.adapter.is_empty());
+        assert_eq!(args.adapter, "");
         assert!(args.app_config.is_none());
         assert!(!args.exit_code);
         assert_eq!(args.format, DiffFormat::Unified);
@@ -1543,5 +1707,68 @@ mod tests {
         parse_duration_secs("7w").unwrap_err();
         parse_duration_secs("-1d").unwrap_err();
         parse_duration_secs("d").unwrap_err();
+    }
+
+    /// The `--format` a `FORMAT_COMMANDS` invocation parsed to.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "test helper: any other command is a bug in the test table"
+    )]
+    fn format_of(invocation: &[&str]) -> OutputFormat {
+        match Args::try_parse_from(invocation).expect("parses").cmd {
+            Command::ActiveVersion(parsed) => parsed.format,
+            Command::Auth(AuthArgs {
+                sub: AuthSub::Status { format, .. },
+            }) => format,
+            Command::Build(parsed) => parsed.format,
+            Command::Config(ConfigCmd::Gc(args)) => args.format,
+            Command::Config(ConfigCmd::Validate(args)) => args.format,
+            Command::Deploy(parsed) => parsed.format,
+            Command::Healthcheck(parsed) => parsed.format,
+            Command::Provision(parsed) => parsed.format,
+            Command::Rollback(parsed) => parsed.format,
+            other => panic!("no `--format` on {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_defaults_to_text_and_accepts_json_on_every_command() {
+        for argv in FORMAT_COMMANDS {
+            assert_eq!(format_of(argv), OutputFormat::Text, "{argv:?}");
+            let mut with_json = argv.to_vec();
+            with_json.extend(["--format", "json"]);
+            assert_eq!(format_of(&with_json), OutputFormat::Json, "{with_json:?}");
+            let mut with_text = argv.to_vec();
+            with_text.extend(["--format=text"]);
+            assert_eq!(format_of(&with_text), OutputFormat::Text, "{with_text:?}");
+        }
+    }
+
+    #[test]
+    fn format_rejects_diff_only_values() {
+        for value in ["unified", "structured"] {
+            let mut argv = FORMAT_COMMANDS[2].to_vec();
+            argv.extend(["--format", value]);
+            Args::try_parse_from(&argv).expect_err("diff-only formats are rejected");
+        }
+    }
+
+    #[test]
+    fn build_format_precedes_passthrough_args() {
+        let args = Args::try_parse_from([
+            "edgezero",
+            "build",
+            "--adapter",
+            "fastly",
+            "--format",
+            "json",
+            "--release",
+        ])
+        .expect("parses");
+        let Command::Build(build) = args.cmd else {
+            panic!("expected Command::Build");
+        };
+        assert_eq!(build.format, OutputFormat::Json);
+        assert_eq!(build.adapter_args, vec!["--release".to_owned()]);
     }
 }
