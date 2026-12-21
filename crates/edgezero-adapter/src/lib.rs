@@ -14,6 +14,8 @@ pub mod env_records;
 #[cfg(feature = "cli")]
 pub mod local;
 
+pub mod process;
+
 pub mod registry;
 
 #[cfg(feature = "cli")]
