@@ -1,8 +1,11 @@
 //! Application-owned event records, separate from diagnostic logging.
 
-#![expect(
-    clippy::self_named_module_files,
-    reason = "the workspace denies both contradictory module-file conventions; retain its self-named-file convention"
+#![cfg_attr(
+    any(test, feature = "test-utils"),
+    expect(
+        clippy::self_named_module_files,
+        reason = "only test builds have event submodules; retain the workspace module-file convention"
+    )
 )]
 
 #[cfg(any(test, feature = "test-utils"))]
