@@ -93,12 +93,6 @@ static CLOUDFLARE_DEPENDENCIES: &[DependencySpec] = &[
         features: &[],
     },
     DependencySpec {
-        key: "dep_edgezero_adapter_cloudflare",
-        repo_crate: "crates/edgezero-adapter-cloudflare",
-        fallback: "edgezero-adapter-cloudflare = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-cloudflare\", default-features = false }",
-        features: &[],
-    },
-    DependencySpec {
         key: "dep_edgezero_adapter_cloudflare_wasm",
         repo_crate: "crates/edgezero-adapter-cloudflare",
         fallback: "edgezero-adapter-cloudflare = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-cloudflare\", default-features = false, features = [\"cloudflare\"] }",
