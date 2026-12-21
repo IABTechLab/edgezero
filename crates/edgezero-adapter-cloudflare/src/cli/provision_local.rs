@@ -1552,7 +1552,7 @@ mod tests {
 
         let after = fs::read_to_string(&dev_vars_path).expect("read .dev.vars");
         assert_eq!(after, operator, "operator bytes must survive unchanged");
-        let diagnostics = outcome.status_lines.join("\n");
+        let diagnostics = outcome.status_lines().join("\n");
         for expected in [
             "preserv",
             "APP_CONFIG__NAME",
