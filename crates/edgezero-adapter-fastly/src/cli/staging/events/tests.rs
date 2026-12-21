@@ -109,8 +109,12 @@ impl Provider {
         provider.json(
             VERSIONS,
             &json!([
-                {"number": 2_u64, "active": false, "locked": true, "environments": []},
-                {"number": 4_u64, "active": true, "locked": true, "environments": []},
+                {"number": 2_u64, "active": false, "locked": true, "environments": [
+                    {"name": "production", "active_version": 4_u64, "service_id": SERVICE}
+                ]},
+                {"number": 4_u64, "active": true, "locked": true, "environments": [
+                    {"name": "production", "active_version": 4_u64, "service_id": SERVICE}
+                ]},
                 {"number": 5_u64, "active": false, "locked": true, "staging": false, "environments": [
                     {"name": "staging", "active_version": 5_u64, "service_id": "Shadow1"}
                 ]},
@@ -469,6 +473,25 @@ fn production_rollback_reads_the_explicit_link_and_never_activates_on_missing_or
             .contains("PUT service/Service1/version/2/activate")
     );
     assert!(!provider.log().contains("version/9"));
+}
+
+#[test]
+fn repeated_production_pointers_must_agree_with_the_active_version() {
+    let versions = super::parse_service_versions(
+        r#"[
+            {"number":1,"active":false,"locked":true,"environments":[{"active_version":2,"name":"production","service_id":"Service1"}]},
+            {"number":2,"active":true,"locked":true,"environments":[{"active_version":2,"name":"production","service_id":"Service1"}]},
+            {"number":3,"active":false,"locked":false,"environments":[]}
+        ]"#,
+    )
+    .unwrap();
+    let deployed = super::deployed_versions(SERVICE, &versions).unwrap();
+    assert_eq!(deployed.version("production"), Some(2));
+    let mut conflicting = versions;
+    conflicting[0].environments[0].active_version = 1;
+    assert!(super::deployed_versions(SERVICE, &conflicting).is_err());
+    conflicting[1].environments[0].active_version = 1;
+    assert!(super::deployed_versions(SERVICE, &conflicting).is_err());
 }
 
 #[test]

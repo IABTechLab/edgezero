@@ -243,16 +243,18 @@ pub(super) fn deployed_versions<'service>(
             return Err(ambiguous());
         }
         for environment in &version.environments {
-            // Staging can report a shadow service ID. Its membership comes from
-            // the targeted service's version record, not the linked-services list.
-            if environment.active_version != version.number
-                || environments
-                    .insert(
-                        environment.name.as_str(),
-                        (version.number, environment.service_id.as_str()),
-                    )
-                    .is_some()
-            {
+            // Fastly can repeat the production pointer on historical versions.
+            // All copies must agree with each other and the active version below.
+            let target = (environment.active_version, environment.service_id.as_str());
+            let previous = environments.insert(environment.name.as_str(), target);
+            let inconsistent = if environment.name == "production" {
+                previous.is_some_and(|prior| prior != target)
+            } else {
+                // A staging record can name a shadow service, but must still
+                // uniquely identify the version on which it appears.
+                previous.is_some() || environment.active_version != version.number
+            };
+            if inconsistent {
                 return Err(ambiguous());
             }
         }
