@@ -3082,7 +3082,7 @@ concatenated members within one content-coding layer
 must preserve all decoded payload and observe late source errors before reporting success:
 
 - **Gzip:** enable `GzipDecoder::multiple_members(true)` in exact manifest-pinned
-  `async-compression` 0.4.43. Decode every member in order under the same absolute
+  `async-compression` 0.4.54. Decode every member in order under the same absolute
   deadline, including empty members. Any configured decoded-byte cap counts cumulatively
   across members in the separate output wrapper; no cap enters the decoder.
   Member boundaries reset neither budget. A truncated/corrupt later member or trailing bytes
@@ -3472,24 +3472,28 @@ These are per-response controls, not aggregate batch limits.
    ResponseLimitReason::EncodedBody)`.
 4. For a single `br` coding, parse only the fixed-size stream prefix needed to determine
    WBITS **before constructing the decoder or allocating its state**, then replay those
-   bytes unchanged. The parser handles both the standard one-byte encoding and the pinned
-   decoder's two-byte large-window extension (10 through 30 bits); the extension cannot
-   bypass the configured cap. A valid over-limit value is `BrotliWindow`; malformed or
-   truncated prefix syntax is `bad_gateway` with reason `Decode(Brotli)`.
+   bytes unchanged. The parser handles both the standard one-byte encoding and the
+   two-byte large-window extension (10 through 30 bits); the extension cannot bypass the
+   configured cap. A valid over-limit value is `BrotliWindow`; malformed or truncated prefix
+   syntax is `bad_gateway` with reason `Decode(Brotli)`. The pinned decoder is strict
+   (RFC 7932 only), so a large-window stream within the cap and memory charge is also
+   `bad_gateway` with reason `Decode(Brotli)`.
 5. Before decoder construction, compute
    `brotli_decoder_memory_charge(WBITS) = BROTLI_DECODER_FIXED_CHARGE_BYTES + 2^WBITS`
    with checked `u64` arithmetic. `BROTLI_DECODER_FIXED_CHARGE_BYTES` is 16 MiB and covers
-   the pinned Rust decoder's non-ring state; `2^WBITS` charges its maximum ring window. The
-   normal dependency graph is pinned exactly to `alloc-no-stdlib 2.0.4`, `alloc-stdlib 0.2.4`,
-   `async-compression 0.4.43`, `brotli 8.0.4`, `brotli-decompressor 5.0.1`,
-   `compression-codecs 0.4.38`, and `compression-core 0.4.32`. Core constructs
+   the pinned Rust decoder's state beyond its final ring, including the previous ring kept
+   during regrowth; `2^WBITS` charges its maximum ring window. The
+   normal dependency graph is pinned exactly to `alloc-no-stdlib 3.0.0`, `alloc-stdlib 0.3.0`,
+   `async-compression 0.4.54`, `brotli 9.1.5`, `brotli-decompressor 6.4.2`,
+   `compression-codecs 0.4.49`, and `compression-core 0.4.34`. Core constructs
    `async_compression`'s reader with the explicitly
    pinned `compression_codecs::BrotliDecoder`, and CI runs
    `scripts/test_integration.sh check dependencies` against root, demo and reusable-fixture
    lockfiles with one metadata snapshot per workspace shared by both decoder audits. The
    checked-in [decoder memory audit](../../audits/2026-09-27-brotli-decoder-memory-accounting.md)
-   derives a 3,442,530-byte allocation-payload subtotal for that graph, including the ring
-   allocation's 66-byte write-ahead/dictionary slack beyond `2^WBITS`. The 16 MiB fixed charge
+   derives a 13,610,932-byte allocation-payload subtotal for that graph, including the ring's
+   write-ahead/dictionary slack and the previous ring kept live while it regrows to `2^WBITS`.
+   The 16 MiB fixed charge
    is a conservative accounting reservation with explicit headroom for wrapper and allocator
    overhead; it is not represented as an exact total-heap bound. A core regression test checks
    compiled type and EdgeZero buffer sizes, while CI pins every audited normal dependency by
@@ -6561,7 +6565,9 @@ without a replacement send. The former
   //   failure therefore wins over a send result ready in the same poll.
   // - `Complete` transitions to `AwaitingRequestDone`; keep polling `send` for host
   //   progress, but retain any ready result without accepting it until `request_done`
-  //   succeeds.
+  //   settles. Success releases it to response conversion. An error follows the table's
+  //   arbitration: a body-describing error, or one after a stored response, wins; any
+  //   other error defers to the stored or later send error.
   // - `ReaderGone` transitions to `ReaderGone`; retain but never poll `request_done`, and
   //   wait for the early response/error from `send`.
   // - if `send` is ready after the pump returned Pending, it is authoritative. Drop the
@@ -6634,7 +6640,7 @@ without a replacement send. The former
   | State | Polling and transition | Request-side ownership boundary |
   | --- | --- | --- |
   | `Uploading` | Poll `pump` first for one cooperative step, then poll `send`. `pump = Err(e)` returns `e`; this includes source, cap, and upload-deadline failures. `pump = Complete` transitions to `AwaitingRequestDone` without accepting a simultaneous send result. `pump = ReaderGone` transitions to `ReaderGone`. A send result is authoritative only when that pump poll returned `Pending`. | All three futures remain owned. On authoritative send success/error, drop `pump` and `request_done` before mapping/converting the send result. On pump error, drop `send` and `request_done`; the request trailers writer defaults to failure. |
-  | `AwaitingRequestDone` | Poll `request_done` first, then poll `send` when its result has not already been retained. A ready send response/error is stored, not returned, so polling can continue to drive host progress. A `request_done` error is mapped with `map_spin_send_err(err, budget.deadline, budget.cause)` and wins over any stored send result. On `request_done` success, consume/drop it, then use the stored send result or continue polling `send`; map its error with the same three arguments or run async `to_core` on success. Only a successful request-trailers completion write enters this state; `FutureWriteError` transitions to `ReaderGone`. | `send` and any ready low-level response remain owned while transmission completion is established. No response conversion or caller-visible send error occurs before `request_done` succeeds. |
+  | `AwaitingRequestDone` | Poll `request_done` first, then poll `send` when its result has not already been retained. A ready send response/error is stored, not returned, so polling can continue to drive host progress. A `request_done` error that describes the request body (body, trailer-section or trailer size), or that follows a stored response, is mapped with `map_spin_send_err(err, budget.deadline, budget.cause)` and wins over any stored send result. Any other `request_done` error defers to `send`: a stored or later send error is mapped as the `Send` failure, because Wasmtime 50+ hosts also fail request completion with the pre-head send error; a later response keeps the `request_done` error. On `request_done` success, consume/drop it, then use the stored send result or continue polling `send`; map its error with the same three arguments or run async `to_core` on success. Only a successful request-trailers completion write enters this state; `FutureWriteError` transitions to `ReaderGone`. | `send` and any ready low-level response remain owned while transmission completion is established. Response conversion runs only after `request_done` succeeds. Before that, a caller-visible error comes only from a `request_done` failure, arbitrated as in the previous column: the mapped `request_done` error, or the stored or later send error it defers to. |
   | `ReaderGone` | Do not poll `request_done`; poll `send` until its response/error is ready. That result is authoritative because the peer ended request consumption. | Retain `request_done` only until `send` resolves to response headers or error, then drop it **before** `to_core`. It is never stored in the response body wrapper. |
 
   The cooperative pump boundary after every accepted chunk is part of this state machine:
@@ -6891,7 +6897,8 @@ Required coverage:
   a compressed/passthrough-coded length is compared only with the encoded cap. Tests cover
   exact/over values, malformed/comma/conflicting lengths, no-poll rejection, and bodyless/205
   exclusions after nomination stripping. Brotli tests cover every
-  standard WBITS encoding plus the large-window extension, fragmented/empty prefixes,
+  standard WBITS encoding plus the large-window extension and its strict-decoder rejection,
+  fragmented/empty prefixes,
   truncation, replay fidelity, and zero decoder-constructor calls when the window rejects.
 - `OutboundRequest::into_parts` / `from_parts` round-trip every budget and response-resource
   setting without replacing configured values with defaults. Adapter conversion tests set
@@ -6972,9 +6979,9 @@ Each adapter crate tests its shipped conversion and classification seams.
 | Timeout provenance | Each adapter's actual timed-out result covers timeout-wins, deadline-wins, and synthetic-default input selection in single send, buffered fan-out, and streamed error chunks; no adapter emits a bare un-attributed timeout **for an EdgeZero-owned budget timer**. Spin separately proves that an early WASI provider timeout is 504 with `BudgetSource::Unspecified`, while an error observed at/after absolute expiry is attributed to the selected budget. Fastly proves configured connection/response phase timers retain the selected cause, an early unconfigured DNS timeout is `Unspecified`, and absolute expiry wins every simultaneous result. |
 | Fastly stages | Backend identity/canonical host/TLS/SNI inputs, true ceil-to-millisecond phase rounding, cold registration, dispatch-all-before-selection, selected-handle identity reassociation, bounded selection groups, and streamed-upload cooperative checks match §4.3. Heterogeneous-host/budget tests prove distinct backend identities; a scripted cold-registration test proves an over-slack later cache miss is rejected before another registration. Target-neutral tests prove selection metadata follows provider-returned handle identity, and the Fastly contract gate proves streamed-slot preflight failures do not poison eligible siblings. The feature-gated overhead seam proves the final arming guard. `SendFailure` distinguishes budgeted phase timeout from unconfigured provider timeout; both map to 504, with the exact provenance boundary above. Pre-response DNS/connect/TLS establishment -> 502 reason `Unreachable`, later transport -> 502 reason `Transport`, upstream protocol -> 502 reason `Protocol`, unknown/registration rejection -> 502 reason `Unspecified`, local invariants -> 500, and the separately named Fastly platform-internal class -> 500. SDK-gated in-crate tests construct every known `SendErrorCause` and assert both `cause_to_failure` and composed status/kind/reason, including before/at/after deadline provenance; the Fastly WASM `--lib` gate executes them. Only hypothetical future variants remain compile/review coverage. |
 | Fastly upload finalization | Empty-source EOF and multi-chunk success call `finish()` exactly once before response wait. Source/cap failure and pre-finish expiry drop both handles without finishing; a typed source error is preserved. Write/flush/finish errors within budget are 502; success or failure returning at expiry is attributed 504. A finish failure or post-finish expiry never waits on `PendingRequest`, and dropping the send future settles its owned handles without successful finalization. Tests use the production upload driver with a scripted writer/pending-handle seam; they do not claim a finite host-write bound. |
-| Spin request protocol | Exercise every `run_exchange` transition and ownership boundary: after full upload, `send` continues to be polled but a ready result is retained until `request_done` succeeds; a `request_done` error wins over that stored result and is mapped; reader-gone retains but never polls `request_done` until `send` resolves, then drops it before response conversion; send-first drops all request handles; clean EOF/reader-gone writes `Ok(None)` trailers; source/cap/deadline failure leaves the default `Err`. Biased simultaneous readiness makes an already-ready pump failure beat `send`, while send ready before a later source failure remains authoritative. An always-ready empty-chunk source yields between chunks so send/timer polling cannot starve, and no request-side handle enters a streamed response wrapper. The injected RequestOptions suite covers accepted settings, advisory NotSupported for every setter, advisory Immutable/Other for Connect, and typed Immutable/Other errors for FirstByte/BetweenBytes. The local async Spin service additionally proves pending aggregate timer wakeup, expired-entry zero polling and guest-owner release after each connect outcome; the synchronous SDK command runner does not supply that timer evidence. The SDK-resource suite separately invokes each real setter and records the pinned host's actual result. |
+| Spin request protocol | Exercise every `run_exchange` transition and ownership boundary: after full upload, `send` continues to be polled but a ready result is retained until `request_done` settles, and a retained response is converted only after it succeeds; a `request_done` error describing the request body, or following a stored response, wins over that stored result and is mapped, while any other `request_done` error defers to the stored or later send error, mapped as the `Send` failure; reader-gone retains but never polls `request_done` until `send` resolves, then drops it before response conversion; send-first drops all request handles; clean EOF/reader-gone writes `Ok(None)` trailers; source/cap/deadline failure leaves the default `Err`. Biased simultaneous readiness makes an already-ready pump failure beat `send`, while send ready before a later source failure remains authoritative. An always-ready empty-chunk source yields between chunks so send/timer polling cannot starve, and no request-side handle enters a streamed response wrapper. The injected RequestOptions suite covers accepted settings, advisory NotSupported for every setter, advisory Immutable/Other for Connect, and typed Immutable/Other errors for FirstByte/BetweenBytes. The local async Spin service additionally proves pending aggregate timer wakeup, expired-entry zero polling and guest-owner release after each connect outcome; the synchronous SDK command runner does not supply that timer evidence. The SDK-resource suite separately invokes each real setter and records the pinned host's actual result. |
 | Spin response protocol | `consume_body` receives the caller-result reader; stream/trailer handles retain the writer; clean EOF/trailers writes `Ok`; body/decode/deadline failure writes or defaults to `Err`; no handle is dropped before its terminal branch. Ready-empty raw input and continuously ready decoded output hit finite input/output quotas, return `Pending`, poll the outer timer/siblings, and retain counters across calls. |
-| Spin error classifier | Enumerate every pinned `ErrorCode` with no wildcard. At/after absolute expiry every simultaneous SDK result -> attributed 504. Before expiry, the five provider timeout variants -> 504 with `BudgetSource::Unspecified`; caller-controlled request body/URI/header-size variants -> 400; host denial and demonstrated length/method/URI/trailer/config invariants -> 500; pre-response DNS/connect/TLS establishment -> 502 reason `Unreachable`; later connection/read/write failure -> 502 reason `Transport`; upstream response framing/protocol -> 502 reason `Protocol`; host `InternalError`/forced future fallback -> 502 reason `Unspecified`. Shared decode failures separately assert the exact coding reason. Test the three actual `ErrorCode` sites: `client::send`, `request_done`, and the response trailers/completion future. Test component-stream termination and caller-result `FutureWriteError` through their distinct policies; synthetic setter outcomes stay in the injected suite because the real host controls them. |
+| Spin error classifier | Enumerate every pinned `ErrorCode` with no wildcard. The phase predicate `describes_request_body` is exempt: it names the three request-body codes with `matches!`, and every other `request_done` code defers to the send error as the Spin request protocol row describes. At/after absolute expiry every simultaneous SDK result -> attributed 504. Before expiry, the five provider timeout variants -> 504 with `BudgetSource::Unspecified`; caller-controlled request body/URI/header-size variants -> 400; host denial and demonstrated length/method/URI/trailer/config invariants -> 500; pre-response DNS/connect/TLS establishment -> 502 reason `Unreachable`; later connection/read/write failure -> 502 reason `Transport`; upstream response framing/protocol -> 502 reason `Protocol`; host `InternalError`/forced future fallback -> 502 reason `Unspecified`. Shared decode failures separately assert the exact coding reason. Test the three actual `ErrorCode` sites: `client::send`, `request_done`, and the response trailers/completion future. Test component-stream termination and caller-result `FutureWriteError` through their distinct policies; synthetic setter outcomes stay in the injected suite because the real host controls them. |
 | Spin timer | Timer selection returns guest-visible 504 and drops owned guest handles. Tests do **not** claim bounded host teardown; that remains Tier 3 characterization and an upgrade criterion. |
 | Simultaneous terminal race | For decoder, transport, and Spin exchange seams, a result becoming ready at the absolute deadline yields attributed 504 whether the competing result is success or error. |
 | CLI runtime gates | Table-drive every constructible ladder state: required Native/BoundedCooperative succeeds; required BestEffort/Unsupported fails; optional degradation warns and proceeds. Cover missing-registry empty, optional-only, and required manifests; `ManifestContract::None` proceeds while Malformed fails closed. Normal CLI compilation matches core's non-exhaustive `CapabilitySupport` and `ManifestContract` across the crate boundary and therefore requires wildcard arms; review asserts that required-support and contract wildcards return errors, while the optional-support wildcard warns. Hypothetical future variants are not fabricated with unsafe runtime construction. Build/serve/deploy/`deploy --staging` gate before shell dispatch through both `execute_runtime` and `execute_capture_runtime`, and demo gates before startup. Auth/version/healthcheck/rollback remain on the existing exempt dispatcher and never construct `ResolvedRuntime`. Both outbound-scoped dispatchers derive adapter/action from the owned runtime, so no caller-supplied identity can diverge between gate and side effect. Provision/config commands are outside this spec and are not asserted. |
@@ -7151,10 +7158,10 @@ Required gates for implementation changes:
    and blocks only a proposed promotion to Native.
 
 Version-specific behavior is a manifest contract, not merely a property of whichever lockfile
-was inspected. The implementation phases pin `async-compression = "=0.4.43"`,
-`compression-codecs = "=0.4.38"`, `compression-core = "=0.4.32"`,
-`flate2 = "=1.1.9"`, `miniz_oxide = "=0.8.9"`, `adler2 = "=2.0.1"`,
-`crc32fast = "=1.5.0"`, and `simd-adler32 = "=0.3.9"` for the shared
+was inspected. The implementation phases pin `async-compression = "=0.4.54"`,
+`compression-codecs = "=0.4.49"`, `compression-core = "=0.4.34"`,
+`flate2 = "=1.1.11"`, `miniz_oxide = "=0.9.1"`, `adler2 = "=2.0.1"`,
+`crc32fast = "=1.5.6"`, and `simd-adler32 = "=0.3.10"` for the shared
 gzip/deflate decoder graph. The fixed flate decoder charge and checksum/source contract are
 recorded in `docs/audits/2026-09-29-flate-decoder-memory-accounting.md` and enforced by the
 separate flate dependency audit.

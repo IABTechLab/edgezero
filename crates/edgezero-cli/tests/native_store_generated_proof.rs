@@ -19,6 +19,10 @@
 //! `cargo test -p edgezero-cli --test native_store_generated_proof -- --ignored`.
 //! `EDGEZERO_GENERATED_TEST_TARGET_DIR` can select a shared target directory; otherwise builds
 //! use the generated project's `target/`. Serialize builds that share a target directory.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -280,10 +284,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for RunningHost {
         fn drop(&mut self) {
             if self.child.try_wait().ok().flatten().is_none() {

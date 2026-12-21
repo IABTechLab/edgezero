@@ -349,6 +349,14 @@ mod tests {
             let mut invalid_ttl = write(None, RecordWriteMode::Add);
             invalid_ttl.ttl = Some(Duration::from_secs(1));
             assert!(records.insert("a/k", invalid_ttl).await.is_err());
+            let excessive = KvHandle::MAX_TTL + Duration::from_nanos(1);
+            let mut excessive_ttl = write(None, RecordWriteMode::Add);
+            excessive_ttl.ttl = Some(excessive);
+            assert!(matches!(
+                records.insert("a/k", excessive_ttl).await,
+                Err(KvError::TtlLimitExceeded { requested, maximum })
+                    if requested == excessive && maximum == KvHandle::MAX_TTL
+            ));
             assert!(
                 records
                     .list_partition(&records.partition("a/").unwrap(), None, 0)
@@ -461,7 +469,7 @@ mod tests {
         let partition = records.partition("a/").unwrap();
         block_on(async {
             let first = records.list_partition(&partition, None, 1).await.unwrap();
-            assert!(first.keys.is_empty());
+            assert!(first.keys.is_empty(), "{:?}", first.keys);
             assert!(first.cursor.is_some());
             let second = records
                 .list_partition(&partition, first.cursor.as_deref(), 1)

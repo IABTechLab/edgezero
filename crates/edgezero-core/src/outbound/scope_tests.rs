@@ -741,7 +741,7 @@ fn outbound_response_normalization_preserves_attached_owner_and_buffered_length(
             assert_eq!(retained_bytes.as_ptr(), pointer);
             assert_eq!(retained_bytes.len(), 16);
         } else {
-            assert!(retained_bytes.is_empty());
+            assert!(retained_bytes.is_empty(), "{retained_bytes:?}");
         }
         scope
             .check()
