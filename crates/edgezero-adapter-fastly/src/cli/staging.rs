@@ -67,6 +67,7 @@ const FASTLY_LOGGING_PROVIDER_KINDS: &[&str] = &[
     "datadog",
     "digitalocean",
     "elasticsearch",
+    "fos",
     "ftp",
     "gcs",
     "pubsub",
@@ -3289,10 +3290,6 @@ pub(super) fn rollback(
     let version = validate_version_str(version_str)?;
     let token = require_token_with_exec(exec)?;
     let event_config = exec.event_config();
-    let command = FastlyCommandContext {
-        cwd: exec.cwd().unwrap_or_else(|| Path::new(".")),
-        env: exec.env(),
-    };
 
     if arg_flag(args, "--staging") {
         let json = fastly_api_get(&format!("/service/{service_id}/version"), &token)?;
@@ -3305,7 +3302,7 @@ pub(super) fn rollback(
                     // serving target, if any. This does not redirect the staging IP.
                     if let Some(production) = deployed.version("production") {
                         events::validate_rollback_version(
-                            &deployed, production, projection, &token, &command,
+                            &deployed, production, projection, &token,
                         )?;
                     }
                     let latest = events::service_versions(&service_id, &token)?;
@@ -3371,7 +3368,7 @@ pub(super) fn rollback(
                 ));
             }
             let deployed = events::deployed_versions(&service_id, &versions)?;
-            events::validate_rollback_version(&deployed, previous, projection, &token, &command)?;
+            events::validate_rollback_version(&deployed, previous, projection, &token)?;
             let latest = fastly_api_get(&format!("/service/{service_id}/version"), &token)?;
             ensure_rollback_from_is_active(resolve_active_version(&latest)?, version, &service_id)?;
         }

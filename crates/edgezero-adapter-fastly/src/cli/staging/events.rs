@@ -17,9 +17,9 @@ use serde_json::Value;
 use crate::chunked_config::resolve_fastly_config_value_typed;
 
 use super::{
-    ExistingResourceLink, FastlyApiToken, FastlyCommandContext, LoggingProviderSnapshot,
-    ResourceKind, ServiceVersionRecord, fastly_api_get, links_by_identity, parse_service_versions,
-    percent_encode_query_value, read_version_links, require_token, snapshot_logging_providers,
+    ExistingResourceLink, FastlyApiToken, LoggingProviderSnapshot, ResourceKind,
+    ServiceVersionRecord, fastly_api_get, links_by_identity, parse_resource_links,
+    parse_service_versions, percent_encode_query_value, require_token, snapshot_logging_providers,
     validate_service_id,
 };
 
@@ -87,10 +87,6 @@ pub(in super::super) fn validate_event_push(
             "service {service_id} has no deployed {environment} version"
         ))
     })?;
-    let command = FastlyCommandContext {
-        cwd: manifest_root,
-        env: &[],
-    };
     let mut checked = BTreeSet::new();
     for version in deployed
         .environment_versions
@@ -98,7 +94,7 @@ pub(in super::super) fn validate_event_push(
         .map(|&(version, _)| version)
         .collect::<BTreeSet<_>>()
     {
-        let links = event_version_links(service_id, version, &command)?;
+        let links = event_version_links(service_id, version, &token)?;
         let linked = config_store_link(&links, logical_store)?;
         if linked != Some(store_id) {
             if version == target {
@@ -192,10 +188,9 @@ pub(super) fn validate_rollback_version(
     version: u64,
     projection: EventConfigProjection,
     token: &FastlyApiToken,
-    command: &FastlyCommandContext<'_>,
 ) -> Result<(), String> {
     let service_id = deployed.service_id;
-    let links = event_version_links(service_id, version, command)?;
+    let links = event_version_links(service_id, version, token)?;
     let snapshot = EventConfigSnapshot::read(&links, projection, token)?;
     if !snapshot.endpoints.is_empty() {
         snapshot.verify_logging(
@@ -274,9 +269,16 @@ pub(super) fn deployed_versions<'service>(
 fn event_version_links(
     service_id: &str,
     version: u64,
-    command: &FastlyCommandContext<'_>,
+    token: &FastlyApiToken,
 ) -> Result<Vec<ExistingResourceLink>, String> {
-    read_version_links(service_id, version, command).map_err(|_error| {
+    // The rollback action supplies an API token but does not install the Fastly CLI.
+    fastly_api_get(
+        &format!("/service/{service_id}/version/{version}/resource"),
+        token,
+    )
+    .and_then(|raw| parse_resource_links(&raw))
+    .map(|(links, _snapshot)| links)
+    .map_err(|_error| {
         unavailable(format!(
             "cannot read resource links for service {service_id} version {version}"
         ))

@@ -34,10 +34,10 @@ case "$*" in
   'config-store-entry list --store-id=ConfigPhysical1 --json') printf '[]' ;;
   'config-store-entry update --store-id=ConfigPhysical1 --key=app_config --upsert --stdin') /bin/cat >/dev/null ;;
   'service resource-link list --service-id=Service1 --version='*' --json')
-    version=${5#--version=}; /bin/cat "$root/links/$version" ;;
+    version=${5#--version=}; /bin/cat "$root/service/Service1/version/$version/resource.json" ;;
   'service resource-link delete --service-id=Service1 --version=2 --id=AliasLink') ;;
   'service resource-link create --service-id=Service1 --version=2 --resource-id=ConfigPhysical1 --name=app_config')
-    /bin/cp "$root/reconciled-links" "$root/links/2" ;;
+    /bin/cp "$root/reconciled-links" "$root/service/Service1/version/2/resource.json" ;;
   'compute hash-files --package='*) printf '%0128d\n' 0 ;;
   'compute update --service-id=Service1 --version=2 --package='*) ;;
   'service version stage --service-id=Service1 --version=2') ;;
@@ -143,12 +143,11 @@ impl Provider {
     }
 
     fn link(&self, version: u64, store: &str) {
-        self.write(
-            &format!("links/{version}"),
+        self.json(
+            &format!("{VERSIONS}/{version}/resource"),
             &json!([{
                 "resource_type": "config", "name": ALIAS, "resource_id": store, "id": "AliasLink"
-            }])
-            .to_string(),
+            }]),
         );
     }
 
@@ -187,7 +186,7 @@ impl Provider {
         );
         self.link(2, STORE);
         fs::copy(
-            self.root.path().join("links/2"),
+            self.root.path().join(format!("{VERSIONS}/2/resource.json")),
             self.root.path().join("reconciled-links"),
         )
         .unwrap();
@@ -320,7 +319,7 @@ fn active_push_cannot_target_an_unpublished_draft() {
         error.contains("service Service1 has no deployed staging version"),
         "{error}"
     );
-    assert!(!provider.log().contains("resource-link") && !provider.log().contains("upsert"));
+    assert!(!provider.log().contains("/resource") && !provider.log().contains("upsert"));
 }
 
 #[test]
@@ -366,6 +365,22 @@ fn push_checks_all_live_consumers_of_exact_store_and_case() {
         provider.log().contains("version/4/logging")
             && provider.log().contains("version/5/logging")
     );
+}
+
+#[test]
+fn push_accepts_fastly_object_storage_on_the_selected_version() {
+    let _guard = path_mutation_guard().lock().unwrap();
+    let provider = Provider::new();
+    provider.link(5, "OtherStore");
+    provider.json(
+        &format!("{VERSIONS}/4/logging/fos"),
+        &json!([{"name": ENDPOINT}]),
+    );
+
+    provider
+        .push(&[ENDPOINT.to_owned()], false, false)
+        .expect("Fastly Object Storage endpoint");
+    assert!(provider.log().contains("upsert"));
 }
 
 #[test]
@@ -427,6 +442,21 @@ fn push_blocks_visible_sharing_and_unknown_but_inactive_skips_endpoint_lookups()
 }
 
 #[test]
+fn rollback_stops_before_activation_when_resource_links_cannot_be_verified() {
+    let _guard = path_mutation_guard().lock().unwrap();
+    let provider = Provider::new();
+    provider.config("RollbackStore", json!({"selected": []}));
+    provider.write(&format!("{VERSIONS}/2/resource.status"), "403");
+
+    let error = provider
+        .rollback(false)
+        .expect_err("resource access denied");
+    assert!(error.contains("cannot read resource links"), "{error}");
+    let log = provider.log();
+    assert!(!log.contains("fastly ") && !log.contains("PUT "));
+}
+
+#[test]
 fn production_rollback_reads_the_explicit_link_and_never_activates_on_missing_or_unknown() {
     let _guard = path_mutation_guard().lock().unwrap();
     let provider = Provider::new();
@@ -471,6 +501,15 @@ fn production_rollback_reads_the_explicit_link_and_never_activates_on_missing_or
         provider
             .log()
             .contains("PUT service/Service1/version/2/activate")
+    );
+    assert!(
+        provider
+            .log()
+            .contains("GET service/Service1/version/2/resource\n")
+    );
+    assert!(
+        !provider.log().contains("fastly "),
+        "rollback action has no Fastly CLI"
     );
     assert!(!provider.log().contains("version/9"));
 }
@@ -571,6 +610,15 @@ fn staging_deactivation_checks_remaining_production_config_but_not_inactive_endp
         provider
             .log()
             .contains("PUT service/Service1/version/5/deactivate/staging")
+    );
+    assert!(
+        provider
+            .log()
+            .contains("GET service/Service1/version/4/resource\n")
+    );
+    assert!(
+        !provider.log().contains("fastly "),
+        "rollback action has no Fastly CLI"
     );
     assert!(!provider.log().contains("logging/") && !provider.log().contains("/services"));
 }

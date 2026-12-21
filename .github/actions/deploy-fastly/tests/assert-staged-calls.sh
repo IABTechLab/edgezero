@@ -57,8 +57,8 @@ MUTATIONS
     for collection in domain backend healthcheck settings; do
       [[ "$(grep -c "^GET https://api.fastly.com/service/dummyservice/version/$version/$collection$" "$log")" -eq 3 ]] || fail "staging did not preserve and revalidate version $version $collection configuration"
     done
-    [[ "$(grep -c "^GET https://api.fastly.com/service/dummyservice/version/$version/logging/" "$log")" -eq 84 ]] || fail "staging did not preserve and revalidate version $version logging configuration"
-    for provider in pubsub logentries s3; do
+    [[ "$(grep -c "^GET https://api.fastly.com/service/dummyservice/version/$version/logging/" "$log")" -eq 87 ]] || fail "staging did not preserve and revalidate version $version logging configuration"
+    for provider in fos pubsub logentries s3; do
       [[ "$(grep -c "^GET https://api.fastly.com/service/dummyservice/version/$version/logging/$provider$" "$log")" -eq 3 ]] || fail "staging did not preserve and revalidate version $version $provider logging configuration"
     done
     ! grep -q "^GET https://api.fastly.com/service/dummyservice/version/$version/logging/googlepubsub$" "$log" || fail "staging used the invalid googlepubsub API path"
