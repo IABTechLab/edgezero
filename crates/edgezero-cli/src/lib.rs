@@ -6,6 +6,11 @@
 //! reuses any subset of edgezero's built-in commands. The default
 //! `edgezero` binary (`main.rs`) is a thin wrapper over this library.
 //!
+//! Run one command per process. Under `--format json` a `run_*` handler
+//! reroutes process-wide output (the logger and inheriting children) for the
+//! duration of the call, so overlapping runs on separate threads are not
+//! supported.
+//!
 //! `run_demo` is an additional contributor-only handler, available only
 //! under the `demo-example` feature — it runs the in-repo `app-demo`
 //! example and is not meant for downstream CLIs.
@@ -38,6 +43,8 @@ mod env_file;
 mod generator;
 #[cfg(feature = "cli")]
 mod manifest_source;
+#[cfg(feature = "cli")]
+mod output;
 #[cfg(feature = "cli")]
 mod path_safety;
 #[cfg(feature = "cli")]
@@ -82,16 +89,23 @@ pub use provision::{run_provision, run_provision_typed};
 
 #[cfg(feature = "cli")]
 use args::{
-    ActiveVersionArgs, BuildArgs, DeployArgs, HealthcheckArgs, NewArgs, RollbackArgs, ServeArgs,
+    ActiveVersionArgs, BuildArgs, DeployArgs, HealthcheckArgs, NewArgs, OutputFormat, RollbackArgs,
+    ServeArgs,
 };
 #[cfg(feature = "cli")]
 use edgezero_adapter::registry::{
-    AdapterDeployContext, AdapterExecutionTarget, DeployStoreIds, get_adapter,
+    ActionOutcome, AdapterDeployContext, AdapterExecutionTarget, DeployOutcome, DeployStoreIds,
+    get_adapter,
 };
 #[cfg(all(feature = "cli", any(test, feature = "demo-example")))]
 use edgezero_core::app::Hooks;
 #[cfg(feature = "cli")]
 use edgezero_core::manifest::{Manifest, ManifestLoader, StoreDeclaration};
+#[cfg(feature = "cli")]
+use output::{
+    ActiveVersionResult, BuildResult, CommandName, DeployResult, Failure, HealthcheckResult,
+    Outcome, OutputScope, RollbackResult,
+};
 #[cfg(feature = "cli")]
 use path_safety::assert_provision_paths_safe;
 #[cfg(feature = "cli")]
@@ -102,11 +116,20 @@ use std::env;
 use std::io::ErrorKind;
 #[cfg(feature = "cli")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "cli")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// When set, [`CliLogger`] writes `info` to stderr instead of stdout.
+/// `--format json` sets it (via `output::OutputScope`) so stdout carries only
+/// the JSON envelope.
+#[cfg(feature = "cli")]
+static INFO_TO_STDERR: AtomicBool = AtomicBool::new(false);
 
 /// CLI output logger: prints `record.args()` verbatim with no
 /// timestamps, levels, or module prefixes — the CLI's output IS
-/// the user-facing UX, not a debug log. `info` goes to stdout;
-/// `warn`/`error` go to stderr. `debug` and `trace` are filtered
+/// the user-facing UX, not a debug log. `info` goes to stdout (stderr
+/// under `--format json`, see [`INFO_TO_STDERR`]); `warn`/`error` go to
+/// stderr. `debug` and `trace` are filtered
 /// out by `enabled()` and `LevelFilter::Info`; there is no
 /// verbosity flag yet — adding one is a follow-up that would
 /// route debug/trace alongside info.
@@ -134,8 +157,15 @@ impl log::Log for CliLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        // `info_line` rather than `eprintln!`: a closed stderr must not panic
+        // the command before `--format json` writes its envelope.
         match record.level() {
+            // warn/error always go to stderr; `--format json` sends info there
+            // too, keeping stdout for the JSON envelope.
             log::Level::Error | log::Level::Warn => {
+                info_line(&format!("{}", record.args()));
+            }
+            log::Level::Info if INFO_TO_STDERR.load(Ordering::SeqCst) => {
                 info_line(&format!("{}", record.args()));
             }
             log::Level::Info => {
@@ -144,6 +174,19 @@ impl log::Log for CliLogger {
             log::Level::Debug | log::Level::Trace => {}
         }
     }
+}
+
+/// Route [`CliLogger`]'s `info` output to stderr (`true`) or stdout (`false`).
+/// Returns the previous setting so a scope guard can restore it.
+#[cfg(feature = "cli")]
+fn set_info_to_stderr(enabled: bool) -> bool {
+    INFO_TO_STDERR.swap(enabled, Ordering::SeqCst)
+}
+
+/// Whether human-readable output currently goes to stderr (`--format json`).
+#[cfg(feature = "cli")]
+fn info_to_stderr() -> bool {
+    INFO_TO_STDERR.load(Ordering::SeqCst)
 }
 
 /// Initialize a CLI logger that prints messages without timestamps
@@ -167,12 +210,39 @@ pub fn init_cli_logger() {
 #[cfg(feature = "cli")]
 #[inline]
 pub fn run_build(args: &BuildArgs) -> Result<(), String> {
+    let _scope = OutputScope::enter(args.format);
+    output::finish(CommandName::Build, args.format, build(args))
+}
+
+#[cfg(feature = "cli")]
+fn build(args: &BuildArgs) -> Outcome<BuildResult> {
+    // `trailing_var_arg` captures everything after the first passthrough token,
+    // so a late `--format json` would be forwarded to the build command and the
+    // run would silently print text. Fail closed instead.
+    if let Some(flag) = args
+        .adapter_args
+        .iter()
+        .find(|arg| *arg == "--format" || arg.starts_with("--format="))
+    {
+        return Err(format!(
+            "`{flag}` among the passthrough arguments is rejected: `build` cannot forward a \
+             `--format`. Put EdgeZero's `--format` before the first passthrough argument."
+        )
+        .into());
+    }
     let runtime = manifest_source::resolve_runtime(&args.adapter, adapter::Action::Build)?;
     assert_adapter_declared_paths_safe(runtime.manifest_loader(), runtime.adapter_name())?;
     if let Some(manifest) = runtime.manifest() {
         log_store_bindings(runtime.adapter_name(), manifest);
     }
-    adapter::execute_runtime(&runtime, &args.adapter_args)
+    let outcome = adapter::execute_runtime(&runtime, &args.adapter_args)?;
+    // A manifest `commands.build` override reports no artifact.
+    let artifact = if let ActionOutcome::Build(built) = &outcome {
+        built.artifact.as_deref()
+    } else {
+        None
+    };
+    Ok(BuildResult::new(&args.adapter, artifact))
 }
 
 /// Run the shared absolute-path / `..` / symlink guard on the
@@ -206,6 +276,23 @@ fn assert_adapter_declared_paths_safe(
 #[cfg(feature = "cli")]
 #[inline]
 pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
+    let _scope = OutputScope::enter(args.format);
+    output::finish(CommandName::Deploy, args.format, deploy(args))
+}
+
+#[cfg(feature = "cli")]
+fn deploy(args: &DeployArgs) -> Outcome<DeployResult> {
+    // `service_id`: the id the adapter resolved, else `--service-id` as passed.
+    let result = |deployed: DeployOutcome| {
+        DeployResult::new(
+            &args.adapter,
+            args.staging,
+            DeployOutcome {
+                service_id: deployed.service_id.or_else(|| args.service_id.clone()),
+                ..deployed
+            },
+        )
+    };
     // Reject reserved staging-lifecycle spellings in the passthrough. `--staging` is
     // a typed flag (before `--`); if it — or the renamed-away `--stage` — appears in
     // the passthrough (after `--`), the operator meant to stage but `args.staging` is
@@ -224,7 +311,8 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
              `deploy --adapter {} --staging` (before any `--`). Refusing to run a \
              production deploy with `{flag}` after `--`.",
             args.adapter
-        ));
+        )
+        .into());
     }
 
     let action = if args.staging {
@@ -234,6 +322,39 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
     };
     let runtime = manifest_source::resolve_runtime(&args.adapter, action)?;
     assert_adapter_declared_paths_safe(runtime.manifest_loader(), runtime.adapter_name())?;
+    let (context, adapter_manifest_path_error) = deploy_context(args, &runtime)?;
+
+    match adapter::deploy_runtime(
+        &runtime,
+        &context,
+        adapter_manifest_path_error.as_deref(),
+        &args.adapter_args,
+    ) {
+        Ok(outcome) => {
+            let mut deployed = deployed(outcome);
+            // A deploy that failed after creating a version still reports it.
+            match deployed.failure.take() {
+                None => Ok(result(deployed)),
+                Some(message) => Err(Failure::with_result(message, result(deployed))),
+            }
+        }
+        Err(adapter::DeployFailure::Deploy(message)) => Err(message.into()),
+        // The deploy went live; only finalizing it (e.g. resolving the
+        // activated version) failed, so the failure still carries a result.
+        Err(adapter::DeployFailure::Finalize(message)) => Err(Failure::with_result(
+            message,
+            result(DeployOutcome::default()),
+        )),
+    }
+}
+
+/// The typed deploy context for `runtime`, plus the error from resolving a
+/// shell target's adapter manifest path (reported by the deploy itself).
+#[cfg(feature = "cli")]
+fn deploy_context(
+    args: &DeployArgs,
+    runtime: &manifest_source::ResolvedRuntime,
+) -> Result<(AdapterDeployContext, Option<String>), String> {
     let manifest_stores = runtime.manifest().map(|manifest| &manifest.stores);
     let declared_ids = |declaration: Option<&StoreDeclaration>| {
         declaration.map_or_default(|store| store.ids.clone())
@@ -277,19 +398,30 @@ pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
         adapter_manifest_path,
         application_manifest_path,
         application_release_root,
+        report_version_state: args.format == OutputFormat::Json,
         execution_target: Some(target.with_environment_defaults(defaults)),
         service_id: args.service_id.clone(),
         stores,
         staging: args.staging,
         variable_defaults,
     };
+    Ok((context, adapter_manifest_path_error))
+}
 
-    adapter::deploy_runtime(
-        &runtime,
-        &context,
-        adapter_manifest_path_error.as_deref(),
-        &args.adapter_args,
-    )
+/// What a deploy outcome reports; empty when it reports nothing.
+#[cfg(feature = "cli")]
+fn deployed(outcome: ActionOutcome) -> DeployOutcome {
+    if let ActionOutcome::Deploy(deployed) = outcome {
+        deployed
+    } else {
+        DeployOutcome::default()
+    }
+}
+
+/// The error for an adapter that answered `action` with the wrong outcome.
+#[cfg(feature = "cli")]
+fn unexpected_outcome(adapter_name: &str, action: adapter::Action) -> String {
+    format!("adapter `{adapter_name}` returned no {action} result")
 }
 
 #[cfg(feature = "cli")]
@@ -413,6 +545,12 @@ fn resolve_adapter_manifest_path(
 #[cfg(feature = "cli")]
 #[inline]
 pub fn run_healthcheck(args: &HealthcheckArgs) -> Result<(), String> {
+    let _scope = OutputScope::enter(args.format);
+    output::finish(CommandName::Healthcheck, args.format, healthcheck(args))
+}
+
+#[cfg(feature = "cli")]
+fn healthcheck(args: &HealthcheckArgs) -> Outcome<HealthcheckResult> {
     // Manifest-independent, like `active-version`: a pure API/curl probe keyed on
     // explicit flags, never a manifest-command override. Not loading the manifest
     // keeps it correct regardless of the current directory (monorepo safety).
@@ -437,12 +575,25 @@ pub fn run_healthcheck(args: &HealthcheckArgs) -> Result<(), String> {
         "--timeout".to_owned(),
         args.timeout.to_string(),
     ]);
-    adapter::execute(
+    let ActionOutcome::Healthcheck(outcome) = adapter::execute(
         &args.adapter,
         adapter::Action::Healthcheck,
         None,
         &passthrough,
-    )
+    )?
+    else {
+        return Err(unexpected_outcome(&args.adapter, adapter::Action::Healthcheck).into());
+    };
+    // The line-oriented contract the healthcheck action parses.
+    if let Some(code) = outcome.status_code {
+        log::info!("status-code={code}");
+    }
+    log::info!("healthy={}", outcome.healthy());
+    let result = HealthcheckResult::new(&args.adapter, &outcome);
+    match outcome.failure {
+        Some(failure) => Err(Failure::with_result(failure, result)),
+        None => Ok(result),
+    }
 }
 
 /// Roll a service back (Fastly staging lifecycle):
@@ -457,6 +608,12 @@ pub fn run_healthcheck(args: &HealthcheckArgs) -> Result<(), String> {
 #[cfg(feature = "cli")]
 #[inline]
 pub fn run_rollback(args: &RollbackArgs) -> Result<(), String> {
+    let _scope = OutputScope::enter(args.format);
+    output::finish(CommandName::Rollback, args.format, rollback(args))
+}
+
+#[cfg(feature = "cli")]
+fn rollback(args: &RollbackArgs) -> Outcome<RollbackResult> {
     // Manifest-independent, like `active-version` / `healthcheck`: a pure API
     // operation keyed on explicit flags, never a manifest-command override.
     let mut passthrough: Vec<String> = vec![
@@ -476,7 +633,15 @@ pub fn run_rollback(args: &RollbackArgs) -> Result<(), String> {
     } else {
         // The selected adapter determines whether an implicit rollback is supported.
     }
-    adapter::execute(&args.adapter, adapter::Action::Rollback, None, &passthrough)
+    let ActionOutcome::Rollback(outcome) =
+        adapter::execute(&args.adapter, adapter::Action::Rollback, None, &passthrough)?
+    else {
+        return Err(unexpected_outcome(&args.adapter, adapter::Action::Rollback).into());
+    };
+    if let Some(target) = outcome.rolled_back_to {
+        log::info!("rolled-back-to={target}");
+    }
+    Ok(RollbackResult::new(&args.adapter, &outcome))
 }
 
 /// Resolve and print the currently-active service version as `version=<N>`.
@@ -492,18 +657,47 @@ pub fn run_rollback(args: &RollbackArgs) -> Result<(), String> {
 #[cfg(feature = "cli")]
 #[inline]
 pub fn run_active_version(args: &ActiveVersionArgs) -> Result<(), String> {
+    let _scope = OutputScope::enter(args.format);
+    output::finish(
+        CommandName::ActiveVersion,
+        args.format,
+        active_version_of(args),
+    )
+}
+
+#[cfg(feature = "cli")]
+fn active_version_of(args: &ActiveVersionArgs) -> Outcome<ActiveVersionResult> {
     // No manifest load: `active-version` is a pure Fastly-API operation keyed on
     // `--adapter` + `--service-id`, and `EmitVersion` can never be a
     // manifest-command override (see `adapter::manifest_command`). Loading the
     // manifest would only couple it to the current directory — breaking it in a
     // monorepo where a stray root `edgezero.toml` shadows the app's. The adapter
     // registry still validates `--adapter`.
-    adapter::execute(
+    let ActionOutcome::ActiveVersion(outcome) = adapter::execute(
         &args.adapter,
         adapter::Action::EmitVersion,
         None,
         &["--service-id".to_owned(), args.service_id.clone()],
-    )
+    )?
+    else {
+        return Err(unexpected_outcome(&args.adapter, adapter::Action::EmitVersion).into());
+    };
+    if let Some(version) = outcome.version {
+        log::info!("version={version}");
+    } else {
+        // Confirmed no active version (first-ever deploy): an explicit empty
+        // line so the caller records an empty rollback target and succeeds.
+        log::info!("version=");
+        log::info!(
+            "service {} has no active version yet; emitting an empty rollback target",
+            outcome.service_id
+        );
+    }
+    Ok(ActiveVersionResult::new(
+        &args.adapter,
+        outcome.service_id,
+        outcome.version,
+    ))
 }
 
 /// Run a local simulation for a target edge adapter.
@@ -564,7 +758,7 @@ pub fn run_serve(args: &ServeArgs) -> Result<(), String> {
         }
     }
 
-    adapter::execute_runtime_with_env_overlay(&runtime, &[], &env_overlay)
+    adapter::execute_runtime_with_env_overlay(&runtime, &[], &env_overlay).map(|_| ())
 }
 
 /// Resolve serve inputs through the selected adapter's local layout.
@@ -711,12 +905,14 @@ fn load_manifest_optional() -> Result<Option<ManifestLoader>, String> {
 )]
 mod tests {
     use super::*;
+    use crate::args::OutputFormat;
     use crate::test_support::{
         BASIC_MANIFEST, EnvOverride, LAYOUT_TEST_ADAPTER, PROVISION_MANIFEST, manifest_guard,
     };
     use edgezero_adapter::registry::AdapterExecContext;
     use edgezero_adapter::registry::{
-        self as adapter_registry, Adapter, AdapterAction, DeployOwnership,
+        self as adapter_registry, Adapter, AdapterAction, DeployOwnership, DeployedVersion,
+        DeployedVersionState,
     };
     use edgezero_core::EdgeError;
     use edgezero_core::app::Hooks;
@@ -788,6 +984,11 @@ serve = "echo"
     static DEPLOY_CONTEXT: LazyLock<Mutex<Option<AdapterDeployContext>>> =
         LazyLock::new(|| Mutex::new(None));
     static DEPLOY_FINALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// What `Adapter::deploy` / `finalize_deploy` return; `None` is `Ok(Empty)`.
+    static DEPLOY_OUTCOME: LazyLock<Mutex<Option<ActionOutcome>>> =
+        LazyLock::new(|| Mutex::new(None));
+    static FINALIZE_OUTCOME: LazyLock<Mutex<Option<Result<ActionOutcome, String>>>> =
+        LazyLock::new(|| Mutex::new(None));
     static DEPLOY_PREFLIGHT_CONTEXT: LazyLock<Mutex<Option<AdapterDeployContext>>> =
         LazyLock::new(|| Mutex::new(None));
     static RECORDING_DEPLOY_ADAPTER: RecordingDeployAdapter = RecordingDeployAdapter;
@@ -838,13 +1039,17 @@ serve = "echo"
             context: &AdapterDeployContext,
             _args: &[String],
             _ctx: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<ActionOutcome, String> {
             *DEPLOY_CONTEXT
                 .lock()
                 .map_err(|err| format!("deploy context lock poisoned: {err}"))? =
                 Some(context.clone());
             DEPLOY_CALLS.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(DEPLOY_OUTCOME
+                .lock()
+                .map_err(|err| format!("deploy outcome lock poisoned: {err}"))?
+                .clone()
+                .unwrap_or(ActionOutcome::Empty))
         }
 
         fn execute(
@@ -852,7 +1057,7 @@ serve = "echo"
             action: AdapterAction,
             _args: &[String],
             _ctx: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<ActionOutcome, String> {
             if action == AdapterAction::Deploy {
                 return Err("managed deployment must call Adapter::deploy".to_owned());
             }
@@ -864,9 +1069,13 @@ serve = "echo"
             _context: &AdapterDeployContext,
             _command_output: Option<&str>,
             _exec: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<ActionOutcome, String> {
             DEPLOY_FINALIZE_CALLS.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            FINALIZE_OUTCOME
+                .lock()
+                .map_err(|err| format!("finalize outcome lock poisoned: {err}"))?
+                .clone()
+                .unwrap_or(Ok(ActionOutcome::Empty))
         }
 
         fn name(&self) -> &'static str {
@@ -897,6 +1106,8 @@ serve = "echo"
         DEPLOY_CALLS.store(0, Ordering::SeqCst);
         *DEPLOY_CONTEXT.lock().expect("deploy context lock") = None;
         DEPLOY_FINALIZE_CALLS.store(0, Ordering::SeqCst);
+        *DEPLOY_OUTCOME.lock().expect("deploy outcome lock") = None;
+        *FINALIZE_OUTCOME.lock().expect("finalize outcome lock") = None;
         *DEPLOY_PREFLIGHT_CONTEXT
             .lock()
             .expect("deploy preflight context lock") = None;
@@ -941,6 +1152,7 @@ serve = "echo"
             let _path = PathPrepend::new(dir.path());
             let _manifest = EnvOverride::set("EDGEZERO_MANIFEST", &manifest);
             run_deploy(&DeployArgs {
+                format: OutputFormat::Text,
                 adapter: adapter.to_owned(),
                 application_release: None,
                 service_id: None,
@@ -989,6 +1201,7 @@ serve = "echo"
             adapter: "recording_deploy_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
+            format: OutputFormat::Text,
             service_id: None,
             staging: false,
         })
@@ -1105,6 +1318,7 @@ serve = "echo"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let args = DeployArgs {
+            format: OutputFormat::Text,
             adapter: "fastly".to_owned(),
             application_release: None,
             adapter_args: vec!["--non-interactive".to_owned()],
@@ -1136,6 +1350,7 @@ serve = "echo"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "fastly".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1175,6 +1390,7 @@ serve = "echo"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "unregistered_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1245,6 +1461,7 @@ deploy = "touch '{}'"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "recording_deploy_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1293,6 +1510,156 @@ deploy = "touch '{}'"
         assert!(deployed_context.application_release_root.is_none());
     }
 
+    /// Writes a manifest for the recording adapter with no deploy command,
+    /// and points `EDGEZERO_MANIFEST` at it.
+    fn recording_adapter_manifest(temp: &TempDir) -> EnvOverride {
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(
+            &manifest_path,
+            "[app]\nname = \"demo\"\n[adapters.recording_deploy_test.adapter]\ncrate = \"crates/demo\"\nmanifest = \"adapter.toml\"\n",
+        )
+        .expect("write manifest");
+        fs::write(temp.path().join("adapter.toml"), "").expect("write adapter manifest");
+        EnvOverride::set(
+            "EDGEZERO_MANIFEST",
+            manifest_path.to_string_lossy().into_owned(),
+        )
+    }
+
+    fn deploy_envelope(args: &DeployArgs) -> serde_json::Value {
+        let rendered =
+            output::render_envelope(CommandName::Deploy, &deploy(args)).expect("renders");
+        serde_json::from_str(&rendered).expect("valid JSON")
+    }
+
+    fn recording_deploy_args() -> DeployArgs {
+        DeployArgs {
+            adapter: "recording_deploy_test".to_owned(),
+            ..DeployArgs::default()
+        }
+    }
+
+    #[test]
+    fn managed_deploy_failure_after_a_version_exists_keeps_it_in_the_result() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_ADAPTER_MANAGED);
+        let temp = TempDir::new().expect("temp dir");
+        let _env = recording_adapter_manifest(&temp);
+        *DEPLOY_OUTCOME.lock().expect("deploy outcome lock") =
+            Some(ActionOutcome::Deploy(DeployOutcome {
+                failure: Some("activate request failed".to_owned()),
+                package_sha256: Some("abc123".to_owned()),
+                service_id: Some("SVC1".to_owned()),
+                version: Some(DeployedVersion {
+                    number: 42,
+                    state: DeployedVersionState::Unknown,
+                }),
+            }));
+
+        let envelope = deploy_envelope(&recording_deploy_args());
+        assert_eq!(envelope["ok"], serde_json::json!(false));
+        assert_eq!(
+            envelope["error"],
+            serde_json::json!({"message": "activate request failed"})
+        );
+        assert_eq!(
+            envelope["result"],
+            serde_json::json!({
+                "adapter": "recording_deploy_test", "package_sha256": "abc123",
+                "service_id": "SVC1", "staging": false, "version": 42_i32,
+                "version_state": "unknown",
+            })
+        );
+        // Text mode prints the same error.
+        let error = run_deploy(&recording_deploy_args()).expect_err("the deploy failed");
+        assert_eq!(error, "activate request failed");
+        assert_eq!(DEPLOY_FINALIZE_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn fallback_deploy_failure_with_a_version_skips_finalize() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_MANIFEST_COMMAND);
+        let temp = TempDir::new().expect("temp dir");
+        let _env = recording_adapter_manifest(&temp);
+        *DEPLOY_OUTCOME.lock().expect("deploy outcome lock") =
+            Some(ActionOutcome::Deploy(DeployOutcome {
+                failure: Some("stage failed".to_owned()),
+                version: Some(DeployedVersion {
+                    number: 7,
+                    state: DeployedVersionState::Draft,
+                }),
+                ..DeployOutcome::default()
+            }));
+
+        let envelope = deploy_envelope(&recording_deploy_args());
+        assert_eq!(envelope["ok"], serde_json::json!(false));
+        assert_eq!(
+            envelope["result"]["version"],
+            serde_json::json!(7_i32),
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["result"]["version_state"],
+            serde_json::json!("draft")
+        );
+        assert_eq!(DEPLOY_FINALIZE_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn fallback_deploy_prefers_the_finalizer_outcome() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_MANIFEST_COMMAND);
+        let temp = TempDir::new().expect("temp dir");
+        let _env = recording_adapter_manifest(&temp);
+        *DEPLOY_OUTCOME.lock().expect("deploy outcome lock") =
+            Some(ActionOutcome::Deploy(DeployOutcome {
+                version: Some(DeployedVersion {
+                    number: 1,
+                    state: DeployedVersionState::Published,
+                }),
+                ..DeployOutcome::default()
+            }));
+        *FINALIZE_OUTCOME.lock().expect("finalize outcome lock") =
+            Some(Ok(ActionOutcome::Deploy(DeployOutcome {
+                service_id: Some("SVC1".to_owned()),
+                version: Some(DeployedVersion {
+                    number: 2,
+                    state: DeployedVersionState::Published,
+                }),
+                ..DeployOutcome::default()
+            })));
+
+        let envelope = deploy_envelope(&recording_deploy_args());
+        assert_eq!(envelope["ok"], serde_json::json!(true));
+        assert_eq!(envelope["result"]["service_id"], serde_json::json!("SVC1"));
+        assert_eq!(envelope["result"]["version"], serde_json::json!(2_i32));
+        assert_eq!(DEPLOY_FINALIZE_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fallback_finalize_failure_still_carries_a_result() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_MANIFEST_COMMAND);
+        let temp = TempDir::new().expect("temp dir");
+        let _env = recording_adapter_manifest(&temp);
+        *FINALIZE_OUTCOME.lock().expect("finalize outcome lock") =
+            Some(Err("could not resolve the activated version".to_owned()));
+
+        let envelope = deploy_envelope(&DeployArgs {
+            service_id: Some("SVC1".to_owned()),
+            ..recording_deploy_args()
+        });
+        assert_eq!(envelope["ok"], serde_json::json!(false));
+        assert_eq!(
+            envelope["error"],
+            serde_json::json!({"message": "could not resolve the activated version"})
+        );
+        // The deploy went live, so the result is present (not `null`).
+        assert_eq!(envelope["result"]["service_id"], serde_json::json!("SVC1"));
+        assert_eq!(envelope["result"]["version"], serde_json::Value::Null);
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn adapter_managed_deploy_requires_the_declared_crate_pair() {
@@ -1310,6 +1677,7 @@ deploy = "touch '{}'"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_path);
 
         let error = run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "recording_deploy_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1414,6 +1782,7 @@ deploy = "touch '{}'"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "recording_deploy_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1458,6 +1827,7 @@ deploy = "touch '{}'"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "recording_deploy_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1497,6 +1867,7 @@ deploy = "touch '{}'"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "recording_deploy_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1537,6 +1908,7 @@ deploy = "touch '{}'"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_deploy(&DeployArgs {
+            format: OutputFormat::Text,
             adapter: "recording_deploy_test".to_owned(),
             application_release: None,
             adapter_args: Vec::new(),
@@ -1593,6 +1965,7 @@ deploy = "touch '{}'"
             adapter: "fastly".to_owned(),
             application_release: None,
             adapter_args: vec!["--non-interactive".to_owned()],
+            format: OutputFormat::Text,
             service_id: Some("SVC1".to_owned()),
             staging: false,
         })
@@ -1617,6 +1990,7 @@ deploy = "touch '{}'"
                 adapter: "fastly".to_owned(),
                 application_release: None,
                 adapter_args: vec![flag.to_owned()],
+                format: OutputFormat::Text,
                 service_id: Some("SVC1".to_owned()),
                 staging: false,
             };
@@ -1644,6 +2018,7 @@ deploy = "touch '{}'"
             fs::write(&path, format!("[app]\nname='demo'\n[adapters.axum.adapter]\n{setting}\n[adapters.axum.commands]\nbuild='touch invoked'\nserve='touch invoked'\ndeploy='touch invoked'\n")).unwrap();
             let _manifest = EnvOverride::set("EDGEZERO_MANIFEST", &path);
             let build_error = run_build(&BuildArgs {
+                format: OutputFormat::Text,
                 adapter: "axum".to_owned(),
                 adapter_args: Vec::new(),
             })
@@ -1655,6 +2030,7 @@ deploy = "touch '{}'"
             .unwrap_err();
             assert!(serve_error.contains("not owned"), "{serve_error}");
             let deploy_error = run_deploy(&DeployArgs {
+                format: OutputFormat::Text,
                 adapter: "axum".to_owned(),
                 service_id: None,
                 application_release: None,
@@ -1736,6 +2112,7 @@ deploy = "touch '{}'"
         let args = BuildArgs {
             adapter: "fastly".to_owned(),
             adapter_args: Vec::new(),
+            format: OutputFormat::Text,
         };
         run_build(&args).expect("build command runs");
     }
@@ -1756,6 +2133,7 @@ deploy = "touch '{}'"
             // No service id → the production version-emit step is
             // skipped, so this test exercises only the
             // manifest `deploy` command path.
+            format: OutputFormat::Text,
             service_id: None,
             staging: false,
         };
@@ -2126,6 +2504,7 @@ serve = "echo"
         let manifest_str = manifest_path.to_string_lossy().into_owned();
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
         let args = BuildArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             adapter_args: Vec::new(),
         };
@@ -2148,6 +2527,7 @@ serve = "echo"
         let manifest_str = manifest_path.to_string_lossy().into_owned();
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
         let args = DeployArgs {
+            format: OutputFormat::Text,
             application_release: None,
             adapter: "spin".to_owned(),
             adapter_args: Vec::new(),

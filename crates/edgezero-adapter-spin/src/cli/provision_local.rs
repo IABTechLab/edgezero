@@ -765,7 +765,8 @@ mod tests {
     use super::super::SpinCliAdapter;
     use super::super::run::{synthesise_runtime_config_toml, synthesise_spin_toml};
     use edgezero_adapter::registry::{
-        Adapter as _, ProvisionMode, ProvisionStores, ResolvedStoreId, TypedSecretEntry,
+        Adapter as _, ProvisionAction, ProvisionMode, ProvisionStores, ResolvedStoreId,
+        TypedSecretEntry,
     };
     use edgezero_core::test_env::{EnvOverride, PathPrepend};
     use std::fs;
@@ -940,9 +941,9 @@ mod tests {
                 true,
             )
             .expect("dry-run succeeds");
-        assert_eq!(out.status_lines.len(), 2);
-        assert!(out.status_lines[0].contains("would ensure KV label `sessions`"));
-        assert!(out.status_lines[1].contains("would ensure KV label `cache`"));
+        assert_eq!(out.status_lines().len(), 2);
+        assert!(out.status_lines()[0].contains("would ensure KV label `sessions`"));
+        assert!(out.status_lines()[1].contains("would ensure KV label `cache`"));
         let after = fs::read_to_string(&path).expect("read back");
         assert_eq!(after, original, "dry-run mutated spin.toml");
     }
@@ -980,8 +981,8 @@ mod tests {
             )
             .expect("real-run succeeds");
         assert!(
-            out.status_lines[0].contains("`prod_sessions`")
-                && out.status_lines[0].contains("`sessions`"),
+            out.status_lines()[0].contains("`prod_sessions`")
+                && out.status_lines()[0].contains("`sessions`"),
             "status line names BOTH the platform label and the logical id: {out:?}"
         );
 
@@ -1187,11 +1188,12 @@ mod tests {
                 false,
             )
             .expect("real run succeeds");
-        assert_eq!(out.status_lines.len(), 1);
+        assert_eq!(out.status_lines().len(), 1);
         assert!(
-            out.status_lines[0].contains("added KV label `sessions`"),
+            out.status_lines()[0].contains("added KV label `sessions`"),
             "got: {out:?}"
         );
+        assert_eq!(out.entries[0].action, ProvisionAction::Created);
         let after = fs::read_to_string(dir.path().join("spin.toml")).expect("read back");
         assert!(
             after.contains("\"sessions\""),
@@ -1254,14 +1256,14 @@ mod tests {
                 false,
             )
             .expect("config + secrets provision succeeds");
-        assert_eq!(out.status_lines.len(), 2);
+        assert_eq!(out.status_lines().len(), 2);
         assert!(
-            out.status_lines[0].contains("config label")
-                && out.status_lines[0].contains("key_value_stores"),
+            out.status_lines()[0].contains("config label")
+                && out.status_lines()[0].contains("key_value_stores"),
             "config row reports KV-array write: {out:?}"
         );
         assert!(
-            out.status_lines[1].contains("manual"),
+            out.status_lines()[1].contains("manual"),
             "secret row still flags manual declaration: {out:?}"
         );
 
@@ -1296,7 +1298,7 @@ mod tests {
             )
             .expect("no-store provision is fine");
         assert_eq!(
-            out.status_lines,
+            out.status_lines(),
             vec!["spin has no declared stores to provision"]
         );
     }
@@ -1712,7 +1714,7 @@ mod tests {
 
         let after = fs::read_to_string(&env_path).expect("read .env");
         assert_eq!(after, operator, "operator bytes must survive unchanged");
-        let diagnostics = outcome.status_lines.join("\n");
+        let diagnostics = outcome.status_lines().join("\n");
         for expected in [
             "preserv",
             "APP_CONFIG__NAME",
@@ -2017,9 +2019,9 @@ mod tests {
             )
             .expect("cloud mode no-op ok");
         assert!(
-            out.status_lines.is_empty(),
+            out.status_lines().is_empty(),
             "cloud mode emits no status lines: {:?}",
-            out.status_lines
+            out.status_lines()
         );
         assert!(
             out.deployed.is_none(),

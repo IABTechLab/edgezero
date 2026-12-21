@@ -11,6 +11,7 @@
 
 use crate::stream::stdout_line;
 use clap::{Parser, Subcommand, ValueEnum};
+use edgezero_adapter::process;
 use edgezero_adapter::{scaffold, tool_versions};
 use edgezero_core::manifest::ManifestLoader;
 use semver::Version;
@@ -868,7 +869,8 @@ fn run_link(args: &LinkArgs) -> Result<(), String> {
         checkout.display()
     ))?;
     // Tool versions follow the linked checkout: its `edgezero tools sync`.
-    let status = Process::new("cargo")
+    let mut command = Process::new("cargo");
+    command
         .args(["run", "--quiet", "--manifest-path"])
         .arg(checkout.join("Cargo.toml"))
         .args([
@@ -882,9 +884,9 @@ fn run_link(args: &LinkArgs) -> Result<(), String> {
             "--rust-toolchain",
             "--dir",
         ])
-        .arg(fs::canonicalize(&args.dir).unwrap_or_else(|_| args.dir.clone()))
-        .status()
-        .map_err(|err| format!("running the linked CLI: {err}"))?;
+        .arg(fs::canonicalize(&args.dir).unwrap_or_else(|_| args.dir.clone()));
+    let status =
+        process::status(&mut command).map_err(|err| format!("running the linked CLI: {err}"))?;
     if !status.success() {
         return Err("the linked CLI's `tools sync` failed; run unlink to restore".to_owned());
     }
