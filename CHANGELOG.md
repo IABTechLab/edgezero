@@ -7,6 +7,10 @@
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
   `rest_pattern_accessible_field` restriction lint is allowed workspace-wide; generated
   projects that copy EdgeZero's strict lint table need the same allow.
+- Scaffolded Fastly, Cloudflare and Spin adapter crates declare every dependency for `wasm32` only.
+  Their host build is a stub, so Cargo 1.100's `unused_dependencies` lint no longer warns about
+  them. New projects no longer get `once_cell` or the Fastly adapter's `log`. Projects generated
+  earlier can make the same move by hand.
 - Node.js moves to `26.15.0` (the active LTS line) for docs, wrangler and scaffolded Cloudflare
   projects; the docs toolchain moves to the newest releases of its dev dependencies.
 - Fastly CLI moves to `17.3.0` in `.tool-versions`, scaffolded Fastly projects and the deploy
