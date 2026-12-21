@@ -21,12 +21,12 @@ use super::FASTLY_INSTALL_HINT;
 use super::provision_cloud::SelectedFastlyService;
 use super::push_cloud::{redact_stderr, strict_stdout};
 use super::run::has_non_interactive;
-use edgezero_adapter::process;
 use edgezero_adapter::registry::{
     ActiveVersionOutcome, AdapterDeployContext, AdapterExecContext, DeployOutcome, DeployStoreIds,
     DeployedVersion, DeployedVersionState, HealthcheckOutcome, RollbackOutcome,
 };
 use edgezero_adapter::release::{VerifiedApplicationRelease, verify_application_release};
+use edgezero_adapter::{EventConfigProjection, process};
 use edgezero_core::env_config::{EnvConfig, merge_env_defaults};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -38,6 +38,9 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
+
+mod events;
+pub(super) use events::validate_event_push;
 
 /// Non-targeting Fastly CLI global booleans accepted by the managed deploy
 /// path. Lifecycle-owned `--autoclone` is deliberately absent.
@@ -208,6 +211,7 @@ struct ManagedDeployPlan {
     arguments: ReleaseManagedDeployArgs,
     child_env: Vec<(String, String)>,
     command_dir: tempfile::TempDir,
+    event_config: Option<EventConfigProjection>,
     links: LinkReconciliation,
     package_files_hash: String,
     package_sha256: String,
@@ -685,6 +689,17 @@ fn build_managed_deploy_plan(
     }
 
     let stores = RuntimeStoreIds::from(&context.stores);
+    if let Some(projection) = exec.event_config()
+        && !stores
+            .config
+            .iter()
+            .any(|alias| alias == projection.store_alias)
+    {
+        return Err(format!(
+            "Fastly event endpoint verification unavailable: Config Store alias `{}` is not declared for this deployment",
+            projection.store_alias
+        ));
+    }
     for logical_id in &stores.config {
         let key = environment
             .store_key_checked(ResourceKind::Config.selector_kind(), logical_id)
@@ -785,6 +800,7 @@ fn build_managed_deploy_plan(
         command_dir,
         child_env: exec.env().to_vec(),
         arguments,
+        event_config: exec.event_config(),
         links,
         package_files_hash,
         package_sha256,
@@ -1003,9 +1019,39 @@ fn execute_managed_deploy_plan_with_emit(
         ));
     }
 
-    revalidate_managed_draft(plan, version, &expected_links, &expected_configuration, cwd)?;
+    let event_snapshot = plan
+        .event_config
+        .map(|projection| {
+            let snapshot = events::EventConfigSnapshot::read(&reconciled, projection, &plan.token)?;
+            snapshot.verify_logging(&plan.service_id, version, &expected_configuration.logging)?;
+            Ok::<_, String>((projection, snapshot))
+        })
+        .transpose()?;
+
+    revalidate_managed_draft(
+        plan,
+        version,
+        &expected_links,
+        &expected_configuration,
+        event_snapshot
+            .as_ref()
+            .map(|(projection, snapshot)| (*projection, snapshot)),
+        cwd,
+    )?;
+    if let Some((_, snapshot)) = event_snapshot {
+        snapshot.report(&plan.service_id, version);
+    }
 
     progress.publish_attempted = true;
+    publish_managed_draft(plan, version, cwd)?;
+    Ok(version)
+}
+
+fn publish_managed_draft(
+    plan: &ManagedDeployPlan,
+    version: u64,
+    cwd: &FastlyCommandContext<'_>,
+) -> Result<(), String> {
     match plan.target {
         PublishTarget::Staging => run_fastly_status(
             &[
@@ -1022,8 +1068,7 @@ fn execute_managed_deploy_plan_with_emit(
             &plan.token,
         )
         .map(|_status| ()),
-    }?;
-    Ok(version)
+    }
 }
 
 struct CapturedFastlyCommand {
@@ -1542,6 +1587,7 @@ fn revalidate_managed_draft(
     version: u64,
     expected_links: &BTreeMap<ResourceLinkIdentity, String>,
     expected_configuration: &VersionConfigurationSnapshot,
+    event_snapshot: Option<(EventConfigProjection, &events::EventConfigSnapshot)>,
     cwd: &FastlyCommandContext<'_>,
 ) -> Result<(), String> {
     let versions_raw = fastly_api_get(
@@ -1581,7 +1627,21 @@ fn revalidate_managed_draft(
         parse_package_metadata_files_hash(&package_raw, &plan.service_id, version)?;
     require_package_identity(&plan.package_files_hash, &package_files_hash, version)?;
     let current_configuration = read_version_configuration_snapshot(plan, version)?;
-    require_draft_configuration(expected_configuration, &current_configuration, version)
+    require_draft_configuration(expected_configuration, &current_configuration, version)?;
+    if let Some((projection, expected)) = event_snapshot {
+        let actual = events::EventConfigSnapshot::read(&links, projection, &plan.token)?;
+        if &actual != expected {
+            return Err(format!(
+                "Fastly linked event configuration changed before publication of version {version}"
+            ));
+        }
+        actual.verify_logging(&plan.service_id, version, &current_configuration.logging)?;
+        actual.verify_sharing(
+            &events::deployed_versions(&plan.service_id, &versions)?,
+            &plan.token,
+        )?;
+    }
+    Ok(())
 }
 
 fn source_versions_excluding(
@@ -2717,7 +2777,7 @@ fn curl_config_capture(config: &str, environment: &[(String, String)]) -> Result
         .wait_with_output()
         .map_err(|err| format!("failed to wait on `curl`: {err}"))?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        strict_stdout(output.stdout, "Fastly API request")
     } else if output.status.code() == Some(CURL_EXIT_TIMEOUT) {
         Err(format!(
             "`curl` timed out after connect-timeout {FASTLY_API_CONNECT_TIMEOUT_SECS}s / max-time {FASTLY_API_MAX_TIME_SECS}s: {}",
@@ -3218,19 +3278,44 @@ fn curl_status(args: &[String]) -> Result<u16, String> {
 /// `rollback --adapter fastly ...`: production activates the explicit
 /// `--rollback-to` version (Fastly cannot infer a previous version);
 /// staging deactivates `<version>`.
-pub(super) fn rollback(args: &[String]) -> Result<RollbackOutcome, String> {
+pub(super) fn rollback(
+    args: &[String],
+    exec: &AdapterExecContext<'_>,
+) -> Result<RollbackOutcome, String> {
     let service_id = resolve_service_id(args)?;
     validate_service_id(&service_id)?;
     let version_str =
         arg_value(args, "--version").ok_or_else(|| "rollback requires --version".to_owned())?;
     let version = validate_version_str(version_str)?;
-    let token = require_token()?;
+    let token = require_token_with_exec(exec)?;
+    let event_config = exec.event_config();
+    let command = FastlyCommandContext {
+        cwd: exec.cwd().unwrap_or_else(|| Path::new(".")),
+        env: exec.env(),
+    };
 
     if arg_flag(args, "--staging") {
         let json = fastly_api_get(&format!("/service/{service_id}/version"), &token)?;
         let versions = parse_service_versions(&json)?;
         match staging_rollback_decision(&versions, version, &service_id)? {
             StagingRollbackDecision::Deactivate => {
+                if let Some(projection) = event_config {
+                    let deployed = events::deployed_versions(&service_id, &versions)?;
+                    // With staging deactivated, production is the remaining
+                    // serving target, if any. This does not redirect the staging IP.
+                    if let Some(production) = deployed.version("production") {
+                        events::validate_rollback_version(
+                            &deployed, production, projection, &token, &command,
+                        )?;
+                    }
+                    let latest = events::service_versions(&service_id, &token)?;
+                    if events::deployed_versions(&service_id, &latest)? != deployed {
+                        return Err(
+                            "Fastly deployed versions changed before staging deactivation"
+                                .to_owned(),
+                        );
+                    }
+                }
                 // Fastly's environment-scoped deactivate is
                 // `PUT .../deactivate/staging`; a plain `.../deactivate`
                 // targets production activation.
@@ -3275,6 +3360,21 @@ pub(super) fn rollback(args: &[String]) -> Result<RollbackOutcome, String> {
         // SERVICE (a service-scoped concurrency group) to eliminate the race.
         let json = fastly_api_get(&format!("/service/{service_id}/version"), &token)?;
         ensure_rollback_from_is_active(resolve_active_version(&json)?, version, &service_id)?;
+        if let Some(projection) = event_config {
+            let versions = parse_service_versions(&json)?;
+            if !versions
+                .iter()
+                .any(|candidate| candidate.number == previous)
+            {
+                return Err(format!(
+                    "Fastly rollback target version {previous} is absent from service {service_id}"
+                ));
+            }
+            let deployed = events::deployed_versions(&service_id, &versions)?;
+            events::validate_rollback_version(&deployed, previous, projection, &token, &command)?;
+            let latest = fastly_api_get(&format!("/service/{service_id}/version"), &token)?;
+            ensure_rollback_from_is_active(resolve_active_version(&latest)?, version, &service_id)?;
+        }
         // Fastly's activate endpoint requires `PUT` (not `POST`).
         fastly_api_put(
             &format!("/service/{service_id}/version/{previous}/activate"),
@@ -4507,7 +4607,8 @@ printf '[]\n200'
             ] {
                 let mut args = bad.clone();
                 args.extend_from_slice(staging);
-                rollback(&args).expect_err("rollback must reject invalid required values");
+                rollback(&args, &AdapterExecContext::new())
+                    .expect_err("rollback must reject invalid required values");
             }
         }
     }
@@ -4640,7 +4741,8 @@ printf '[]\n200'
             "6",
         ]);
 
-        let error = rollback(&args).expect_err("invalid service id must fail rollback");
+        let error = rollback(&args, &AdapterExecContext::new())
+            .expect_err("invalid service id must fail rollback");
         assert_service_id_error(&error);
         assert_provider_not_invoked(&marker);
     }

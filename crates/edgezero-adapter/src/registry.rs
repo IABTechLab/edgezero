@@ -11,6 +11,18 @@ use edgezero_core::{Capability, CapabilitySupport, PlatformMetadata};
 static REGISTRY: LazyLock<RwLock<HashMap<String, &'static dyn Adapter>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Select the physical event endpoints used by an application from a verified
+/// config envelope's data. The projection must not resolve or report secrets.
+/// A failed projection is not equivalent to an inactive selection.
+#[cfg(feature = "cli")]
+#[derive(Clone, Copy, Debug)]
+pub struct EventConfigProjection {
+    /// Resolve only active destinations, preserving per-stream validation.
+    pub project: fn(&serde_json::Value) -> Result<Vec<String>, String>,
+    /// Logical store link used by the deployed application.
+    pub store_alias: &'static str,
+}
+
 /// Actions the `EdgeZero` CLI can request from an adapter implementation.
 ///
 /// `AuthLogin` / `AuthLogout` / `AuthStatus` dispatch the platform's
@@ -705,6 +717,8 @@ pub struct AdapterExecContext<'ctx> {
     adapter_manifest: Option<&'ctx Path>,
     cwd: Option<&'ctx Path>,
     env: &'ctx [(String, String)],
+    #[cfg(feature = "cli")]
+    event_config: Option<EventConfigProjection>,
 }
 
 #[expect(
@@ -737,12 +751,31 @@ impl<'ctx> AdapterExecContext<'ctx> {
     #[inline]
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "cli")]
+            event_config: None,
             cwd: None,
             env: &[],
             adapter_manifest: None,
             adapter_crate: None,
             adapter_component: None,
         }
+    }
+
+    /// Attach the application's projection for version-specific publication checks.
+    #[cfg(feature = "cli")]
+    #[must_use]
+    #[inline]
+    pub fn with_event_config(mut self, projection: EventConfigProjection) -> Self {
+        self.event_config = Some(projection);
+        self
+    }
+
+    /// Application-specific selection for the config linked to a deployment or rollback.
+    #[cfg(feature = "cli")]
+    #[must_use]
+    #[inline]
+    pub fn event_config(&self) -> Option<EventConfigProjection> {
+        self.event_config
     }
 
     /// Directory the adapter's spawned CLI should run in -- the
@@ -880,6 +913,8 @@ pub struct AdapterPushContext<'ctx> {
     /// and no backward-compatibility fallback: a project reaches cloud only
     /// when it sets this flag explicitly.
     pub cloud_target: bool,
+    /// Active physical destinations resolved from the exact document being pushed.
+    pub event_endpoints: &'ctx [String],
     /// `true` when the operator passed `--local`. Adapters that
     /// have a separate local-emulator path use this to pick the
     /// right writeback target; adapters where local == default
@@ -892,6 +927,8 @@ pub struct AdapterPushContext<'ctx> {
     /// pass `--runtime-config`; the adapter resolves a default
     /// location (typically next to the adapter manifest).
     pub runtime_config_path: Option<&'ctx Path>,
+    /// Verify the staged consumer rather than the production one.
+    pub staging: bool,
 }
 
 #[expect(
@@ -908,6 +945,15 @@ impl<'ctx> AdapterPushContext<'ctx> {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach the destinations selected in the proposed config, not the previous blob.
+    #[must_use]
+    #[inline]
+    pub fn with_event_endpoints(mut self, endpoints: &'ctx [String], staging: bool) -> Self {
+        self.event_endpoints = endpoints;
+        self.staging = staging;
+        self
     }
 
     /// Set the `--local` flag.

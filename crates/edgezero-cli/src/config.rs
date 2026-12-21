@@ -645,6 +645,40 @@ pub fn run_config_push_typed<C>(args: &ConfigPushArgs) -> Result<(), String>
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
+    run_config_push_with_events::<C>(args, None)
+}
+
+fn project_event_endpoints(
+    events: Option<edgezero_adapter::EventConfigProjection>,
+    data: &serde_json::Value,
+    logical_store: &str,
+) -> Result<Vec<String>, String> {
+    let Some(projection) = events else {
+        return Ok(Vec::new());
+    };
+    let selected = (projection.project)(data)?;
+    if !selected.is_empty() && logical_store != projection.store_alias {
+        return Err(format!(
+            "active events require the application's config store alias `{}`, not `{logical_store}`",
+            projection.store_alias
+        ));
+    }
+    Ok(selected)
+}
+
+/// Push typed configuration with the application's opt-in event requirements.
+/// Resolve against the final document after environment overlays and serialization.
+///
+/// # Errors
+/// Returns a validation or publication error before writing an unverified target.
+#[inline]
+pub fn run_config_push_with_events<C>(
+    args: &ConfigPushArgs,
+    events: Option<edgezero_adapter::EventConfigProjection>,
+) -> Result<(), String>
+where
+    C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
+{
     validate_runtime_config_adapter(&args.adapter, args.runtime_config.as_deref())?;
     reject_aws_bound_config_push(args)?;
     fs::metadata(&args.manifest)
@@ -706,21 +740,22 @@ where
         manifest_root,
         adapter_manifest_path,
         component_selector,
-        push_ctx,
+        push_ctx: base_ctx,
     } = resolve_push_paths(&ctx)?;
-    let paths = PushPathRefs {
-        manifest_root,
-        adapter_manifest_path: adapter_manifest_path.as_deref(),
-        component_selector: component_selector.as_deref(),
-        push_ctx: &push_ctx,
-    };
-
     // Build the envelope only after selector and adapter key-policy validation.
     let key = ctx.key.clone();
     let body = build_config_envelope::<C>(&typed)?;
     let local_envelope: BlobEnvelope =
         serde_json::from_str(&body).map_err(|err| format!("local envelope parse failed: {err}"))?;
     let local_sha = local_envelope.sha256.clone();
+    let endpoints = project_event_endpoints(events, &local_envelope.data, &ctx.store.logical)?;
+    let push_ctx = base_ctx.with_event_endpoints(&endpoints, args.staging);
+    let paths = PushPathRefs {
+        manifest_root,
+        adapter_manifest_path: adapter_manifest_path.as_deref(),
+        component_selector: component_selector.as_deref(),
+        push_ctx: &push_ctx,
+    };
 
     // Reject an infeasible push (bad/over-limit key, over-limit derived chunk
     // keys, oversized pointer) BEFORE any provider I/O — otherwise it would
@@ -5778,6 +5813,34 @@ ids = ["default"]
         }
         out.push('"');
         out
+    }
+
+    #[test]
+    fn typed_push_rejects_event_projection_errors_and_wrong_store_before_writing() {
+        let _guard = manifest_guard().lock().unwrap();
+        let (dir, manifest, _) = setup_project(PUSH_MANIFEST, FIXTURE_APP_CONFIG);
+        let mut args = push_args(&manifest, "axum");
+        args.app_config = Some(dir.path().join("demo-app.toml"));
+        args.yes = true;
+        let mut projection = edgezero_adapter::EventConfigProjection {
+            store_alias: "different_store",
+            project: |data| {
+                assert_eq!(data["greeting"], "hello");
+                assert_eq!(data["api_token"], "demo_api_token");
+                Ok(vec!["warehouse".to_owned()])
+            },
+        };
+        let push = |events| run_config_push_with_events::<FixtureConfig>(&args, Some(events));
+        assert!(push(projection).unwrap_err().contains("different_store"));
+        projection.project = |_| Err("invalid selection".to_owned());
+        assert_eq!(push(projection).unwrap_err(), "invalid selection");
+        assert!(
+            !dir.path()
+                .join(".edgezero/local-config-app_config.json")
+                .exists()
+        );
+        projection.project = |_| Ok(Vec::new());
+        push(projection).expect("inactive requirements do not restrict store selection");
     }
 
     #[test]
