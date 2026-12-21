@@ -6,6 +6,12 @@ name: "Refresh nested lockfiles"
 # `--locked` job fails. This workflow refreshes the path-dependent lockfiles on
 # Dependabot PRs and pushes the result.
 #
+# It cannot refresh a workspace whose own manifest pins the changed package
+# exactly, as the fixtures and app-demo repeat the SDK pins. It refreshes and
+# pushes the other workspaces, then fails with an error on each such manifest:
+# bump that pin to the new root version, run
+# `cargo update --workspace --manifest-path <dir>/Cargo.toml` and push.
+#
 # A push made with GITHUB_TOKEN does not start new workflow runs, and re-running
 # the old checks tests the old commit. After this job pushes, close and reopen the
 # PR so CI runs on the refreshed commit.
@@ -51,15 +57,21 @@ jobs:
           toolchain: ${{ steps.rust-version.outputs.rust-version }}
 
       - name: Refresh path-dependent lockfiles
+        id: refresh
         run: |
+          failed=false
           for dir in \
             crates/edgezero-test-harness/fixtures/reusable-app \
             crates/edgezero-test-harness/fixtures/request-fidelity \
             examples/app-demo \
             examples/geo-kv-prototype \
             examples/geo-spin-loader; do
-            cargo update --workspace --manifest-path "$dir/Cargo.toml"
+            if ! cargo update --workspace --manifest-path "$dir/Cargo.toml"; then
+              echo "::error file=$dir/Cargo.toml::Could not refresh $dir/Cargo.lock. If this manifest pins a package the root bump changed, bump that pin to match the root and run cargo update --workspace --manifest-path $dir/Cargo.toml."
+              failed=true
+            fi
           done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
 
       - name: Push refreshed lockfiles
         run: |
@@ -72,3 +84,9 @@ jobs:
           git add -- '*Cargo.lock'
           git commit -m "Refresh nested lockfiles after root dependency bump"
           git push
+
+      - name: Fail when a lockfile needs a manual pin bump
+        if: steps.refresh.outputs.failed == 'true'
+        run: |
+          echo "::error::Some nested lockfiles could not be refreshed. See the errors from the refresh step."
+          exit 1

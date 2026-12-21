@@ -28,8 +28,10 @@ updates:
           - "simd-adler32"
 
   # Nested Cargo workspaces, each with its own Cargo.lock. One weekly PR covers
-  # them all. Root bumps that change a shared requirement are reconciled into
-  # these lockfiles by .github/workflows/dependabot-lockfiles.yml.
+  # them all. When a root bump changes a requirement they inherit through path
+  # dependencies, .github/workflows/dependabot-lockfiles.yml refreshes their
+  # lockfiles; a nested manifest that repeats the changed root pin still needs a
+  # manual bump.
   - package-ecosystem: "cargo"
     directories:
       - "/crates/edgezero-test-harness"
@@ -42,6 +44,20 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    # These versions follow the root workspace: our crates pin them exactly, or
+    # the edgezero-cli contract tests require the nested pin to match the root.
+    # They move with root updates. The ignore also applies to the test harness,
+    # which has no path dependencies.
+    ignore:
+      - dependency-name: "bytes"
+      - dependency-name: "fastly"
+      - dependency-name: "fastly-sys"
+      - dependency-name: "reqwest"
+      - dependency-name: "serde_json"
+      - dependency-name: "spin-sdk"
+      - dependency-name: "validator"
+      - dependency-name: "wasm-bindgen"
+      - dependency-name: "worker"
     groups:
       nested-workspaces:
         patterns:
