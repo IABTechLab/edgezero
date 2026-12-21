@@ -17,12 +17,13 @@ use std::sync::Mutex;
 
 use ctor::ctor;
 use edgezero_adapter::cli_support;
-use edgezero_adapter::cli_support::run_native_cli;
+use edgezero_adapter::cli_support::{native_auth_status, run_native_cli};
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
-    Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
-    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    ActionOutcome, Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState,
+    AdapterExecContext, AdapterExecutionTarget, AdapterPushContext, BuildOutcome, DeployOwnership,
+    GcReport, ProvisionAction, ProvisionEntry, ProvisionMode, ProvisionOutcome, ProvisionStores,
+    ReadConfigEntry, ResolvedStoreId, StoreKind, TypedSecretEntry, register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -98,12 +99,6 @@ static SPIN_DEPENDENCIES: &[DependencySpec] = &[
         key: "dep_edgezero_core_spin",
         repo_crate: "crates/edgezero-core",
         fallback: "edgezero-core = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-core\", default-features = false }",
-        features: &[],
-    },
-    DependencySpec {
-        key: "dep_edgezero_adapter_spin",
-        repo_crate: "crates/edgezero-adapter-spin",
-        fallback: "edgezero-adapter-spin = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-spin\", default-features = false }",
         features: &[],
     },
     DependencySpec {
@@ -201,7 +196,7 @@ impl Adapter for SpinCliAdapter {
         action: AdapterAction,
         target: &AdapterExecutionTarget,
         args: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         if !matches!(
             action,
             AdapterAction::Build | AdapterAction::Serve | AdapterAction::Deploy
@@ -240,8 +235,8 @@ impl Adapter for SpinCliAdapter {
         _context: &AdapterDeployContext,
         _output: Option<&str>,
         _exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<ActionOutcome, String> {
+        Ok(ActionOutcome::Empty)
     }
     fn validate_config_key_for_target(
         &self,
@@ -258,27 +253,32 @@ impl Adapter for SpinCliAdapter {
         action: AdapterAction,
         args: &[String],
         ctx: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         match action {
             // `spin cloud {login|logout|info}` is the native sign-in
             // surface for Fermyon Cloud. EdgeZero stores no
             // credentials — this is a thin shell-out.
             AdapterAction::AuthLogin => {
                 run_native_cli("spin", &["cloud", "login"], SPIN_INSTALL_HINT)
+                    .map(|()| ActionOutcome::Empty)
             }
             AdapterAction::AuthLogout => {
                 run_native_cli("spin", &["cloud", "logout"], SPIN_INSTALL_HINT)
+                    .map(|()| ActionOutcome::Empty)
             }
             AdapterAction::AuthStatus => {
-                run_native_cli("spin", &["cloud", "info"], SPIN_INSTALL_HINT)
+                native_auth_status("spin", &["cloud", "info"], SPIN_INSTALL_HINT)
+                    .map(ActionOutcome::AuthStatus)
             }
             AdapterAction::Build => {
                 let artifact = run::build(args, ctx)?;
                 log::info!("[edgezero] Spin build complete -> {}", artifact.display());
-                Ok(())
+                Ok(ActionOutcome::Build(BuildOutcome {
+                    artifact: Some(artifact),
+                }))
             }
-            AdapterAction::Deploy => run::deploy(args, ctx),
-            AdapterAction::Serve => run::serve(args, ctx),
+            AdapterAction::Deploy => run::deploy(args, ctx).map(|()| ActionOutcome::Empty),
+            AdapterAction::Serve => run::serve(args, ctx).map(|()| ActionOutcome::Empty),
             // The Fastly staging lifecycle is Fastly-only.
             AdapterAction::DeployStaging
             | AdapterAction::EmitVersion
@@ -384,17 +384,22 @@ impl Adapter for SpinCliAdapter {
         };
         let spin_path = manifest_root.join(rel);
 
-        let mut out = Vec::new();
+        let mut entries = Vec::new();
         // Resolve the component once if either KV or config has
         // anything to provision.
         let needs_component = !stores.kv.is_empty() || !stores.config.is_empty();
         if needs_component {
             let component_id = resolve_spin_component(&spin_path, component_selector)?;
-            for (kind, store) in stores
+            for (kind, store_kind, store) in stores
                 .kv
                 .iter()
-                .map(|store| ("KV", store))
-                .chain(stores.config.iter().map(|store| ("config", store)))
+                .map(|store| ("KV", StoreKind::Kv, store))
+                .chain(
+                    stores
+                        .config
+                        .iter()
+                        .map(|store| ("config", StoreKind::Config, store)),
+                )
             {
                 let logical = store.logical.as_str();
                 // The label the runtime opens is what
@@ -406,37 +411,39 @@ impl Adapter for SpinCliAdapter {
                 // runtime lookup match.
                 let label = store.platform.as_str();
                 if dry_run {
-                    out.push(format!(
+                    entries.push(ProvisionEntry::for_store(ProvisionAction::WouldCreate, store_kind, store, format!(
                         "would ensure {kind} label `{label}` (logical id `{logical}`) is in [component.{component_id}].key_value_stores in {}",
                         spin_path.display()
-                    ));
+                    )));
                     continue;
                 }
                 let added = ensure_kv_label_in_component(&spin_path, &component_id, label)?;
                 if added {
-                    out.push(format!(
+                    entries.push(ProvisionEntry::for_store(ProvisionAction::Created, store_kind, store, format!(
                         "added {kind} label `{label}` (logical id `{logical}`) to [component.{component_id}].key_value_stores in {}",
                         spin_path.display()
-                    ));
+                    )));
                 } else {
-                    out.push(format!(
+                    entries.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, store_kind, store, format!(
                         "{kind} label `{label}` (logical id `{logical}`) already present in [component.{component_id}].key_value_stores in {}; skipping",
                         spin_path.display()
-                    ));
+                    )));
                 }
             }
         }
         for store in stores.secrets {
             let logical = store.logical.as_str();
             let platform = store.platform.as_str();
-            out.push(format!(
+            entries.push(ProvisionEntry::for_store(ProvisionAction::NotApplicable, StoreKind::Secrets, store, format!(
                 "spin secret id `{logical}` (platform name `{platform}`) requires manual `[variables].* secret = true` + `[component.*.variables].*` declarations in spin.toml; nothing to do here"
+            )));
+        }
+        if entries.is_empty() {
+            entries.push(ProvisionEntry::note(
+                "spin has no declared stores to provision".to_owned(),
             ));
         }
-        if out.is_empty() {
-            out.push("spin has no declared stores to provision".to_owned());
-        }
-        Ok(ProvisionOutcome::from_status_lines(out))
+        Ok(ProvisionOutcome::from_entries(entries))
     }
 
     fn provision_typed(
@@ -688,7 +695,7 @@ impl Adapter for SpinCliAdapter {
         _push_ctx: &AdapterPushContext<'_>,
         _older_than_secs: u64,
         _dry_run: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<GcReport, String> {
         Err(format!(
             "adapter `{}` does not implement `config gc`",
             self.name()
@@ -1576,8 +1583,8 @@ mod tests {
                 _action: AdapterAction,
                 _args: &[String],
                 _ctx: &AdapterExecContext<'_>,
-            ) -> Result<(), String> {
-                Ok(())
+            ) -> Result<ActionOutcome, String> {
+                Ok(ActionOutcome::Empty)
             }
             fn name(&self) -> &'static str {
                 "stub"

@@ -25,6 +25,9 @@ use crate::args::{
 use crate::diff::{collect_changes, render_json, render_structured};
 use crate::ensure_adapter_defined;
 use crate::manifest_variable_defaults;
+use crate::output::{
+    self, CommandName, Failure, GcResult, Outcome, OutputScope, ValidateMode, ValidateResult,
+};
 use crate::path_safety::{
     assert_provision_paths_contained, assert_provision_paths_safe,
     reject_cross_directory_manifest_link,
@@ -121,6 +124,7 @@ struct ResolvedAdapterPushContext {
 
 /// Typed config command invoking application validation hooks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TypedConfigCommand {
     /// Compare a typed source with its selected destination.
     Diff,
@@ -288,7 +292,9 @@ impl ValidationSource {
             raw_bytes: &raw,
             strict: self.strict,
         };
-        hooks.validate_source(&metadata)?;
+        hooks
+            .validate_source(&metadata)
+            .map_err(|err| format!("application source validation failed: {err}"))?;
         let ctx = self.parse(&raw)?;
         run_shared_checks(&ctx, scope)?;
 
@@ -309,10 +315,12 @@ impl ValidationSource {
         })?;
         typed_secret_checks(&typed, &ctx)?;
         run_adapter_typed_checks::<C>(&ctx, scope)?;
-        hooks.validate_command(&TypedConfigCommandContext {
-            source: metadata,
-            config: &typed,
-        })?;
+        hooks
+            .validate_command(&TypedConfigCommandContext {
+                source: metadata,
+                config: &typed,
+            })
+            .map_err(|err| format!("application command validation failed: {err}"))?;
         Ok((ctx, typed))
     }
 }
@@ -322,13 +330,6 @@ impl ValidationContext {
         &self.source.app_config_path
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pub(crate) API surface for the provision flow; not yet called in production code in this crate"
-        )
-    )]
     pub(crate) fn app_name(&self) -> &str {
         &self.source.app_name
     }
@@ -456,8 +457,31 @@ struct ResolvedTomlLeaf<'raw> {
 #[inline]
 pub fn run_config_validate(args: &ConfigValidateArgs) -> Result<(), String> {
     if args.store_bindings.is_some() || args.adapter.is_some() {
-        return run_native_bindings_validate(args);
+        return run_bindings_only_validate(args);
     }
+    let _scope = OutputScope::enter(args.format);
+    output::finish(CommandName::ConfigValidate, args.format, validate_raw(args))
+}
+
+/// Bindings-only validation (`--adapter` / `--store-bindings`).
+fn run_bindings_only_validate(args: &ConfigValidateArgs) -> Result<(), String> {
+    let _scope = OutputScope::enter(args.format);
+    output::finish(
+        CommandName::ConfigValidate,
+        args.format,
+        validate_bindings_only(args),
+    )
+}
+
+fn validate_bindings_only(args: &ConfigValidateArgs) -> Outcome<ValidateResult> {
+    run_native_bindings_validate(args)?;
+    let store_bindings = args.store_bindings.as_deref().ok_or_else(|| {
+        "bindings-only validation requires `--store-bindings <absolute-path>`".to_owned()
+    })?;
+    Ok(ValidateResult::bindings(&args.manifest, store_bindings))
+}
+
+fn validate_raw(args: &ConfigValidateArgs) -> Outcome<ValidateResult> {
     let ctx = load_validation_context(args)?;
     run_shared_checks(&ctx, AdapterValidationScope::All)?;
     log::info!(
@@ -465,7 +489,13 @@ pub fn run_config_validate(args: &ConfigValidateArgs) -> Result<(), String> {
         args.manifest.display(),
         if args.strict { " (strict)" } else { "" },
     );
-    Ok(())
+    Ok(ValidateResult::new(
+        &args.manifest,
+        ctx.app_config_path(),
+        ctx.app_name(),
+        args.strict,
+        ValidateMode::Raw,
+    ))
 }
 
 /// Typed flow — adds the checks that need the user's `C` struct.
@@ -498,8 +528,24 @@ where
     C: DeserializeOwned + Validate + AppConfigMeta,
 {
     if args.store_bindings.is_some() || args.adapter.is_some() {
-        return run_native_bindings_validate(args);
+        return run_bindings_only_validate(args);
     }
+    let _scope = OutputScope::enter(args.format);
+    output::finish(
+        CommandName::ConfigValidate,
+        args.format,
+        validate_typed_with_hooks(args, adapters, hooks),
+    )
+}
+
+fn validate_typed_with_hooks<C>(
+    args: &ConfigValidateArgs,
+    adapters: &[String],
+    hooks: &dyn TypedConfigHooks<C>,
+) -> Outcome<ValidateResult>
+where
+    C: DeserializeOwned + Validate + AppConfigMeta,
+{
     let source = ValidationSource::resolve(
         &args.manifest,
         args.app_config.as_deref(),
@@ -519,7 +565,13 @@ where
         ctx.app_config_path().display(),
         if args.strict { " (strict)" } else { "" },
     );
-    Ok(())
+    Ok(ValidateResult::new(
+        &args.manifest,
+        ctx.app_config_path(),
+        ctx.app_name(),
+        args.strict,
+        ValidateMode::Typed,
+    ))
 }
 
 // -------------------------------------------------------------------
@@ -567,31 +619,26 @@ pub fn run_config_push(_args: &ConfigPushArgs) -> Result<(), String> {
 /// adapter refuses to reclaim (unreadable/unclassifiable state).
 #[inline]
 pub fn run_config_gc(args: &ConfigGcArgs) -> Result<(), String> {
-    // Reject the contradictory combination clap also forbids, so the PUBLIC API is
-    // safe for a library caller that bypasses clap: a single run cannot both
-    // preview and delete. Checked FIRST so the error is unambiguous, rather than
-    // the threshold validation or the `dry_run || !yes` fallback silently
-    // resolving it. (Passing NEITHER flag is valid -- that is the default dry-run.)
-    if args.dry_run && args.yes {
-        return Err(
-            "`config gc` cannot both preview and delete: `--dry-run` and `--yes` are mutually \
-             exclusive. Pass at most one (omit both for the default dry-run preview)."
+    let _scope = OutputScope::enter(args.format);
+    output::finish(CommandName::ConfigGc, args.format, config_gc(args))
+}
+
+/// The `--older-than` window `config gc` sweeps with, in seconds.
+///
+/// A destructive run must not invent the operator's safety assertion: `--yes`
+/// requires an explicit, non-zero window. A dry-run without one previews every
+/// orphan (a zero window).
+fn gc_older_than_secs(args: &ConfigGcArgs) -> Result<u64, String> {
+    match (args.yes, args.older_than.as_deref()) {
+        (true, None) => Err(
+            "`config gc --yes` requires an explicit `--older-than <dur>`: a destructive run \
+             must not guess it. It asserts that NO root in the selected store changed within \
+             that window and that no writer is targeting the store, so nothing POPs may still \
+             be serving is deleted -- `gc` sweeps the whole physical store, not just the \
+             config you have in mind. Run without `--yes` first to preview every orphan and \
+             its age."
                 .to_owned(),
-        );
-    }
-    // A destructive run must not invent the operator's safety assertion.
-    let older_than_secs = match (args.yes, args.older_than.as_deref()) {
-        (true, None) => {
-            return Err(
-                "`config gc --yes` requires an explicit `--older-than <dur>`: a destructive run \
-                 must not guess it. It asserts that NO root in the selected store changed within \
-                 that window and that no writer is targeting the store, so nothing POPs may still \
-                 be serving is deleted -- `gc` sweeps the whole physical store, not just the \
-                 config you have in mind. Run without `--yes` first to preview every orphan and \
-                 its age."
-                    .to_owned(),
-            );
-        }
+        ),
         (yes, Some(raw)) => {
             let secs = parse_duration_secs(raw)?;
             // `--older-than 0 --yes` asserts nothing: it makes EVERY orphan
@@ -606,12 +653,29 @@ pub fn run_config_gc(args: &ConfigGcArgs) -> Result<(), String> {
                      time and no longer than the time since ANY root in this store last changed."
                 ));
             }
-            secs
+            Ok(secs)
         }
         // Dry-run with no threshold: preview EVERY orphan (age >= 0) with ages,
         // so the operator can choose `--older-than` from real data.
-        (false, None) => 0,
-    };
+        (false, None) => Ok(0),
+    }
+}
+
+fn config_gc(args: &ConfigGcArgs) -> Outcome<GcResult> {
+    // Reject the contradictory combination clap also forbids, so the PUBLIC API is
+    // safe for a library caller that bypasses clap: a single run cannot both
+    // preview and delete. Checked FIRST so the error is unambiguous, rather than
+    // the threshold validation or the `dry_run || !yes` fallback silently
+    // resolving it. (Passing NEITHER flag is valid -- that is the default dry-run.)
+    if args.dry_run && args.yes {
+        return Err(
+            "`config gc` cannot both preview and delete: `--dry-run` and `--yes` are mutually \
+             exclusive. Pass at most one (omit both for the default dry-run preview)."
+                .to_owned()
+                .into(),
+        );
+    }
+    let older_than_secs = gc_older_than_secs(args)?;
 
     // Manifest-only resolution. Unlike `push`/`diff`, `gc` reclaims by
     // inspecting the STORE, so it must NOT require the typed app-config file to
@@ -659,7 +723,7 @@ pub fn run_config_gc(args: &ConfigGcArgs) -> Result<(), String> {
     // `--dry-run` states that intent explicitly (clap makes the two mutually
     // exclusive, so an explicit `--dry-run` always means `--yes` is unset).
     let dry_run = args.dry_run || !args.yes;
-    let lines = adapter.gc_config_entries(
+    let report = adapter.gc_config_entries(
         manifest_root,
         adapter_manifest_path.as_deref(),
         component_selector.as_deref(),
@@ -668,7 +732,20 @@ pub fn run_config_gc(args: &ConfigGcArgs) -> Result<(), String> {
         older_than_secs,
         dry_run,
     )?;
-    for line in lines {
+    let result = GcResult::new(
+        &args.adapter,
+        &store,
+        dry_run,
+        args.older_than.is_some().then_some(older_than_secs),
+        &report,
+    );
+    // A run whose deletes failed reports through its error (the full report
+    // plus recovery commands), exactly as before; its lines are not logged
+    // separately.
+    if let Some(failure) = report.failure {
+        return Err(Failure::with_result(failure.diagnostic, result));
+    }
+    for line in &report.text_lines {
         log::info!("[edgezero] {line}");
     }
     if dry_run {
@@ -681,7 +758,7 @@ pub fn run_config_gc(args: &ConfigGcArgs) -> Result<(), String> {
             ),
         }
     }
-    Ok(())
+    Ok(result)
 }
 
 /// Check the selected adapter before validation or destination I/O. Local
@@ -745,6 +822,7 @@ pub fn run_config_push_typed_with_hooks<C>(
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
+    validate_runtime_config_adapter(&args.adapter, args.runtime_config.as_deref())?;
     reject_aws_bound_config_push(args)?;
     fs::metadata(&args.manifest)
         .map_err(|err| format!("inspect {}: {err}", args.manifest.display()))?;
@@ -949,6 +1027,8 @@ pub fn run_config_diff_typed_with_hooks<C>(
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
+    validate_runtime_config_adapter(&args.adapter, args.runtime_config.as_deref())?;
+
     // Load + validate (diff runs the same structural
     // checks as push — validate_excluding_secrets + typed_secret_checks +
     // adapter_typed_checks; no consent gate, no re-fetch).
@@ -1647,6 +1727,10 @@ pub(crate) fn print_unified_diff_inline(
     local_sha: &str,
 ) -> io::Result<()> {
     use std::io::stdout;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`config push` and `config diff` have no `--format json` envelope; this inline diff is text-only output"
+    )]
     let mut stdout = stdout().lock();
     print_unified_diff_to_writer(remote_data, local_data, remote_sha, local_sha, &mut stdout)
 }
@@ -1654,6 +1738,21 @@ pub(crate) fn print_unified_diff_inline(
 // -------------------------------------------------------------------
 // Push context + dispatch
 // -------------------------------------------------------------------
+
+fn validate_runtime_config_adapter(
+    adapter: &str,
+    runtime_config: Option<&Path>,
+) -> Result<(), String> {
+    // This is the shared CLI's current supported-option policy: only Spin
+    // consumes an explicit runtime config. Check before file/provider access;
+    // backend-specific loading and writeback still belong to the adapters.
+    if runtime_config.is_some() && !adapter.eq_ignore_ascii_case("spin") {
+        return Err(format!(
+            "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
+        ));
+    }
+    Ok(())
+}
 
 fn load_push_context<C>(
     args: &ConfigPushArgs,
@@ -1984,7 +2083,7 @@ fn load_validation_context(args: &ConfigValidateArgs) -> Result<ValidationContex
     )
 }
 
-pub(crate) fn resolve_app_config_path_primitive(
+fn resolve_app_config_path_primitive(
     explicit: Option<&Path>,
     manifest_path: &Path,
     app_name: &str,
@@ -2682,6 +2781,7 @@ fn format_app_config_error(err: &AppConfigError) -> String {
 )]
 mod tests {
     use super::*;
+    use crate::args::OutputFormat;
     use crate::test_support::{EnvOverride, manifest_guard};
     use edgezero_adapter::registry::AdapterExecContext;
     #[cfg(unix)]
@@ -2728,8 +2828,8 @@ mod tests {
             _action: adapter_registry::AdapterAction,
             _args: &[String],
             _ctx: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<adapter_registry::ActionOutcome, String> {
+            Ok(adapter_registry::ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -3303,6 +3403,7 @@ source = "target/wasm32-wasip2/release/demo.wasm"
     fn args_for(manifest: &Path) -> ConfigValidateArgs {
         ConfigValidateArgs {
             app_config: None,
+            format: OutputFormat::Text,
             adapter: None,
             store_bindings: None,
             manifest: manifest.to_path_buf(),
@@ -3326,6 +3427,175 @@ source = "target/wasm32-wasip2/release/demo.wasm"
             no_env: true,
             staging: false,
             yes: false,
+        }
+    }
+
+    #[test]
+    fn runtime_config_adapter_validation_precedes_file_access() {
+        let dir = TempDir::new().expect("temp dir");
+        let manifest = dir.path().join("missing-manifest.toml");
+        for adapter in [
+            "axum",
+            "AxUm",
+            "cloudflare",
+            "Cloudflare",
+            "fastly",
+            "FASTLY",
+            "spn",
+            "spin",
+            "SpIn",
+        ] {
+            for explicit in [false, true] {
+                for local in [false, true] {
+                    let runtime_config = explicit.then(|| dir.path().join("missing-runtime.toml"));
+                    let mut push = push_args(&manifest, adapter);
+                    push.runtime_config = runtime_config.clone();
+                    push.app_config = Some(dir.path().join("missing-app.toml"));
+                    push.local = local;
+                    for dry_run in [false, true] {
+                        push.dry_run = dry_run;
+                        let error = run_config_push_typed::<FixtureConfig>(&push)
+                            .expect_err("missing files or invalid adapter option must fail");
+                        assert_runtime_config_validation(&error, adapter, explicit);
+                    }
+                    let diff = ConfigDiffArgs {
+                        adapter: adapter.to_owned(),
+                        manifest: manifest.clone(),
+                        app_config: push.app_config.clone(),
+                        runtime_config,
+                        local,
+                        ..ConfigDiffArgs::default()
+                    };
+                    let error = run_config_diff_typed::<FixtureConfig>(&diff)
+                        .expect_err("missing files or invalid adapter option must fail");
+                    assert_runtime_config_validation(&error, adapter, explicit);
+                }
+            }
+        }
+    }
+
+    fn assert_runtime_config_validation(error: &str, adapter: &str, explicit: bool) {
+        if explicit && !adapter.eq_ignore_ascii_case("spin") {
+            let expected = format!(
+                "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
+            );
+            assert!(error == expected, "unexpected runtime-config diagnostic");
+        } else {
+            assert!(
+                (error.starts_with("failed to load ") || error.starts_with("inspect "))
+                    && error.contains("missing-manifest.toml"),
+                "expected normal manifest loading diagnostic"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_config_rejection_precedes_provider_activity() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        for adapter in ["axum", "cloudflare", "fastly"] {
+            let (dir, manifest, _) =
+                setup_project(&PUSH_MANIFEST.replace("axum", adapter), FIXTURE_APP_CONFIG);
+            let oplog = dir.path().join("provider-ops.log");
+            let fake = fake_fastly_logging(&oplog);
+            // All provider executables fail and record calls; never invoke a real CLI.
+            for name in ["wrangler", "spin"] {
+                fs::copy(fake.path().join("fastly"), fake.path().join(name))
+                    .expect("copy fake CLI");
+            }
+            let _prepend = PathPrepend::new(fake.path());
+            let runtime = dir.path().join("runtime-config.toml");
+            fs::write(&runtime, "invalid runtime TOML [").expect("write runtime config");
+            let mut push = push_args(&manifest, adapter);
+            push.runtime_config = Some(runtime.clone());
+            push.yes = true;
+            let error = run_config_push_typed::<FixtureConfig>(&push).expect_err("reject push");
+            assert_runtime_config_validation(&error, adapter, true);
+            let diff = ConfigDiffArgs {
+                adapter: adapter.to_owned(),
+                manifest,
+                runtime_config: Some(runtime.clone()),
+                no_env: true,
+                ..ConfigDiffArgs::default()
+            };
+            let diff_error =
+                run_config_diff_typed::<FixtureConfig>(&diff).expect_err("reject diff");
+            assert_runtime_config_validation(&diff_error, adapter, true);
+            assert_eq!(
+                run_config_push_typed_with_hooks(&push, &RejectHook::Source).unwrap_err(),
+                error
+            );
+            assert_eq!(
+                run_config_diff_typed_with_hooks(&diff, &RejectHook::Source).unwrap_err(),
+                diff_error
+            );
+            assert!(!oplog.exists(), "must reject before any provider shell-out");
+            assert!(
+                !dir.path().join(".edgezero").exists(),
+                "must not write local provider state"
+            );
+            assert_eq!(
+                fs::read_to_string(runtime).expect("runtime config"),
+                "invalid runtime TOML ["
+            );
+        }
+    }
+
+    #[test]
+    fn spin_runtime_config_paths_survive_typed_push_and_diff() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let spin_manifest = PUSH_MANIFEST.replace("axum", "spin").replace(
+            "crate = \"crates/demo-app-adapter-spin\"",
+            "crate = \"crates/demo-app-adapter-spin\"\nmanifest = \"crates/demo-app-adapter-spin/spin.toml\"",
+        );
+        for explicit in [false, true] {
+            for local in [false, true] {
+                let (dir, manifest, app_config) = setup_project(&spin_manifest, FIXTURE_APP_CONFIG);
+                let adapter_dir = dir.path().join("crates/demo-app-adapter-spin");
+                fs::create_dir_all(&adapter_dir).expect("adapter dir");
+                fs::write(adapter_dir.join("spin.toml"), VALID_SPIN_TOML).expect("spin manifest");
+                let runtime_dir = if explicit {
+                    adapter_dir.join("custom")
+                } else {
+                    adapter_dir
+                };
+                fs::create_dir_all(&runtime_dir).expect("runtime dir");
+                let runtime = runtime_dir.join("runtime-config.toml");
+                fs::write(
+                    &runtime,
+                    "[key_value_store.app_config]\ntype = \"spin\"\npath = \"config.db\"\n",
+                )
+                .expect("runtime config");
+                let custom_app_config = dir.path().join("payload.toml");
+                fs::rename(app_config, &custom_app_config).expect("custom app-config path");
+                let mut push = push_args(&manifest, "SpIn");
+                push.app_config = Some(custom_app_config.clone());
+                push.runtime_config = explicit.then_some(runtime);
+                push.local = local;
+                push.yes = true;
+                run_config_push_typed::<FixtureConfig>(&push)
+                    .expect("Spin push accepts runtime settings");
+                assert!(
+                    runtime_dir.join("config.db").exists(),
+                    "SQLite path is relative to runtime config"
+                );
+                let diff = ConfigDiffArgs {
+                    adapter: "SPIN".to_owned(),
+                    manifest,
+                    app_config: Some(custom_app_config),
+                    runtime_config: push.runtime_config,
+                    local,
+                    no_env: true,
+                    exit_code: true,
+                    ..ConfigDiffArgs::default()
+                };
+                assert_eq!(
+                    run_config_diff_typed::<FixtureConfig>(&diff)
+                        .expect("Spin diff accepts runtime settings")
+                        .code,
+                    0_i32
+                );
+            }
         }
     }
 
@@ -3381,6 +3651,7 @@ default = "state"
                 app_config: None,
                 adapter: Some("axum".to_owned()),
                 store_bindings: Some(path),
+                format: OutputFormat::Text,
                 manifest: manifest.clone(),
                 no_env: false,
                 strict: false,
@@ -3391,8 +3662,7 @@ default = "state"
     }
 
     #[cfg(feature = "edgezero-adapter-axum")]
-    #[test]
-    fn bindings_only_validation_does_not_require_app_toml() {
+    fn bindings_only_fixture() -> (TempDir, ConfigValidateArgs) {
         let manifest_text = r#"
 [app]
 name = "demo-app"
@@ -3414,10 +3684,18 @@ default = "remote"
             app_config: None,
             adapter: Some("axum".to_owned()),
             store_bindings: Some(bindings_path),
+            format: OutputFormat::Text,
             manifest,
             no_env: false,
             strict: false,
         };
+        (dir, args)
+    }
+
+    #[cfg(feature = "edgezero-adapter-axum")]
+    #[test]
+    fn bindings_only_validation_does_not_require_app_toml() {
+        let (_dir, args) = bindings_only_fixture();
         run_config_validate(&args).expect("structural validation does not load app TOML");
         run_config_validate_typed::<FixtureConfig>(&args)
             .expect("typed CLI also skips app TOML in bindings-only mode");
@@ -4192,6 +4470,91 @@ serve = "echo"
         assert_eq!(fs::read(store).unwrap(), saved);
     }
 
+    #[test]
+    fn typed_config_hooks_validate_json() {
+        use std::process::Command;
+
+        const CHILD: &str = "EDGEZERO_TYPED_VALIDATE_CASE";
+        if let Ok(case) = env::var(CHILD) {
+            crate::init_cli_logger();
+            let (_dir, mut args) = match case.as_str() {
+                #[cfg(feature = "edgezero-adapter-axum")]
+                "bindings" => bindings_only_fixture(),
+                _ => {
+                    let (dir, manifest, _) = setup_project(VALID_MANIFEST, FIXTURE_APP_CONFIG);
+                    let mut args = args_for(&manifest);
+                    args.strict = true;
+                    (dir, args)
+                }
+            };
+            args.format = OutputFormat::Json;
+            // Delimit actual command stdout inside libtest. Both markers must
+            // reach stdout, while the validation summary must go to stderr.
+            log::info!("begin validate");
+            let result = match case.as_str() {
+                "legacy" => run_config_validate_typed::<FixtureConfig>(&args),
+                "success" => run_config_validate_typed_with_hooks::<FixtureConfig>(
+                    &args,
+                    &[],
+                    &NoopTypedConfigHooks,
+                ),
+                "command" => run_config_validate_typed_with_hooks(&args, &[], &RejectHook::Command),
+                "bindings" | "source" => {
+                    run_config_validate_typed_with_hooks(&args, &[], &RejectHook::Source)
+                }
+                _ => panic!("unexpected validation case"),
+            };
+            log::info!("end validate");
+            assert_eq!(
+                result.is_ok(),
+                matches!(case.as_str(), "legacy" | "success" | "bindings")
+            );
+            return;
+        }
+
+        for (case, rejection) in [
+            #[cfg(feature = "edgezero-adapter-axum")]
+            ("bindings", None),
+            ("legacy", None),
+            ("success", None),
+            ("source", Some(SOURCE_REJECTED)),
+            ("command", Some(COMMAND_REJECTED)),
+        ] {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "config::tests::typed_config_hooks_validate_json"])
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{case} child failed");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let (_, after_marker) = stdout.split_once("begin validate").unwrap();
+            let (body, _) = after_marker.split_once("end validate").unwrap();
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(json["command"], "config validate");
+            assert_eq!(json["schema_version"], 1_u32);
+            assert_eq!(json["ok"], rejection.is_none());
+            if let Some(message) = rejection {
+                assert_eq!(json["result"], serde_json::Value::Null);
+                assert_eq!(json["error"]["message"], message);
+            } else if case == "bindings" {
+                assert_eq!(json["result"]["mode"], "bindings");
+                assert_eq!(json["result"]["app_config"], serde_json::Value::Null);
+            } else {
+                assert_eq!(json["result"]["mode"], "typed");
+                assert_eq!(json["result"]["app_name"], "demo-app");
+                assert_eq!(json["result"]["strict"], true);
+                assert!(
+                    String::from_utf8(output.stderr)
+                        .unwrap()
+                        .contains("config validate (typed)")
+                );
+            }
+        }
+    }
+
+    const SOURCE_REJECTED: &str = "application source validation failed: source rejected";
+    const COMMAND_REJECTED: &str = "application command validation failed: command rejected";
+
     enum RejectHook {
         Source,
         Command,
@@ -4229,9 +4592,9 @@ serve = "echo"
             );
             assert!(!store.exists());
         };
-        reject(&RejectHook::Source, "source rejected");
+        reject(&RejectHook::Source, SOURCE_REJECTED);
         fs::write(&path, [0xff_u8]).unwrap();
-        reject(&RejectHook::Source, "source rejected");
+        reject(&RejectHook::Source, SOURCE_REJECTED);
         assert!(
             run_config_push_typed::<FixtureConfig>(&push)
                 .unwrap_err()
@@ -4239,7 +4602,7 @@ serve = "echo"
         );
         fs::write(path, FIXTURE_APP_CONFIG).unwrap();
         let bad_overlay = EnvOverride::set("DEMO_APP__SERVICE__TIMEOUT_MS", "not-an-integer");
-        reject(&RejectHook::Source, "source rejected");
+        reject(&RejectHook::Source, SOURCE_REJECTED);
         assert!(
             run_config_push_typed::<FixtureConfig>(&push)
                 .unwrap_err()
@@ -4252,7 +4615,7 @@ serve = "echo"
         assert!(error.contains("not in [stores.secrets].ids"));
         assert!(!store.exists());
         drop(bad_store);
-        reject(&RejectHook::Command, "command rejected");
+        reject(&RejectHook::Command, COMMAND_REJECTED);
     }
 
     #[cfg(unix)]
@@ -4273,8 +4636,8 @@ serve = "echo"
             ..ConfigDiffArgs::default()
         };
         for (hook, error) in [
-            (RejectHook::Source, "source rejected"),
-            (RejectHook::Command, "command rejected"),
+            (RejectHook::Source, SOURCE_REJECTED),
+            (RejectHook::Command, COMMAND_REJECTED),
         ] {
             assert_eq!(
                 run_config_diff_typed_with_hooks(&diff, &hook).unwrap_err(),
@@ -5699,6 +6062,10 @@ ids = ["default"]
         let mut results = Vec::new();
         for format in ["json", "structured", "unified", "push"] {
             let dir = TempDir::new().unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "stdout is piped and stderr is null, so the child never writes to our stdout"
+            )]
             let mut child = Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",

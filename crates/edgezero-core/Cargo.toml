@@ -32,7 +32,6 @@ flate2 = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
-http-body = { workspace = true }
 matchit = { workspace = true }
 ryu = { workspace = true }
 serde = { workspace = true }
