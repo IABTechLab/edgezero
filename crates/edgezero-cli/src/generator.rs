@@ -5,6 +5,7 @@ use crate::scaffold::{
     write_tmpl,
 };
 use crate::tooling::merged_mise_toml;
+use edgezero_adapter::process;
 use edgezero_adapter::scaffold;
 use edgezero_adapter::scaffold::AdapterBlueprint;
 use edgezero_adapter::tool_versions;
@@ -311,7 +312,6 @@ fn seed_workspace_dependencies() -> BTreeMap<String, String> {
             .to_owned(),
     );
     deps.insert("fastly".to_owned(), "fastly = \"=0.13.3\"".to_owned());
-    deps.insert("once_cell".to_owned(), "once_cell = \"1\"".to_owned());
     deps.insert(
         "tokio".to_owned(),
         "tokio = { version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }".to_owned(),
@@ -891,12 +891,12 @@ fn provision_all_selected_adapters(
 
 fn initialize_git_repo(out_dir: &Path) {
     log::info!("[edgezero] initializing git repository");
-    match Command::new("git")
-        .arg("init")
-        .arg("--quiet")
-        .current_dir(out_dir)
-        .status()
-    {
+    match process::status(
+        Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .current_dir(out_dir),
+    ) {
         Ok(status) if status.success() => {
             log::info!(
                 "[edgezero] initialized empty Git repository in {}/.git/",
@@ -1984,6 +1984,24 @@ git = "https://example.invalid/spin-sdk-test"
         );
     }
 
+    /// The generated `clippy.toml` exempts tests, and carries the `--format
+    /// json` stdout guard.
+    fn assert_clippy_toml(project_dir: &Path) {
+        let clippy = fs::read_to_string(project_dir.join("clippy.toml")).expect("read clippy.toml");
+        assert!(clippy.contains("allow-expect-in-tests = true"));
+        for path in [
+            "std::process::Command::status",
+            "std::process::Command::spawn",
+            "std::io::stdout",
+            "std::os::unix::process::CommandExt::exec",
+        ] {
+            assert!(
+                clippy.contains(&format!("{{ path = \"{path}\"")),
+                "generated clippy.toml disallows `{path}`"
+            );
+        }
+    }
+
     fn assert_scaffold_workspace(project_dir: &Path, real_git: Option<&Path>) {
         let cargo_toml =
             fs::read_to_string(project_dir.join("Cargo.toml")).expect("read Cargo.toml");
@@ -2105,8 +2123,7 @@ git = "https://example.invalid/spin-sdk-test"
         );
         assert_scaffold_src_bin_not_ignored(project_dir, real_git);
 
-        let clippy = fs::read_to_string(project_dir.join("clippy.toml")).expect("read clippy.toml");
-        assert!(clippy.contains("allow-expect-in-tests = true"));
+        assert_clippy_toml(project_dir);
 
         // Regression: the pre-fix `fastly.toml.hbs` template shipped a
         // literal `service_id = ""` line. `write_baseline_to_disk` skips
@@ -2227,11 +2244,12 @@ git = "https://example.invalid/spin-sdk-test"
             return;
         };
 
-        let init = Command::new(git)
-            .args(["init", "--quiet"])
-            .current_dir(project_dir)
-            .status()
-            .expect("git init runs");
+        let init = process::status(
+            Command::new(git)
+                .args(["init", "--quiet"])
+                .current_dir(project_dir),
+        )
+        .expect("git init runs");
         assert!(init.success(), "git init failed with status {init}");
 
         // Plant the file so `git check-ignore` has a real path to

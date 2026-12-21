@@ -24,6 +24,10 @@
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
   `rest_pattern_accessible_field` restriction lint is allowed workspace-wide; generated
   projects that copy EdgeZero's strict lint table need the same allow.
+- Scaffolded Fastly, Cloudflare and Spin adapter crates declare every dependency for `wasm32` only.
+  Their host build is a stub, so Cargo 1.100's `unused_dependencies` lint no longer warns about
+  them. New projects no longer get `once_cell` or the Fastly adapter's `log`. Projects generated
+  earlier can make the same move by hand.
 - Node.js moves to `26.15.0` (the active LTS line) for docs, wrangler and scaffolded Cloudflare
   projects; the docs toolchain moves to the newest releases of its dev dependencies.
 - Fastly CLI moves to `17.3.0` in `.tool-versions`, scaffolded Fastly projects and the deploy
@@ -393,6 +397,19 @@ settings, and request records.
   `edgezero-store-celld`. DynamoDB records need an ACTIVE table with String `pk`/`sk` keys and
   native TTL on `ttl_epoch_s`; never delete their per-key allocator rows. celld records need
   the stock store service's record API version 1.
+
+### KV TTL limit errors
+
+- KV writes with a TTL above the portable 365-day cap, including record
+  `insert` and `update`, now return
+  `KvError::TtlLimitExceeded { requested, maximum }` instead of
+  `KvError::Validation`. Callers matching `Validation` for excessive TTLs must
+  handle the new variant explicitly; existing catch-all branches still compile
+  because `KvError` is non-exhaustive. The inclusive 60-second minimum and
+  365-day maximum, rejection before backend writes, and HTTP 400 mapping are
+  unchanged. Multi-year retention and configurable caps remain unsupported.
+  See the [KV migration guidance](docs/guide/kv.md#retention-longer-than-one-year)
+  for explicit retention-policy handling.
 
 ### KV-backed Geo
 

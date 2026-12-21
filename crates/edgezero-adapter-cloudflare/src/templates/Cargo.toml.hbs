@@ -22,12 +22,9 @@ path = "src/lib.rs"
 default = ["cloudflare"]
 cloudflare = ["edgezero-adapter-cloudflare/cloudflare"]
 
-[dependencies]
-{{proj_core}} = { path = "../{{proj_core}}" }
-{{{dep_edgezero_adapter_cloudflare}}}
-edgezero-core = { workspace = true }
-
+# Host builds compile only a stub, so every dependency is wasm-only.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+{{proj_core}} = { path = "../{{proj_core}}" }
 {{{dep_edgezero_adapter_cloudflare_wasm}}}
 {{{dep_edgezero_core_cloudflare}}}
 worker = { workspace = true }
