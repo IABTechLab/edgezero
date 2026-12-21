@@ -18,13 +18,9 @@ path = "src/main.rs"
 default = []
 fastly = ["edgezero-adapter-fastly/fastly"]
 
-[dependencies]
-{{proj_core}} = { path = "../{{proj_core}}" }
-{{{dep_edgezero_adapter_fastly}}}
-log = { workspace = true }
-
+# Host builds compile only a stub, so every dependency is wasm-only.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+{{proj_core}} = { path = "../{{proj_core}}" }
 {{{dep_edgezero_adapter_fastly_wasm}}}
 {{{dep_edgezero_core_fastly}}}
 fastly = { workspace = true }
-once_cell = { workspace = true }
