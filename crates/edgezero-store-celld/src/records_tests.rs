@@ -133,7 +133,7 @@ async fn preparation_checks_read_only_stock_capabilities_and_keeps_raw_setup_pro
     assert_eq!(requests[0].record_version.as_deref(), Some("1"));
     assert!(requests[0].mutation_id.is_none());
     assert!(requests[0].expected_instance.is_none());
-    assert!(requests[0].body.is_empty());
+    assert!(requests[0].body.is_empty(), "{:?}", requests[0].body);
     prep.prepare_kv(&settings(&fixture), None)
         .await
         .unwrap()
@@ -243,7 +243,7 @@ async fn ordinary_and_record_methods_use_stock_rows_and_expected_instance_on_eve
     );
     assert_eq!(requests[6].method, "POST");
     assert!(requests[6].target.contains("/record-delete?"));
-    assert!(requests[6].body.is_empty());
+    assert!(requests[6].body.is_empty(), "{:?}", requests[6].body);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -412,7 +412,7 @@ async fn complete_partition_and_global_pages_keep_separate_scoped_continuations(
         .await
         .unwrap_err();
     let empty = kv.page("p/", Some(&cursor), 1, "partition").await.unwrap();
-    assert!(empty.keys.is_empty());
+    assert!(empty.keys.is_empty(), "{:?}", empty.keys);
     let last = kv
         .page("p/", empty.cursor.as_deref(), 1, "partition")
         .await

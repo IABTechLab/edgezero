@@ -13,6 +13,7 @@ use edgezero_adapter::cli_support::{
     self, find_manifest_upwards, find_workspace_root, path_distance, read_package_name,
 };
 use edgezero_adapter::env_file::{reject_symlink_components, reject_symlinked_target};
+use edgezero_adapter::process;
 use edgezero_adapter::registry::AdapterExecContext;
 use walkdir::WalkDir;
 
@@ -55,9 +56,8 @@ pub fn build(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<Path
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run cargo build: {err}"))?;
+    let status =
+        process::status(&mut command).map_err(|err| format!("failed to run cargo build: {err}"))?;
     if !status.success() {
         return Err(format!("cargo build failed with status {status}"));
     }
@@ -313,9 +313,8 @@ pub fn deploy(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(),
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run spin CLI: {err}"))?;
+    let status =
+        process::status(&mut command).map_err(|err| format!("failed to run spin CLI: {err}"))?;
     if !status.success() {
         return Err(format!("spin deploy failed with status {status}"));
     }
@@ -522,9 +521,8 @@ pub fn serve(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(), 
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run spin CLI: {err}"))?;
+    let status =
+        process::status(&mut command).map_err(|err| format!("failed to run spin CLI: {err}"))?;
     if !status.success() {
         return Err(format!("spin up failed with status {status}"));
     }
@@ -1309,7 +1307,7 @@ mod tests {
         // source path Cargo actually produces (`spin_server.wasm`),
         // not the scaffold-convention `demo_app_adapter_spin.wasm`.
         // The synth takes the crate name verbatim; the caller in
-        // `cli/mod.rs` is responsible for resolving it from the
+        // `cli.rs` is responsible for resolving it from the
         // Cargo.toml — this test pins the synth half of the invariant.
         let out = synthesise_spin_toml(
             "spin-server",

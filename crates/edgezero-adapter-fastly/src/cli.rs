@@ -1,6 +1,6 @@
 #![expect(
-    clippy::mod_module_files,
-    reason = "keep each adapter CLI root and its subcommands together under cli/"
+    clippy::self_named_module_files,
+    reason = "the workspace denies both contradictory module-file conventions; retain its self-named-file convention"
 )]
 #![expect(
     clippy::arbitrary_source_item_ordering,
@@ -17,12 +17,14 @@ use std::process::id as process_id;
 
 use ctor::ctor;
 use edgezero_adapter::cli_support;
-use edgezero_adapter::cli_support::run_native_cli;
+use edgezero_adapter::cli_support::{native_auth_status, run_native_cli};
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
-    Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState, AdapterExecContext,
-    AdapterExecutionTarget, AdapterPushContext, DeployOwnership, ProvisionMode, ProvisionOutcome,
-    ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry, register_adapter,
+    ActionOutcome, Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState,
+    AdapterExecContext, AdapterExecutionTarget, AdapterPushContext, BuildOutcome, DeployOutcome,
+    DeployOwnership, DeployedVersion, DeployedVersionState, GcReport, ProvisionMode,
+    ProvisionOutcome, ProvisionStores, ReadConfigEntry, ResolvedStoreId, TypedSecretEntry,
+    register_adapter,
 };
 use edgezero_adapter::scaffold::{
     AdapterBlueprint, AdapterFileSpec, CommandTemplates, DependencySpec, LoggingDefaults,
@@ -60,7 +62,7 @@ static FASTLY_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
         ".*.edgezero-lock",
         ".*.edgezero-*.tmp",
     ],
-    tool_pins: &["fastly 17.2.0", "viceroy 0.22.0"],
+    tool_pins: &["fastly 17.3.0", "viceroy 0.23.0"],
     install_notes: &[],
     id: "fastly",
     display_name: "Fastly Compute@Edge",
@@ -105,12 +107,6 @@ static FASTLY_DEPENDENCIES: &[DependencySpec] = &[
         features: &[],
     },
     DependencySpec {
-        key: "dep_edgezero_adapter_fastly",
-        repo_crate: "crates/edgezero-adapter-fastly",
-        fallback: "edgezero-adapter-fastly = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-fastly\", default-features = false }",
-        features: &[],
-    },
-    DependencySpec {
         key: "dep_edgezero_adapter_fastly_wasm",
         repo_crate: "crates/edgezero-adapter-fastly",
         fallback: "edgezero-adapter-fastly = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-fastly\", default-features = false, features = [\"fastly\"] }",
@@ -146,15 +142,15 @@ static FASTLY_FILE_SPECS: &[AdapterFileSpec] = &[
 static FASTLY_TEMPLATE_REGISTRATIONS: &[TemplateRegistration] = &[
     TemplateRegistration {
         name: "fastly_Cargo_toml",
-        contents: include_str!("../templates/Cargo.toml.hbs"),
+        contents: include_str!("templates/Cargo.toml.hbs"),
     },
     TemplateRegistration {
         name: "fastly_src_main_rs",
-        contents: include_str!("../templates/src/main.rs.hbs"),
+        contents: include_str!("templates/src/main.rs.hbs"),
     },
     TemplateRegistration {
         name: "fastly_cargo_config_toml",
-        contents: include_str!("../templates/.cargo/config.toml.hbs"),
+        contents: include_str!("templates/.cargo/config.toml.hbs"),
     },
 ];
 
@@ -253,7 +249,7 @@ impl Adapter for FastlyCliAdapter {
         action: AdapterAction,
         target: &AdapterExecutionTarget,
         args: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         if !matches!(action, AdapterAction::Build | AdapterAction::Serve) {
             return Err(format!(
                 "fastly adapter does not support pinned target action {action:?}"
@@ -307,31 +303,65 @@ impl Adapter for FastlyCliAdapter {
         context: &AdapterDeployContext,
         command_output: Option<&str>,
         exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         if context.staging {
-            return Ok(());
+            return Ok(ActionOutcome::Empty);
         }
 
         let Some(service_id) = context.service_id.as_deref() else {
-            return Ok(());
+            return Ok(ActionOutcome::Empty);
         };
         validate_service_id(service_id)?;
+        let deployed = |number| {
+            log::info!("version={number}");
+            ActionOutcome::Deploy(DeployOutcome {
+                service_id: Some(service_id.to_owned()),
+                version: Some(DeployedVersion {
+                    number,
+                    state: DeployedVersionState::Published,
+                }),
+                ..DeployOutcome::default()
+            })
+        };
         if let Some(version) = command_output.and_then(parse_fastly_version) {
-            let token = staging::require_token_with_exec(exec)?;
-            verify_version_active(
-                service_id,
-                version,
-                &token,
-                "after manifest-command deployment",
-            )?;
-            log::info!("version={version}");
-            return Ok(());
+            // The deploy command reported `version`, but until it is verified
+            // active its state is unknown; keep it so the caller can check it.
+            return Ok(staging::require_token_with_exec(exec)
+                .and_then(|token| {
+                    verify_version_active(
+                        service_id,
+                        version,
+                        &token,
+                        "after manifest-command deployment",
+                    )
+                })
+                .map_or_else(
+                    |error| {
+                        ActionOutcome::Deploy(DeployOutcome {
+                            failure: Some(error),
+                            service_id: Some(service_id.to_owned()),
+                            version: Some(DeployedVersion {
+                                number: version,
+                                state: DeployedVersionState::Unknown,
+                            }),
+                            ..DeployOutcome::default()
+                        })
+                    },
+                    |()| deployed(version),
+                ));
         }
-        staging::emit_active_version_with_token(service_id, true, &staging::require_token_with_exec(exec)?).map_err(|error| {
+        // `require_active`: a version was just activated, so "none" is an error.
+        let active = staging::emit_active_version_with_token(
+            service_id,
+            true,
+            &staging::require_token_with_exec(exec)?,
+        )
+        .map_err(|error| {
             format!(
                 "deploy succeeded but the activated version could not be resolved from the deploy output or Fastly API: {error}"
             )
-        })
+        })?;
+        Ok(active.version.map_or(ActionOutcome::Empty, deployed))
     }
 
     fn deploy(
@@ -339,13 +369,14 @@ impl Adapter for FastlyCliAdapter {
         context: &AdapterDeployContext,
         args: &[String],
         exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         if owns_managed_deploy(context) {
-            deploy_managed_with_context(context, args, exec)
+            deploy_managed_with_context(context, args, exec).map(ActionOutcome::Deploy)
         } else {
             validate_effective_deploy_service_id(context, exec)?;
             scan_reserved_deploy_args(args)?;
-            run::deploy_with_context(context, args, exec)
+            // `finalize_deploy` resolves the activated version.
+            run::deploy_with_context(context, args, exec).map(|()| ActionOutcome::Empty)
         }
     }
 
@@ -358,33 +389,42 @@ impl Adapter for FastlyCliAdapter {
         action: AdapterAction,
         args: &[String],
         ctx: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         match action {
             // `fastly profile {create|delete|list}` is the native
             // sign-in surface for Fastly Compute. EdgeZero stores no
             // credentials — this is a thin shell-out.
             AdapterAction::AuthLogin => {
                 run_native_cli("fastly", &["profile", "create"], FASTLY_INSTALL_HINT)
+                    .map(|()| ActionOutcome::Empty)
             }
             AdapterAction::AuthLogout => {
                 run_native_cli("fastly", &["profile", "delete"], FASTLY_INSTALL_HINT)
+                    .map(|()| ActionOutcome::Empty)
             }
             AdapterAction::AuthStatus => {
-                run_native_cli("fastly", &["profile", "list"], FASTLY_INSTALL_HINT)
+                native_auth_status("fastly", &["profile", "list"], FASTLY_INSTALL_HINT)
+                    .map(ActionOutcome::AuthStatus)
             }
             AdapterAction::Build => {
                 let artifact = run::build(args, ctx)?;
                 log::info!("[edgezero] Fastly build complete -> {}", artifact.display());
-                Ok(())
+                Ok(ActionOutcome::Build(BuildOutcome {
+                    artifact: Some(artifact),
+                }))
             }
-            AdapterAction::Deploy => run::deploy(args, ctx),
-            AdapterAction::Serve => run::serve(args, ctx),
+            AdapterAction::Deploy => run::deploy(args, ctx).map(|()| ActionOutcome::Empty),
+            AdapterAction::Serve => run::serve(args, ctx).map(|()| ActionOutcome::Empty),
             AdapterAction::DeployStaging => Err(
                 "Fastly staging requires typed deploy context and --application-release".to_owned(),
             ),
-            AdapterAction::EmitVersion => staging::emit_active_version(args),
-            AdapterAction::Healthcheck => staging::healthcheck(args),
-            AdapterAction::Rollback => staging::rollback(args),
+            AdapterAction::EmitVersion => {
+                staging::emit_active_version(args).map(ActionOutcome::ActiveVersion)
+            }
+            AdapterAction::Healthcheck => {
+                staging::healthcheck(args).map(ActionOutcome::Healthcheck)
+            }
+            AdapterAction::Rollback => staging::rollback(args).map(ActionOutcome::Rollback),
             other => Err(format!("fastly adapter does not support {other:?}")),
         }
     }
@@ -398,7 +438,7 @@ impl Adapter for FastlyCliAdapter {
         _push_ctx: &AdapterPushContext<'_>,
         older_than_secs: u64,
         dry_run: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<GcReport, String> {
         gc::gc_fastly_config_store(store.platform.as_str(), older_than_secs, dry_run)
     }
 
@@ -762,10 +802,6 @@ impl TempFileGuard {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop has a default; this guard uses ordinary drop"
-)]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = &self.path {

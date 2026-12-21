@@ -30,21 +30,165 @@ pub enum AdapterAction {
     /// to it, then marks it staged; other adapters return an
     /// "unsupported" error. Part of the Fastly staging lifecycle.
     DeployStaging,
-    /// Emit the deployed/active platform version in a parseable form
-    /// (`version=<N>`) so a CI action can capture it. Fastly resolves
-    /// the active service version; other adapters return
-    /// "unsupported". Companion to `Deploy` for the staging lifecycle.
+    /// Report the active platform version, which the CLI emits as
+    /// `version=<N>` so a CI action can capture it. Fastly resolves the
+    /// active service version; other adapters return "unsupported".
+    /// Companion to `Deploy` for the staging lifecycle.
     EmitVersion,
-    /// Probe a deployed version's health and exit non-zero when
-    /// unhealthy after retries. Fastly curls the domain (or its
-    /// staging IP resolved from the Fastly API); other adapters
-    /// return "unsupported".
+    /// Probe a deployed version's health. The outcome carries a `failure`
+    /// when unhealthy after retries, which the CLI turns into a non-zero
+    /// exit. Fastly curls the domain (or its staging IP resolved from the
+    /// Fastly API); other adapters return "unsupported".
     Healthcheck,
     /// Roll a service back: production activates the previous version,
     /// staging deactivates the staged version. Fastly-only; other
     /// adapters return "unsupported".
     Rollback,
     Serve,
+}
+
+/// What an [`Adapter::execute`], [`Adapter::deploy`] or
+/// [`Adapter::finalize_deploy`] call produced. The CLI renders it as the
+/// pre-existing text output or, under `--format json`, as a JSON result, so
+/// adapters report data here instead of printing it.
+///
+/// A negative result the action still measured is an `Ok` outcome that says
+/// so: an unhealthy probe or a deploy that failed after creating a version
+/// carries a `failure` message, and an unauthenticated session is
+/// [`AuthState::Unauthenticated`]. The CLI turns these into a non-zero exit.
+/// `Err` is reserved for "no result could be determined".
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ActionOutcome {
+    ActiveVersion(ActiveVersionOutcome),
+    AuthStatus(AuthStatusOutcome),
+    Build(BuildOutcome),
+    Deploy(DeployOutcome),
+    /// Nothing structured to report (login, logout, serve, a manifest
+    /// command override, or a legacy Fastly production deploy before
+    /// `finalize_deploy` resolves its version).
+    Empty,
+    Healthcheck(HealthcheckOutcome),
+    Rollback(RollbackOutcome),
+}
+
+/// Result of [`AdapterAction::EmitVersion`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveVersionOutcome {
+    pub service_id: String,
+    /// `None` when the service has no active version yet.
+    pub version: Option<u64>,
+}
+
+/// Result of [`AdapterAction::AuthStatus`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthStatusOutcome {
+    pub state: AuthState,
+}
+
+/// Session state reported by `auth status`.
+///
+/// Deliberately exhaustive (like [`ProvisionAction`] and [`StoreKind`]): the
+/// CLI maps each variant onto its versioned JSON schema, so a new variant must
+/// fail to compile there until the schema covers it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AuthState {
+    Authenticated,
+    /// The adapter has no remote auth surface (axum).
+    NotApplicable,
+    Unauthenticated {
+        /// Why the session is not authenticated.
+        reason: String,
+    },
+}
+
+/// Result of [`AdapterAction::Build`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildOutcome {
+    /// The built artifact, when the adapter knows it.
+    pub artifact: Option<PathBuf>,
+}
+
+/// Result of [`Adapter::deploy`] or [`Adapter::finalize_deploy`].
+///
+/// A deploy that fails after creating a platform version still reports it,
+/// with `failure` set, so a caller can inspect or recover that version.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeployOutcome {
+    /// `None` when the deploy succeeded; why it failed otherwise.
+    pub failure: Option<String>,
+    /// SHA-256 of the deployed package, when the adapter verified one.
+    pub package_sha256: Option<String>,
+    /// The service the deploy targeted, when the adapter resolved one.
+    pub service_id: Option<String>,
+    /// The platform version the deploy created, staged or activated, when known.
+    pub version: Option<DeployedVersion>,
+}
+
+/// A platform version a deploy created, and what happened to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeployedVersion {
+    pub number: u64,
+    pub state: DeployedVersionState,
+}
+
+/// What a deploy did with a [`DeployedVersion`].
+///
+/// Deliberately exhaustive: the CLI maps each variant onto its versioned JSON
+/// schema.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeployedVersionState {
+    /// The deploy's target draft, which the platform still shows as unlocked,
+    /// inactive and not staged.
+    Draft,
+    /// Live on the deploy's target: activated for production, the active
+    /// staging version for a staging deploy.
+    Published,
+    /// Not confirmed either way: a publish was attempted, or the readback
+    /// showed it locked, published only to the other target, not listed, or
+    /// failed, or a reported version could not be verified active.
+    Unknown,
+}
+
+/// Result of [`AdapterAction::Healthcheck`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HealthcheckOutcome {
+    /// Probes actually made.
+    pub attempts: u32,
+    pub domain: String,
+    /// `None` when healthy; why the probe is unhealthy otherwise.
+    pub failure: Option<String>,
+    pub path: String,
+    pub service_id: String,
+    pub staging: bool,
+    pub staging_ip: Option<String>,
+    /// The last HTTP status observed, if any probe got a response. curl's
+    /// `000` (no HTTP response) is `Some(0)`; the CLI's JSON result reports
+    /// it as `null`.
+    pub status_code: Option<u16>,
+    pub version: u64,
+    /// Whether `version` was verified ACTIVE before and after the probe.
+    pub version_verified: bool,
+}
+
+impl HealthcheckOutcome {
+    /// Whether the probe came back healthy.
+    #[inline]
+    #[must_use]
+    pub const fn healthy(&self) -> bool {
+        self.failure.is_none()
+    }
+}
+
+/// Result of [`AdapterAction::Rollback`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RollbackOutcome {
+    /// The re-activated version (`None` for a staging rollback).
+    pub rolled_back_to: Option<u64>,
+    pub service_id: String,
+    pub staging: bool,
+    /// The version rolled back from, or the staged version deactivated.
+    pub version: u64,
 }
 
 /// Provision dispatch mode. `Cloud` keeps today's cloud-CLI shell-out
@@ -72,14 +216,18 @@ pub struct AdapterDeployedState {
 }
 
 /// Return value of `Adapter::provision` (and `provision_typed`).
-/// `status_lines` are operator-facing; `deployed`, when `Some`,
-/// records the cloud-returned identifiers the CLI persists into
-/// `edgezero.toml`'s `[adapters.<name>.deployed]` block. Local
+/// `entries` say what provision did, one per status line, in order: the
+/// text output prints their messages and `--format json` reports them.
+/// `deployed`, when `Some`, records the cloud-returned identifiers the CLI
+/// persists into `edgezero.toml`'s `[adapters.<name>.deployed]` block. Local
 /// provision returns `deployed: None`.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct ProvisionOutcome {
     pub deployed: Option<AdapterDeployedState>,
+    /// What provision did, in order. Each entry's `message` is one line of
+    /// the text output.
+    pub entries: Vec<ProvisionEntry>,
     /// A partial-failure error. When `Some`, provision did NOT fully
     /// succeed, but `deployed` still carries the DURABLE identifiers
     /// created before the failure (e.g. Cloudflare namespaces already
@@ -88,33 +236,47 @@ pub struct ProvisionOutcome {
     /// into tracked `edgezero.toml` and not lost -- THEN propagates
     /// this error. Adapters that fully succeed leave it `None`.
     pub error: Option<String>,
-    pub status_lines: Vec<String>,
 }
 
 impl ProvisionOutcome {
-    /// Construct with status lines and no deployed writeback. This is
-    /// the common case for local-mode provision (spec §"Writeback
-    /// ownership": local returns `deployed: None`).
+    /// Construct from typed entries, with no deployed writeback.
     #[inline]
     #[must_use]
-    pub fn from_status_lines(status_lines: Vec<String>) -> Self {
+    pub fn from_entries(entries: Vec<ProvisionEntry>) -> Self {
         Self {
             deployed: None,
-            status_lines,
+            entries,
             error: None,
         }
     }
 
-    /// Construct with status lines AND cloud-returned deployed
-    /// identifiers to persist into `edgezero.toml`.
+    /// Construct with status lines and no deployed writeback; each line
+    /// becomes a [`ProvisionAction::Note`]. This is the common case for
+    /// local-mode provision (spec §"Writeback ownership": local returns
+    /// `deployed: None`).
     #[inline]
     #[must_use]
-    pub fn with_deployed(status_lines: Vec<String>, deployed: AdapterDeployedState) -> Self {
-        Self {
-            deployed: Some(deployed),
-            status_lines,
-            error: None,
-        }
+    pub fn from_status_lines(status_lines: Vec<String>) -> Self {
+        Self::from_entries(status_lines.into_iter().map(ProvisionEntry::note).collect())
+    }
+
+    /// The text output's lines: each entry's message, in order.
+    #[inline]
+    #[must_use]
+    pub fn status_lines(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect()
+    }
+
+    /// Attach cloud-returned deployed identifiers to persist into
+    /// `edgezero.toml`.
+    #[inline]
+    #[must_use]
+    pub fn with_deployed(mut self, deployed: AdapterDeployedState) -> Self {
+        self.deployed = Some(deployed);
+        self
     }
 
     /// Attach a partial-failure error while keeping the durable
@@ -249,6 +411,9 @@ pub struct AdapterDeployContext {
     pub application_release_root: Option<PathBuf>,
     /// Pinned runtime target; deployment must not rediscover source from cwd.
     pub execution_target: Option<AdapterExecutionTarget>,
+    /// Set under `--format json`, the only output that shows a failed deploy's
+    /// `version_state`. Adapters may skip a provider readback when unset.
+    pub report_version_state: bool,
     pub service_id: Option<String>,
     pub staging: bool,
     pub stores: DeployStoreIds,
@@ -328,6 +493,127 @@ pub struct ProvisionStores<'stores> {
     pub config: &'stores [ResolvedStoreId],
     pub kv: &'stores [ResolvedStoreId],
     pub secrets: &'stores [ResolvedStoreId],
+}
+
+/// One provision step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvisionEntry {
+    pub action: ProvisionAction,
+    /// The exact line the text output prints (may span several lines).
+    pub message: String,
+    /// The store the step concerns; `None` for adapter-level notes.
+    pub store: Option<ProvisionStoreRef>,
+}
+
+impl ProvisionEntry {
+    /// An entry about one declared store.
+    #[inline]
+    #[must_use]
+    pub fn for_store(
+        action: ProvisionAction,
+        kind: StoreKind,
+        store: &ResolvedStoreId,
+        message: String,
+    ) -> Self {
+        Self {
+            action,
+            message,
+            store: Some(ProvisionStoreRef {
+                kind,
+                logical: store.logical.clone(),
+                platform: store.platform.clone(),
+            }),
+        }
+    }
+
+    /// An adapter-level note that concerns no single store.
+    #[inline]
+    #[must_use]
+    pub fn note(message: String) -> Self {
+        Self {
+            action: ProvisionAction::Note,
+            message,
+            store: None,
+        }
+    }
+}
+
+/// What a provision step did (or would do, under `dry_run`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProvisionAction {
+    AlreadyPresent,
+    Created,
+    /// Provision has nothing to do for this store: the platform manages it,
+    /// or it needs manual setup the entry's message describes.
+    NotApplicable,
+    Note,
+    WouldCreate,
+}
+
+/// The store a [`ProvisionEntry`] concerns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvisionStoreRef {
+    pub kind: StoreKind,
+    /// The declared logical id.
+    pub logical: String,
+    pub platform: String,
+}
+
+/// A `[stores.<kind>]` kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreKind {
+    Config,
+    Kv,
+    Secrets,
+}
+
+/// What [`Adapter::gc_config_entries`] found and did.
+///
+/// A run whose deletes partly failed is still `Ok`: `failure` describes what
+/// failed, and the CLI turns it into a non-zero exit.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GcReport {
+    /// Entries deleted; `None` on a dry run.
+    pub deleted: Option<usize>,
+    /// Entries in the store.
+    pub entries: usize,
+    /// `None` unless a delete failed.
+    pub failure: Option<GcFailure>,
+    pub generations_planned: usize,
+    pub kept_roots: Vec<String>,
+    /// Orphan chunks planned for deletion, with their ages.
+    pub planned: Vec<GcCandidate>,
+    pub referenced_chunks: usize,
+    /// Orphans too recent for the `older_than` window.
+    pub retained_recent: usize,
+    pub roots: usize,
+    /// The platform's id for the swept store, when resolved.
+    pub store_id: Option<String>,
+    /// The human-readable report, rendered only by the text output.
+    pub text_lines: Vec<String>,
+    /// Chunk-shaped entries left untouched because they could not be proved.
+    pub unprovable: usize,
+    pub warnings: Vec<String>,
+}
+
+/// The deletes a `config gc` run could not complete.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcFailure {
+    /// The operator-facing report and recovery text.
+    pub diagnostic: String,
+    /// Keys whose delete failed (never empty).
+    pub failed: Vec<String>,
+    /// Keys left in a generation that lost a sibling to a confirmed delete.
+    pub stranded: Vec<String>,
+    /// Keys whose generation's only failure has an unknown outcome.
+    pub uncertain: Vec<String>,
+}
+
+/// One orphan chunk `config gc` would delete.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcCandidate {
+    pub age_secs: u64,
+    pub key: String,
 }
 
 impl ProvisionStores<'_> {
@@ -765,17 +1051,22 @@ pub trait Adapter: Sync + Send {
     /// provider-native passthrough in `args`.
     ///
     /// Adapters that do not need structured deploy data can use the default
-    /// dispatch to their pinned `execute_target` implementation.
+    /// dispatch to their pinned `execute_target` implementation. Report what
+    /// the deploy produced (an [`ActionOutcome::Deploy`]) or
+    /// [`ActionOutcome::Empty`].
     ///
     /// # Errors
-    /// Returns an error string when the adapter deploy fails.
+    /// Returns an error string when the deploy fails with no version to
+    /// report. A deploy that fails after creating a platform version is not
+    /// an `Err`: it returns `Ok(`[`ActionOutcome::Deploy`]`)` with `failure`
+    /// set, so the caller still sees the version.
     #[inline]
     fn deploy(
         &self,
         context: &AdapterDeployContext,
         args: &[String],
         exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         let action = if context.staging {
             AdapterAction::DeployStaging
         } else {
@@ -816,6 +1107,9 @@ pub trait Adapter: Sync + Send {
     /// typed parameter structs (e.g. `BuildArgs { manifest_root,
     /// extra_args }`) mirroring the rest of the trait.
     ///
+    /// Returns what the action produced (see [`ActionOutcome`]); the CLI
+    /// owns rendering it, so adapters report data here rather than logging it.
+    ///
     /// `ctx` carries the manifest root and the fully-resolved child
     /// environment. Adapters that spawn a vendor CLI MUST apply it
     /// (`ctx.apply(&mut cmd)`) so the registry-fallback dispatch
@@ -831,7 +1125,7 @@ pub trait Adapter: Sync + Send {
         action: AdapterAction,
         args: &[String],
         ctx: &AdapterExecContext<'_>,
-    ) -> Result<(), String>;
+    ) -> Result<ActionOutcome, String>;
 
     /// Execute against a target already selected and validated by the CLI.
     ///
@@ -847,7 +1141,7 @@ pub trait Adapter: Sync + Send {
         _action: AdapterAction,
         _target: &AdapterExecutionTarget,
         _args: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<ActionOutcome, String> {
         Err(format!(
             "adapter `{}` does not support pinned execution targets",
             self.name()
@@ -858,7 +1152,9 @@ pub trait Adapter: Sync + Send {
     ///
     /// `command_output` is present when a manifest-defined deploy command ran
     /// instead of the adapter's built-in deploy. Adapters can reconcile
-    /// provider state or emit deployment metadata from either path.
+    /// provider state or emit deployment metadata from either path. A
+    /// resolved deployment is reported as an [`ActionOutcome::Deploy`], which
+    /// takes precedence over the outcome `deploy` returned.
     ///
     /// # Errors
     /// Returns an error string when provider state cannot be finalized.
@@ -868,8 +1164,8 @@ pub trait Adapter: Sync + Send {
         _context: &AdapterDeployContext,
         _command_output: Option<&str>,
         _exec: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<ActionOutcome, String> {
+        Ok(ActionOutcome::Empty)
     }
 
     /// Reclaim chunk entries that no LIVE config pointer references.
@@ -910,7 +1206,7 @@ pub trait Adapter: Sync + Send {
         _push_ctx: &AdapterPushContext<'_>,
         _older_than_secs: u64,
         _dry_run: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<GcReport, String> {
         Err(format!(
             "adapter `{}` does not implement `config gc`",
             self.name()
@@ -1008,9 +1304,10 @@ pub trait Adapter: Sync + Send {
     }
 
     /// Provision the platform resources backing each store id the
-    /// user declared. Returns a list of human-readable
-    /// status lines the CLI logs verbatim — one line per resource
-    /// created, skipped, or that would be created under `dry_run`.
+    /// user declared. Returns a [`ProvisionOutcome`] with one entry per
+    /// resource created, skipped, or that would be created under
+    /// `dry_run`; each entry's `message` is the line the CLI's text
+    /// output prints verbatim.
     ///
     /// `manifest_root` is the directory containing the user's
     /// `edgezero.toml`. `adapter_manifest_path` and
@@ -1453,7 +1750,7 @@ mod tests {
         // own command) behaving exactly as before.
         let ctx = AdapterExecContext::new();
         assert!(ctx.cwd().is_none());
-        assert!(ctx.env().is_empty());
+        assert!(ctx.env().is_empty(), "{:?}", ctx.env());
 
         let mut command = Command::new("true");
         ctx.apply(&mut command);
@@ -1580,8 +1877,8 @@ mod tests {
             _action: AdapterAction,
             _args: &[String],
             _ctx: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<ActionOutcome, String> {
+            Ok(ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -1599,9 +1896,9 @@ mod tests {
             _action: AdapterAction,
             _args: &[String],
             _ctx: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<ActionOutcome, String> {
             HIT.store(self.hit_value, Ordering::SeqCst);
-            Ok(())
+            Ok(ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -1788,7 +2085,11 @@ mod tests {
     #[test]
     fn provision_outcome_default_is_empty() {
         let outcome = ProvisionOutcome::default();
-        assert!(outcome.status_lines.is_empty());
+        assert!(
+            outcome.status_lines().is_empty(),
+            "{:?}",
+            outcome.status_lines()
+        );
         assert!(outcome.deployed.is_none());
     }
 
@@ -1816,7 +2117,11 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert!(outcome.status_lines.is_empty());
+        assert!(
+            outcome.status_lines().is_empty(),
+            "{:?}",
+            outcome.status_lines()
+        );
         assert!(outcome.deployed.is_none());
     }
 
@@ -1844,8 +2149,16 @@ mod tests {
     fn default_validation_and_kind_methods_are_noops() {
         // `FIRST` overrides only `execute` + `name`, so every other
         // method here exercises the trait's default impl.
-        assert!(FIRST.merged_id_kinds().is_empty());
-        assert!(FIRST.single_store_kinds().is_empty());
+        assert!(
+            FIRST.merged_id_kinds().is_empty(),
+            "{:?}",
+            FIRST.merged_id_kinds()
+        );
+        assert!(
+            FIRST.single_store_kinds().is_empty(),
+            "{:?}",
+            FIRST.single_store_kinds()
+        );
         assert_eq!(
             FIRST.validate_adapter_manifest(Path::new("/tmp"), None, None, false),
             Ok(())
@@ -1890,7 +2203,11 @@ mod tests {
     #[test]
     fn execution_target_retains_ordered_defaults_without_changing_paths() {
         let empty = AdapterExecutionTarget::new(PathBuf::from("/tmp"), None, None);
-        assert!(empty.environment_defaults().is_empty());
+        assert!(
+            empty.environment_defaults().is_empty(),
+            "{:?}",
+            empty.environment_defaults()
+        );
         let defaults = vec![
             ("key".to_owned(), "first".to_owned()),
             ("KEY".to_owned(), "last".to_owned()),

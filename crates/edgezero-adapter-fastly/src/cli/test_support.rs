@@ -15,7 +15,7 @@ use super::FastlyCliAdapter;
 #[cfg(unix)]
 use crate::chunked_config::prepare_fastly_config_entries;
 #[cfg(unix)]
-use edgezero_adapter::registry::{Adapter as _, AdapterPushContext, ResolvedStoreId};
+use edgezero_adapter::registry::{Adapter as _, AdapterPushContext, GcReport, ResolvedStoreId};
 #[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
@@ -23,11 +23,11 @@ use tempfile::tempdir;
 
 /// Invoke `config gc` on the config store at `dir` via the adapter boundary.
 #[cfg(unix)]
-pub(crate) fn run_gc(
+pub(crate) fn gc_report(
     dir: &Path,
     older_than_secs: u64,
     dry_run: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<GcReport, String> {
     FastlyCliAdapter.gc_config_entries(
         dir,
         None,
@@ -37,6 +37,21 @@ pub(crate) fn run_gc(
         older_than_secs,
         dry_run,
     )
+}
+
+/// [`gc_report`]'s text lines, mirroring the CLI: a report carrying a failure
+/// is an error.
+#[cfg(unix)]
+pub(crate) fn run_gc(
+    dir: &Path,
+    older_than_secs: u64,
+    dry_run: bool,
+) -> Result<Vec<String>, String> {
+    let report = gc_report(dir, older_than_secs, dry_run)?;
+    match report.failure {
+        Some(failure) => Err(failure.diagnostic),
+        None => Ok(report.text_lines),
+    }
 }
 
 // Shared fixture names. Pinning these as consts keeps the setup-vs-assertion
@@ -331,11 +346,17 @@ pub(crate) fn entry_list_json(items: &[(String, String, String)]) -> String {
 /// An RFC-3339 stamp `secs` in the past (the shape Fastly returns).
 #[cfg(unix)]
 pub(crate) fn stamp_secs_ago(secs: u64) -> String {
-    let delta = chrono::Duration::seconds(i64::try_from(secs).unwrap_or(0));
-    let now = chrono::Utc::now();
-    now.checked_sub_signed(delta)
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration, OffsetDateTime};
+
+    let delta = Duration::seconds(i64::try_from(secs).unwrap_or(0));
+    let now = OffsetDateTime::now_utc();
+    now.checked_sub(delta)
         .unwrap_or(now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        .replace_nanosecond(0)
+        .expect("zero is a valid nanosecond")
+        .format(&Rfc3339)
+        .expect("UTC stamps format as RFC 3339")
 }
 
 /// Every chunk of `envelope` as the listing would return it: REAL keys and

@@ -8,6 +8,7 @@ use std::process::Command;
 use edgezero_adapter::cli_support::{
     self, find_manifest_upwards, find_workspace_root, path_distance, read_package_name,
 };
+use edgezero_adapter::process;
 use edgezero_adapter::registry::AdapterExecContext;
 use edgezero_core::addr;
 use edgezero_core::manifest::ManifestLoader;
@@ -243,8 +244,7 @@ fn run_cargo(
     ctx: &AdapterExecContext<'_>,
 ) -> Result<(), String> {
     let mut command = cargo_command(project, subcommand, extra_args, ctx)?;
-    let status = command
-        .status()
+    let status = process::status(&mut command)
         .map_err(|err| format!("failed to run cargo {subcommand}: {err}"))?;
     if status.success() {
         Ok(())
@@ -1111,7 +1111,7 @@ mod tests {
         );
 
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 4000)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -1120,7 +1120,7 @@ mod tests {
             resolve_subprocess_addr_from_parts(None, None, None, None, Some("0.0.0.0"), Some(3000));
 
         assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 3000)));
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]
@@ -1138,7 +1138,7 @@ mod tests {
             resolution.addr,
             SocketAddr::from((Ipv6Addr::LOCALHOST, 9000))
         );
-        assert!(resolution.warnings.is_empty());
+        assert!(resolution.warnings.is_empty(), "{:?}", resolution.warnings);
     }
 
     #[test]

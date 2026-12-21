@@ -420,7 +420,7 @@ test('localhost index publication requires registry readiness', () => {
 test('application release uses the validated standalone Node version', () => {
   const version = readFileSync(new URL('.tool-versions', root), 'utf8').match(/^nodejs\s+(\S+)/m)[1];
   const pins = [...workflow.matchAll(/^\s*node-version:\s*['"]?([0-9.]+)['"]?\s*$/gm)];
-  assert.ok(pins.length > 0, 'the standalone recipe must declare its Node version');
+  assert.equal(pins.length, 3, 'prepare, native and publish must each pin Node');
   for (const [, pin] of pins) assert.equal(pin, version);
 });
 

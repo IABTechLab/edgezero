@@ -13,6 +13,9 @@ use std::io::ErrorKind;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
 use crate::chunked_config::{
     CHUNK_KEY_INFIX, GcPointer, GcRootValue, chunk_key_generation, chunk_key_index, chunk_lengths,
     gc_classify_root, gc_verify_generation, prepare_fastly_config_entries, sha256_hex,
@@ -25,6 +28,7 @@ use super::push_cloud::{
     no_matching_store_error, redact_describe_response, redact_stderr,
     resolve_remote_config_store_id, strict_stdout,
 };
+use edgezero_adapter::registry::{GcCandidate, GcFailure, GcReport};
 
 /// The reclamation plan for `config gc`: the orphan chunk entries to delete
 /// (with their ages) plus the counts for the summary line. Produced by
@@ -220,15 +224,21 @@ fn list_config_store_entries(store_id: &str) -> Result<Vec<ConfigStoreItem>, Str
 
 /// RFC 3339 (`2026-07-13T03:27:42Z`) -> unix seconds, rounded UP on any fraction.
 ///
-/// `timestamp()` FLOORS the sub-second part, and the current time the age gate
+/// `unix_timestamp()` FLOORS the sub-second part, and the current time the age gate
 /// compares against is also floored. A creation floored DOWN makes a key look
 /// OLDER: a true age of 59.002s (created `...:42.998Z`) would compute as 60s and
 /// pass a 60s `--older-than` almost a full second early. Rounding creation UP
 /// keeps the computed age conservative -- a key never ages into deletion early.
+///
+/// The date and time must be separated by `T`, `t` or a space. `time` accepts any byte there,
+/// and a malformed listing stamp must stop GC planning rather than supply an age.
 fn parse_rfc3339_secs(raw: &str) -> Option<u64> {
-    let stamp = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
-    let secs = stamp.timestamp();
-    let rounded_up = if stamp.timestamp_subsec_nanos() > 0 {
+    if !matches!(raw.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+        return None;
+    }
+    let stamp = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
+    let secs = stamp.unix_timestamp();
+    let rounded_up = if stamp.nanosecond() > 0 {
         secs.checked_add(1)?
     } else {
         secs
@@ -254,6 +264,35 @@ fn append_kept_roots_report(out: &mut Vec<String>, kept_roots: &[String], live_c
     }
 }
 
+/// The typed `config gc` report for `plan`, before any delete runs.
+fn gc_report_for(plan: &GcPlan, entries: usize, store_id: &str, dry_run: bool) -> GcReport {
+    GcReport {
+        // A real run that finds nothing to reclaim deleted zero entries; only a
+        // dry run reports `None`.
+        deleted: (!dry_run).then_some(0),
+        entries,
+        failure: None,
+        generations_planned: plan.doomed.len(),
+        kept_roots: plan.kept_roots.clone(),
+        planned: plan
+            .doomed
+            .iter()
+            .flatten()
+            .map(|(key, age)| GcCandidate {
+                age_secs: *age,
+                key: key.clone(),
+            })
+            .collect(),
+        referenced_chunks: plan.live_count,
+        retained_recent: plan.retained_recent,
+        roots: plan.roots,
+        store_id: Some(store_id.to_owned()),
+        text_lines: Vec::new(),
+        unprovable: plan.unprovable,
+        warnings: plan.warnings.clone(),
+    }
+}
+
 /// `config gc` for Fastly: delete chunk entries that no LIVE root pointer
 /// references and that are older than the operator's `older_than_secs`.
 ///
@@ -268,7 +307,7 @@ pub(super) fn gc_fastly_config_store(
     store_name: &str,
     older_than_secs: u64,
     dry_run: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<GcReport, String> {
     // THE destructive boundary enforces its own precondition. The CLI rejects a
     // zero window too, but `gc_config_entries` is a public trait method any
     // caller can reach directly -- a safety rule that lives only in the CLI is
@@ -287,6 +326,7 @@ pub(super) fn gc_fastly_config_store(
         .ok_or_else(|| no_matching_store_error(store_name))?;
     let items = list_config_store_entries(&resolved_id)?;
     let plan = plan_gc_reclamation(&items, unix_now_secs(), older_than_secs)?;
+    let mut report = gc_report_for(&plan, items.len(), &resolved_id, dry_run);
     let GcPlan {
         doomed,
         kept_roots,
@@ -315,7 +355,8 @@ pub(super) fn gc_fastly_config_store(
     }
     if doomed_count == 0 {
         out.push("nothing to reclaim".to_owned());
-        return Ok(out);
+        report.text_lines = out;
+        return Ok(report);
     }
     if dry_run {
         // A dry-run only PLANS: list every candidate and stop. Nothing is
@@ -330,7 +371,8 @@ pub(super) fn gc_fastly_config_store(
             "dry-run: {doomed_count} orphan chunk(s) planned for deletion; re-run with \
              `--yes --older-than <dur>` (a non-zero window is required) to apply"
         ));
-        return Ok(out);
+        report.text_lines = out;
+        return Ok(report);
     }
     // Real run: `doomed_count` is the PLANNED count. Do NOT pre-print each key as
     // "deleting" -- execution stops at a generation's first failure, so some
@@ -350,9 +392,41 @@ pub(super) fn gc_fastly_config_store(
     out.push(format!(
         "reclaimed {deleted} of {doomed_count} orphan chunk entries"
     ));
+    report.deleted = Some(deleted);
     if failed.is_empty() {
-        return Ok(out);
+        report.text_lines = out;
+        return Ok(report);
     }
+    // Partial/total failure is still a REPORT (what was and was not deleted);
+    // the CLI turns `failure` into a non-zero exit.
+    let diagnostic = gc_failure_diagnostic(
+        &out,
+        doomed_count,
+        &failed,
+        &uncertain,
+        &stranded,
+        &resolved_id,
+    )?;
+    report.failure = Some(GcFailure {
+        diagnostic,
+        failed,
+        stranded,
+        uncertain,
+    });
+    report.text_lines = out;
+    Ok(report)
+}
+
+/// The operator-facing text for a `config gc` run whose deletes failed: the
+/// run's report, which deletes failed, and how to recover.
+fn gc_failure_diagnostic(
+    out: &[String],
+    doomed_count: usize,
+    failed: &[String],
+    uncertain: &[String],
+    stranded: &[String],
+    resolved_id: &str,
+) -> Result<String, String> {
     // Partial/total failure must be a non-zero exit so automation can see it.
     let mut diagnostic = format!(
         "{}\nconfig gc: {} of {doomed_count} deletes FAILED ({})",
@@ -370,7 +444,7 @@ pub(super) fn gc_fastly_config_store(
              before returning an error. Re-run `config gc`: it reclaims each affected generation \
              if it is still whole, or reports it as an unprovable fragment (\"left untouched\") if \
              a delete did commit. If reported as a fragment, remove the survivors by hand:\n{}",
-            recovery_commands(&resolved_id, &uncertain)
+            recovery_commands(resolved_id, uncertain)
         )
         .map_err(|err| format!("failed to format the gc diagnostic: {err}"))?;
     }
@@ -385,11 +459,11 @@ pub(super) fn gc_fastly_config_store(
              by hand once you are satisfied they are unreferenced:\n{}",
             stranded.len(),
             stranded.join(", "),
-            recovery_commands(&resolved_id, &stranded),
+            recovery_commands(resolved_id, stranded),
         )
         .map_err(|err| format!("failed to format the gc diagnostic: {err}"))?;
     }
-    Err(diagnostic)
+    Ok(diagnostic)
 }
 
 /// Render copy-pasteable `fastly config-store-entry delete` commands, one per
@@ -910,6 +984,20 @@ mod tests {
         assert_eq!(parse_rfc3339_secs("2026-01-01T00:00:42.000Z"), Some(whole));
     }
 
+    #[test]
+    fn parse_rfc3339_secs_accepts_only_t_or_space_between_date_and_time() {
+        let whole = parse_rfc3339_secs("2026-01-01T00:00:42Z").expect("whole");
+        for separator in 0_u8..=0x7f {
+            let raw = format!("2026-01-01{}00:00:42Z", char::from(separator));
+            let expected = matches!(separator, b'T' | b't' | b' ').then_some(whole);
+            assert_eq!(
+                parse_rfc3339_secs(&raw),
+                expected,
+                "separator {separator:#04x}"
+            );
+        }
+    }
+
     // ---------- config gc (operator-invoked reclamation) ----------
 
     /// gc never deletes a chunk the LIVE root pointer references, however old.
@@ -1110,6 +1198,73 @@ mod tests {
             !oplog_has(&oplog, &format!("delete {squatter_key}")),
             "a one-chunk 'generation' is never something this writer emitted, so it must not be \
              reclaimed even though it hashes to its own key: `{squatter_key}`; log:\n{log}"
+        );
+    }
+
+    /// `deleted` is `None` only on a dry run: a real run that finds nothing to
+    /// reclaim deleted zero entries, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn gc_report_deleted_is_zero_for_a_real_run_with_nothing_to_reclaim() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let dir = tempdir().expect("tempdir");
+        let oplog = dir.path().join("ops.log");
+        let live = gen_envelope("live");
+        let mut listing = vec![listed_root(TEST_CONFIG_ID, &live, 172_800)];
+        listing.extend(listed_generation(TEST_CONFIG_ID, &live, 172_800));
+        let fake = fake_fastly_gc(TEST_CONFIG_ID, &[], &listing, None, false, &oplog);
+        let _path = PathPrepend::new(fake.path());
+
+        let real = gc_report(dir.path(), 86_400, false).expect("gc runs");
+        assert_eq!(real.deleted, Some(0));
+        assert_eq!(real.failure, None);
+        assert_eq!(real.planned, Vec::new());
+
+        let preview = gc_report(dir.path(), 86_400, true).expect("gc runs");
+        assert_eq!(preview.deleted, None, "a dry run deletes nothing at all");
+    }
+
+    /// A failed delete is still a report: `failure` names the failed key, and
+    /// the keys whose outcome is unknown, alongside the recovery text.
+    #[cfg(unix)]
+    #[test]
+    fn gc_report_carries_a_failed_delete() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let dir = tempdir().expect("tempdir");
+        let oplog = dir.path().join("ops.log");
+        let live = gen_envelope("live");
+        let dead = gen_envelope("dead");
+        let dead_chunks = chunk_keys_of(TEST_CONFIG_ID, &dead);
+        let mut listing = vec![listed_root(TEST_CONFIG_ID, &live, 172_800)];
+        listing.extend(listed_generation(TEST_CONFIG_ID, &live, 172_800));
+        listing.extend(listed_generation(TEST_CONFIG_ID, &dead, 604_800));
+        let fake = fake_fastly_gc(
+            TEST_CONFIG_ID,
+            &[],
+            &listing,
+            Some(&dead_chunks[0]),
+            false,
+            &oplog,
+        );
+        let _path = PathPrepend::new(fake.path());
+
+        let report = gc_report(dir.path(), 86_400, false).expect("a failed delete is a report");
+        assert_eq!(report.deleted, Some(0));
+        assert_eq!(report.planned.len(), dead_chunks.len());
+        let failure = report.failure.expect("the failed delete is reported");
+        assert_eq!(failure.failed, vec![dead_chunks[0].clone()]);
+        assert!(
+            failure.stranded.is_empty(),
+            "nothing was deleted before the failure"
+        );
+        assert!(
+            !failure.uncertain.is_empty(),
+            "the failed first delete has an unknown outcome"
+        );
+        assert!(
+            failure.diagnostic.contains("unknown outcome"),
+            "{}",
+            failure.diagnostic
         );
     }
 
@@ -2324,32 +2479,36 @@ mod tests {
     #[test]
     fn gc_fails_closed_on_unreadable_timestamp() {
         let _lock = path_mutation_guard().lock().expect("guard");
-        let dir = tempdir().expect("tempdir");
-        let oplog = dir.path().join("ops.log");
 
         let live = gen_envelope("live");
         let dead = gen_envelope("dead");
         let mut listing = vec![listed_root(TEST_CONFIG_ID, &live, 3_600)];
         listing.extend(listed_generation(TEST_CONFIG_ID, &live, 3_600));
-        // An orphan whose timestamp is garbage.
-        let dead_chunks = chunk_keys_of(TEST_CONFIG_ID, &dead);
-        for key in dead_chunks {
-            listing.push((key, "not-a-timestamp".to_owned(), "X".to_owned()));
+        // An orphan whose timestamp is garbage, or an old stamp with a separator RFC 3339
+        // does not use, which would otherwise make the orphan old enough to delete.
+        let old_with_bad_separator = stamp_secs_ago(172_800).replacen('T', "_", 1);
+        for stamp in ["not-a-timestamp", old_with_bad_separator.as_str()] {
+            let dir = tempdir().expect("tempdir");
+            let oplog = dir.path().join("ops.log");
+            let mut with_orphans = listing.clone();
+            for key in chunk_keys_of(TEST_CONFIG_ID, &dead) {
+                with_orphans.push((key, stamp.to_owned(), "X".to_owned()));
+            }
+
+            let fake = fake_fastly_gc(TEST_CONFIG_ID, &[], &with_orphans, None, false, &oplog);
+            let _path = PathPrepend::new(fake.path());
+
+            let err = run_gc(dir.path(), 86_400, false).expect_err("must fail closed");
+            assert!(
+                err.contains("unreadable") && err.contains("nothing was deleted"),
+                "`{stamp}` must refuse to reclaim: {err}"
+            );
+            let log = fs::read_to_string(&oplog).unwrap_or_default();
+            assert!(
+                !log.lines().any(|line| line.starts_with("delete ")),
+                "nothing may be deleted when `{stamp}` is unreadable; log:\n{log}"
+            );
         }
-
-        let fake = fake_fastly_gc(TEST_CONFIG_ID, &[], &listing, None, false, &oplog);
-        let _path = PathPrepend::new(fake.path());
-
-        let err = run_gc(dir.path(), 86_400, false).expect_err("must fail closed");
-        assert!(
-            err.contains("unreadable") && err.contains("nothing was deleted"),
-            "must refuse to reclaim: {err}"
-        );
-        let log = fs::read_to_string(&oplog).unwrap_or_default();
-        assert!(
-            !log.lines().any(|line| line.starts_with("delete ")),
-            "nothing may be deleted when the state is unreadable; log:\n{log}"
-        );
     }
 
     /// A root whose pointer cannot be classified fails CLOSED — we cannot know

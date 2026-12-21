@@ -72,10 +72,6 @@ impl AxumTestServer {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop is unstable and conflicts with drop"
-)]
 impl Drop for AxumTestServer {
     #[inline]
     fn drop(&mut self) {
@@ -344,10 +340,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "Drop::pin_drop is unstable and conflicts with drop"
-    )]
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -508,7 +500,7 @@ mod tests {
         let _closed = timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
             .await
             .unwrap();
-        assert!(response.is_empty());
+        assert!(response.is_empty(), "{response:?}");
         assert_eq!(handlers.load(Ordering::SeqCst), 0);
         assert_eq!(middleware.load(Ordering::SeqCst), 0);
         running.shutdown().await.unwrap();
@@ -599,7 +591,7 @@ mod tests {
             acknowledge.send(()).unwrap();
             assert_eq!(read_chunk(&mut socket).await, b"second");
             assert_eq!(read_chunk(&mut socket).await, b"third");
-            assert!(read_chunk(&mut socket).await.is_empty());
+            assert_eq!(read_chunk(&mut socket).await, b"");
         })
         .await
         .unwrap();
@@ -1000,7 +992,7 @@ mod tests {
                 .await
                 .unwrap();
             if abort {
-                assert!(response.is_empty());
+                assert!(response.is_empty(), "{response:?}");
             } else {
                 assert!(response.starts_with(b"HTTP/1.1 414"));
             }
@@ -1021,7 +1013,7 @@ mod tests {
         let _closed = timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
             .await
             .unwrap();
-        assert!(response.is_empty());
+        assert!(response.is_empty(), "{response:?}");
     }
 
     #[tokio::test]

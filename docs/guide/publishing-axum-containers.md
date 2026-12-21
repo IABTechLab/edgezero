@@ -46,8 +46,8 @@ They are not runnable children in the runtime index.
 Use a new output directory and a checkout you intend to test. These commands use
 `SCAN_POLICY=report-only`, like framework packaging CI: they produce packaging
 evidence and retain the scan reports, but they do not approve a release. Without
-it, the helper defaults to the strict release policy, which also blocks on the
-fixture's inherited Rust advisories.
+it, the helper defaults to the strict release policy, which checks the entire
+prepared lockfile, including dependencies inherited from the framework.
 
 ```sh
 npm ci --prefix scripts --ignore-scripts
@@ -114,8 +114,8 @@ runs only from `workflow_dispatch` on `refs/heads/main`. Copy it as
 - `examples/container-publishing/publish.sh`
 - `scripts/test_axum_container_handoff.sh`
 
-Keep those relative locations. The helpers require Node.js 24.20.0 and jq, and the
-workflow installs the declared Node.js version. No npm dependencies are needed.
+Keep those relative locations. The workflow installs Node.js 26.15.0, the version
+tested with these helpers. They also require jq but no npm dependencies.
 Commit the app's portable dependency manifests,
 `Cargo.lock`, `.tool-versions`, Dockerfile and executable
 `.ci/test-container.sh`. The context must contain required assets and workspace

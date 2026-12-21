@@ -4,6 +4,7 @@ use crate::scaffold::{
     ResolvedDependency, ScaffoldError, register_templates, resolve_dep_line, sanitize_crate_name,
     write_tmpl,
 };
+use edgezero_adapter::process;
 use edgezero_adapter::scaffold;
 use edgezero_adapter::scaffold::AdapterBlueprint;
 use handlebars::Handlebars;
@@ -19,8 +20,8 @@ use thiserror::Error;
 
 // Update the reviewed compiler release and multi-architecture builder digest together.
 const GENERATED_RUST_BUILDER: (&str, &str) = (
-    "1.98.1",
-    "sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e",
+    "1.100.1",
+    "sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d",
 );
 const GENERATED_RUST_VERSION: &str = GENERATED_RUST_BUILDER.0;
 
@@ -268,7 +269,7 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
 
 fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     let mut deps = BTreeMap::new();
-    deps.insert("bytes".to_owned(), "bytes = \"=1.12.1\"".to_owned());
+    deps.insert("bytes".to_owned(), "bytes = \"=1.12.2\"".to_owned());
     deps.insert("anyhow".to_owned(), "anyhow = \"1\"".to_owned());
     deps.insert(
         "futures".to_owned(),
@@ -291,11 +292,10 @@ fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     );
     deps.insert(
         "worker".to_owned(),
-        "worker = { version = \"=0.8.5\", default-features = false, features = [\"http\"] }"
+        "worker = { version = \"=0.9.0\", default-features = false, features = [\"http\"] }"
             .to_owned(),
     );
     deps.insert("fastly".to_owned(), "fastly = \"=0.13.3\"".to_owned());
-    deps.insert("once_cell".to_owned(), "once_cell = \"1\"".to_owned());
     deps.insert(
         "tokio".to_owned(),
         "tokio = { version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }".to_owned(),
@@ -906,12 +906,12 @@ fn provision_all_selected_adapters(
 
 fn initialize_git_repo(out_dir: &Path) {
     log::info!("[edgezero] initializing git repository");
-    match Command::new("git")
-        .arg("init")
-        .arg("--quiet")
-        .current_dir(out_dir)
-        .status()
-    {
+    match process::status(
+        Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .current_dir(out_dir),
+    ) {
         Ok(status) if status.success() => {
             log::info!(
                 "[edgezero] initialized empty Git repository in {}/.git/",
@@ -1542,7 +1542,7 @@ git = "https://example.invalid/spin-sdk-test"
         // produces a stable file containing exactly the
         // rust-toolchain pin and a trailing newline.
         let out = build_tool_versions(&[]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
@@ -1551,8 +1551,8 @@ git = "https://example.invalid/spin-sdk-test"
         // version we tested wrangler against (the same nodejs the
         // repo's own `.tool-versions` pins).
         let out = build_tool_versions(&["cloudflare".to_owned()]);
-        assert!(out.contains("nodejs 24.20.0"), "must pin nodejs: {out}");
-        assert!(out.contains("rust 1.98.1"), "always pin rust: {out}");
+        assert!(out.contains("nodejs 26.15.0"), "must pin nodejs: {out}");
+        assert!(out.contains("rust 1.100.1"), "always pin rust: {out}");
         assert!(
             !out.contains("fastly"),
             "no fastly pin without fastly adapter: {out}"
@@ -1568,9 +1568,9 @@ git = "https://example.invalid/spin-sdk-test"
         // project doesn't end up with a fastly-CLI install
         // requirement.
         let out = build_tool_versions(&["fastly".to_owned()]);
-        assert!(out.contains("fastly 17.2.0"), "must pin fastly: {out}");
-        assert!(out.contains("viceroy 0.22.0"), "must pin viceroy: {out}");
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("fastly 17.3.0"), "must pin fastly: {out}");
+        assert!(out.contains("viceroy 0.23.0"), "must pin viceroy: {out}");
+        assert!(out.contains("rust 1.100.1"));
         assert!(
             !out.contains("nodejs"),
             "no nodejs pin without cloudflare adapter: {out}"
@@ -1583,15 +1583,15 @@ git = "https://example.invalid/spin-sdk-test"
         // needed — same as the "no adapters" shape but exercised
         // through the realistic axum-only case.
         let out = build_tool_versions(&["axum".to_owned()]);
-        assert_eq!(out, "rust 1.98.1\n");
+        assert_eq!(out, "rust 1.100.1\n");
     }
 
     #[test]
     fn build_tool_versions_pins_spin_runtime() {
         let out = build_tool_versions(&["spin".to_owned()]);
-        assert!(out.contains("rust 1.98.1"));
+        assert!(out.contains("rust 1.100.1"));
         assert!(
-            out.contains("spin 4.1.0"),
+            out.contains("spin 4.3.1"),
             "must pin the verified Spin runtime: {out}"
         );
     }
@@ -1612,11 +1612,11 @@ git = "https://example.invalid/spin-sdk-test"
         let out = build_tool_versions(&adapters);
         // Each pin appears exactly once.
         for pin in [
-            "nodejs 24.20.0",
-            "fastly 17.2.0",
-            "spin 4.1.0",
-            "viceroy 0.22.0",
-            "rust 1.98.1",
+            "nodejs 26.15.0",
+            "fastly 17.3.0",
+            "spin 4.3.1",
+            "viceroy 0.23.0",
+            "rust 1.100.1",
         ] {
             assert_eq!(
                 out.matches(pin).count(),
@@ -2161,12 +2161,17 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
         assert!(project_dir.join("Dockerfile").exists());
         assert!(project_dir.join(".dockerignore").exists());
         let dockerfile = fs::read_to_string(project_dir.join("Dockerfile")).expect("Dockerfile");
-        assert!(dockerfile.contains(&format!("ARG RUST_VERSION={GENERATED_RUST_VERSION}")));
         assert!(dockerfile.contains(&format!(
             "FROM rust:${{RUST_VERSION}}-bookworm@{} AS builder",
             GENERATED_RUST_BUILDER.1
         )));
-        assert!(build_tool_versions(&[]).contains(GENERATED_RUST_VERSION));
+        let tools = fs::read_to_string(project_dir.join(".tool-versions")).expect("tool versions");
+        let rust = tools
+            .lines()
+            .find_map(|line| line.strip_prefix("rust "))
+            .expect("generated Rust pin");
+        assert_eq!(rust, GENERATED_RUST_VERSION);
+        assert!(dockerfile.contains(&format!("ARG RUST_VERSION={rust}\n")));
         let readme = fs::read_to_string(project_dir.join("README.md")).expect("read README");
         assert!(
             readme.contains("Fastly uses the logical key")
@@ -2280,6 +2285,24 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
             workspace_cargo.contains("validator = { version ="),
             "workspace Cargo.toml must seed the validator dependency"
         );
+    }
+
+    /// The generated `clippy.toml` exempts tests, and carries the `--format
+    /// json` stdout guard.
+    fn assert_clippy_toml(project_dir: &Path) {
+        let clippy = fs::read_to_string(project_dir.join("clippy.toml")).expect("read clippy.toml");
+        assert!(clippy.contains("allow-expect-in-tests = true"));
+        for path in [
+            "std::process::Command::status",
+            "std::process::Command::spawn",
+            "std::io::stdout",
+            "std::os::unix::process::CommandExt::exec",
+        ] {
+            assert!(
+                clippy.contains(&format!("{{ path = \"{path}\"")),
+                "generated clippy.toml disallows `{path}`"
+            );
+        }
     }
 
     fn assert_scaffold_workspace(project_dir: &Path, real_git: Option<&Path>) {
@@ -2403,8 +2426,7 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
         );
         assert_scaffold_src_bin_not_ignored(project_dir, real_git);
 
-        let clippy = fs::read_to_string(project_dir.join("clippy.toml")).expect("read clippy.toml");
-        assert!(clippy.contains("allow-expect-in-tests = true"));
+        assert_clippy_toml(project_dir);
 
         // Regression: the pre-fix `fastly.toml.hbs` template shipped a
         // literal `service_id = ""` line. `write_baseline_to_disk` skips
@@ -2525,11 +2547,12 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
             return;
         };
 
-        let init = Command::new(git)
-            .args(["init", "--quiet"])
-            .current_dir(project_dir)
-            .status()
-            .expect("git init runs");
+        let init = process::status(
+            Command::new(git)
+                .args(["init", "--quiet"])
+                .current_dir(project_dir),
+        )
+        .expect("git init runs");
         assert!(init.success(), "git init failed with status {init}");
 
         // Plant the file so `git check-ignore` has a real path to
@@ -2576,7 +2599,7 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
         );
         assert!(
             cargo_toml.contains(concat!(
-                "worker = { version = \"=0.8.5\", default-features = false, ",
+                "worker = { version = \"=0.9.0\", default-features = false, ",
                 "features = [\"http\"] }",
             )),
             "generated Cloudflare adapter must use the current SDK release"
@@ -2790,17 +2813,21 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
         )
         .expect("read Cloudflare wrangler.toml");
         let parsed: toml::Value = toml::from_str(&manifest).expect("parse Wrangler manifest");
+        let date = parsed
+            .get("compatibility_date")
+            .and_then(toml::Value::as_str)
+            .expect("Cloudflare compatibility date");
         let flags = parsed
             .get("compatibility_flags")
             .and_then(toml::Value::as_array)
-            .expect("Cloudflare compatibility flags");
-        for required in [
-            "enable_request_signal",
-            "enable_weak_ref",
-            "cache_option_enabled",
+            .map_or(&[][..], Vec::as_slice);
+        for (required, default_from) in [
+            ("enable_request_signal", "2026-11-17"),
+            ("enable_weak_ref", "2025-05-05"),
+            ("cache_option_enabled", "2024-11-11"),
         ] {
             assert!(
-                flags.iter().any(|flag| flag.as_str() == Some(required)),
+                date >= default_from || flags.iter().any(|flag| flag.as_str() == Some(required)),
                 "generated Cloudflare manifest must enable {required}"
             );
         }
