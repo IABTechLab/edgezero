@@ -30,7 +30,7 @@ const SWEEP_MIN_INTERVAL_MS: i64 = 60_000;
 /// Cloudflare SQLite Durable Object backing one shard of an `EdgeZero`
 /// record-capable KV store.
 ///
-/// Re-exported by generated Cloudflare Worker crates so Wrangler can bind
+/// Exported by the wasm-bindgen shim so Wrangler can bind
 /// `class_name = "EdgeZeroRecordShard"` with `new_sqlite_classes`.
 #[wasm_bindgen]
 #[derive(Debug)]

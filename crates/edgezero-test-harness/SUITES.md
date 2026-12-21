@@ -34,16 +34,18 @@ not promoted by this instrumented-fixture evidence.
 
 ### Cloudflare record store
 
-From the repository root, with Node, Wrangler 4 and worker-build on PATH:
+The Cloudflare CI suite builds and runs this fixture after ingress. To run
+it alone from the repository root with Node and worker-build 0.9.0 on PATH,
+use the request-fidelity fixture's pinned Wrangler 4.172.1:
 
 ```sh
-cd crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-cloudflare
+fixtures="$PWD/crates/edgezero-test-harness/fixtures"
+npm ci --prefix "$fixtures/request-fidelity"
+cd "$fixtures/reusable-app/crates/fixture-cloudflare"
 worker-build --dev . -- --locked --features records
-node records.test.mjs "$(command -v wrangler)"
+node records.test.mjs "$fixtures/request-fidelity/node_modules/.bin/wrangler"
 ```
 
-Use worker-build 0.9.0 and Wrangler 4.151.3. Pass the installed
-Wrangler executable rather than a version-manager shim.
 The runner uses Wrangler's local `unstable_dev` API with persistence disabled.
 No Cloudflare account or deployed service is needed. The two intentional
 undeclared record requirements log assembly errors and must return HTTP 500.

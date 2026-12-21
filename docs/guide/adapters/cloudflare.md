@@ -148,7 +148,12 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
 ```
 
 This path takes bindings verbatim and does not resolve `EDGEZERO__STORES__*`
-selectors, so prefer `run_app` unless you are mocking a backend.
+selectors. Manual `with_kv` uses the literal store name `default` without a record
+layout. It shares data with a registry store only when that store resolves to
+`default` in the same namespace and has no layout. Setting the manifest default
+to `sessions` does not select that store here. Use `run_app` for named or record
+stores. A missing or wrong binding (including an old Workers KV binding) logs a
+warning once and leaves KV unavailable unless you use `require_kv()` to fail dispatch.
 `run_app` delegates to the public `dispatch_app::<A>` registry-aware path.
 Use [application retention](#retaining-an-application) with that function when the
 caller owns a prebuilt app and wants fresh per-request store bindings.
@@ -443,6 +448,34 @@ conditional writes, [declare a record layout](/guide/kv-records). Changing the
 store name or layout selects different objects. Values are limited to 1 MiB.
 Follow listing cursors even through empty pages: a complete ordinary listing
 visits all 64 shards.
+
+### Upgrading from Workers KV
+
+**Breaking change:** After deployment, every application KV ID reads from Durable
+Objects, including IDs without a record layout. A new store starts empty. Neither
+a successful provision nor an existing Workers KV binding means the data was copied.
+Configuration still uses Workers KV.
+
+1. Before deploying, inventory and back up the old namespaces and their primary
+   and preview IDs. Match `[[kv_namespaces]]` by the resolved binding name and
+   `[adapters.cloudflare.deployed]` maps by logical ID. Check environment overrides.
+   Verify config targets **before `config push`**: a matching ID or binding could
+   reuse an old application namespace. Use a separate, verified config namespace.
+   Provision can warn about overlap but cannot determine historical ownership.
+2. Decide whether to start empty or copy the data yourself. For a copy, plan a
+   write pause or reconciliation and a rollback window. Check for values over
+   1 MiB: Cloudflare rejects them with `KvError::LimitExceeded` (503 via `EdgeError`)
+   even when they fit the portable 25 MiB limit. Update any manual wiring as above;
+   the old `key_value_store::CloudflareKvStore` is no longer available.
+3. Preview `provision --adapter cloudflare --local --dry-run`, run local provision,
+   then preview and run cloud provision. Check the shared binding and SQLite
+   migration above. Keep `EDGEZERO_RECORD_SHARDS` free of conflicting bindings
+   while the Durable Object binding remains, even after removing `[stores.kv]`.
+4. Deploy to the target Worker, populate the new stores if needed and verify
+   reads, writes and pagination before switching traffic. After verification and
+   the rollback window, remove only confirmed obsolete application bindings and
+   corresponding tracked `kv_namespaces` and `preview_kv_namespaces` entries.
+   Keep config mappings and Durable Object migration history intact.
 
 ### Migrating existing namespace IDs
 

@@ -240,32 +240,78 @@ pub(super) fn upsert_kv_namespace(path: &Path, binding: &str, id: &str) -> Resul
     Ok(())
 }
 
+// Wrangler accepts both arrays of tables and arrays of inline tables.
+fn has_binding(entries: Option<&toml_edit::Item>, field: &str, name: &str) -> bool {
+    entries.is_some_and(|items| {
+        (0..)
+            .map_while(|index: usize| items.get(index))
+            .any(|entry| entry.get(field).and_then(toml_edit::Item::as_str) == Some(name))
+    })
+}
+
+// Inspect the original document: new config bindings are not evidence of a cutover.
+// Neither source records the old store kind, so overlap is not proof of ownership.
+pub(super) fn prepare_application_kv(
+    doc: &mut toml_edit::DocumentMut,
+    wrangler_path: &Path,
+    stores: &ProvisionStores<'_>,
+    deployed: Option<&AdapterDeployedState>,
+) -> Result<Vec<String>, String> {
+    if stores.kv.is_empty() {
+        let bindings = doc
+            .get("durable_objects")
+            .and_then(|table| table.get("bindings"));
+        if has_binding(bindings, "name", SHARD_BINDING) {
+            validate_record_binding(doc, stores)?;
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut warnings = Vec::new();
+    for store in stores.kv {
+        let tracked = deployed.is_some_and(|state| {
+            ["kv_namespaces", "preview_kv_namespaces"]
+                .iter()
+                .any(|key| {
+                    state
+                        .sub_tables
+                        .get(*key)
+                        .is_some_and(|ids| ids.contains_key(&store.logical))
+                })
+        });
+        let bound = has_binding(doc.get("kv_namespaces"), "binding", &store.platform);
+        if !tracked && !bound {
+            continue;
+        }
+        warnings.push(format!(
+            "warning: application KV `{}` now uses Durable Objects. Existing Workers KV data is not migrated or read by application KV. Back it up and verify the cutover before deploying.",
+            store.logical,
+        ));
+        for config in stores.config {
+            if (tracked && config.logical == store.logical)
+                || (bound && config.platform == store.platform)
+            {
+                warnings.push(format!(
+                    "warning: config `{}` may reuse this namespace; verify its target before `config push`.",
+                    config.logical,
+                ));
+            }
+        }
+    }
+    upsert_record_durable_object_in_doc(doc, wrangler_path, stores)?;
+    Ok(warnings)
+}
+
 fn validate_record_binding(
     doc: &toml_edit::DocumentMut,
     stores: &ProvisionStores<'_>,
 ) -> Result<(), String> {
-    use toml_edit::Item;
-
     let resolved_collision = stores
         .config
         .iter()
         .chain(stores.secrets)
         .any(|store| store.platform == SHARD_BINDING);
-    let existing_kv = doc.get("kv_namespaces").is_some_and(|item| {
-        item.as_array_of_tables().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|table| table.get("binding").and_then(Item::as_str) == Some(SHARD_BINDING))
-        }) || item.as_array().is_some_and(|entries| {
-            entries.iter().any(|table| {
-                table
-                    .as_inline_table()
-                    .and_then(|entry| entry.get("binding"))
-                    .and_then(toml_edit::Value::as_str)
-                    == Some(SHARD_BINDING)
-            })
-        })
-    });
+    let existing_kv = has_binding(doc.get("kv_namespaces"), "binding", SHARD_BINDING);
     if resolved_collision
         || existing_kv
         || doc
@@ -409,30 +455,26 @@ fn upsert_record_durable_object_in_doc(
     Ok(())
 }
 
-/// Upsert the record-store Durable Object binding and SQLite migration into
-/// `wrangler.toml` on disk.
-pub(super) fn upsert_record_durable_object_file(
-    wrangler_path: &Path,
-    stores: &ProvisionStores<'_>,
-    dry_run: bool,
-) -> Result<(), String> {
-    use toml_edit::DocumentMut;
-
+pub(super) fn read_wrangler(wrangler_path: &Path) -> Result<toml_edit::DocumentMut, String> {
     let raw = fs::read_to_string(wrangler_path)
         .map_err(|err| format!("failed to read {}: {err}", wrangler_path.display()))?;
-    let mut doc: DocumentMut = raw.parse().map_err(|_err| {
+    raw.parse().map_err(|_err| {
         format!(
             "failed to parse {} (parse details redacted)",
             wrangler_path.display()
         )
-    })?;
+    })
+}
+
+pub(super) fn upsert_record_durable_object_file(
+    wrangler_path: &Path,
+    stores: &ProvisionStores<'_>,
+) -> Result<(), String> {
+    // Re-read after cloud provision has written any newly created config bindings.
+    let mut doc = read_wrangler(wrangler_path)?;
     upsert_record_durable_object_in_doc(&mut doc, wrangler_path, stores)?;
-    if dry_run {
-        return Ok(());
-    }
     fs::write(wrangler_path, doc.to_string())
-        .map_err(|err| format!("failed to write {}: {err}", wrangler_path.display()))?;
-    Ok(())
+        .map_err(|err| format!("failed to write {}: {err}", wrangler_path.display()))
 }
 
 /// Local-mode provision arm: rewrite `[[kv_namespaces]]` entries in
@@ -469,8 +511,6 @@ pub(super) fn provision(
     deployed: Option<&AdapterDeployedState>,
     dry_run: bool,
 ) -> Result<ProvisionOutcome, String> {
-    use toml_edit::DocumentMut;
-
     // `build_dev_vars_lines` upper-cases each logical id into an
     // `EDGEZERO__STORES__<KIND>__<LOGICAL>__NAME` line; ids differing
     // only by case would collapse onto one variable and `env_file`'s
@@ -485,15 +525,7 @@ pub(super) fn provision(
             wrangler_path.display()
         ));
     }
-    let raw = fs::read_to_string(&wrangler_path)
-        .map_err(|err| format!("failed to read {}: {err}", wrangler_path.display()))?;
-    let mut doc: DocumentMut = raw.parse().map_err(|_err| {
-        format!(
-            "failed to parse {} (parse details redacted)",
-            wrangler_path.display()
-        )
-    })?;
-
+    let mut doc = read_wrangler(&wrangler_path)?;
     let mut status_lines =
         provision_local_wrangler_entries(&mut doc, &wrangler_path, stores, deployed)?;
 
@@ -548,7 +580,7 @@ fn provision_local_wrangler_entries(
     stores: &ProvisionStores<'_>,
     deployed: Option<&AdapterDeployedState>,
 ) -> Result<Vec<String>, String> {
-    let mut status_lines = Vec::new();
+    let mut status_lines = prepare_application_kv(doc, wrangler_path, stores, deployed)?;
     for store in stores.config {
         // Lookups use LOGICAL id.
         let deployed_id = deployed
@@ -591,7 +623,6 @@ fn provision_local_wrangler_entries(
         ));
     }
     if !stores.kv.is_empty() {
-        upsert_record_durable_object_in_doc(doc, wrangler_path, stores)?;
         status_lines.push(format!(
             "cloudflare: durable object binding `{}` -> class `{RECORD_SHARD_CLASS_NAME}` (SQLite migration `{RECORD_MIGRATION_TAG}`) in {}",
             SHARD_BINDING,

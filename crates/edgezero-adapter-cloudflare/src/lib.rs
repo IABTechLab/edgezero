@@ -3,7 +3,7 @@
     all(feature = "cloudflare", target_arch = "wasm32"),
     expect(
         clippy::pub_use,
-        reason = "re-export Cloudflare record store and Durable Object class at the crate root for generated Worker templates"
+        reason = "expose the Cloudflare record store and Durable Object class at the crate root"
     )
 )]
 

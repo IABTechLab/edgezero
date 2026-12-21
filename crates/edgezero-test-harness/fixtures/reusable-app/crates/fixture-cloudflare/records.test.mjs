@@ -25,6 +25,7 @@ test("SQLite Durable Object record store", async (t) => {
     return body;
   }
 
+  assert.equal(await request("/records/manual"), "manual-ok");
   assert.equal(await request("/records/contract"), "contract-ok");
   assert.equal(await request("/records/faults"), "faults-ok");
   for (const path of ["/records/undeclared", "/records/undeclared-retained"]) {

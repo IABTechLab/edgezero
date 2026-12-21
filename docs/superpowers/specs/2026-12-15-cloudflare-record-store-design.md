@@ -72,7 +72,7 @@ flowchart TD
    - Both must either be ordinary-only, or both must declare the exact same `(layout_id, layout_version)`.
    - An ordinary alias sharing a backing `<store_name>` with a record-required ID fails construction loudly (`KvError::Validation`), matching `docs/guide/kv-records.md`.
 4. **Probe-free binding validation (R11)**: A declared ordinary store opens on first use and caches the result only for this request. Record requirements open during assembly. Opening `CloudflareRecordStore` validates that the DO namespace binding exists on `env` and exposes callable `idFromName` and `get` methods, without issuing a mutating probe or instantiating a DO. A missing binding or a Workers KV namespace bound in its place fails with `KvError::OpenFailed` (never downgraded to Workers KV).
-5. Manual `with_kv(binding)` opens a Durable Object namespace for the default store and respects required vs optional binding errors.
+5. Manual `with_kv(binding)` opens a Durable Object namespace for the literal ordinary store `default`, independent of manifest selectors and layouts. It respects required vs optional binding errors.
 
 ## Storage schema and shard behavior (`cf-rows-v1`)
 
@@ -167,7 +167,7 @@ Provisioning reads only the existing `[stores.kv]` declaration. Local and cloud 
 
 ### Implementation sequence
 
-1. Remove the selector and the Workers KV application adapter. Use one store for manual and registry dispatch.
+1. Remove the selector and the Workers KV application adapter. Use the same store implementation for manual and registry dispatch; data sharing requires the same namespace, resolved store name and layout.
 2. Provision the following binding and migration once when application KV is declared. Check collisions before creating configuration namespaces.
 
    ```toml

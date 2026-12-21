@@ -100,7 +100,7 @@ pub(crate) struct Stores {
 ///
 /// ```rust,ignore
 /// CloudflareService::new(&app)
-///     .with_kv("sessions").require_kv()
+///     .with_kv("EDGEZERO_RECORD_SHARDS").require_kv()
 ///     .with_config("app_config")
 ///     .with_secrets()
 ///     .dispatch(req, env, ctx).await
@@ -251,10 +251,10 @@ impl<'app> CloudflareService<'app> {
         self
     }
 
-    /// Open the shard Durable Object namespace `binding` for the default store and inject its
-    /// handle. Non-required by default: an absent binding logs
-    /// once and dispatch continues. Pair with `require_kv()` when
-    /// the manifest declares `[stores.kv]`.
+    /// Open the Durable Object namespace `binding` for the literal ordinary store
+    /// `default`, not the manifest default. Use `run_app` or `dispatch_app` for
+    /// resolved names and record layouts. A missing or invalid binding logs once
+    /// and dispatch continues without KV unless paired with `require_kv()`.
     #[must_use]
     #[inline]
     pub fn with_kv<S>(mut self, binding: S) -> Self

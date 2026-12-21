@@ -63,7 +63,7 @@ impl<const UNDECLARED: bool> Hooks for RecordsApp<UNDECLARED> {
         *MANIFEST.get_or_init(|| {
             Manifest::from_baked_json(
                 r#"{
-            "stores":{"kv":{"ids":["identity","cache"],"default":"cache"}}
+            "stores":{"kv":{"ids":["identity","cache","default"],"default":"cache"}}
         }"#,
             )
         })
@@ -80,7 +80,7 @@ impl<const UNDECLARED: bool> Hooks for RecordsApp<UNDECLARED> {
     fn stores() -> StoresMetadata {
         StoresMetadata {
             kv: Some(StoreMetadata {
-                ids: &["identity", "cache"],
+                ids: &["identity", "cache", "default"],
                 default: "cache",
             }),
             ..StoresMetadata::default()
@@ -98,10 +98,51 @@ fn write(mode: RecordWriteMode) -> RecordWrite<'static> {
 }
 
 #[action]
+async fn manual(ctx: RequestContext) -> Result<String, EdgeError> {
+    let kv = ctx.kv_store_default().unwrap();
+    assert!(matches!(
+        kv.require_records(),
+        Err(KvError::Unsupported { .. })
+    ));
+    kv.put_bytes("manual", b"ordinary".as_slice().into())
+        .await?;
+    Ok("manual-ok".to_owned())
+}
+
+#[action]
 async fn contract(ctx: RequestContext) -> Result<String, EdgeError> {
     let kv = ctx.kv_store("identity").unwrap();
     assert_record_contract(&kv, "group/").await;
-    let cache = ctx.kv_store("cache").unwrap();
+    // Manual wiring uses the literal name "default", not the manifest default.
+    let named = ctx.kv_store("default").unwrap();
+    assert_eq!(
+        named.get_bytes("manual").await?.unwrap().as_ref(),
+        b"ordinary"
+    );
+    let cache = ctx.kv_store_default().unwrap();
+    assert!(!cache.exists("manual").await?);
+
+    let limit = 1024 * 1024;
+    let value = vec![42; limit];
+    cache.put_bytes("limit", value.clone().into()).await?;
+    for error in [
+        cache
+            .put_bytes("limit", vec![0; limit + 1].into())
+            .await
+            .unwrap_err(),
+        cache
+            .put_bytes_with_ttl("limit", vec![0; limit + 1].into(), Duration::from_secs(60))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, KvError::LimitExceeded { .. }));
+        assert_eq!(
+            EdgeError::from(error).status(),
+            edgezero_core::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(cache.get_bytes("limit").await?.unwrap().as_ref(), value);
+    }
+    cache.delete("limit").await?;
     let keys = ["key", "keys", "key/文"];
     for key in keys {
         cache
@@ -311,6 +352,18 @@ async fn faults(env: &Env) -> Result<(), KvError> {
 
 pub async fn dispatch(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
     match req.path().as_str() {
+        "/records/manual" => {
+            let app = App::new(
+                RouterService::builder()
+                    .get("/records/manual", manual)
+                    .build(),
+            );
+            edgezero_adapter_cloudflare::request::CloudflareService::new(&app)
+                .with_kv("EDGEZERO_RECORD_SHARDS")
+                .require_kv()
+                .dispatch(req, env, ctx)
+                .await
+        }
         "/records/faults" => {
             faults(&env).await.unwrap();
             Response::ok("faults-ok")
