@@ -5,6 +5,10 @@
 //! `node scripts/run_native_celld_integration.mjs`, an explicit official
 //! `CELLD_BIN`, Node.js and OpenSSL. The app trusts the fixture certificate
 //! through `SSL_CERT_FILE`.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(test)]
 #[cfg(unix)]

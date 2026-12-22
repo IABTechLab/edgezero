@@ -1504,6 +1504,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test spawns a helper process with inherited stdio; the `--format json` stdout policy does not apply"
+    )]
     fn named_pipe_is_rejected_without_waiting_for_a_writer() -> Result<(), Box<dyn Error>> {
         use std::process::Command;
         let root = tempfile::tempdir()?;
