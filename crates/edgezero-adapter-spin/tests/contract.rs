@@ -41,7 +41,6 @@ mod tests {
     #[cfg(feature = "test-utils")]
     use crate::request_support::deadline_body_releases_source;
     use bytes::Bytes;
-    use edgezero_adapter_spin::context::SpinRequestContext;
     use edgezero_core::app::App;
     #[cfg(feature = "test-utils")]
     use edgezero_core::app::Hooks;
@@ -66,6 +65,7 @@ mod tests {
         BoundSecretStore, ConfigRegistry, ConfigStoreBinding, KvRegistry, SecretRegistry,
     };
     use edgezero_core::time::{Deadline, MonotonicClock};
+    #[cfg(feature = "test-utils")]
     use futures::executor::block_on;
     use futures::stream;
     use std::sync::Arc;
@@ -401,23 +401,6 @@ mod tests {
         app
     }
 
-    #[test]
-    fn context_default_is_empty() {
-        let ctx = SpinRequestContext {
-            client_addr: None,
-            full_url: None,
-        };
-        assert!(ctx.client_addr.is_none(), "client_addr defaults to None");
-        assert!(ctx.full_url.is_none(), "full_url defaults to None");
-    }
-
-    #[test]
-    fn build_test_app_creates_valid_router() {
-        // Smoke test: ensure the router builds without panicking and that
-        // the test helpers are usable for future integration tests.
-        let _app = build_test_app();
-    }
-
     #[cfg(feature = "test-utils")]
     #[test]
     fn deadline_body_releases_source_when_timeout_is_emitted() {
@@ -425,8 +408,8 @@ mod tests {
     }
 
     #[cfg(feature = "test-utils")]
-    #[test]
-    fn unbound_record_requirement_answers_a_server_error() {
+    #[tokio::test]
+    async fn unbound_record_requirement_answers_a_server_error() {
         use edgezero_adapter_spin::outbound::test_support::dispatch_ingress_with;
         use edgezero_core::RecordKeyLayout;
         use edgezero_core::http::{Method, Uri};
@@ -458,13 +441,14 @@ mod tests {
         let mut app = build_test_app();
         app.require_record_store("identity", Layout).unwrap();
         // No record registry is wired, so every route answers 500 before routing.
-        let mut envelope = block_on(dispatch_ingress_with(
+        let mut envelope = dispatch_ingress_with(
             &app,
             Method::GET,
             Uri::from_static("/uri"),
             || Ok(stream::empty::<Result<Bytes, IoError>>()),
             Ok,
-        ))
+        )
+        .await
         .expect("response");
         assert_eq!(
             envelope.response_mut().status(),
@@ -510,8 +494,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn router_dispatches_get_and_returns_response() {
+    #[tokio::test]
+    async fn router_dispatches_get_and_returns_response() {
         let app = build_test_app();
         let request = request_builder()
             .method("GET")
@@ -519,7 +503,7 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let response = block_on(app.router().oneshot(request)).expect("response");
+        let response = app.router().oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK, "status OK");
         assert_eq!(
@@ -529,8 +513,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn router_dispatches_post_with_body() {
+    #[tokio::test]
+    async fn router_dispatches_post_with_body() {
         let app = build_test_app();
         let request = request_builder()
             .method("POST")
@@ -538,7 +522,7 @@ mod tests {
             .body(Body::from(b"echo-payload".to_vec()))
             .expect("request");
 
-        let response = block_on(app.router().oneshot(request)).expect("response");
+        let response = app.router().oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK, "status OK");
         assert_eq!(
@@ -548,8 +532,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn router_dispatches_streaming_route() {
+    #[tokio::test]
+    async fn router_dispatches_streaming_route() {
         let app = build_test_app();
         let request = request_builder()
             .method("GET")
@@ -557,25 +541,25 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let response = block_on(app.router().oneshot(request)).expect("response");
+        let response = app.router().oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK, "status OK");
 
         let (_, body) = response.into_parts();
         let mut stream = body.into_stream().expect("should be a stream");
-        let collected = block_on(async {
+        let collected = {
             use futures::StreamExt as _;
             let mut out = Vec::new();
             while let Some(chunk) = stream.next().await {
                 out.extend_from_slice(&chunk.expect("chunk"));
             }
             out
-        });
+        };
         assert_eq!(collected, b"chunk-1chunk-2", "chunks concatenated");
     }
 
-    #[test]
-    fn config_store_reads_value_from_handler() {
+    #[tokio::test]
+    async fn config_store_reads_value_from_handler() {
         let app = build_test_app();
         let mut request = request_builder()
             .method("GET")
@@ -599,7 +583,7 @@ mod tests {
             },
         ));
 
-        let response = block_on(app.router().oneshot(request)).expect("response");
+        let response = app.router().oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK, "status OK");
         assert_eq!(
@@ -609,8 +593,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn kv_store_reads_value_from_handler() {
+    #[tokio::test]
+    async fn kv_store_reads_value_from_handler() {
         let app = build_test_app();
         let mut request = request_builder()
             .method("GET")
@@ -625,7 +609,7 @@ mod tests {
             .extensions_mut()
             .insert(KvRegistry::single_id("default".to_owned(), handle));
 
-        let response = block_on(app.router().oneshot(request)).expect("response");
+        let response = app.router().oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK, "status OK");
         assert_eq!(
@@ -635,8 +619,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn secret_store_reads_value_from_handler() {
+    #[tokio::test]
+    async fn secret_store_reads_value_from_handler() {
         let app = build_test_app();
         let mut request = request_builder()
             .method("GET")
@@ -654,7 +638,7 @@ mod tests {
             BoundSecretStore::new(handle, "default".to_owned()),
         ));
 
-        let response = block_on(app.router().oneshot(request)).expect("response");
+        let response = app.router().oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK, "status OK");
         assert_eq!(
@@ -664,8 +648,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn missing_store_handles_return_absent_values_in_handler() {
+    #[tokio::test]
+    async fn missing_store_handles_return_absent_values_in_handler() {
         let app = build_test_app();
 
         let config_req = request_builder()
@@ -674,7 +658,9 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         assert_eq!(
-            block_on(app.router().oneshot(config_req))
+            app.router()
+                .oneshot(config_req)
+                .await
                 .expect("response")
                 .body()
                 .as_bytes()
@@ -689,7 +675,9 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         assert_eq!(
-            block_on(app.router().oneshot(kv_req))
+            app.router()
+                .oneshot(kv_req)
+                .await
                 .expect("response")
                 .body()
                 .as_bytes()
@@ -704,7 +692,9 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         assert_eq!(
-            block_on(app.router().oneshot(secret_req))
+            app.router()
+                .oneshot(secret_req)
+                .await
                 .expect("response")
                 .body()
                 .as_bytes()
@@ -752,22 +742,23 @@ mod tests {
 
         use super::*;
 
-        #[test]
-        fn geo_managed_dispatch_ignores_forged_extensions() {
+        #[tokio::test]
+        async fn geo_managed_dispatch_ignores_forged_extensions() {
             let app = build_test_app();
-            let response = block_on(dispatch_ingress_stream_with_timer(
+            let response = dispatch_ingress_stream_with_timer(
                 &app,
                 Method::GET,
                 "http://example.com/uri".parse().expect("URI"),
                 empty::<Result<Bytes, io::Error>>(),
                 |_remaining| pending::<()>(),
-            ))
+            )
+            .await
             .expect("Spin admitted dispatch");
             assert_eq!(captured_body(response).as_ref(), b"http://example.com/uri");
         }
 
-        #[test]
-        fn admission_abort() {
+        #[tokio::test]
+        async fn admission_abort() {
             let source_calls = Arc::new(AtomicUsize::new(0));
             let observed_source_calls = Arc::clone(&source_calls);
             let delivery_calls = Arc::new(AtomicUsize::new(0));
@@ -775,7 +766,7 @@ mod tests {
             let mut app = App::new(RouterService::builder().build());
             app.set_ingress_admission_policy(|_| AdmissionDecision::Abort);
 
-            let error = block_on(dispatch_ingress_with(
+            let error = dispatch_ingress_with(
                 &app,
                 Method::POST,
                 "/missing".parse().expect("URI"),
@@ -787,7 +778,8 @@ mod tests {
                     observed_delivery_calls.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
-            ))
+            )
+            .await
             .expect_err("abort must return a platform error");
 
             assert!(error.to_string().contains("ingress admission aborted"));
@@ -837,8 +829,8 @@ mod tests {
             result
         }
 
-        #[test]
-        fn outbound_clock_controls_preflight_elapsed_and_backwards_failure() {
+        #[tokio::test]
+        async fn outbound_clock_controls_preflight_elapsed_and_backwards_failure() {
             let start = MonotonicInstant::now();
             let completed = start
                 .checked_add(Duration::from_millis(9))
@@ -854,12 +846,11 @@ mod tests {
                     .checked_add(Duration::from_secs(1))
                     .expect("cutoff instant"),
             );
-            let forward_results = block_on(
-                forward_client
-                    .start_batch_until(vec![forward_request], observation_cutoff)
-                    .collect(),
-            )
-            .expect("valid batch driver");
+            let forward_results = forward_client
+                .start_batch_until(vec![forward_request], observation_cutoff)
+                .collect()
+                .await
+                .expect("valid batch driver");
             assert_eq!(
                 forward_results.termination(),
                 edgezero_core::OutboundBatchTermination::Completed
@@ -881,12 +872,11 @@ mod tests {
             let backwards_request = OutboundRequest::get("https://example.com/")
                 .expect("request")
                 .stream_response();
-            let backwards_results = block_on(
-                backwards_client
-                    .start_batch_until(vec![backwards_request], observation_cutoff)
-                    .collect(),
-            )
-            .expect("valid batch driver");
+            let backwards_results = backwards_client
+                .start_batch_until(vec![backwards_request], observation_cutoff)
+                .collect()
+                .await
+                .expect("valid batch driver");
             assert_eq!(
                 backwards_results.termination(),
                 edgezero_core::OutboundBatchTermination::Completed
@@ -900,20 +890,19 @@ mod tests {
             ));
         }
 
-        #[test]
-        fn expired_observation_cutoff_leaves_slot_unresolved() {
+        #[tokio::test]
+        async fn expired_observation_cutoff_leaves_slot_unresolved() {
             let now = MonotonicInstant::now();
             let client = HttpClient::with_client(SpinOutboundClient::with_time(preflight_time(
                 MonotonicClock::new(move || now),
             )));
             let request = OutboundRequest::get("https://example.com/").expect("request");
 
-            let results = block_on(
-                client
-                    .start_batch_until(vec![request], Deadline::at_instant(now))
-                    .collect(),
-            )
-            .expect("valid batch driver");
+            let results = client
+                .start_batch_until(vec![request], Deadline::at_instant(now))
+                .collect()
+                .await
+                .expect("valid batch driver");
 
             assert_eq!(
                 results.termination(),
@@ -925,8 +914,8 @@ mod tests {
             ));
         }
 
-        #[test]
-        fn batch_preserves_three_preflight_slots_in_input_order() {
+        #[tokio::test]
+        async fn batch_preserves_three_preflight_slots_in_input_order() {
             let now = MonotonicInstant::now();
             let client = HttpClient::with_client(SpinOutboundClient::with_time(preflight_time(
                 MonotonicClock::new(move || now),
@@ -941,18 +930,17 @@ mod tests {
                 .expect("GET request")
                 .body(Body::stream(stream::iter([Bytes::new()])));
 
-            let results = block_on(
-                client
-                    .start_batch_until(
-                        vec![streamed_upload, streamed_response, method_error],
-                        Deadline::at_instant(
-                            now.checked_add(Duration::from_secs(1))
-                                .expect("cutoff instant"),
-                        ),
-                    )
-                    .collect(),
-            )
-            .expect("valid batch driver");
+            let results = client
+                .start_batch_until(
+                    vec![streamed_upload, streamed_response, method_error],
+                    Deadline::at_instant(
+                        now.checked_add(Duration::from_secs(1))
+                            .expect("cutoff instant"),
+                    ),
+                )
+                .collect()
+                .await
+                .expect("valid batch driver");
             assert_eq!(
                 results.termination(),
                 edgezero_core::OutboundBatchTermination::Completed
@@ -982,8 +970,8 @@ mod tests {
             );
         }
 
-        #[test]
-        fn router_state_client_overrides_adapter_default() {
+        #[tokio::test]
+        async fn router_state_client_overrides_adapter_default() {
             for state in [true, false] {
                 let start = MonotonicInstant::now();
                 let calls = Arc::new(AtomicUsize::new(0));
@@ -1022,12 +1010,13 @@ mod tests {
                     router
                 };
                 let app = App::new(configured.build());
-                let response = block_on(dispatch_ingress_stream(
+                let response = dispatch_ingress_stream(
                     &app,
                     Method::GET,
                     "/client".parse().expect("URI"),
                     empty::<Result<Bytes, io::Error>>(),
-                ))
+                )
+                .await
                 .expect("native dispatch");
                 let captured = capture_response(response);
                 assert_eq!(captured.status(), StatusCode::OK);
@@ -1036,22 +1025,21 @@ mod tests {
             }
         }
 
-        #[test]
-        fn zero_connect_timeout_rejects_before_transport() {
+        #[tokio::test]
+        async fn zero_connect_timeout_rejects_before_transport() {
             use edgezero_core::outbound::test_support::check_zero_connect_timeout_preflight;
 
-            block_on(check_zero_connect_timeout_preflight(
-                SpinOutboundClient::with_time,
-            ))
-            .expect("zero connect timeout conformance");
+            check_zero_connect_timeout_preflight(SpinOutboundClient::with_time)
+                .await
+                .expect("zero connect timeout conformance");
         }
 
-        #[test]
-        fn unsupported_optimizer_precedes_expiry_without_transport() {
+        #[tokio::test]
+        async fn unsupported_optimizer_precedes_expiry_without_transport() {
             use edgezero_core::outbound::OutboundSendMode;
             use edgezero_core::outbound::test_support::check_unsupported_image_optimizer_preflight;
 
-            block_on(check_unsupported_image_optimizer_preflight(
+            check_unsupported_image_optimizer_preflight(
                 SpinOutboundClient::with_time,
                 "spin",
                 &[
@@ -1060,12 +1048,13 @@ mod tests {
                     OutboundSendMode::Begin,
                     OutboundSendMode::Batch,
                 ],
-            ))
+            )
+            .await
             .expect("unsupported-mode conformance");
         }
 
-        #[test]
-        fn standard_dispatch_installs_the_application_outbound_clock() {
+        #[tokio::test]
+        async fn standard_dispatch_installs_the_application_outbound_clock() {
             async fn elapsed(ctx: RequestContext) -> Result<String, EdgeError> {
                 let client = ctx
                     .http_client()
@@ -1097,13 +1086,10 @@ mod tests {
             }));
             let source = empty::<Result<Bytes, io::Error>>();
 
-            let response = block_on(dispatch_ingress_stream(
-                &app,
-                Method::GET,
-                "/clock".parse().expect("URI"),
-                source,
-            ))
-            .expect("Spin response");
+            let response =
+                dispatch_ingress_stream(&app, Method::GET, "/clock".parse().expect("URI"), source)
+                    .await
+                    .expect("Spin response");
 
             let bytes = captured_body(response);
             assert_eq!(bytes.as_ref(), b"7");
@@ -1801,8 +1787,8 @@ mod tests {
             captured_response_body(capture_response(envelope))
         }
 
-        #[test]
-        fn normalized_ingress_error_returns_typed_response_without_application_observation() {
+        #[tokio::test]
+        async fn normalized_ingress_error_returns_typed_response_without_application_observation() {
             let reports = Arc::new(Mutex::new(Vec::new()));
             let factory_calls = Arc::new(AtomicUsize::new(0));
             let completion_calls = Arc::new(AtomicUsize::new(0));
@@ -1826,12 +1812,13 @@ mod tests {
                 }
             });
 
-            let egress = block_on(dispatch_ingress_stream(
+            let egress = dispatch_ingress_stream(
                 &app,
                 Method::GET,
                 "/too-long".parse().expect("URI"),
                 empty::<Result<Bytes, io::Error>>(),
-            ))
+            )
+            .await
             .expect("typed response");
             let response = capture_response(egress);
 
@@ -1841,8 +1828,8 @@ mod tests {
             assert_eq!(completion_calls.load(Ordering::SeqCst), 1);
         }
 
-        #[test]
-        fn normalized_ingress_error_decision_abort_uses_provider_error() {
+        #[tokio::test]
+        async fn normalized_ingress_error_decision_abort_uses_provider_error() {
             let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
             app.set_ingress_head_limits(
                 IngressHeadLimits::default()
@@ -1862,7 +1849,7 @@ mod tests {
             let delivery_calls = Arc::new(AtomicUsize::new(0));
             let observed_delivery_calls = Arc::clone(&delivery_calls);
 
-            let error = block_on(dispatch_ingress_with(
+            let error = dispatch_ingress_with(
                 &app,
                 Method::GET,
                 "/too-long".parse().expect("URI"),
@@ -1874,7 +1861,8 @@ mod tests {
                     observed_delivery_calls.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
-            ))
+            )
+            .await
             .expect_err("detached abort must return a platform error");
 
             assert!(error.to_string().contains("ingress admission aborted"));
@@ -1885,8 +1873,8 @@ mod tests {
             assert!(reports.lock().expect("reports lock").is_empty());
         }
 
-        #[test]
-        fn admission_policy_error_decision_send_uses_detached_completion() {
+        #[tokio::test]
+        async fn admission_policy_error_decision_send_uses_detached_completion() {
             let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
             let decision_completion_calls = Arc::new(AtomicUsize::new(0));
             let decision_resource_drops = Arc::new(AtomicUsize::new(0));
@@ -1938,7 +1926,7 @@ mod tests {
             let source_calls = Arc::new(AtomicUsize::new(0));
             let observed_source_calls = Arc::clone(&source_calls);
 
-            let response = block_on(dispatch_ingress_with(
+            let response = dispatch_ingress_with(
                 &app,
                 Method::GET,
                 "/known".parse().expect("URI"),
@@ -1947,7 +1935,8 @@ mod tests {
                     Ok(empty::<Result<Bytes, io::Error>>())
                 },
                 |egress| Ok(capture_response(egress)),
-            ))
+            )
+            .await
             .expect("typed policy error response");
 
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1961,8 +1950,8 @@ mod tests {
             assert!(reports.lock().expect("reports lock").is_empty());
         }
 
-        #[test]
-        fn admission_policy_error_decision_abort_uses_provider_error() {
+        #[tokio::test]
+        async fn admission_policy_error_decision_abort_uses_provider_error() {
             let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
             let decision_resource_drops = Arc::new(AtomicUsize::new(0));
             let grant_drops = Arc::new(AtomicUsize::new(0));
@@ -2000,7 +1989,7 @@ mod tests {
             let delivery_calls = Arc::new(AtomicUsize::new(0));
             let observed_delivery_calls = Arc::clone(&delivery_calls);
 
-            let error = block_on(dispatch_ingress_with(
+            let error = dispatch_ingress_with(
                 &app,
                 Method::GET,
                 "/known".parse().expect("URI"),
@@ -2012,7 +2001,8 @@ mod tests {
                     observed_delivery_calls.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
-            ))
+            )
+            .await
             .expect_err("detached abort must return a platform error");
 
             assert!(error.to_string().contains("ingress admission aborted"));
@@ -2025,8 +2015,8 @@ mod tests {
             assert!(reports.lock().expect("reports lock").is_empty());
         }
 
-        #[test]
-        fn post_admission_failure_uses_owned_error_egress() {
+        #[tokio::test]
+        async fn post_admission_failure_uses_owned_error_egress() {
             let reports = Arc::new(Mutex::new(Vec::new()));
             let grant_drops = Arc::new(AtomicUsize::new(0));
             let observed_grant_drops = Arc::clone(&grant_drops);
@@ -2044,12 +2034,10 @@ mod tests {
             });
             app.set_response_egress_observer(RecordingEgressObserver(Arc::clone(&reports)));
 
-            let egress = block_on(dispatch_ingress_source_error(
-                &app,
-                Method::GET,
-                "/owned".parse().expect("URI"),
-            ))
-            .expect("owned error egress");
+            let egress =
+                dispatch_ingress_source_error(&app, Method::GET, "/owned".parse().expect("URI"))
+                    .await
+                    .expect("owned error egress");
             let response = capture_response(egress);
 
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -2069,8 +2057,8 @@ mod tests {
                 .expect("captured response body")
         }
 
-        #[test]
-        fn exact_cap_preserves_not_found_and_method_not_allowed() {
+        #[tokio::test]
+        async fn exact_cap_preserves_not_found_and_method_not_allowed() {
             for (path, expected_status) in [
                 ("/missing", StatusCode::NOT_FOUND),
                 ("/known", StatusCode::METHOD_NOT_ALLOWED),
@@ -2088,13 +2076,10 @@ mod tests {
                     None,
                 );
 
-                let envelope = block_on(dispatch_ingress_stream(
-                    &app,
-                    Method::POST,
-                    path.parse().expect("URI"),
-                    source,
-                ))
-                .expect("response");
+                let envelope =
+                    dispatch_ingress_stream(&app, Method::POST, path.parse().expect("URI"), source)
+                        .await
+                        .expect("response");
                 let response = capture_response(envelope);
 
                 assert_eq!(response.status(), expected_status);
@@ -2111,8 +2096,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn cap_plus_one_precedes_not_found_and_method_not_allowed() {
+        #[tokio::test]
+        async fn cap_plus_one_precedes_not_found_and_method_not_allowed() {
             for path in ["/missing", "/known"] {
                 let grant_drops = Arc::new(AtomicUsize::new(0));
                 let source_drops = Arc::new(AtomicUsize::new(0));
@@ -2127,13 +2112,10 @@ mod tests {
                     None,
                 );
 
-                let response = block_on(dispatch_ingress_stream(
-                    &app,
-                    Method::POST,
-                    path.parse().expect("URI"),
-                    source,
-                ))
-                .expect("response");
+                let response =
+                    dispatch_ingress_stream(&app, Method::POST, path.parse().expect("URI"), source)
+                        .await
+                        .expect("response");
 
                 assert_terminal_response(
                     response,
@@ -2148,8 +2130,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn best_effort_pre_read_expiry_preserves_application_response() {
+        #[tokio::test]
+        async fn best_effort_pre_read_expiry_preserves_application_response() {
             for path in ["/missing", "/known"] {
                 let grant_drops = Arc::new(AtomicUsize::new(0));
                 let source_drops = Arc::new(AtomicUsize::new(0));
@@ -2166,13 +2148,10 @@ mod tests {
                     None,
                 );
 
-                let response = block_on(dispatch_ingress_stream(
-                    &app,
-                    Method::POST,
-                    path.parse().expect("URI"),
-                    source,
-                ))
-                .expect("response");
+                let response =
+                    dispatch_ingress_stream(&app, Method::POST, path.parse().expect("URI"), source)
+                        .await
+                        .expect("response");
 
                 assert_terminal_response(
                     response,
@@ -2187,8 +2166,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn best_effort_post_ready_expiry_preserves_application_response() {
+        #[tokio::test]
+        async fn best_effort_post_ready_expiry_preserves_application_response() {
             for path in ["/missing", "/known"] {
                 let grant_drops = Arc::new(AtomicUsize::new(0));
                 let source_drops = Arc::new(AtomicUsize::new(0));
@@ -2210,13 +2189,10 @@ mod tests {
                     Some((now, deadline)),
                 );
 
-                let response = block_on(dispatch_ingress_stream(
-                    &app,
-                    Method::POST,
-                    path.parse().expect("URI"),
-                    source,
-                ))
-                .expect("response");
+                let response =
+                    dispatch_ingress_stream(&app, Method::POST, path.parse().expect("URI"), source)
+                        .await
+                        .expect("response");
 
                 assert_terminal_response(
                     response,
@@ -2231,8 +2207,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn pending_matched_body_read_returns_408_and_releases_lifecycle() {
+        #[tokio::test]
+        async fn pending_matched_body_read_returns_408_and_releases_lifecycle() {
             let grant_drops = Arc::new(AtomicUsize::new(0));
             let source_drops = Arc::new(AtomicUsize::new(0));
             let body_polls = Arc::new(AtomicUsize::new(0));
@@ -2240,13 +2216,14 @@ mod tests {
                 matched_body_app(Duration::from_millis(100), &grant_drops);
             let source = pending_stream(&grant_drops, &source_drops, &body_polls);
 
-            let envelope = block_on(dispatch_ingress_stream_with_timer(
+            let envelope = dispatch_ingress_stream_with_timer(
                 &app,
                 Method::POST,
                 "/body".parse().expect("URI"),
                 source,
                 |_remaining| deadline_timer(),
-            ))
+            )
+            .await
             .expect("Spin response");
             let response = capture_response(envelope);
 
@@ -2267,8 +2244,8 @@ mod tests {
             assert_eq!(source_drops.load(Ordering::SeqCst), 1);
         }
 
-        #[test]
-        fn simultaneously_ready_timer_precedes_matched_body() {
+        #[tokio::test]
+        async fn simultaneously_ready_timer_precedes_matched_body() {
             let grant_drops = Arc::new(AtomicUsize::new(0));
             let source_drops = Arc::new(AtomicUsize::new(0));
             let body_polls = Arc::new(AtomicUsize::new(0));
@@ -2282,13 +2259,14 @@ mod tests {
                 None,
             );
 
-            let envelope = block_on(dispatch_ingress_stream_with_timer(
+            let envelope = dispatch_ingress_stream_with_timer(
                 &app,
                 Method::POST,
                 "/body".parse().expect("URI"),
                 source,
                 |_remaining| ready(()),
-            ))
+            )
+            .await
             .expect("Spin response");
             let response = capture_response(envelope);
 
@@ -2300,8 +2278,8 @@ mod tests {
             assert_eq!(source_drops.load(Ordering::SeqCst), 1);
         }
 
-        #[test]
-        fn pending_fallback_body_read_preserves_timeout_response_and_releases_lifecycle() {
+        #[tokio::test]
+        async fn pending_fallback_body_read_preserves_timeout_response_and_releases_lifecycle() {
             for path in ["/missing", "/known"] {
                 let grant_drops = Arc::new(AtomicUsize::new(0));
                 let source_drops = Arc::new(AtomicUsize::new(0));
@@ -2310,13 +2288,14 @@ mod tests {
                     fallback_app(4, Duration::from_millis(100), &grant_drops);
                 let source = pending_stream(&grant_drops, &source_drops, &body_polls);
 
-                let response = block_on(dispatch_ingress_stream_with_timer(
+                let response = dispatch_ingress_stream_with_timer(
                     &app,
                     Method::POST,
                     path.parse().expect("URI"),
                     source,
                     |_remaining| deadline_timer(),
-                ))
+                )
+                .await
                 .expect("Spin response");
 
                 assert_terminal_response(
@@ -2332,8 +2311,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn saturated_fallback_refuses_without_polling_body() {
+        #[tokio::test]
+        async fn saturated_fallback_refuses_without_polling_body() {
             for path in ["/missing", "/known"] {
                 let source_drops = Arc::new(AtomicUsize::new(0));
                 let body_polls = Arc::new(AtomicUsize::new(0));
@@ -2368,13 +2347,10 @@ mod tests {
                     None,
                 );
 
-                let envelope = block_on(dispatch_ingress_stream(
-                    &app,
-                    Method::POST,
-                    path.parse().expect("URI"),
-                    source,
-                ))
-                .expect("response");
+                let envelope =
+                    dispatch_ingress_stream(&app, Method::POST, path.parse().expect("URI"), source)
+                        .await
+                        .expect("response");
                 let mut expected_headers = HeaderMap::new();
                 expected_headers.insert("x-ingress-refusal", HeaderValue::from_static("saturated"));
                 assert_terminal_response(
@@ -2391,8 +2367,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn source_error_uses_spin_response_boundary_and_releases_lifecycle() {
+        #[tokio::test]
+        async fn source_error_uses_spin_response_boundary_and_releases_lifecycle() {
             let grant_drops = Arc::new(AtomicUsize::new(0));
             let source_drops = Arc::new(AtomicUsize::new(0));
             let body_polls = Arc::new(AtomicUsize::new(0));
@@ -2400,12 +2376,13 @@ mod tests {
                 fallback_app(4, Duration::from_secs(30), &grant_drops);
             let source = error_stream(&grant_drops, &source_drops, &body_polls);
 
-            let response = block_on(dispatch_ingress_stream(
+            let response = dispatch_ingress_stream(
                 &app,
                 Method::POST,
                 "/missing".parse().expect("URI"),
                 source,
-            ))
+            )
+            .await
             .expect("standard error response");
 
             assert_terminal_response(

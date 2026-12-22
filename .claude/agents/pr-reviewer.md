@@ -67,9 +67,10 @@ For each changed file, evaluate:
 
 #### WASM compatibility
 
-- No Tokio or runtime-specific deps in core or adapter crates
+- No Tokio or runtime-specific production deps in core or adapter crates (Axum excepted)
 - `#[async_trait(?Send)]` without `Send` bounds in core
-- `futures::executor::block_on` for async tests (not `#[tokio::test]`)
+- `#[tokio::test]` for async tests, with Tokio as a dev-dependency only;
+  `futures::executor::block_on` only where a test must prove no runtime is present
 - `web-time` instead of `std::time::Instant` in core
 
 #### Convention compliance (from CLAUDE.md)
@@ -104,7 +105,7 @@ For each changed file, evaluate:
 
 - Are new code paths tested?
 - Are edge cases covered (empty input, max values, error paths)?
-- Do tests follow project conventions (block_on, not tokio::test)?
+- Do tests follow project conventions (`#[tokio::test]`, `block_on` only where no runtime must be proven)?
 
 ### 5. Classify findings
 

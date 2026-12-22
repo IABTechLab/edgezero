@@ -76,8 +76,17 @@ async fn fixture_with_status(
 
 #[tokio::test]
 async fn raw_empty_and_quoted_utf8_are_preserved_and_successes_are_deduplicated() {
-    for body in ["", "raw free-form\n", "\"quoted\""] {
-        let (mut settings, server) = fixture("", body.as_bytes().to_vec()).await;
+    for (case, body, headers) in [
+        ("empty", "", ""),
+        ("free-form", "raw free-form\n", ""),
+        ("quoted", "\"quoted\"", ""),
+        (
+            "UTF-8 with trailing spaces",
+            "{\"x\":\"\u{fc}\"}  ",
+            "Content-Type: application/json\r\n",
+        ),
+    ] {
+        let (mut settings, server) = fixture(headers, body.as_bytes().to_vec()).await;
         settings
             .documents
             .insert("alias".to_owned(), settings.documents["main"].clone());
@@ -88,14 +97,25 @@ async fn raw_empty_and_quoted_utf8_are_preserved_and_successes_are_deduplicated(
             .prepare_appconfig(&settings, None)
             .await
             .expect("snapshot");
-        let _request = server.await.expect("server");
+        let request = server.await.expect(case);
+        assert_eq!(
+            request.lines().next(),
+            Some("GET /applications/app/environments/test/configurations/freeform HTTP/1.1"),
+            "{case}: wire request target"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("accept-encoding: identity\r\n"),
+            "{case}: identity encoding"
+        );
         for key in ["main", "alias"] {
             let value = handle
                 .get(key)
                 .await
                 .expect("lookup")
                 .expect("mapped value");
-            assert_eq!(value.as_ref(), body);
+            assert_eq!(value.as_ref(), body, "{case}: value for {key}");
         }
         // The listener is gone. A second store preparation must reuse the successful target.
         let cached = session
@@ -109,14 +129,19 @@ async fn raw_empty_and_quoted_utf8_are_preserved_and_successes_are_deduplicated(
                 .expect("read")
                 .expect("value")
                 .as_ref(),
-            body
+            body,
+            "{case}: cached body",
         );
-        assert_eq!(session.stats().mappings, 4_u64);
+        assert_eq!(session.stats().mappings, 4_u64, "{case}: mappings");
         assert_eq!(
             session.stats().unique_retained_payload_bytes,
-            u64::try_from(body.len()).expect("length")
+            u64::try_from(body.len()).expect(case),
+            "{case}: retained bytes",
         );
-        assert!(session.stats().metadata_bytes > 0);
+        assert!(
+            session.stats().metadata_bytes > 0,
+            "{case}: metadata charged"
+        );
     }
 }
 
