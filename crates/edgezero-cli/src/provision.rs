@@ -21,8 +21,8 @@ use crate::args::ProvisionArgs;
 use crate::config::{
     ValidationContext, build_typed_secret_entries, effective_manifest_environment,
     enforce_single_store_capability, load_validation_context_with_options,
-    reject_merged_id_collisions, resolve_app_config_path_primitive, run_typed_preflight,
-    strict_handler_paths, validate_adapter_option_ownership, validate_deployed_field_ownership,
+    reject_merged_id_collisions, run_typed_preflight, strict_handler_paths,
+    validate_adapter_option_ownership, validate_deployed_field_ownership,
 };
 use crate::ensure_adapter_defined;
 use crate::output::{self, CommandName, Failure, Outcome, OutputScope, ProvisionResult};
@@ -457,23 +457,15 @@ where
         adapter_crate_rel_owned.as_deref(),
     )?;
 
-    // 5. Typed deserialise + non-secret validate. Reconstruct the
-    //    app-config path + app name from the manifest instead of
-    //    calling `ctx.app_config_path()` / `ctx.app_name()` — those
-    //    accessors carry a `#[cfg_attr(not(test), expect(dead_code,
-    //    ...))]` marker that would flip to `unfulfilled_lint
-    //    _expectations` the moment this lib code exercised them.
-    //    `load_validation_context_with_options` already guaranteed
-    //    `manifest.app.name` is `Some`, so `unwrap_or_default` is
-    //    load-bearing only for the impossible-shape case.
-    let manifest = ctx.manifest();
-    let app_name = manifest.app.name.clone().unwrap_or_default();
-    let app_config_path = resolve_app_config_path_primitive(None, &args.manifest, &app_name);
+    // 5. Typed deserialise + non-secret validate without environment overrides.
     let mut opts = AppConfigLoadOptions::default();
     opts.env_overlay = false;
-    let cfg: C =
-        app_config::deserialize_app_config_with_options::<C>(&app_config_path, &app_name, &opts)
-            .map_err(|err| format!("app config load failed: {err}"))?;
+    let cfg: C = app_config::deserialize_app_config_with_options::<C>(
+        ctx.app_config_path(),
+        ctx.app_name(),
+        &opts,
+    )
+    .map_err(|err| format!("app config load failed: {err}"))?;
     app_config::validate_excluding_secrets(&cfg)
         .map_err(|err| format!("app config validation failed: {err}"))?;
 

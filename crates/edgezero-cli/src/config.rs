@@ -19,7 +19,7 @@
 //! the values the runtime would.
 
 use crate::args::{
-    ConfigDiffArgs, ConfigGcArgs, ConfigPushArgs, ConfigValidateArgs, DiffFormat, OutputFormat,
+    ConfigDiffArgs, ConfigGcArgs, ConfigPushArgs, ConfigValidateArgs, DiffFormat,
     parse_duration_secs,
 };
 use crate::diff::{collect_changes, render_json, render_structured};
@@ -52,6 +52,7 @@ use edgezero_core::manifest::{Manifest, ManifestAdapter, ManifestLoader, StoreDe
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use similar::TextDiff;
+use std::any::type_name;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -121,26 +122,93 @@ struct ResolvedAdapterPushContext {
     runtime_config_path: Option<PathBuf>,
 }
 
-/// Pre-loaded state shared by the raw and typed flows.
-pub(crate) struct ValidationContext {
-    /// Resolved app-config TOML path. Either the explicit
-    /// `--app-config`, or `<app_name>.toml` next to the manifest.
+/// Typed config command invoking application validation hooks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TypedConfigCommand {
+    /// Compare a typed source with its selected destination.
+    Diff,
+    /// Publish a typed source to its selected destination.
+    Push,
+    /// Validate without reading or writing a destination.
+    Validate,
+}
+
+/// Exact source and command selection, before typed deserialization.
+///
+/// Source bytes and secret references must not be logged.
+pub struct TypedConfigSourceContext<'context> {
+    /// Application-selected targets; validate may select none or several.
+    pub adapters: &'context [String],
+    /// App environment prefix, including the trailing double underscore.
+    pub app_environment_prefix: String,
+    /// Manifest application name.
+    pub app_name: &'context str,
+    /// Command that resolved this context.
+    pub command: TypedConfigCommand,
+    /// Whether environment overlays are disabled.
+    pub no_env: bool,
+    /// Resolved app-config path; callbacks must not reopen it.
+    pub path: &'context Path,
+    /// Exact bytes read once for this command.
+    pub raw_bytes: &'context [u8],
+    /// Existing `EdgeZero` manifest-completeness validation setting.
+    pub strict: bool,
+}
+
+/// The effective typed value that this command will validate and serialize.
+pub struct TypedConfigCommandContext<'context, C> {
+    /// Overlay-applied value, borrowed without rebuilding or reopening source.
+    pub config: &'context C,
+    /// Exact source and resolved command metadata.
+    pub source: TypedConfigSourceContext<'context>,
+}
+
+/// Application source and deploy checks over a single command read.
+///
+/// Hooks must not reopen the source, resolve secret values, or perform writes.
+pub trait TypedConfigHooks<C> {
+    /// Check the same effective value used for diff or publication.
+    ///
+    /// # Errors
+    /// Return a non-disclosing application validation error before provider I/O.
+    #[inline]
+    fn validate_command(&self, _context: &TypedConfigCommandContext<'_, C>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Check source structure before the environment overlay and typed parse.
+    ///
+    /// # Errors
+    /// Return a non-disclosing application source error to stop the command.
+    #[inline]
+    fn validate_source(&self, _context: &TypedConfigSourceContext<'_>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Default hooks used by existing typed config entry points.
+pub struct NoopTypedConfigHooks;
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "deliberately use both hook defaults"
+)]
+impl<C> TypedConfigHooks<C> for NoopTypedConfigHooks {}
+
+/// Manifest and source selection, before reading or overlaying the app config.
+struct ValidationSource {
     app_config_path: PathBuf,
-    /// `[app].name` from the manifest. Drives the env-overlay
-    /// prefix and (when `--app-config` is unset) the default app-
-    /// config filename.
     app_name: String,
-    args_strict: bool,
-    /// Validated manifest, kept alive for the duration of the
-    /// validation run. Borrowed everywhere via [`Self::manifest`].
+    env_overlay: bool,
     manifest_loader: ManifestLoader,
-    /// Path the manifest was loaded from — kept so error messages
-    /// can name the user-visible file.
     manifest_path: PathBuf,
-    /// Raw root table of `<name>.toml` — loaded with the same
-    /// overlay setting the typed flow will use, so the same
-    /// flattened key set drives every adapter's `validate_*` call.
+    strict: bool,
+}
+
+/// Shared checks only accept the effective table, never pre-overlay TOML.
+pub(crate) struct ValidationContext {
     raw_config: Value,
+    source: ValidationSource,
 }
 
 #[derive(Clone, Copy)]
@@ -149,41 +217,129 @@ enum AdapterValidationScope {
     Selected(&'static dyn adapter_registry::Adapter),
 }
 
-impl ValidationContext {
-    // Accessors below are pub(crate) API for the provision flow. They
-    // are not called in production code in this crate yet so the
-    // dead_code lint fires for the lib target; we gate the suppression
-    // on `not(test)` so the expect is only active where the lint fires
-    // (production lib), and is absent when tests are compiled (where
-    // the methods are used and the expect would be unfulfilled).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pub(crate) API surface for the provision flow; not yet called in production code in this crate"
+impl ValidationSource {
+    fn parse(self, bytes: &[u8]) -> Result<ValidationContext, String> {
+        let mut opts = AppConfigLoadOptions::default();
+        opts.env_overlay = self.env_overlay;
+        let raw_config = app_config::parse_app_config_raw_with_options(
+            bytes,
+            &self.app_config_path,
+            &self.app_name,
+            &opts,
         )
-    )]
-    pub(crate) fn app_config_path(&self) -> &Path {
-        &self.app_config_path
+        .map_err(|err| format_app_config_error(&err))?;
+        Ok(ValidationContext {
+            source: self,
+            raw_config,
+        })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pub(crate) API surface for the provision flow; not yet called in production code in this crate"
-        )
-    )]
+    fn resolve(
+        manifest_path: &Path,
+        app_config_override: Option<&Path>,
+        strict: bool,
+        env_overlay: bool,
+    ) -> Result<Self, String> {
+        let manifest_loader = ManifestLoader::from_path(manifest_path)
+            .map_err(|err| format!("failed to load {}: {err}", manifest_path.display()))?;
+
+        // Every project carries a `[app].name`. Without it we
+        // can't compute the env-overlay prefix or resolve the default
+        // app-config path.
+        let app_name = manifest_loader.manifest().app.name.clone().ok_or_else(|| {
+            format!(
+                "{} has no `[app].name` — required to resolve the typed app-config",
+                manifest_path.display()
+            )
+        })?;
+
+        let app_config_path =
+            resolve_app_config_path_primitive(app_config_override, manifest_path, &app_name);
+
+        Ok(Self {
+            app_config_path,
+            app_name,
+            env_overlay,
+            manifest_loader,
+            manifest_path: manifest_path.to_path_buf(),
+            strict,
+        })
+    }
+
+    fn validate_typed<C>(
+        self,
+        command: TypedConfigCommand,
+        adapters: &[String],
+        scope: AdapterValidationScope,
+        hooks: &dyn TypedConfigHooks<C>,
+    ) -> Result<(ValidationContext, C), String>
+    where
+        C: DeserializeOwned + Validate + AppConfigMeta,
+    {
+        let raw = app_config::read_app_config_source(&self.app_config_path)
+            .map_err(|err| format_app_config_error(&err))?;
+        // Keep the metadata borrowed by both callbacks independent of the
+        // move into ValidationContext. The source bytes are never copied.
+        let app_name = self.app_name.clone();
+        let path = self.app_config_path.clone();
+        let metadata = TypedConfigSourceContext {
+            adapters,
+            app_environment_prefix: format!("{}__", app_config::app_name_prefix(&app_name)),
+            app_name: &app_name,
+            command,
+            no_env: !self.env_overlay,
+            path: &path,
+            raw_bytes: &raw,
+            strict: self.strict,
+        };
+        hooks
+            .validate_source(&metadata)
+            .map_err(|err| format!("application source validation failed: {err}"))?;
+        let ctx = self.parse(&raw)?;
+        run_shared_checks(&ctx, scope)?;
+
+        // Keep the effective table for secret-reference checks. Only the
+        // runtime validates resolved secret values.
+        let typed: C = ctx.raw_config.clone().try_into().map_err(|source| {
+            format_app_config_error(&AppConfigError::Deserialize {
+                path: ctx.source.app_config_path.clone(),
+                target_type: type_name::<C>(),
+                source: Box::new(source),
+            })
+        })?;
+        app_config::validate_excluding_secrets(&typed).map_err(|err| match command {
+            TypedConfigCommand::Diff => format!("local validation failed: {err}"),
+            TypedConfigCommand::Push | TypedConfigCommand::Validate => {
+                format!("typed app-config failed validation: {err}")
+            }
+        })?;
+        typed_secret_checks(&typed, &ctx)?;
+        run_adapter_typed_checks::<C>(&ctx, scope)?;
+        hooks
+            .validate_command(&TypedConfigCommandContext {
+                source: metadata,
+                config: &typed,
+            })
+            .map_err(|err| format!("application command validation failed: {err}"))?;
+        Ok((ctx, typed))
+    }
+}
+
+impl ValidationContext {
+    pub(crate) fn app_config_path(&self) -> &Path {
+        &self.source.app_config_path
+    }
+
     pub(crate) fn app_name(&self) -> &str {
-        &self.app_name
+        &self.source.app_name
     }
 
     pub(crate) fn manifest(&self) -> &Manifest {
-        self.manifest_loader.manifest()
+        self.source.manifest_loader.manifest()
     }
 
     pub(crate) fn manifest_path(&self) -> &Path {
-        &self.manifest_path
+        &self.source.manifest_path
     }
 }
 
@@ -335,8 +491,8 @@ fn validate_raw(args: &ConfigValidateArgs) -> Outcome<ValidateResult> {
     );
     Ok(ValidateResult::new(
         &args.manifest,
-        &ctx.app_config_path,
-        &ctx.app_name,
+        ctx.app_config_path(),
+        ctx.app_name(),
         args.strict,
         ValidateMode::Raw,
     ))
@@ -351,6 +507,26 @@ pub fn run_config_validate_typed<C>(args: &ConfigValidateArgs) -> Result<(), Str
 where
     C: DeserializeOwned + Validate + AppConfigMeta,
 {
+    run_config_validate_typed_with_hooks::<C>(args, &[], &NoopTypedConfigHooks)
+}
+
+/// Run typed config validate with application validation before destination I/O.
+///
+/// `adapters` are caller-resolved application targets (possibly empty); they
+/// never narrow the manifest checks. The native bindings-only mode selected
+/// by `args.adapter` or `args.store_bindings` bypasses app config and both hooks.
+///
+/// # Errors
+/// Returns the normal command errors or the application's hook error.
+#[inline]
+pub fn run_config_validate_typed_with_hooks<C>(
+    args: &ConfigValidateArgs,
+    adapters: &[String],
+    hooks: &dyn TypedConfigHooks<C>,
+) -> Result<(), String>
+where
+    C: DeserializeOwned + Validate + AppConfigMeta,
+{
     if args.store_bindings.is_some() || args.adapter.is_some() {
         return run_bindings_only_validate(args);
     }
@@ -358,45 +534,41 @@ where
     output::finish(
         CommandName::ConfigValidate,
         args.format,
-        validate_typed::<C>(args),
+        validate_typed_with_hooks(args, adapters, hooks),
     )
 }
 
-fn validate_typed<C>(args: &ConfigValidateArgs) -> Outcome<ValidateResult>
+fn validate_typed_with_hooks<C>(
+    args: &ConfigValidateArgs,
+    adapters: &[String],
+    hooks: &dyn TypedConfigHooks<C>,
+) -> Outcome<ValidateResult>
 where
     C: DeserializeOwned + Validate + AppConfigMeta,
 {
-    let ctx = load_validation_context(args)?;
-    run_shared_checks(&ctx, AdapterValidationScope::All)?;
-
-    // Typed deserialise + validate_excluding_secrets (push,
-    // diff, AND typed validate all use deserialize-only +
-    // validate_excluding_secrets; the runtime is the only path that runs
-    // full validate against RESOLVED secret values).
-    let mut opts = AppConfigLoadOptions::default();
-    opts.env_overlay = !args.no_env;
-    let typed: C = app_config::deserialize_app_config_with_options::<C>(
-        &ctx.app_config_path,
-        &ctx.app_name,
-        &opts,
-    )
-    .map_err(|err| format_app_config_error(&err))?;
-    app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("typed app-config failed validation: {err}"))?;
-
-    typed_secret_checks(&typed, &ctx)?;
-    run_adapter_typed_checks::<C>(&ctx, AdapterValidationScope::All)?;
+    let source = ValidationSource::resolve(
+        &args.manifest,
+        args.app_config.as_deref(),
+        args.strict,
+        !args.no_env,
+    )?;
+    let (ctx, _) = source.validate_typed(
+        TypedConfigCommand::Validate,
+        adapters,
+        AdapterValidationScope::All,
+        hooks,
+    )?;
 
     log::info!(
         "[edgezero] config validate (typed): {} + {} OK{}",
         args.manifest.display(),
-        ctx.app_config_path.display(),
+        ctx.app_config_path().display(),
         if args.strict { " (strict)" } else { "" },
     );
     Ok(ValidateResult::new(
         &args.manifest,
-        &ctx.app_config_path,
-        &ctx.app_name,
+        ctx.app_config_path(),
+        ctx.app_name(),
         args.strict,
         ValidateMode::Typed,
     ))
@@ -589,29 +761,19 @@ fn config_gc(args: &ConfigGcArgs) -> Outcome<GcResult> {
     Ok(result)
 }
 
-/// Reject `..` traversal and absolute paths (and, under `--local`, paths
-/// that escape the adapter crate dir) in EVERY declared adapter's
-/// manifest / crate strings, BEFORE `run_shared_checks` dispatches
-/// per-adapter validation that joins those strings onto `manifest_root`
-/// (e.g. Spin's `fs::read_to_string(manifest_root.join(manifest))`). The
-/// absolute/`..` rejection applies in every config-push path (cloud still
-/// joins the path for the vendor CLI / service-id lookup); the stronger
-/// "manifest sits inside the crate dir" containment is `--local`-only,
-/// since cloud fixtures legitimately keep e.g. `wrangler.toml` at the
-/// project root and vendor dispatch creates no files. Every adapter is
-/// checked because shared checks iterate every adapter, not just the
-/// targeted one.
+/// Check the selected adapter before validation or destination I/O. Local
+/// commands additionally require containment inside the adapter crate.
 fn assert_push_adapter_paths(
-    validation: &ValidationContext,
+    source: &ValidationSource,
     local: bool,
     selected: &str,
 ) -> Result<(), String> {
-    let manifest_root_for_check = validation
-        .manifest_path()
+    let manifest_root_for_check = source
+        .manifest_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    for (name, adapter_cfg) in &validation.manifest().adapters {
+    for (name, adapter_cfg) in &source.manifest_loader.manifest().adapters {
         if !name.eq_ignore_ascii_case(selected) {
             continue;
         }
@@ -642,6 +804,21 @@ fn assert_push_adapter_paths(
 /// consent, or push failure.
 #[inline]
 pub fn run_config_push_typed<C>(args: &ConfigPushArgs) -> Result<(), String>
+where
+    C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
+{
+    run_config_push_typed_with_hooks::<C>(args, &NoopTypedConfigHooks)
+}
+
+/// Run typed config push with application validation before destination I/O.
+///
+/// # Errors
+/// Returns the normal command errors or the application's hook error.
+#[inline]
+pub fn run_config_push_typed_with_hooks<C>(
+    args: &ConfigPushArgs,
+    hooks: &dyn TypedConfigHooks<C>,
+) -> Result<(), String>
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
@@ -682,24 +859,7 @@ where
     };
 
     // Pre-flight: load + validate.
-    let ctx = load_push_context(args)?;
-
-    assert_push_adapter_paths(&ctx.validation, args.local, &args.adapter)?;
-
-    let validation_scope = AdapterValidationScope::Selected(ctx.adapter);
-    run_shared_checks(&ctx.validation, validation_scope)?;
-    let mut opts = AppConfigLoadOptions::default();
-    opts.env_overlay = !args.no_env;
-    let typed: C = app_config::deserialize_app_config_with_options::<C>(
-        &ctx.validation.app_config_path,
-        &ctx.validation.app_name,
-        &opts,
-    )
-    .map_err(|err| format_app_config_error(&err))?;
-    app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("typed app-config failed validation: {err}"))?;
-    typed_secret_checks(&typed, &ctx.validation)?;
-    run_adapter_typed_checks::<C>(&ctx.validation, validation_scope)?;
+    let (ctx, typed) = load_push_context(args, hooks)?;
 
     // Resolve adapter paths.
     let ResolvedPushPaths {
@@ -852,57 +1012,35 @@ pub fn run_config_diff_typed<C>(args: &ConfigDiffArgs) -> Result<DiffExit, Strin
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
+    run_config_diff_typed_with_hooks::<C>(args, &NoopTypedConfigHooks)
+}
+
+/// Run typed config diff with application validation before destination I/O.
+///
+/// # Errors
+/// Returns the normal command errors or the application's hook error.
+#[inline]
+pub fn run_config_diff_typed_with_hooks<C>(
+    args: &ConfigDiffArgs,
+    hooks: &dyn TypedConfigHooks<C>,
+) -> Result<DiffExit, String>
+where
+    C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
+{
     validate_runtime_config_adapter(&args.adapter, args.runtime_config.as_deref())?;
 
     // Load + validate (diff runs the same structural
     // checks as push — validate_excluding_secrets + typed_secret_checks +
     // adapter_typed_checks; no consent gate, no re-fetch).
-    let validate_args = ConfigValidateArgs {
-        app_config: args.app_config.clone(),
-        format: OutputFormat::Text,
-        adapter: None,
-        store_bindings: None,
-        manifest: args.manifest.clone(),
-        no_env: args.no_env,
-        strict: false,
-    };
-    let ctx = load_validation_context(&validate_args)?;
-
-    // Path containment BEFORE any adapter path is joined with the
-    // manifest root and passed into an adapter read. Push runs the
-    // same guard (config.rs:356) before `run_shared_checks`; diff
-    // was previously unguarded on the argument that a read-only
-    // command can't corrupt the tree — but the adapter's
-    // `read_config_entry` / `read_config_entry_local` STILL joins
-    // `manifest_root` with `[adapters.<name>.adapter].manifest` and
-    // reads (and prints) the resulting file. Without this gate a
-    // poisoned `manifest = "../../etc/shadow"` would surface as a
-    // diff line rather than an early error.
-    let manifest_root_for_check = ctx
-        .manifest_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for (name, adapter_cfg) in &ctx.manifest().adapters {
-        if !name.eq_ignore_ascii_case(&args.adapter) {
-            continue;
-        }
-        if args.local {
-            assert_provision_paths_contained(
-                manifest_root_for_check,
-                adapter_cfg.adapter.manifest.as_deref(),
-                adapter_cfg.adapter.crate_path.as_deref(),
-            )?;
-        } else {
-            assert_provision_paths_safe(
-                manifest_root_for_check,
-                adapter_cfg.adapter.manifest.as_deref(),
-                adapter_cfg.adapter.crate_path.as_deref(),
-            )?;
-        }
-    }
-
-    ensure_adapter_defined(&args.adapter, Some(&ctx.manifest_loader))?;
+    let source = ValidationSource::resolve(
+        &args.manifest,
+        args.app_config.as_deref(),
+        false,
+        !args.no_env,
+    )?;
+    // As for push, guard selected paths before adapter validators or reads.
+    assert_push_adapter_paths(&source, args.local, &args.adapter)?;
+    ensure_adapter_defined(&args.adapter, Some(&source.manifest_loader))?;
     let adapter = adapter_registry::get_adapter(&args.adapter).ok_or_else(|| {
         format!(
             "adapter `{}` is declared in {} but not registered in this build",
@@ -910,20 +1048,12 @@ where
             args.manifest.display()
         )
     })?;
-    let validation_scope = AdapterValidationScope::Selected(adapter);
-    run_shared_checks(&ctx, validation_scope)?;
-    let mut opts = AppConfigLoadOptions::default();
-    opts.env_overlay = !args.no_env;
-    let typed: C = app_config::deserialize_app_config_with_options::<C>(
-        &ctx.app_config_path,
-        &ctx.app_name,
-        &opts,
-    )
-    .map_err(|err| format_app_config_error(&err))?;
-    app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("local validation failed: {err}"))?;
-    typed_secret_checks(&typed, &ctx)?;
-    run_adapter_typed_checks::<C>(&ctx, validation_scope)?;
+    let (ctx, typed) = source.validate_typed(
+        TypedConfigCommand::Diff,
+        &[adapter.name().to_owned()],
+        AdapterValidationScope::Selected(adapter),
+        hooks,
+    )?;
 
     // Build the local envelope.
     let local_data: serde_json::Value = serde_json::to_value(&typed)
@@ -945,7 +1075,7 @@ where
 
     // Resolve adapter paths for the read call.
     let manifest_root = ctx
-        .manifest_path
+        .manifest_path()
         .parent()
         .filter(|pp| !pp.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -1446,7 +1576,7 @@ fn resolve_push_paths(ctx: &PushContext) -> Result<ResolvedPushPaths<'_>, String
         })?;
     let manifest_root = ctx
         .validation
-        .manifest_path
+        .manifest_path()
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -1624,22 +1754,21 @@ fn validate_runtime_config_adapter(
     Ok(())
 }
 
-fn load_push_context(args: &ConfigPushArgs) -> Result<PushContext, String> {
-    // Push is strict — the synthesized validate args
-    // unconditionally request `--strict` so `run_shared_checks`
-    // runs the capability-completeness + handler-path checks
-    // alongside the schema and per-adapter shared checks.
-    let validate_args = ConfigValidateArgs {
-        app_config: args.app_config.clone(),
-        format: OutputFormat::Text,
-        adapter: None,
-        store_bindings: None,
-        manifest: args.manifest.clone(),
-        no_env: args.no_env,
-        strict: true,
-    };
-    let validation = load_validation_context(&validate_args)?;
-    ensure_adapter_defined(&args.adapter, Some(&validation.manifest_loader))?;
+fn load_push_context<C>(
+    args: &ConfigPushArgs,
+    hooks: &dyn TypedConfigHooks<C>,
+) -> Result<(PushContext, C), String>
+where
+    C: DeserializeOwned + Validate + AppConfigMeta,
+{
+    // Push always enforces strict manifest checks on the selected adapter.
+    let source = ValidationSource::resolve(
+        &args.manifest,
+        args.app_config.as_deref(),
+        true,
+        !args.no_env,
+    )?;
+    ensure_adapter_defined(&args.adapter, Some(&source.manifest_loader))?;
     let adapter = adapter_registry::get_adapter(&args.adapter).ok_or_else(|| {
         format!(
             "adapter `{}` is declared in {} but not registered in this build (rebuild `edgezero-cli` with its feature enabled)",
@@ -1647,9 +1776,9 @@ fn load_push_context(args: &ConfigPushArgs) -> Result<PushContext, String> {
             args.manifest.display()
         )
     })?;
-    let logical = resolve_config_store_id(args.store.as_deref(), validation.manifest())?;
-    let env_config =
-        effective_manifest_environment(validation.manifest(), &args.adapter, env::vars());
+    let manifest = source.manifest_loader.manifest();
+    let logical = resolve_config_store_id(args.store.as_deref(), manifest)?;
+    let env_config = effective_manifest_environment(manifest, &args.adapter, env::vars());
     let (store, key) = resolve_config_store_and_key(
         adapter,
         &env_config,
@@ -1658,15 +1787,24 @@ fn load_push_context(args: &ConfigPushArgs) -> Result<PushContext, String> {
         args.staging,
         args.local,
     )?;
-    let adapter_push_ctx =
-        resolve_adapter_push_ctx(args, &env_config, validation.manifest(), &args.adapter);
-    Ok(PushContext {
-        adapter,
-        adapter_push_ctx,
-        key,
-        store,
-        validation,
-    })
+    let adapter_push_ctx = resolve_adapter_push_ctx(args, &env_config, manifest, &args.adapter);
+    assert_push_adapter_paths(&source, args.local, &args.adapter)?;
+    let (validation, typed) = source.validate_typed(
+        TypedConfigCommand::Push,
+        &[adapter.name().to_owned()],
+        AdapterValidationScope::Selected(adapter),
+        hooks,
+    )?;
+    Ok((
+        PushContext {
+            adapter,
+            adapter_push_ctx,
+            key,
+            store,
+            validation,
+        },
+        typed,
+    ))
 }
 
 pub(crate) fn effective_manifest_environment<I, K, V>(
@@ -1929,40 +2067,11 @@ pub(crate) fn load_validation_context_with_options(
     strict: bool,
     env_overlay: bool,
 ) -> Result<ValidationContext, String> {
-    let manifest_loader = ManifestLoader::from_path(manifest_path)
-        .map_err(|err| format!("failed to load {}: {err}", manifest_path.display()))?;
-
-    // Every project carries a `[app].name`. Without it we
-    // can't compute the env-overlay prefix or resolve the default
-    // app-config path.
-    let app_name = manifest_loader.manifest().app.name.clone().ok_or_else(|| {
-        format!(
-            "{} has no `[app].name` — required to resolve the typed app-config",
-            manifest_path.display()
-        )
-    })?;
-
-    let app_config_path =
-        resolve_app_config_path_primitive(app_config_override, manifest_path, &app_name);
-
-    // Load the raw root table once. The typed flow will re-load it
-    // via `load_app_config_with_options::<C>` to drive deserialise +
-    // validator; we keep this copy for shared checks (e.g. Spin
-    // `[component.*]` discovery) that don't need `C`.
-    let mut opts = AppConfigLoadOptions::default();
-    opts.env_overlay = env_overlay;
-    let raw_config =
-        app_config::load_app_config_raw_with_options(&app_config_path, &app_name, &opts)
-            .map_err(|err| format_app_config_error(&err))?;
-
-    Ok(ValidationContext {
-        app_config_path,
-        app_name,
-        args_strict: strict,
-        manifest_loader,
-        manifest_path: manifest_path.to_path_buf(),
-        raw_config,
-    })
+    let source =
+        ValidationSource::resolve(manifest_path, app_config_override, strict, env_overlay)?;
+    let raw = app_config::read_app_config_source(&source.app_config_path)
+        .map_err(|err| format_app_config_error(&err))?;
+    source.parse(&raw)
 }
 
 fn load_validation_context(args: &ConfigValidateArgs) -> Result<ValidationContext, String> {
@@ -1974,7 +2083,7 @@ fn load_validation_context(args: &ConfigValidateArgs) -> Result<ValidationContex
     )
 }
 
-pub(crate) fn resolve_app_config_path_primitive(
+fn resolve_app_config_path_primitive(
     explicit: Option<&Path>,
     manifest_path: &Path,
     app_name: &str,
@@ -2011,7 +2120,7 @@ fn run_shared_checks(
             AdapterValidationScope::Selected(adapter) => Some(adapter.name()),
         },
     )?;
-    if ctx.args_strict {
+    if ctx.source.strict {
         match adapter_scope {
             AdapterValidationScope::All => strict_capability_completeness(ctx.manifest())?,
             AdapterValidationScope::Selected(adapter) => {
@@ -2125,7 +2234,10 @@ fn run_adapter_shared_checks(
         .ok_or_else(|| "raw app-config was not a TOML table after load".to_owned())?;
     let flattened = flatten_keys(raw_table);
     let key_refs: Vec<&str> = flattened.iter().map(String::as_str).collect();
-    let manifest_root = ctx.manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let manifest_root = ctx
+        .manifest_path()
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
     let parent_variables = env::vars().collect::<Vec<_>>();
 
     let validate = |name: &str,
@@ -2486,7 +2598,7 @@ where
             if value.is_empty() {
                 return Err(format!(
                     "{}: `#[secret]` field `{}` must be non-empty",
-                    ctx.app_config_path.display(),
+                    ctx.app_config_path().display(),
                     label
                 ));
             }
@@ -2495,9 +2607,9 @@ where
                     if ctx.manifest().stores.secrets.is_none() {
                         return Err(format!(
                             "{}: `#[secret]` field `{}` requires `[stores.secrets]` to be declared in {}",
-                            ctx.app_config_path.display(),
+                            ctx.app_config_path().display(),
                             label,
-                            ctx.manifest_path.display()
+                            ctx.manifest_path().display()
                         ));
                     }
                 }
@@ -2508,9 +2620,9 @@ where
                     if ctx.manifest().stores.secrets.is_none() {
                         return Err(format!(
                             "{}: `#[secret(store_ref = \"...\")]` field `{}` requires `[stores.secrets]` to be declared in {}",
-                            ctx.app_config_path.display(),
+                            ctx.app_config_path().display(),
                             label,
-                            ctx.manifest_path.display()
+                            ctx.manifest_path().display()
                         ));
                     }
                 }
@@ -2518,15 +2630,15 @@ where
                     let secrets = ctx.manifest().stores.secrets.as_ref().ok_or_else(|| {
                         format!(
                             "{}: `#[secret(store_ref)]` field `{}` requires `[stores.secrets]` to be declared in {}",
-                            ctx.app_config_path.display(),
+                            ctx.app_config_path().display(),
                             label,
-                            ctx.manifest_path.display()
+                            ctx.manifest_path().display()
                         )
                     })?;
                     if !secrets.ids.iter().any(|id| id == value) {
                         return Err(format!(
                             "{}: `#[secret(store_ref)]` field `{}` = {:?} is not in [stores.secrets].ids ({:?})",
-                            ctx.app_config_path.display(),
+                            ctx.app_config_path().display(),
                             label,
                             value,
                             secrets.ids
@@ -2669,13 +2781,14 @@ fn format_app_config_error(err: &AppConfigError) -> String {
 )]
 mod tests {
     use super::*;
+    use crate::args::OutputFormat;
     use crate::test_support::{EnvOverride, manifest_guard};
     use edgezero_adapter::registry::AdapterExecContext;
     #[cfg(unix)]
     use edgezero_core::test_env::PathPrepend;
     use serde::{Deserialize, Serialize};
     use std::borrow::Cow;
-
+    use std::cell::RefCell;
     use std::fs;
     use tempfile::TempDir;
     use time::macros::datetime;
@@ -3408,6 +3521,14 @@ source = "target/wasm32-wasip2/release/demo.wasm"
             let diff_error =
                 run_config_diff_typed::<FixtureConfig>(&diff).expect_err("reject diff");
             assert_runtime_config_validation(&diff_error, adapter, true);
+            assert_eq!(
+                run_config_push_typed_with_hooks(&push, &RejectHook::Source).unwrap_err(),
+                error
+            );
+            assert_eq!(
+                run_config_diff_typed_with_hooks(&diff, &RejectHook::Source).unwrap_err(),
+                diff_error
+            );
             assert!(!oplog.exists(), "must reject before any provider shell-out");
             assert!(
                 !dir.path().join(".edgezero").exists(),
@@ -3541,8 +3662,7 @@ default = "state"
     }
 
     #[cfg(feature = "edgezero-adapter-axum")]
-    #[test]
-    fn bindings_only_validation_does_not_require_app_toml() {
+    fn bindings_only_fixture() -> (TempDir, ConfigValidateArgs) {
         let manifest_text = r#"
 [app]
 name = "demo-app"
@@ -3569,9 +3689,18 @@ default = "remote"
             no_env: false,
             strict: false,
         };
+        (dir, args)
+    }
+
+    #[cfg(feature = "edgezero-adapter-axum")]
+    #[test]
+    fn bindings_only_validation_does_not_require_app_toml() {
+        let (_dir, args) = bindings_only_fixture();
         run_config_validate(&args).expect("structural validation does not load app TOML");
         run_config_validate_typed::<FixtureConfig>(&args)
             .expect("typed CLI also skips app TOML in bindings-only mode");
+        run_config_validate_typed_with_hooks(&args, &[], &RejectHook::Source)
+            .expect("bindings-only mode must not call either app hook");
     }
 
     #[test]
@@ -4183,6 +4312,347 @@ serve = "echo"
     }
 
     // ---------- typed flow ----------
+
+    fn setup_local_project(config: &str) -> (TempDir, PathBuf, PathBuf) {
+        let manifest = PUSH_MANIFEST.replace(
+            "[adapters.axum.adapter]",
+            "[adapters.axum.adapter]\nmanifest = \"crates/demo-app-adapter-axum/axum.toml\"",
+        );
+        setup_project(&manifest, config)
+    }
+
+    #[test]
+    fn typed_push_checks_finite_floats_after_environment_overrides() {
+        #[derive(Deserialize, Serialize, Validate, edgezero_core::AppConfig)]
+        struct FloatConfig {
+            ratio: f64,
+        }
+
+        let _lock = manifest_guard().lock().unwrap();
+        let (dir, manifest, _) = setup_local_project("ratio = nan\n");
+        let _overlay = EnvOverride::set("DEMO_APP__RATIO", "2.5");
+        let mut push = push_args(&manifest, "axum");
+        push.local = true;
+        push.yes = true;
+        let store = dir.path().join(".edgezero/local-config-app_config.json");
+
+        // With --no-env the source NaN is still the effective value.
+        let error = run_config_push_typed::<FloatConfig>(&push).unwrap_err();
+        assert!(error.contains("non-finite f64"));
+        assert!(!store.exists());
+
+        push.no_env = false;
+        run_config_push_typed::<FloatConfig>(&push)
+            .map_err(|_error| "finite override must be accepted")
+            .unwrap();
+        let entries: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(store).unwrap()).unwrap();
+        let envelope: BlobEnvelope = serde_json::from_str(&entries["app_config"]).unwrap();
+        envelope.verify().unwrap();
+        assert_eq!(envelope.data["ratio"], 2.5_f64);
+    }
+
+    struct ReplacingHook<'fixture> {
+        command: TypedConfigCommand,
+        path: &'fixture Path,
+        targets: &'fixture [String],
+        no_env: bool,
+        strict: bool,
+        seen: RefCell<Vec<&'static str>>,
+    }
+
+    impl ReplacingHook<'_> {
+        fn check(&self, source: &TypedConfigSourceContext<'_>) {
+            assert_eq!(source.path, self.path);
+            assert_eq!(source.raw_bytes, FIXTURE_APP_CONFIG.as_bytes());
+            assert_eq!(source.app_name, "demo-app");
+            assert_eq!(source.app_environment_prefix, "DEMO_APP__");
+            assert_eq!(source.command, self.command);
+            assert_eq!(source.adapters, self.targets);
+            assert_eq!(source.no_env, self.no_env);
+            assert_eq!(source.strict, self.strict);
+        }
+    }
+
+    impl TypedConfigHooks<FixtureConfig> for ReplacingHook<'_> {
+        fn validate_source(&self, source: &TypedConfigSourceContext<'_>) -> Result<(), String> {
+            self.check(source);
+            self.seen.borrow_mut().push("source");
+            // Simulate another process replacing the file after the only read.
+            fs::write(source.path, "invalid replacement").map_err(|err| err.to_string())
+        }
+
+        fn validate_command(
+            &self,
+            ctx: &TypedConfigCommandContext<'_, FixtureConfig>,
+        ) -> Result<(), String> {
+            self.check(&ctx.source);
+            self.seen.borrow_mut().push("command");
+            let expected = if self.no_env { "hello" } else { "overlaid" };
+            if ctx.config.greeting != expected {
+                return Err("unexpected effective greeting".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn typed_config_hooks_validate_explicit_source_and_application_targets() {
+        let _lock = manifest_guard().lock().unwrap();
+        let (dir, manifest, default_path) = setup_project(VALID_MANIFEST, "wrong file");
+        let path = dir.path().join("operator.toml");
+        let _overlay = EnvOverride::set("DEMO_APP__GREETING", "overlaid");
+        let mut args = args_for(&manifest);
+        args.app_config = Some(path.clone());
+        args.strict = true;
+        for targets in [vec![], vec!["axum".to_owned(), "spin".to_owned()]] {
+            fs::write(&path, FIXTURE_APP_CONFIG).unwrap();
+            let hook = ReplacingHook {
+                command: TypedConfigCommand::Validate,
+                path: &path,
+                targets: &targets,
+                no_env: true,
+                strict: true,
+                seen: RefCell::default(),
+            };
+            run_config_validate_typed_with_hooks(&args, &targets, &hook).unwrap();
+            assert_eq!(*hook.seen.borrow(), ["source", "command"]);
+        }
+        assert_eq!(fs::read_to_string(default_path).unwrap(), "wrong file");
+    }
+
+    #[test]
+    fn typed_config_hooks_push_and_diff_share_the_validated_value_despite_replacement() {
+        let _lock = manifest_guard().lock().unwrap();
+        let (dir, manifest, path) = setup_local_project(FIXTURE_APP_CONFIG);
+        let _overlay = EnvOverride::set("DEMO_APP__GREETING", "overlaid");
+        let hook = ReplacingHook {
+            command: TypedConfigCommand::Push,
+            path: &path,
+            targets: &["axum".to_owned()],
+            no_env: false,
+            strict: true,
+            seen: RefCell::default(),
+        };
+        let mut push = push_args(&manifest, "axum");
+        push.local = true;
+        push.yes = true;
+        push.no_env = false;
+        run_config_push_typed_with_hooks(&push, &hook).unwrap();
+        assert_eq!(*hook.seen.borrow(), ["source", "command"]);
+
+        let store = dir.path().join(".edgezero/local-config-app_config.json");
+        let saved = fs::read(&store).unwrap();
+        let entries: BTreeMap<String, String> = serde_json::from_slice(&saved).unwrap();
+        let envelope: BlobEnvelope = serde_json::from_str(&entries["app_config"]).unwrap();
+        envelope.verify().unwrap();
+        assert_eq!(envelope.data["greeting"], "overlaid");
+        assert_eq!(envelope.data["api_token"], "demo_api_token");
+
+        fs::write(&path, FIXTURE_APP_CONFIG).unwrap();
+        let diff = ConfigDiffArgs {
+            adapter: "axum".to_owned(),
+            exit_code: true,
+            local: true,
+            manifest,
+            no_env: false,
+            ..ConfigDiffArgs::default()
+        };
+        let diff_hook = ReplacingHook {
+            command: TypedConfigCommand::Diff,
+            strict: false,
+            seen: RefCell::default(),
+            ..hook
+        };
+        let exit = run_config_diff_typed_with_hooks(&diff, &diff_hook).unwrap();
+        assert_eq!(exit.code, 0_i32, "must match the verified push");
+        assert_eq!(*diff_hook.seen.borrow(), ["source", "command"]);
+        assert_eq!(fs::read(store).unwrap(), saved);
+    }
+
+    #[test]
+    fn typed_config_hooks_validate_json() {
+        use std::process::Command;
+
+        const CHILD: &str = "EDGEZERO_TYPED_VALIDATE_CASE";
+        if let Ok(case) = env::var(CHILD) {
+            crate::init_cli_logger();
+            let (_dir, mut args) = match case.as_str() {
+                #[cfg(feature = "edgezero-adapter-axum")]
+                "bindings" => bindings_only_fixture(),
+                _ => {
+                    let (dir, manifest, _) = setup_project(VALID_MANIFEST, FIXTURE_APP_CONFIG);
+                    let mut args = args_for(&manifest);
+                    args.strict = true;
+                    (dir, args)
+                }
+            };
+            args.format = OutputFormat::Json;
+            // Delimit actual command stdout inside libtest. Both markers must
+            // reach stdout, while the validation summary must go to stderr.
+            log::info!("begin validate");
+            let result = match case.as_str() {
+                "legacy" => run_config_validate_typed::<FixtureConfig>(&args),
+                "success" => run_config_validate_typed_with_hooks::<FixtureConfig>(
+                    &args,
+                    &[],
+                    &NoopTypedConfigHooks,
+                ),
+                "command" => run_config_validate_typed_with_hooks(&args, &[], &RejectHook::Command),
+                "bindings" | "source" => {
+                    run_config_validate_typed_with_hooks(&args, &[], &RejectHook::Source)
+                }
+                _ => panic!("unexpected validation case"),
+            };
+            log::info!("end validate");
+            assert_eq!(
+                result.is_ok(),
+                matches!(case.as_str(), "legacy" | "success" | "bindings")
+            );
+            return;
+        }
+
+        for (case, rejection) in [
+            #[cfg(feature = "edgezero-adapter-axum")]
+            ("bindings", None),
+            ("legacy", None),
+            ("success", None),
+            ("source", Some(SOURCE_REJECTED)),
+            ("command", Some(COMMAND_REJECTED)),
+        ] {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "config::tests::typed_config_hooks_validate_json"])
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{case} child failed");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let (_, after_marker) = stdout.split_once("begin validate").unwrap();
+            let (body, _) = after_marker.split_once("end validate").unwrap();
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(json["command"], "config validate");
+            assert_eq!(json["schema_version"], 1_u32);
+            assert_eq!(json["ok"], rejection.is_none());
+            if let Some(message) = rejection {
+                assert_eq!(json["result"], serde_json::Value::Null);
+                assert_eq!(json["error"]["message"], message);
+            } else if case == "bindings" {
+                assert_eq!(json["result"]["mode"], "bindings");
+                assert_eq!(json["result"]["app_config"], serde_json::Value::Null);
+            } else {
+                assert_eq!(json["result"]["mode"], "typed");
+                assert_eq!(json["result"]["app_name"], "demo-app");
+                assert_eq!(json["result"]["strict"], true);
+                assert!(
+                    String::from_utf8(output.stderr)
+                        .unwrap()
+                        .contains("config validate (typed)")
+                );
+            }
+        }
+    }
+
+    const SOURCE_REJECTED: &str = "application source validation failed: source rejected";
+    const COMMAND_REJECTED: &str = "application command validation failed: command rejected";
+
+    enum RejectHook {
+        Source,
+        Command,
+    }
+
+    impl TypedConfigHooks<FixtureConfig> for RejectHook {
+        fn validate_source(&self, _: &TypedConfigSourceContext<'_>) -> Result<(), String> {
+            match self {
+                Self::Source => Err("source rejected".to_owned()),
+                Self::Command => Ok(()),
+            }
+        }
+
+        fn validate_command(
+            &self,
+            _: &TypedConfigCommandContext<'_, FixtureConfig>,
+        ) -> Result<(), String> {
+            Err("command rejected".to_owned())
+        }
+    }
+
+    #[test]
+    fn typed_config_hooks_reject_before_parse_overlay_and_local_publication() {
+        let _lock = manifest_guard().lock().unwrap();
+        let (dir, manifest, path) = setup_local_project("not = [valid");
+        let mut push = push_args(&manifest, "axum");
+        push.local = true;
+        push.yes = true;
+        push.no_env = false;
+        let store = dir.path().join(".edgezero/local-config-app_config.json");
+        let reject = |hook: &RejectHook, expected: &str| {
+            assert_eq!(
+                run_config_push_typed_with_hooks(&push, hook).unwrap_err(),
+                expected
+            );
+            assert!(!store.exists());
+        };
+        reject(&RejectHook::Source, SOURCE_REJECTED);
+        fs::write(&path, [0xff_u8]).unwrap();
+        reject(&RejectHook::Source, SOURCE_REJECTED);
+        assert!(
+            run_config_push_typed::<FixtureConfig>(&push)
+                .unwrap_err()
+                .contains("valid UTF-8")
+        );
+        fs::write(path, FIXTURE_APP_CONFIG).unwrap();
+        let bad_overlay = EnvOverride::set("DEMO_APP__SERVICE__TIMEOUT_MS", "not-an-integer");
+        reject(&RejectHook::Source, SOURCE_REJECTED);
+        assert!(
+            run_config_push_typed::<FixtureConfig>(&push)
+                .unwrap_err()
+                .contains("env overlay")
+        );
+        drop(bad_overlay);
+
+        let bad_store = EnvOverride::set("DEMO_APP__VAULT", "undeclared");
+        let error = run_config_push_typed_with_hooks(&push, &RejectHook::Command).unwrap_err();
+        assert!(error.contains("not in [stores.secrets].ids"));
+        assert!(!store.exists());
+        drop(bad_store);
+        reject(&RejectHook::Command, COMMAND_REJECTED);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_config_hooks_reject_before_any_fastly_read_or_write() {
+        let _lock = manifest_guard().lock().unwrap();
+        let (dir, manifest, _) =
+            setup_project(&PUSH_MANIFEST.replace("axum", "fastly"), FIXTURE_APP_CONFIG);
+        let oplog = dir.path().join("fastly-ops.log");
+        let fake = fake_fastly_logging(&oplog);
+        let _prepend = PathPrepend::new(fake.path());
+        let mut push = push_args(&manifest, "fastly");
+        push.yes = true;
+        let diff = ConfigDiffArgs {
+            adapter: "fastly".to_owned(),
+            manifest,
+            no_env: true,
+            ..ConfigDiffArgs::default()
+        };
+        for (hook, error) in [
+            (RejectHook::Source, SOURCE_REJECTED),
+            (RejectHook::Command, COMMAND_REJECTED),
+        ] {
+            assert_eq!(
+                run_config_diff_typed_with_hooks(&diff, &hook).unwrap_err(),
+                error
+            );
+            assert_eq!(
+                run_config_push_typed_with_hooks(&push, &hook).unwrap_err(),
+                error
+            );
+            assert!(!oplog.exists(), "rejection must precede provider I/O");
+        }
+        // Control: with no rejection the same fixture reaches the fake CLI.
+        run_config_diff_typed::<FixtureConfig>(&diff).expect_err("fake Fastly refuses");
+        assert!(oplog.exists());
+    }
 
     #[test]
     fn typed_validates_a_well_formed_project() {
@@ -6186,6 +6656,20 @@ ids = ["default"]
         assert!(
             err.contains("must not contain `..` traversal"),
             "error must name the traversal violation: {err}"
+        );
+        let diff = ConfigDiffArgs {
+            adapter: args.adapter.clone(),
+            manifest,
+            local: true,
+            ..ConfigDiffArgs::default()
+        };
+        assert_eq!(
+            run_config_diff_typed_with_hooks(&diff, &RejectHook::Source).unwrap_err(),
+            err
+        );
+        assert_eq!(
+            run_config_push_typed_with_hooks(&args, &RejectHook::Source).unwrap_err(),
+            err
         );
     }
 
