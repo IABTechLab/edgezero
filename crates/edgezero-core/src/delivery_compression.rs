@@ -25,7 +25,8 @@ pub enum DeliveryCompressionSupport {
 /// stream. This marker does not prove the body's encoding. A component that
 /// later replaces or re-encodes the body representation must remove this
 /// extension first. Header-only mutations retain the intent for the adapter's
-/// finalization step.
+/// finalization step, which may still decline offload, for example for a
+/// partial response.
 #[derive(Clone, Copy, Debug)]
 pub struct DeliveryCompressionIntent {
     _private: (),

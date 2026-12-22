@@ -55,7 +55,10 @@ After normalization the shared `finalize_response` sees the actual end-to-end
 fields, before Fastly splits the response. Native senders call that same helper
 after their own final header mutations. It is idempotent and does not poll the
 body. Fallback responses do not inherit intent. Existing suppression, deadlines,
-source errors and commitment reporting remain adapter-owned.
+source errors and commitment reporting remain adapter-owned. Both steps decline
+offload for a `206` or any `Content-Range` response, whose offsets describe the
+identity bytes: the response loses the intent and keeps its headers. A
+synthesized `Content-Range` added after the first step still declines the hint.
 
 The helper sets `X-Compress-Hint: on` and appends `Vary: Accept-Encoding` only
 when not covered by an existing token or wildcard in any field. It preserves

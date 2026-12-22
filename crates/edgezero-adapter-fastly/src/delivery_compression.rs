@@ -54,8 +54,10 @@ pub fn finalize_response(response: &mut Response) {
     }
 }
 
-// Both send steps share this check. Dropping the intent before framing means the
-// later step sees an unmarked response, so the two steps cannot disagree.
+// Both send steps share this check, so a response that is partial before framing
+// stays unmarked. Synthesized headers can still add `Content-Range` after the
+// first step: finalization then declines the hint, and the first step will have
+// removed only the length and coding that the intent already declared stale.
 fn offload_intended(response: &mut Response) -> bool {
     if response
         .extensions()

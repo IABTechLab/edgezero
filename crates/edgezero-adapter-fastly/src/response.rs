@@ -1454,6 +1454,36 @@ mod tests {
     }
 
     #[test]
+    fn delivery_compression_declines_a_synthesized_content_range() {
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+        use edgezero_core::response_egress_framing::test_support::synthesized_error_fixture;
+
+        let mut fields = HeaderMap::new();
+        fields.insert("content-range", HeaderValue::from_static("bytes 0-2/10"));
+        let mut envelope = synthesized_error_fixture(EdgeError::bad_request("fixture"))
+            .unwrap()
+            .with_synthesized_response_headers(
+                edgezero_core::SynthesizedResponseHeaders::new(fields).unwrap(),
+            );
+        let response = envelope.response_mut();
+        response
+            .headers_mut()
+            .insert("etag", HeaderValue::from_static("\"generated\""));
+        DeliveryCompressionSupport::GzipBrotli
+            .mark_identity_response(response)
+            .unwrap();
+        let state = Rc::new(RefCell::new(SinkState::default()));
+        let delivery = send_egress_with(envelope, &mut MockCommitter::new(Rc::clone(&state)));
+        assert_eq!(delivery.error(), None);
+        let snapshot = state.borrow();
+        let headers = &snapshot.commits[0].1;
+        assert_eq!(headers["content-range"], "bytes 0-2/10");
+        assert_eq!(headers["etag"], "\"generated\"");
+        assert!(!headers.contains_key("x-compress-hint"));
+        assert!(!headers.contains_key("vary"));
+    }
+
+    #[test]
     fn delivery_compression_does_not_transfer_intent_to_fallback_or_retry_a_stream() {
         use edgezero_core::delivery_compression::DeliveryCompressionSupport;
 
