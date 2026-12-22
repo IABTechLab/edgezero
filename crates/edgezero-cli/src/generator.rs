@@ -3122,6 +3122,10 @@ git = "https://example.invalid/spin-sdk-test"
         timeout_ms: u64,
     }
 
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the fixture uses the default-empty diagnostic metadata"
+    )]
     impl AppConfigMeta for ScaffoldConfig {
         fn secret_fields() -> Vec<SecretField> {
             Vec::new()
