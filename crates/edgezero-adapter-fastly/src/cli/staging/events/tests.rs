@@ -515,6 +515,63 @@ fn production_rollback_reads_the_explicit_link_and_never_activates_on_missing_or
 }
 
 #[test]
+fn rollback_paths_treat_a_version_without_the_alias_link_as_inactive() {
+    let _guard = path_mutation_guard().lock().unwrap();
+    let provider = Provider::new();
+    provider.json(
+        &format!("{VERSIONS}/2/resource"),
+        &json!([{
+            "resource_type": "config", "name": "other_alias", "resource_id": "RollbackStore", "id": "OtherLink"
+        }]),
+    );
+    assert!(
+        matches!(provider.rollback(false).unwrap(), ActionOutcome::Rollback(outcome) if outcome.rolled_back_to == Some(2))
+    );
+    let rollback_log = provider.log();
+    assert!(
+        rollback_log.contains("GET service/Service1/version/2/resource\n")
+            && rollback_log.contains("PUT service/Service1/version/2/activate"),
+        "{rollback_log}"
+    );
+    assert!(
+        !rollback_log.contains("/item/")
+            && !rollback_log.contains("logging/")
+            && !rollback_log.contains("/services"),
+        "{rollback_log}"
+    );
+
+    provider.reset_log();
+    provider.json(&format!("{VERSIONS}/4/resource"), &json!([]));
+    provider
+        .rollback(true)
+        .expect("staging cleanup does not depend on a pre-events production version");
+    let deactivation_log = provider.log();
+    assert!(
+        deactivation_log.contains("GET service/Service1/version/4/resource\n")
+            && deactivation_log.contains("PUT service/Service1/version/5/deactivate/staging"),
+        "{deactivation_log}"
+    );
+    assert!(!deactivation_log.contains("/item/"), "{deactivation_log}");
+
+    provider.reset_log();
+    provider.json(
+        &format!("{VERSIONS}/2/resource"),
+        &json!([
+            {"resource_type": "config", "name": ALIAS, "resource_id": "RollbackStore", "id": "AliasLink"},
+            {"resource_type": "config", "name": ALIAS, "resource_id": STORE, "id": "SecondLink"}
+        ]),
+    );
+    let ambiguous = provider
+        .rollback(false)
+        .expect_err("an ambiguous inventory is not an absent link");
+    assert!(
+        ambiguous.contains("ambiguous version resource links"),
+        "{ambiguous}"
+    );
+    assert!(!provider.log().contains("PUT "));
+}
+
+#[test]
 fn repeated_production_pointers_must_agree_with_the_active_version() {
     let versions = super::parse_service_versions(
         r#"[

@@ -529,6 +529,13 @@ fn deploy_with_exec(
             registered.preflight_deploy(context, adapter_args, lifecycle_exec)
         })?;
 
+    // Only the adapter-managed path reads the projection; never publish unchecked.
+    if ownership != DeployOwnership::AdapterManaged && lifecycle_exec.event_config().is_some() {
+        return Err("event validation requires an adapter-managed deployment"
+            .to_owned()
+            .into());
+    }
+
     if ownership != DeployOwnership::AdapterManaged && context.application_release_root.is_some() {
         return Err(format!(
             "adapter `{adapter_name}` does not support immutable application releases; omit --application-release"

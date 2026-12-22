@@ -419,6 +419,27 @@ settings, and request records.
   unchanged, with spacing and duplicate keys preserved. Preflight cannot see keys the origin
   adds; see [Request-local cache metadata](docs/guide/proxying.md#request-local-cache-metadata).
 
+### Application event writers
+
+- `edgezero_core::events` adds a portable writer for application records: `EventBindings` for
+  logical destinations in the app's runtime config, `EventRegistry` and `EventWriter` to submit
+  one opaque UTF-8 record, payload-free `EventError` categories, and `RequestContext::events()`.
+  Adapters without event writing report `UnsupportedTarget`; records never fall back to
+  diagnostic logging. The `test-utils` feature adds `events::testing::RecordingEventWriter`.
+- `edgezero_adapter_fastly::events::event_registry` submits each record to a Fastly named
+  logging endpoint with one host write. It rejects a literal LF and reports short writes and
+  host size rejections.
+- Typed CLIs can opt in to endpoint checks by passing an `EventConfigProjection` to
+  `run_config_push_with_events`, `run_deploy_with_events` and `run_rollback_with_events`. On
+  Fastly, selected endpoints must exist on every deployed version that consumes the pushed
+  store, on the managed draft before publication, and on the rollback target. Missing
+  endpoints, unavailable verification and visible Config Store sharing with another service
+  stop the command before any write or activation. A deploy that is not adapter-managed
+  refuses a projection. See [Application events](docs/guide/application-events.md).
+- **Behavior change:** managed Fastly deploys also preserve and revalidate Fastly Object Storage
+  logging endpoints (`/logging/fos`), one more logging API read per version snapshot. Fastly
+  API responses must be valid UTF-8; a non-UTF-8 body is refused instead of decoded lossily.
+
 ### Spin-only runtime config for config commands
 
 - **Behavior change:** `config push` and `config diff` accept `--runtime-config` only with

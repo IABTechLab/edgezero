@@ -1605,6 +1605,48 @@ deploy = "touch '{}'"
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn deploy_with_events_refuses_paths_that_never_read_the_projection() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_MANIFEST_COMMAND);
+        let temp = TempDir::new().expect("temp dir");
+        let marker = temp.path().join("manifest-deploy-ran");
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "[app]\nname = \"demo\"\n[adapters.recording_deploy_test.adapter]\ncrate = \"crates/demo\"\nmanifest = \"adapter.toml\"\n[adapters.recording_deploy_test.commands]\ndeploy = \"touch '{}'\"\n",
+                marker.display()
+            ),
+        )
+        .expect("write manifest");
+        fs::write(temp.path().join("adapter.toml"), "").expect("write adapter manifest");
+        let _env = EnvOverride::set(
+            "EDGEZERO_MANIFEST",
+            manifest_path.to_string_lossy().into_owned(),
+        );
+        let projection = EventConfigProjection {
+            store_alias: "app_config",
+            project: |_| Ok(vec!["warehouse".to_owned()]),
+        };
+
+        let err = run_deploy_with_events(&recording_deploy_args(), Some(projection)).unwrap_err();
+        assert_eq!(
+            err,
+            "event validation requires an adapter-managed deployment"
+        );
+        assert!(!marker.exists(), "the manifest command must not publish");
+        assert_eq!(DEPLOY_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(DEPLOY_FINALIZE_CALLS.load(Ordering::SeqCst), 0);
+
+        run_deploy(&recording_deploy_args()).expect("a deploy without events is unchanged");
+        assert!(
+            marker.exists(),
+            "the same manifest command runs without a projection"
+        );
+    }
+
     #[test]
     fn managed_deploy_failure_after_a_version_exists_keeps_it_in_the_result() {
         let _lock = manifest_guard().lock().expect("manifest guard");

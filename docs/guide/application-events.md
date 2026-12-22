@@ -68,10 +68,17 @@ configuration, not an empty list.
 - A Fastly cloud write checks the proposed document against the selected
   service's deployed version and other live versions using the affected store
   and key. Select the service with `FASTLY_SERVICE_ID` or the adapter manifest.
-  `--staging` does not select a different store. A dry run does not verify endpoints.
-- Managed deploy checks the actual draft and its linked document. Rollback
-  checks the version that would serve, not the CLI's local file. Publish a base
-  config with no selected destinations before the first managed deployment.
+  The check calls the Fastly API with `FASTLY_API_TOKEN` and reads both
+  variables from the process environment; a Fastly CLI profile alone is not
+  enough. `--staging` does not select a different store. A dry run does not
+  verify endpoints.
+- Managed deploy checks the actual draft and its linked document. A deploy that
+  is not adapter-managed refuses the projection instead of skipping the check.
+  Rollback checks the version that would serve, not the CLI's local file. A
+  version that does not link the projection's store alias cannot read linked
+  selections, so rolling back to it, or deactivating staging while production
+  serves it, needs no endpoint check. Publish a base config with no selected
+  destinations before the first managed deployment.
 - Required checks fail closed. Visible sharing across services blocks publication;
   scoped credentials cannot prove account-wide isolation. Isolate stores
   operationally. Removing the last selection requires no event endpoint check.

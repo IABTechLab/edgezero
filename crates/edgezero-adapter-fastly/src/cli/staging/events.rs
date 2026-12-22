@@ -191,6 +191,14 @@ pub(super) fn validate_rollback_version(
 ) -> Result<(), String> {
     let service_id = deployed.service_id;
     let links = event_version_links(service_id, version, token)?;
+    // Without the alias link, the version cannot read linked event selections.
+    if config_store_link(&links, projection.store_alias)?.is_none() {
+        log::info!(
+            "Fastly service {service_id} version {version} does not link Config Store alias `{}`; no event endpoints to verify",
+            projection.store_alias
+        );
+        return Ok(());
+    }
     let snapshot = EventConfigSnapshot::read(&links, projection, token)?;
     if !snapshot.endpoints.is_empty() {
         snapshot.verify_logging(
