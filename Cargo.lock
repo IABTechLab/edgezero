@@ -1353,6 +1353,7 @@ dependencies = [
  "libc",
  "log",
  "proc-macro2",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",

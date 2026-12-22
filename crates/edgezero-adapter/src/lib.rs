@@ -23,6 +23,8 @@ pub mod release;
 
 pub mod scaffold;
 
+pub mod tool_versions;
+
 #[cfg(feature = "cli")]
 pub mod cli_support;
 

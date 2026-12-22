@@ -57,12 +57,12 @@ archive=$(sed -n 's/^archive-path=//p' "$WORK_DIR/output")
 tar -xOzf "$archive" release.json | jq -e \
   '.format == 1 and .lifecycle_protocol == 1 and .adapter == "fastly"
    and (.manifests.adapter.path == "fastly.toml")' >/dev/null
-tar -tzf "$archive" | grep -qx 'fastly.toml'
-if tar -tzf "$archive" | grep -qx 'adapters/spin/spin.toml'; then
+tar -tzf "$archive" | grep -x 'fastly.toml' >/dev/null
+if tar -tzf "$archive" | grep -x 'adapters/spin/spin.toml' >/dev/null; then
   printf 'packager included an unselected Spin manifest\n' >&2
   exit 1
 fi
-if tar -tzf "$archive" | grep -qx 'adapter/fastly.toml'; then
+if tar -tzf "$archive" | grep -x 'adapter/fastly.toml' >/dev/null; then
   printf 'packager relocated the declared Fastly manifest\n' >&2
   exit 1
 fi

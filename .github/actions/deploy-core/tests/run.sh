@@ -821,7 +821,6 @@ test_workspace_step_scrub() {
     assert_equals "$a: every run: step blanks BASH_ENV and ENV" "" "$missing"
   done
 
-
   # Fastly lifecycle actions must replace the whole Fastly environment surface
   # in every shell step. Typed credentials are installed only in the step that
   # needs them; ambient service IDs, endpoints, profiles, and tokens stay inert.
@@ -932,7 +931,7 @@ test_standalone_loader_ci_tool_exception() {
   local approved_command="${embedded_language}3 -m unittest discover -s examples/geo-spin-loader -p test_load.py"
   local variant actual
   mkdir -p "$fixture"
-  printf '    %s\n' "$approved_command" > "$fixture/test.yml"
+  printf '    %s\n' "$approved_command" >"$fixture/test.yml"
   actual=$(unapproved_ci_commands "$fixture/test.yml" "$fixture")
   assert_equals "exact standalone lifecycle command is admitted" "" "$actual"
   for variant in \
@@ -943,16 +942,16 @@ test_standalone_loader_ci_tool_exception() {
     "${embedded_language}3 -c pass" \
     "${embedded_language}3 - <<'${heredoc_marker}'" \
     "$installer install package"; do
-    printf '    %s\n' "$variant" > "$fixture/test.yml"
+    printf '    %s\n' "$variant" >"$fixture/test.yml"
     actual=$(unapproved_ci_commands "$fixture/test.yml" "$fixture")
     assert_equals "non-approved command remains rejected: $variant" "$fixture/test.yml:1:    $variant" "$actual"
   done
-  printf '    %s\n' "$approved_command" > "$fixture/test.yml"
-  printf '    %s\n' "$approved_command" > "$fixture/other.yml"
+  printf '    %s\n' "$approved_command" >"$fixture/test.yml"
+  printf '    %s\n' "$approved_command" >"$fixture/other.yml"
   actual=$(unapproved_ci_commands "$fixture/test.yml" "$fixture")
   assert_equals "another workflow cannot use the exception" "$fixture/other.yml:1:    $approved_command" "$actual"
   rm "$fixture/other.yml"
-  printf '    %s\n' "$approved_command" > "$fixture/action.sh"
+  printf '    %s\n' "$approved_command" >"$fixture/action.sh"
   actual=$(unapproved_ci_commands "$fixture/test.yml" "$fixture")
   assert_equals "action scripts cannot use the exception" "$fixture/action.sh:1:    $approved_command" "$actual"
 }
@@ -1255,10 +1254,12 @@ PROBE
     PROBE_CLEAR='["SECRET_TOKEN"]' bash "$probe")
   case "$scrubbed" in
     'own=[unset] anc=[clean] ghenv=[clean] ghout=[clean]' | 'own=[unset] anc=[n/a] ghenv=[n/a] ghout=[n/a]')
-      assert_equals "no credential or GitHub file-command path leaks from the scrubbed ancestor" "ok" "ok" ;;
+      assert_equals "no credential or GitHub file-command path leaks from the scrubbed ancestor" "ok" "ok"
+      ;;
     *)
       assert_equals "no credential or GitHub file-command path leaks from the scrubbed ancestor" \
-        "own=[unset] anc=[clean|n/a] ghenv=[clean|n/a] ghout=[clean|n/a]" "$scrubbed" ;;
+        "own=[unset] anc=[clean|n/a] ghenv=[clean|n/a] ghout=[clean|n/a]" "$scrubbed"
+      ;;
   esac
 
   # An unrelated variable must survive the re-exec.
@@ -1787,8 +1788,12 @@ TOML
   git -C "$ws" add -A && git -C "$ws" commit -qm init
 
   local base
-  base=$(cache_key_for) || { fail "resolve-project could not produce a cache key"; return 0; }
-  [[ -n "$base" ]] || { fail "cache key is empty"; return 0; }
+  base=$(cache_key_for) || {
+    fail "resolve-project could not produce a cache key"; return 0
+  }
+  [[ -n "$base" ]] || {
+    fail "cache key is empty"; return 0
+  }
 
   assert_succeeds "the key is namespaced and carries OS+arch" \
     grep -qE '^edgezero-deploy-Linux-X64-' <<<"$base"
@@ -1982,13 +1987,17 @@ test_action_metadata() {
   local action bad=0
 
   for action in "$ACTIONS_DIR"/*/action.yml; do
-    local who; who=$(basename "$(dirname "$action")")
+    local who
+    who=$(basename "$(dirname "$action")")
 
     # Required top-level keys.
     local key
     for key in name description runs; do
       grep -qE "^${key}:" "$action" ||
-        { fail "$who action.yml has no top-level '$key:'"; bad=$((bad + 1)); }
+        {
+          fail "$who action.yml has no top-level '$key:'"
+          bad=$((bad + 1))
+        }
     done
 
     # Every declared input needs a description — it is the public contract.
@@ -2034,8 +2043,10 @@ test_action_output_contracts() {
   local action missing=0 checked=0
 
   for action in "$ACTIONS_DIR"/*/action.yml; do
-    local name_of; name_of=$(basename "$(dirname "$action")")
-    local scripts; scripts=$(action_step_scripts "$action")
+    local name_of
+    name_of=$(basename "$(dirname "$action")")
+    local scripts
+    scripts=$(action_step_scripts "$action")
 
     local ref step_id out_name script emitted
     # Both spellings: steps.<id>.outputs['<name>'] and steps.<id>.outputs.<name>
@@ -2345,7 +2356,7 @@ test_fastly_smoke_release_contract() {
     '.jobs."static-checks".steps[] | select(.name == "Zizmor security scan") | .run' \
     "$workflow")
   assert_succeeds "Zizmor discovers every workflow and action under .github" \
-    grep -Eq 'zizmor" --offline[[:space:]]+\.github([[:space:]]|$)' <<<"$zizmor_scan"
+    grep -Eq 'zizmor"? --offline[[:space:]]+\.github([[:space:]]|$)' <<<"$zizmor_scan"
   assert_fails "Zizmor does not depend on an incomplete explicit target list" \
     grep -Fq '.github/workflows/deploy-action.yml' <<<"$zizmor_scan"
 
@@ -2434,11 +2445,13 @@ test_fastly_smoke_release_contract() {
 
   local install_step
   install_step=$(yq eval -r \
-    '.jobs.static-checks.steps[] | select(.name == "Install pinned validation binaries") | .run' \
+    '.jobs.static-checks.steps[] | select(.name == "Install pinned validation binaries")' \
     "$workflow")
-  # shellcheck disable=SC2016 # GitHub's path file is the literal workflow contract.
-  assert_succeeds "the pinned yq directory is handed to every later workflow step" \
-    grep -Fq '>>"$GITHUB_PATH"' <<<"$install_step"
+  # mise-action puts the installed tools on PATH for every later step.
+  assert_succeeds "the pinned validation tools come from mise" \
+    grep -Fq 'uses: jdx/mise-action@' <<<"$install_step"
+  assert_succeeds "the pinned yq is among the installed validation tools" \
+    grep -Eq 'install_args: .*yq' <<<"$install_step"
 
   assert_succeeds "the fixture supports an explicit store-free application mode" \
     grep -q 'store-free' "$fixture"
@@ -3778,7 +3791,10 @@ sed -n "s/^version=//p" <<<"$out"'
   # A valid version FOLLOWED BY ~1 MB of output (far over the 64 KB pipe buffer) —
   # the exact early-exit shape that SIGPIPEs a pipeline.
   local big
-  big=$(printf 'version=42\n'; seq 1 40000 | sed 's/^/noise-line-of-some-length /')
+  big=$(
+    printf 'version=42\n'
+    seq 1 40000 | sed 's/^/noise-line-of-some-length /'
+  )
   assert_equals "a valid version before verbose output is recovered (no SIGPIPE)" \
     "42" "$(recover_version "$big")"
   assert_succeeds "valid input exits 0 so the rollback proceeds" recover_version "$big"
@@ -3799,7 +3815,7 @@ sed -n "s/^version=//p" <<<"$out"'
   local rc=0
   printf '%s\n' "$big" |
     bash -c 'set -eo pipefail; out=$(cat); printf "%s\n" "$out" | grep -qE "^version="; echo reached-end' \
-    >/dev/null 2>&1 || rc=$?
+      >/dev/null 2>&1 || rc=$?
   assert_succeeds "the naive printf|grep -q pipeline aborts under pipefail (SIGPIPE)" \
     test "$rc" -ne 0
 }

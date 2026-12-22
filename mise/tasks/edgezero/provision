@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Run `edgezero provision` for one adapter, after edgezero:check"
+#MISE depends=["edgezero:check"]
+#USAGE arg "<adapter>" help="An adapter declared in edgezero.toml"
+#USAGE arg "[args]..." help="Passed to the CLI" var=#true
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+require_adapter "$usage_adapter"
+read -r -a extra <<<"${usage_args:-}"
+exec "$EDGEZERO_CLI" provision --adapter "$usage_adapter" "${extra[@]}"

@@ -1,0 +1,10 @@
+{
+  "action": "synchronize",
+  "number": 1,
+  "pull_request": {
+    "number": 1,
+    "head": { "ref": "local", "sha": "0000000000000000000000000000000000000000" },
+    "base": { "ref": "main", "sha": "0000000000000000000000000000000000000000" }
+  },
+  "repository": { "full_name": "IABTechLab/edgezero", "default_branch": "main" }
+}

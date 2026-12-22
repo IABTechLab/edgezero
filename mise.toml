@@ -1,0 +1,358 @@
+# EdgeZero development environment. See docs/guide/mise.md.
+#
+# Tool versions live in .tool-versions (mise reads it too) and are rendered
+# into mise/edgezero.toml, which apps include. Personal overrides go in the
+# gitignored mise.local.toml.
+include = ["./mise/edgezero.toml", "./mise/repo-tools.toml"]
+
+[tool_alias]
+# shared with mise/edgezero.toml; repeated so .tool-versions resolves them
+# before the include is merged.
+spin = "github:spinframework/spin"
+fastly = "github:fastly/cli"
+viceroy = "github:fastly/Viceroy"
+celld = "github:denoland/celld"
+
+[tools]
+"cargo:worker-build" = "{% set f = read_toml(path='crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml') %}{{ f.package.metadata['request-fidelity']['worker-build'] }}"
+
+[env]
+_.path = [
+  "{{ config_root }}/crates/edgezero-adapter-cloudflare/node_modules/.bin",
+  "{{ config_root }}/docs/node_modules/.bin",
+]
+
+[task_config]
+includes = ["mise/tasks"]
+
+# --- Doctor ------------------------------------------------------------------
+# `mise doctor project` runs these. Each one prints its hint on failure.
+
+[doctor.checks.rust-targets]
+description = "the three wasm targets are installed for the pinned Rust"
+run = "for t in wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2; do rustup target list --installed | grep -Fxq \"$t\" || exit 1; done"
+hint = "mise install"
+
+[doctor.checks.docs-deps]
+description = "docs/node_modules is installed (Prettier and ESLint come from it)"
+run = "test -x docs/node_modules/.bin/prettier"
+hint = "mise run docs:install"
+
+[doctor.checks.shared-config]
+description = "mise/edgezero.toml matches .tool-versions"
+run = "scripts/render_mise_shared.sh --check"
+hint = "scripts/render_mise_shared.sh"
+
+[doctor.checks.viceroy]
+description = "VICEROY_BIN names the repaired Viceroy (needed by `mise run full`)"
+run = "test -x \"${VICEROY_BIN:-}\""
+hint = "build it per patches/viceroy/README.md, or install the edgezero-viceroy tool"
+
+[doctor.checks.docker]
+description = "Docker is running (needed by `mise run ci-gates` and native:aws)"
+run = "docker info >/dev/null 2>&1"
+hint = "start Docker (systemctl --user start docker on rootless Linux)"
+
+# --- File lists --------------------------------------------------------------
+# Tracked files only, so build output and node_modules never count.
+
+[vars]
+sh_files = "scripts/tracked.sh '*.sh' '*.bash' 'mise/tasks/edgezero/*' --"
+js_files = "scripts/tracked.sh '*.js' '*.mjs' ':!:docs/**' --"
+fmt_files = "scripts/tracked.sh '*.js' '*.mjs' '*.md' ':!:docs/**' --"
+
+# --- Setup -------------------------------------------------------------------
+
+[tasks."docs:install"]
+description = "Install the docs site's npm packages (also Prettier and ESLint for the repo)"
+dir = "docs"
+run = "npm ci --no-audit --no-fund"
+sources = ["package.json", "package-lock.json"]
+outputs = ["node_modules/.package-lock.json"]
+
+[tasks."scripts:install"]
+description = "Install the scripts' npm packages (the CI tooling tests need them)"
+run = "npm ci --prefix scripts --ignore-scripts --no-audit --no-fund"
+sources = ["scripts/package.json", "scripts/package-lock.json"]
+outputs = ["scripts/node_modules/.package-lock.json"]
+
+[tasks."wrangler:install"]
+description = "Install Wrangler for the Cloudflare adapter"
+dir = "crates/edgezero-adapter-cloudflare"
+run = "npm install --no-save --no-audit --no-fund"
+sources = ["package.json"]
+outputs = ["node_modules/.package-lock.json"]
+
+# --- fmt ---------------------------------------------------------------------
+
+[tasks."fmt:rust"]
+description = "Format Rust"
+run = "cargo fmt --all"
+
+[tasks."fmt:sh"]
+description = "Format shell scripts with shfmt (options in .editorconfig)"
+run = "{{vars.sh_files}} shfmt -w"
+
+[tasks."fmt:js"]
+description = "Format JS, MJS and Markdown outside docs/ with Prettier"
+depends = ["docs:install"]
+run = "{{vars.fmt_files}} prettier --write --log-level warn"
+
+[tasks."fmt:docs"]
+description = "Format the docs site"
+depends = ["docs:install"]
+dir = "docs"
+run = "npm run --silent format:write"
+
+[tasks.fmt]
+description = "Format every language in place"
+depends = ["fmt:rust", "fmt:sh", "fmt:js", "fmt:docs"]
+
+[tasks."fmt:check:rust"]
+description = "Check Rust formatting (all three workspaces)"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo fmt --manifest-path crates/edgezero-test-harness/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml --all -- --check",
+  "cargo fmt --manifest-path crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml --all -- --check",
+  "cd examples/app-demo && cargo fmt --all -- --check",
+]
+
+[tasks."fmt:check:sh"]
+description = "Check shell formatting"
+run = "{{vars.sh_files}} shfmt -d"
+
+[tasks."fmt:check:js"]
+description = "Check JS, MJS and Markdown formatting outside docs/"
+depends = ["docs:install"]
+run = "{{vars.fmt_files}} prettier --check --log-level warn"
+
+[tasks."fmt:check:docs"]
+description = "Check the docs site's formatting"
+depends = ["docs:install"]
+dir = "docs"
+run = "npm run --silent format"
+
+[tasks."fmt:check"]
+description = "Check formatting of every language"
+depends = ["fmt:check:rust", "fmt:check:sh", "fmt:check:js", "fmt:check:docs"]
+
+# --- lint --------------------------------------------------------------------
+
+[tasks."lint:rust"]
+description = "Clippy with -D warnings, as format.yml runs it"
+alias = "clippy"
+run = [
+  "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+  "cargo clippy -p edgezero-adapter-fastly --features cli --all-targets -- -D warnings",
+  "cargo clippy -p edgezero-adapter-fastly --no-default-features --lib -- -D warnings",
+  "cargo clippy -p edgezero-cli --lib --no-default-features -- -D warnings",
+  "cargo clippy -p edgezero-cli --all-targets --no-default-features --features cli -- -D warnings",
+  "cargo clippy --locked --manifest-path crates/edgezero-test-harness/Cargo.toml --all-targets -- -D warnings",
+  "cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-core -p fixture-axum --all-targets -- -D warnings",
+  "cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-core -p fixture-axum --all-targets --features fixture-core/native-body-witness,fixture-axum/progress -- -D warnings",
+  "cargo check --locked -p edgezero-cli --lib --no-default-features --features cli",
+  "cd examples/app-demo && cargo clippy --workspace --all-targets --all-features -- -D warnings",
+]
+
+[tasks."lint:sh"]
+description = "ShellCheck every tracked shell file"
+run = "{{vars.sh_files}} shellcheck -x --severity=warning"
+
+[tasks."lint:js"]
+description = "ESLint the JavaScript outside docs/ (eslint.config.mjs)"
+depends = ["docs:install"]
+run = "eslint ."
+
+[tasks."lint:md"]
+description = "Markdown: Prettier check only"
+depends = ["fmt:check:js"]
+
+[tasks."lint:gha"]
+description = "actionlint and zizmor on the GitHub workflows and actions"
+run = [
+  "actionlint -shellcheck='shellcheck -S warning'",
+  ".github/actions/deploy-core/tests/check-action-pins.sh",
+  "zizmor --offline .github",
+]
+
+[tasks."lint:docs"]
+description = "ESLint the docs site"
+alias = "docs:lint"
+depends = ["docs:install"]
+dir = "docs"
+run = "npm run --silent lint"
+
+[tasks.lint]
+description = "Lint every language"
+depends = ["lint:rust", "lint:sh", "lint:js", "lint:md", "lint:gha", "lint:docs"]
+
+# --- check -------------------------------------------------------------------
+
+[tasks."check:features"]
+description = "Workspace check with the wasm adapter features"
+alias = "check-features"
+run = 'cargo check --workspace --all-targets --features "fastly cloudflare spin"'
+
+[tasks."check:spin-wasm"]
+description = "Spin adapter on wasm32-wasip2"
+alias = "check-spin-wasm"
+run = "cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin"
+
+[tasks."check:contracts"]
+description = "Repository contract scripts"
+run = [
+  "scripts/check_no_placeholder_pins.sh",
+  "scripts/check_ci_gate_docs.sh",
+  "scripts/check_no_legacy_typed_reads.sh",
+  "bash scripts/check_outbound_legacy_api.sh",
+  "node scripts/check_outbound_docs_contract.mjs",
+  "scripts/check_shared_dep_pins.sh",
+  "bash scripts/check_native_store_dependency_contract.sh",
+  "bash scripts/check_geo_dependency_contract.sh",
+  "scripts/render_mise_shared.sh --check",
+  "for a in axum cloudflare fastly spin; do bash scripts/check_adapter_feature_matrix.sh \"$a\" native; done",
+]
+
+[tasks."check:rust"]
+description = "Rust checks: features, Spin wasm and repository contracts"
+depends = ["check:features", "check:spin-wasm", "check:contracts"]
+
+[tasks."check:sh"]
+description = "bash -n on every tracked shell file"
+run = "{{vars.sh_files}} bash -c 'for f; do bash -n \"$f\" || exit 1; done' check-sh"
+
+[tasks."check:js"]
+description = "node --check on every tracked JS/MJS file outside docs/"
+run = "{{vars.js_files}} bash -c 'for f; do node --check \"$f\" || exit 1; done' check-js"
+
+[tasks."check:docs"]
+description = "Build the docs site"
+alias = "docs"
+depends = ["docs:install"]
+dir = "docs"
+run = "npm run --silent build"
+
+[tasks.check]
+description = "Check every language"
+depends = ["check:rust", "check:sh", "check:js", "check:docs"]
+
+# --- test --------------------------------------------------------------------
+
+[tasks."test:doc"]
+description = "Core doctests"
+alias = "test-doc"
+run = "cargo test -p edgezero-core --doc"
+
+[tasks."harness:build"]
+description = "Build the native test harness binary (EDGEZERO_TEST_HARNESS_BIN)"
+run = "cargo build --locked --manifest-path crates/edgezero-test-harness/Cargo.toml --target-dir crates/edgezero-test-harness/target"
+
+[tasks."test:harness"]
+description = "The isolated integration harness's own tests"
+alias = "harness"
+run = "cargo test --locked --manifest-path crates/edgezero-test-harness/Cargo.toml"
+
+[tasks."test:rust"]
+description = "Workspace tests, core doctests and the harness"
+run = "cargo test --workspace --all-targets"
+depends_post = ["test:doc", "test:harness"]
+
+[tasks."cli:build"]
+description = "Build the bundled edgezero CLI (target/debug/edgezero)"
+run = "cargo build -p edgezero-cli"
+
+[tasks."test:sh"]
+description = "The shell test suites"
+depends = ["cli:build"]
+# The action tests compare sorted output; CI runs in the C locale.
+env = { LC_ALL = "C.UTF-8" }
+run = [
+  "for t in .github/actions/*/tests/run.sh; do echo \"==> $t\"; bash \"$t\" || exit 1; done",
+  "bash scripts/test_ci_gate_docs.sh",
+  "bash scripts/lib/smoke_backup_test.sh",
+  "bash scripts/test_mise_app.sh",
+]
+
+[tasks."test:js"]
+description = "node --test on every tracked *.test.mjs"
+depends = ["scripts:install", "harness:build"]
+env = { EDGEZERO_TEST_HARNESS_BIN = "{{ config_root }}/crates/edgezero-test-harness/target/debug/edgezero-test-harness" }
+run = "scripts/tracked.sh '*.test.mjs' -- node --test"
+
+[tasks.test]
+description = "Test every language"
+depends = ["test:rust", "test:sh", "test:js"]
+
+# --- composites --------------------------------------------------------------
+
+[tasks.ci]
+description = "The CI gates, in order: fmt:check, lint, check, test"
+run = [
+  { task = "fmt:check" },
+  { task = "lint" },
+  { task = "check" },
+  { task = "test" },
+]
+
+[tasks.full]
+description = "ci, then the complete prescribed suite (scripts/run_tests.sh; needs VICEROY_BIN)"
+run = [{ task = "ci" }, "scripts/run_tests.sh"]
+
+# act is optional: `mise install` does not install it. These tasks install
+# the pinned act the first time one of them runs.
+[tasks.ci-gates]
+description = "Run the pull-request workflows locally with act (Docker), job by job"
+tools = { act = "0.2.99" }
+run = "scripts/ci_gates.sh"
+raw = true
+
+[tasks."ci-gates:list"]
+description = "List the jobs ci-gates would run"
+tools = { act = "0.2.99" }
+run = "scripts/ci_gates.sh --list --all"
+
+# --- per crate and adapter ---------------------------------------------------
+
+[tasks.test-crate]
+description = "cargo test -p <crate>"
+usage = 'arg "<crate>"'
+run = "cargo test -p {{usage.crate}}"
+
+[tasks."adapter:features"]
+description = "Adapter feature matrix for one adapter and target"
+usage = '''
+arg "<adapter>" { choices "axum" "fastly" "cloudflare" "spin" }
+arg "[target]" default="native"
+'''
+run = "bash scripts/check_adapter_feature_matrix.sh {{usage.adapter}} {{usage.target}}"
+
+[tasks.integration]
+description = "Runtime integration suite for one adapter"
+usage = '''
+arg "<adapter>" { choices "axum" "fastly" "cloudflare" "spin" }
+arg "[suite]"
+'''
+run = "scripts/test_integration.sh --adapter {{usage.adapter}} {% if usage.suite %}--suite {{usage.suite}}{% endif %}"
+
+[tasks.smoke]
+description = "Smoke test against a running adapter"
+usage = '''
+arg "<kind>" { choices "config" "kv" "secrets" "config_key_override" }
+arg "[adapter]"
+'''
+run = "scripts/smoke_test_{{usage.kind}}.sh {{usage.adapter}}"
+
+# --- demo and tooling --------------------------------------------------------
+
+[tasks.demo]
+description = "Run the bundled demo"
+run = "cargo run -p edgezero-cli --features demo-example -- demo"
+
+[tasks."native:aws"]
+description = "Native AWS provider integration (needs Docker)"
+run = "node scripts/run_native_aws_integration.mjs"
+
+[tasks."native:celld"]
+description = "Native celld integration on the pinned official release"
+run = "node scripts/run_native_celld_integration.mjs"

@@ -1,0 +1,10 @@
+# Fixture app for scripts/test_mise_app.sh. The test rewrites the
+# edgezero-cli entry into each dependency form.
+[workspace]
+members = []
+resolver = "2"
+
+[workspace.dependencies]
+edgezero-core = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.1" }
+edgezero-cli = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.1" }
+serde = "1"

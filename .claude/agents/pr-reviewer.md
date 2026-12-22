@@ -118,7 +118,7 @@ Every comment — inline or body-level — must start with the emoji.
 | ❓    | question     | Clarification needed — something is unclear and needs a substantive answer   | Yes       |
 | 🤔    | thinking     | Reasoning aloud — expressing concern or exploring an alternative             | No        |
 | ♻️    | refactor     | Refactoring suggestion — actionable restructuring or extraction opportunity  | No        |
-| 🏕    | campsite     | Campsite rule — "leave it cleaner than you found it"; unrelated improvement  | No        |
+| 🏕     | campsite     | Campsite rule — "leave it cleaner than you found it"; unrelated improvement  | No        |
 | ⛏     | nitpick      | Nitpick — minor style/formatting preference; not blocking                    | No        |
 | 🌱    | seedling     | Future consideration — planting a seed for later, not blocking               | No        |
 | 📝    | memo         | Informational note — fun fact, context, or explanation; no action required   | No        |

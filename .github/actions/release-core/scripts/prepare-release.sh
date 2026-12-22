@@ -25,7 +25,7 @@ validate_member_path() {
   local path="$1" label="$2" part
   [[ "$path" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "$label has an invalid path"
   case "$path" in
-    /* | *\\* | */ | ./* | *//* ) fail "$label has a non-normalized path" ;;
+    /* | *\\* | */ | ./* | *//*) fail "$label has a non-normalized path" ;;
   esac
   IFS=/ read -r -a parts <<<"$path"
   for part in "${parts[@]}"; do
@@ -49,7 +49,7 @@ validate_release_json_syntax() {
     [.. | select(tag == "!!map")
       | (keys as $keys | ($keys | length) == ($keys | unique | length))]
     | all
-  ' "$file" 2>/dev/null | grep -qx true ||
+  ' "$file" 2>/dev/null | grep -x true >/dev/null ||
     fail "release.json contains a duplicate field"
 
   format_tag=$(yq -p yaml -o yaml -r '.format | tag' "$file" 2>/dev/null) ||
@@ -154,7 +154,7 @@ main() {
   case "$listing" in
     *$'\r'* | *$'\t'*) fail "application release archive contains an invalid member name" ;;
   esac
-  if printf '%s\n' "$listing" | grep -qE '(^/|(^|/)\.\.?(/|$)|\\|//)'; then
+  if printf '%s\n' "$listing" | grep -E '(^/|(^|/)\.\.?(/|$)|\\|//)' >/dev/null; then
     fail "application release archive contains an unsafe member path"
   fi
 

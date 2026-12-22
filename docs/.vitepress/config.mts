@@ -72,6 +72,8 @@ export default defineConfig({
           },
           { text: 'CLI Reference', link: '/guide/cli-reference' },
           { text: 'CLI Walkthrough', link: '/guide/cli-walkthrough' },
+          { text: 'Developing with mise', link: '/guide/mise' },
+          { text: 'mise for apps', link: '/guide/mise-apps' },
           {
             text: 'Deploying from GitHub Actions',
             link: '/guide/deploy-github-actions',

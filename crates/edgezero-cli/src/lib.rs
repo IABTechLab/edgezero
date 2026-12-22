@@ -72,6 +72,11 @@ mod test_support;
 #[cfg(feature = "cli")]
 pub mod args;
 
+/// `edgezero env` and `edgezero tools …`, parsed before [`args::Args`] so
+/// [`args::Command`] stays unchanged for downstream CLIs.
+#[cfg(feature = "cli")]
+pub mod tooling;
+
 #[cfg(feature = "cli")]
 pub use auth::run_auth;
 #[cfg(feature = "cli")]

@@ -35,4 +35,11 @@ command_row=$(awk '/^\| `\/check-ci`/ { print }' CLAUDE.md)
 [[ "$command_row" == *"Run all $count CI gate checks locally"* ]] || fail \
   "CLAUDE.md /check-ci row must say: Run all $count CI gate checks locally"
 
+# Every documented gate must also run under `mise run ci`.
+if [[ -f mise.toml ]]; then
+  while IFS= read -r gate; do
+    grep -Fq -- "$gate" mise.toml || fail "mise.toml has no task running: $gate"
+  done <<<"$expected"
+fi
+
 printf 'check_ci_gate_docs: %s gate commands agree\n' "$count"

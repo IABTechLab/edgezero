@@ -35,17 +35,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Retrieve Rust version
-        id: rust-version
-        run: echo "rust-version=$(grep '^rust ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
-        shell: bash
-
-      - name: Set up rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+      # Rust, rustfmt, clippy and the wasm targets come from mise.toml's
+      # pinned `rust` tool (.tool-versions), the same as `mise run ci`.
+      - name: Set up pinned Rust (mise)
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          cache: "false"
-          components: "clippy, rustfmt"
-          toolchain: ${{ steps.rust-version.outputs.rust-version }}
+          version: 2026.12.9
+          install_args: rust
+          cache: false
 
       - name: Fetch dependencies (locked)
         run: |
@@ -100,6 +97,31 @@ jobs:
       - name: Run cargo clippy (app-demo workspace)
         working-directory: examples/app-demo
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  # Shell, JavaScript, Markdown and workflow gates, through the same mise
+  # tasks contributors run locally. Tools are pinned in .tool-versions and
+  # locked in mise.lock.
+  mise-gates:
+    name: shell, js and workflow gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned tools (mise)
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.9
+          install_args: node shfmt shellcheck actionlint zizmor
+
+      - name: Format, lint and syntax gates
+        env:
+          # Only the tools installed above; never compile the rest on demand.
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
+        run: >-
+          mise run fmt:check:sh ::: fmt:check:js ::: lint:sh ::: lint:js
+          ::: lint:gha ::: check:sh ::: check:js
 
   adapter-clippy:
     name: ${{ matrix.check_name }}
