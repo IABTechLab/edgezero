@@ -437,8 +437,10 @@ pub enum OutboundCachePolicy {
     /// Fastly cache metadata, not an outbound `Surrogate-Key` request header.
     ///
     /// The value must contain at least one key. Keys contain only printable ASCII
-    /// bytes 0x21..=0x7e, separated by ASCII spaces. Preflight rejects an invalid list
-    /// before body polling or provider I/O. Image Optimizer rejects this variant.
+    /// bytes 0x21..=0x7e, separated by ASCII spaces. Each key is limited to 1,024
+    /// bytes and the supplied value to 16,384 bytes, including spaces. Preflight
+    /// rejects an invalid list before body polling or provider I/O. Image Optimizer
+    /// rejects this variant.
     PlatformDefaultWithSurrogateKey(HeaderValue),
 }
 
@@ -2143,8 +2145,16 @@ pub fn validate_for_dispatch(
 }
 
 fn validate_surrogate_keys(policy: &OutboundCachePolicy) -> Result<(), EdgeError> {
+    const MAX_KEY_BYTES: usize = 1024;
+    const MAX_FIELD_BYTES: usize = 16 * 1024;
+
     if let OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) = policy {
         let keys = value.as_bytes();
+        if keys.len() > MAX_FIELD_BYTES {
+            return Err(EdgeError::bad_request(format!(
+                "surrogate key list exceeds {MAX_FIELD_BYTES} bytes",
+            )));
+        }
         if !keys
             .iter()
             .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
@@ -2153,6 +2163,14 @@ fn validate_surrogate_keys(policy: &OutboundCachePolicy) -> Result<(), EdgeError
             return Err(EdgeError::bad_request(
                 "surrogate keys must be a non-empty space-separated list of printable ASCII keys",
             ));
+        }
+        if keys
+            .split(|byte| *byte == b' ')
+            .any(|key| key.len() > MAX_KEY_BYTES)
+        {
+            return Err(EdgeError::bad_request(format!(
+                "surrogate key exceeds {MAX_KEY_BYTES} bytes",
+            )));
         }
     }
     Ok(())
