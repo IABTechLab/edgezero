@@ -260,7 +260,7 @@ async fn delivery_compression(ctx: RequestContext) -> Result<Response, EdgeError
         .header("vary", "Origin")
         .body(body)
         .map_err(EdgeError::internal)?;
-    DeliveryCompressionSupport::from_request(&ctx.into_request()?)
+    DeliveryCompressionSupport::from_extensions(ctx.extensions())
         .mark_identity_response(&mut response)?;
     // A stale length must neither reject the buffer nor truncate the stream.
     response

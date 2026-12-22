@@ -2,12 +2,13 @@
 
 use crate::compression::{ContentEncoding, classify_content_encoding};
 use crate::error::EdgeError;
-use crate::http::{Request, Response};
+use crate::http::{Extensions, Request, Response};
 
 /// Compression an adapter can apply when delivering identity output to a reader.
 ///
 /// This does not select a codec or negotiate the reader's `Accept-Encoding`.
 /// Applications must check support before choosing to skip their own encoder.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DeliveryCompressionSupport {
     /// The adapter supports reader-negotiated gzip and Brotli delivery.
@@ -32,14 +33,19 @@ pub struct DeliveryCompressionIntent {
 
 impl DeliveryCompressionSupport {
     /// Read adapter support from request extensions, defaulting to unavailable.
+    ///
+    /// Handlers can pass `ctx.extensions()` without consuming the context.
+    #[must_use]
+    #[inline]
+    pub fn from_extensions(extensions: &Extensions) -> Self {
+        extensions.get::<Self>().copied().unwrap_or_default()
+    }
+
+    /// Read adapter support from a request's extensions, defaulting to unavailable.
     #[must_use]
     #[inline]
     pub fn from_request(request: &Request) -> Self {
-        request
-            .extensions()
-            .get::<Self>()
-            .copied()
-            .unwrap_or_default()
+        Self::from_extensions(request.extensions())
     }
 
     /// Select adapter compression for an already identity-producing response.
@@ -120,11 +126,19 @@ mod tests {
             DeliveryCompressionSupport::from_request(&request),
             DeliveryCompressionSupport::Unavailable
         );
+        assert_eq!(
+            DeliveryCompressionSupport::from_extensions(request.extensions()),
+            DeliveryCompressionSupport::Unavailable
+        );
         request
             .extensions_mut()
             .insert(DeliveryCompressionSupport::GzipBrotli);
         assert_eq!(
             DeliveryCompressionSupport::from_request(&request),
+            DeliveryCompressionSupport::GzipBrotli
+        );
+        assert_eq!(
+            DeliveryCompressionSupport::from_extensions(request.extensions()),
             DeliveryCompressionSupport::GzipBrotli
         );
         request

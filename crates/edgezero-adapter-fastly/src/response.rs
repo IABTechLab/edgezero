@@ -1583,6 +1583,39 @@ mod tests {
     }
 
     #[test]
+    fn delivery_compression_leaves_marked_partial_content_untouched() {
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+        for streaming in [false, true] {
+            let body = if streaming {
+                Body::stream(stream::iter([Bytes::from_static(b"abc")]))
+            } else {
+                Body::from("abc")
+            };
+            let mut response = response_builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header("etag", "\"strong\"")
+                .header("content-length", "3")
+                .header("content-range", "bytes 0-2/10")
+                .body(body)
+                .unwrap();
+            DeliveryCompressionSupport::GzipBrotli
+                .mark_identity_response(&mut response)
+                .unwrap();
+            let expected = (response.status(), response.headers().clone(), true);
+            let state = Rc::new(RefCell::new(SinkState::default()));
+            let delivery = send_egress_with(
+                delivery_envelope(Method::GET, response),
+                &mut MockCommitter::new(Rc::clone(&state)),
+            );
+            assert_eq!(delivery.error(), None);
+            let snapshot = state.borrow();
+            assert_eq!(snapshot.commits, [expected]);
+            assert_eq!(snapshot.accepted, b"abc");
+        }
+    }
+
+    #[test]
     fn manual_framing_is_only_for_transmitted_unhinted_declared_streams() {
         let mut headers = HeaderMap::new();
         assert!(!manual_stream_framing(&headers, true, true));

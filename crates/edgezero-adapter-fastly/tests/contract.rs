@@ -306,7 +306,7 @@ mod tests {
 
         #[edgezero_core::action]
         async fn deliver(ctx: RequestContext) -> Result<Response, EdgeError> {
-            let support = DeliveryCompressionSupport::from_request(&ctx.into_request()?);
+            let support = DeliveryCompressionSupport::from_extensions(ctx.extensions());
             assert_eq!(support, DeliveryCompressionSupport::GzipBrotli);
             let mut response = Response::new(Body::from("identity"));
             support.mark_identity_response(&mut response)?;

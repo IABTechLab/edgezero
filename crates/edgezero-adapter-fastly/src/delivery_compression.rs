@@ -1,17 +1,13 @@
 //! Final delivery-compression headers shared by standard and custom senders.
 
 use edgezero_core::delivery_compression::DeliveryCompressionIntent;
-use edgezero_core::http::{HeaderMap, HeaderValue, Response, header};
+use edgezero_core::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 
 // A stale length must not reject a buffer or impose a byte limit on a stream.
 // Synthesized response headers cannot add either of these two fields back.
 #[cfg(any(test, feature = "fastly"))]
 pub(crate) fn clear_stale_framing(response: &mut Response) {
-    if response
-        .extensions()
-        .get::<DeliveryCompressionIntent>()
-        .is_some()
-    {
+    if offload_intended(response) {
         remove_coding_and_length(response.headers_mut());
     }
 }
@@ -28,13 +24,11 @@ pub(crate) fn clear_stale_framing(response: &mut Response) {
 /// This function only corrects stale headers; it cannot decode an encoded body.
 /// Fastly preserves validators across codings, so a valid strong `ETag` becomes
 /// weak. The caller must invalidate validators made stale by content changes.
+/// A `206` or any response with `Content-Range` loses the intent and is left
+/// unchanged, because its byte offsets describe the identity representation.
 #[inline]
 pub fn finalize_response(response: &mut Response) {
-    if response
-        .extensions()
-        .get::<DeliveryCompressionIntent>()
-        .is_none()
-    {
+    if !offload_intended(response) {
         return;
     }
     remove_coding_and_length(response.headers_mut());
@@ -58,6 +52,27 @@ pub fn finalize_response(response: &mut Response) {
             .headers_mut()
             .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
+}
+
+// Both send steps share this check. Dropping the intent before framing means the
+// later step sees an unmarked response, so the two steps cannot disagree.
+fn offload_intended(response: &mut Response) -> bool {
+    if response
+        .extensions()
+        .get::<DeliveryCompressionIntent>()
+        .is_none()
+    {
+        return false;
+    }
+    if response.status() == StatusCode::PARTIAL_CONTENT
+        || response.headers().contains_key(header::CONTENT_RANGE)
+    {
+        response
+            .extensions_mut()
+            .remove::<DeliveryCompressionIntent>();
+        return false;
+    }
+    true
 }
 
 fn remove_coding_and_length(headers: &mut HeaderMap) {
@@ -228,6 +243,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&opaque, &HeaderValue::from_static("Accept-Encoding")]
         );
+    }
+
+    #[test]
+    fn partial_responses_drop_the_intent_and_keep_their_headers() {
+        for clear_first in [false, true] {
+            for (status, maybe_range) in [
+                (StatusCode::PARTIAL_CONTENT, Some("bytes 0-2/10")),
+                (StatusCode::PARTIAL_CONTENT, None),
+                (StatusCode::RANGE_NOT_SATISFIABLE, Some("bytes */10")),
+            ] {
+                let mut response = Response::new(Body::from("abc"));
+                *response.status_mut() = status;
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+                response
+                    .headers_mut()
+                    .insert(header::ETAG, HeaderValue::from_static("\"strong\""));
+                if let Some(range) = maybe_range {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_RANGE, HeaderValue::from_static(range));
+                }
+                DeliveryCompressionSupport::GzipBrotli
+                    .mark_identity_response(&mut response)
+                    .unwrap();
+                let headers = response.headers().clone();
+                if clear_first {
+                    clear_stale_framing(&mut response);
+                }
+                finalize_response(&mut response);
+                assert_eq!(response.headers(), &headers, "{status} {maybe_range:?}");
+                assert!(
+                    response
+                        .extensions()
+                        .get::<DeliveryCompressionIntent>()
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[test]

@@ -192,10 +192,11 @@ apply its chosen logging policy, and set both backend and facade filters. Raisin
 
 The Fastly request converter advertises
 `edgezero_core::delivery_compression::DeliveryCompressionSupport::GzipBrotli`
-through a typed request extension. Read it with
-`DeliveryCompressionSupport::from_request(&request)` before choosing an output
-encoder. Missing support defaults to `Unavailable`; the other adapters do not
-advertise this facility.
+through a typed request extension. Read it before choosing an output encoder:
+handlers call `DeliveryCompressionSupport::from_extensions(ctx.extensions())`,
+which leaves the context and its body intact, and code holding a `Request` calls
+`from_request(&request)`. Missing support defaults to `Unavailable`; the other
+adapters do not advertise this facility.
 
 An application that has selected compatible adapter delivery can install identity
 bytes or its final identity-producing stream, then mark that response:
@@ -203,7 +204,7 @@ bytes or its final identity-producing stream, then mark that response:
 ```rust
 use edgezero_core::delivery_compression::DeliveryCompressionSupport;
 
-let support = DeliveryCompressionSupport::from_request(&request);
+let support = DeliveryCompressionSupport::from_extensions(ctx.extensions());
 // Consult support and the reader's preferences before choosing your encoder.
 // Only after installing the selected identity output:
 support.mark_identity_response(&mut response)?;
@@ -225,8 +226,10 @@ encoded bytes and manual hints, keep their existing behavior.
 
 Fastly chooses gzip, Brotli, or identity using the original client request.
 Applications own eligibility, negotiation and fallback (including deflate),
-privacy, cache policy, and range handling. Do not offload a partial response
-whose byte offsets describe the identity representation.
+privacy, cache policy, and range handling. The adapter does not offload a
+partial response: on a `206` or any response with `Content-Range`, whose byte
+offsets describe the identity representation, it drops the intent and sends the
+headers unchanged.
 
 Fastly preserves `ETag` when it compresses. A strong validator must not identify
 different coded bytes ([RFC 9110 §8.8.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3.3)).
