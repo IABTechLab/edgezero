@@ -66,7 +66,7 @@ getrandom = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true, features = ["client-legacy"] }
 ipnet = { workspace = true, optional = true }
 log = { workspace = true }
 mime = { workspace = true, optional = true }

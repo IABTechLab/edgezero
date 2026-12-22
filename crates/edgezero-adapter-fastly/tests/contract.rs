@@ -2136,6 +2136,15 @@ mod outbound_contract_tests {
     use std::time::Duration;
 
     #[test]
+    fn public_destination_is_rejected_in_preflight() {
+        let request = edgezero_core::OutboundRequest::get("https://example.com/resource")
+            .expect("request")
+            .require_public_destination();
+        let error = validate_batch_request_for_test(&request).expect_err("unsupported");
+        assert_eq!(error.kind(), "not_implemented");
+    }
+
+    #[test]
     fn image_optimizer_batch_rejection_precedes_other_preflight() {
         let request = OutboundRequest::get("https://example.com/image")
             .unwrap()
