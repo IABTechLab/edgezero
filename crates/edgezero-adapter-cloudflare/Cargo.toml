@@ -67,3 +67,6 @@ web-sys = { version = "0.3", features = [
     "ReadableStream",
     "Blob",
 ] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

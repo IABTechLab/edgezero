@@ -47,6 +47,7 @@ use edgezero_core::app_config::{
     SecretPathSegment,
 };
 use edgezero_core::blob_envelope::{BlobEnvelope, BlobEnvelopeError, ENVELOPE_VERSION_V1};
+use edgezero_core::config_diagnostics::ValidationReport;
 use edgezero_core::env_config::{EnvConfig, merge_env_defaults};
 use edgezero_core::manifest::{Manifest, ManifestAdapter, ManifestLoader, StoreDeclaration};
 use serde::Serialize;
@@ -382,7 +383,7 @@ where
     )
     .map_err(|err| format_app_config_error(&err))?;
     app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("typed app-config failed validation: {err}"))?;
+        .map_err(|err| format_validation_error::<C>("typed app-config failed validation", &err))?;
 
     typed_secret_checks(&typed, &ctx)?;
     run_adapter_typed_checks::<C>(&ctx, AdapterValidationScope::All)?;
@@ -645,6 +646,7 @@ pub fn run_config_push_typed<C>(args: &ConfigPushArgs) -> Result<(), String>
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
+    validate_runtime_config_adapter(&args.adapter, args.runtime_config.as_deref())?;
     reject_aws_bound_config_push(args)?;
     fs::metadata(&args.manifest)
         .map_err(|err| format!("inspect {}: {err}", args.manifest.display()))?;
@@ -696,7 +698,7 @@ where
     )
     .map_err(|err| format_app_config_error(&err))?;
     app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("typed app-config failed validation: {err}"))?;
+        .map_err(|err| format_validation_error::<C>("typed app-config failed validation", &err))?;
     typed_secret_checks(&typed, &ctx.validation)?;
     run_adapter_typed_checks::<C>(&ctx.validation, validation_scope)?;
 
@@ -851,6 +853,8 @@ pub fn run_config_diff_typed<C>(args: &ConfigDiffArgs) -> Result<DiffExit, Strin
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
+    validate_runtime_config_adapter(&args.adapter, args.runtime_config.as_deref())?;
+
     // Load + validate (diff runs the same structural
     // checks as push — validate_excluding_secrets + typed_secret_checks +
     // adapter_typed_checks; no consent gate, no re-fetch).
@@ -918,7 +922,7 @@ where
     )
     .map_err(|err| format_app_config_error(&err))?;
     app_config::validate_excluding_secrets(&typed)
-        .map_err(|err| format!("local validation failed: {err}"))?;
+        .map_err(|err| format_validation_error::<C>("local validation failed", &err))?;
     typed_secret_checks(&typed, &ctx)?;
     run_adapter_typed_checks::<C>(&ctx, validation_scope)?;
 
@@ -1605,6 +1609,21 @@ pub(crate) fn print_unified_diff_inline(
 // -------------------------------------------------------------------
 // Push context + dispatch
 // -------------------------------------------------------------------
+
+fn validate_runtime_config_adapter(
+    adapter: &str,
+    runtime_config: Option<&Path>,
+) -> Result<(), String> {
+    // This is the shared CLI's current supported-option policy: only Spin
+    // consumes an explicit runtime config. Check before file/provider access;
+    // backend-specific loading and writeback still belong to the adapters.
+    if runtime_config.is_some() && !adapter.eq_ignore_ascii_case("spin") {
+        return Err(format!(
+            "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
+        ));
+    }
+    Ok(())
+}
 
 fn load_push_context(args: &ConfigPushArgs) -> Result<PushContext, String> {
     // Push is strict — the synthesized validate args
@@ -2640,6 +2659,20 @@ fn is_rust_ident(segment: &str) -> bool {
 // Error formatting
 // -------------------------------------------------------------------
 
+fn format_validation_error<C>(prefix: &str, errors: &validator::ValidationErrors) -> String
+where
+    C: AppConfigMeta,
+{
+    let report = ValidationReport::from_errors(errors, C::validation_diagnostics());
+    let mut message = format!("{prefix}: {}", report.operator_message());
+    if report.diagnostics().is_empty() {
+        message.push_str(
+            "; register matching diagnostics with #[app_config(diagnostics = ...)] to see field locations",
+        );
+    }
+    message
+}
+
 fn format_app_config_error(err: &AppConfigError) -> String {
     err.to_string()
 }
@@ -2648,6 +2681,10 @@ fn format_app_config_error(err: &AppConfigError) -> String {
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "keep test-only types and adapters beside their behavior cases"
+)]
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "fixtures exercise the default-empty diagnostic metadata contract"
 )]
 mod tests {
     use super::*;
@@ -2728,18 +2765,22 @@ mod tests {
     /// requires an explicit `--older-than`. The check runs before any manifest
     /// or store access, so it is testable in isolation.
     #[test]
-    fn config_gc_yes_requires_explicit_older_than() {
-        let args = ConfigGcArgs {
-            adapter: "fastly".to_owned(),
-            yes: true,
-            older_than: None,
-            ..ConfigGcArgs::default()
-        };
-        let err = run_config_gc(&args).expect_err("--yes without --older-than must be rejected");
-        assert!(
-            err.contains("requires an explicit"),
-            "must explain the requirement: {err}"
-        );
+    fn config_gc_yes_requires_explicit_nonzero_age() {
+        for (older_than, expected) in [
+            (None, "requires an explicit"),
+            (Some("0"), "resolves to 0 seconds"),
+            (Some("0s"), "resolves to 0 seconds"),
+            (Some("0d"), "resolves to 0 seconds"),
+        ] {
+            let args = ConfigGcArgs {
+                adapter: "fastly".to_owned(),
+                yes: true,
+                older_than: older_than.map(str::to_owned),
+                ..ConfigGcArgs::default()
+            };
+            let err = run_config_gc(&args).expect_err("destructive GC needs a nonzero age");
+            assert!(err.contains(expected), "older_than={older_than:?}: {err}");
+        }
     }
 
     /// The PUBLIC runner rejects `dry_run` + `yes` together, not only clap: a
@@ -2774,28 +2815,6 @@ mod tests {
             assert!(
                 err.contains("mutually exclusive"),
                 "conflict must win over the threshold for older_than={older_than:?}: {err}"
-            );
-        }
-    }
-
-    /// `--older-than 0 --yes` parses, but asserts NOTHING --
-    /// it makes every orphan eligible, including one superseded a second ago whose
-    /// pointer POPs still serve. A destructive run must reject it (a dry-run may
-    /// still preview at zero — see `config_gc_dry_run_allows_missing_older_than`).
-    #[test]
-    fn config_gc_yes_rejects_zero_older_than() {
-        for raw in ["0", "0s", "0d"] {
-            let args = ConfigGcArgs {
-                adapter: "fastly".to_owned(),
-                yes: true,
-                older_than: Some(raw.to_owned()),
-                ..ConfigGcArgs::default()
-            };
-            let err = run_config_gc(&args)
-                .expect_err("a zero window on a destructive run must be rejected");
-            assert!(
-                err.contains("resolves to 0 seconds"),
-                "`--older-than {raw}` must be rejected as a no-op assertion, got: {err}"
             );
         }
     }
@@ -3296,6 +3315,167 @@ source = "target/wasm32-wasip2/release/demo.wasm"
             no_env: true,
             staging: false,
             yes: false,
+        }
+    }
+
+    #[test]
+    fn runtime_config_adapter_validation_precedes_file_access() {
+        let dir = TempDir::new().expect("temp dir");
+        let manifest = dir.path().join("missing-manifest.toml");
+        for adapter in [
+            "axum",
+            "AxUm",
+            "cloudflare",
+            "Cloudflare",
+            "fastly",
+            "FASTLY",
+            "spn",
+            "spin",
+            "SpIn",
+        ] {
+            for explicit in [false, true] {
+                for local in [false, true] {
+                    let runtime_config = explicit.then(|| dir.path().join("missing-runtime.toml"));
+                    let mut push = push_args(&manifest, adapter);
+                    push.runtime_config = runtime_config.clone();
+                    push.app_config = Some(dir.path().join("missing-app.toml"));
+                    push.local = local;
+                    for dry_run in [false, true] {
+                        push.dry_run = dry_run;
+                        let error = run_config_push_typed::<FixtureConfig>(&push)
+                            .expect_err("missing files or invalid adapter option must fail");
+                        assert_runtime_config_validation(&error, adapter, explicit);
+                    }
+                    let diff = ConfigDiffArgs {
+                        adapter: adapter.to_owned(),
+                        manifest: manifest.clone(),
+                        app_config: push.app_config.clone(),
+                        runtime_config,
+                        local,
+                        ..ConfigDiffArgs::default()
+                    };
+                    let error = run_config_diff_typed::<FixtureConfig>(&diff)
+                        .expect_err("missing files or invalid adapter option must fail");
+                    assert_runtime_config_validation(&error, adapter, explicit);
+                }
+            }
+        }
+    }
+
+    fn assert_runtime_config_validation(error: &str, adapter: &str, explicit: bool) {
+        if explicit && !adapter.eq_ignore_ascii_case("spin") {
+            let expected = format!(
+                "--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)"
+            );
+            assert!(error == expected, "unexpected runtime-config diagnostic");
+        } else {
+            assert!(
+                (error.starts_with("failed to load ") || error.starts_with("inspect "))
+                    && error.contains("missing-manifest.toml"),
+                "expected normal manifest loading diagnostic"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_config_rejection_precedes_provider_activity() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        for adapter in ["axum", "cloudflare", "fastly"] {
+            let (dir, manifest, _) =
+                setup_project(&PUSH_MANIFEST.replace("axum", adapter), FIXTURE_APP_CONFIG);
+            let oplog = dir.path().join("provider-ops.log");
+            let fake = fake_fastly_logging(&oplog);
+            // All provider executables fail and record calls; never invoke a real CLI.
+            for name in ["wrangler", "spin"] {
+                fs::copy(fake.path().join("fastly"), fake.path().join(name))
+                    .expect("copy fake CLI");
+            }
+            let _prepend = PathPrepend::new(fake.path());
+            let runtime = dir.path().join("runtime-config.toml");
+            fs::write(&runtime, "invalid runtime TOML [").expect("write runtime config");
+            let mut push = push_args(&manifest, adapter);
+            push.runtime_config = Some(runtime.clone());
+            push.yes = true;
+            let error = run_config_push_typed::<FixtureConfig>(&push).expect_err("reject push");
+            assert_runtime_config_validation(&error, adapter, true);
+            let diff = ConfigDiffArgs {
+                adapter: adapter.to_owned(),
+                manifest,
+                runtime_config: Some(runtime.clone()),
+                no_env: true,
+                ..ConfigDiffArgs::default()
+            };
+            let diff_error =
+                run_config_diff_typed::<FixtureConfig>(&diff).expect_err("reject diff");
+            assert_runtime_config_validation(&diff_error, adapter, true);
+            assert!(!oplog.exists(), "must reject before any provider shell-out");
+            assert!(
+                !dir.path().join(".edgezero").exists(),
+                "must not write local provider state"
+            );
+            assert_eq!(
+                fs::read_to_string(runtime).expect("runtime config"),
+                "invalid runtime TOML ["
+            );
+        }
+    }
+
+    #[test]
+    fn spin_runtime_config_paths_survive_typed_push_and_diff() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let spin_manifest = PUSH_MANIFEST.replace("axum", "spin").replace(
+            "crate = \"crates/demo-app-adapter-spin\"",
+            "crate = \"crates/demo-app-adapter-spin\"\nmanifest = \"crates/demo-app-adapter-spin/spin.toml\"",
+        );
+        for explicit in [false, true] {
+            for local in [false, true] {
+                let (dir, manifest, app_config) = setup_project(&spin_manifest, FIXTURE_APP_CONFIG);
+                let adapter_dir = dir.path().join("crates/demo-app-adapter-spin");
+                fs::create_dir_all(&adapter_dir).expect("adapter dir");
+                fs::write(adapter_dir.join("spin.toml"), VALID_SPIN_TOML).expect("spin manifest");
+                let runtime_dir = if explicit {
+                    adapter_dir.join("custom")
+                } else {
+                    adapter_dir
+                };
+                fs::create_dir_all(&runtime_dir).expect("runtime dir");
+                let runtime = runtime_dir.join("runtime-config.toml");
+                fs::write(
+                    &runtime,
+                    "[key_value_store.app_config]\ntype = \"spin\"\npath = \"config.db\"\n",
+                )
+                .expect("runtime config");
+                let custom_app_config = dir.path().join("payload.toml");
+                fs::rename(app_config, &custom_app_config).expect("custom app-config path");
+                let mut push = push_args(&manifest, "SpIn");
+                push.app_config = Some(custom_app_config.clone());
+                push.runtime_config = explicit.then_some(runtime);
+                push.local = local;
+                push.yes = true;
+                run_config_push_typed::<FixtureConfig>(&push)
+                    .expect("Spin push accepts runtime settings");
+                assert!(
+                    runtime_dir.join("config.db").exists(),
+                    "SQLite path is relative to runtime config"
+                );
+                let diff = ConfigDiffArgs {
+                    adapter: "SPIN".to_owned(),
+                    manifest,
+                    app_config: Some(custom_app_config),
+                    runtime_config: push.runtime_config,
+                    local,
+                    no_env: true,
+                    exit_code: true,
+                    ..ConfigDiffArgs::default()
+                };
+                assert_eq!(
+                    run_config_diff_typed::<FixtureConfig>(&diff)
+                        .expect("Spin diff accepts runtime settings")
+                        .code,
+                    0_i32
+                );
+            }
         }
     }
 
@@ -4013,27 +4193,119 @@ serve = "echo"
     }
 
     #[test]
-    fn typed_errors_on_unknown_field() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "default"
-extra_unknown = "rejected"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("unknown field must error");
-        assert!(
-            err.contains("extra_unknown") || err.to_lowercase().contains("unknown"),
-            "error mentions the unknown field: {err}"
-        );
+    fn typed_commands_share_approved_diagnostics_and_redact_validator_values() {
+        use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        use std::borrow::Cow;
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[ValidationPathSegment::Field("implementation")],
+            code: "implementation_unavailable",
+            explanation: "Enable feature bidder-x and rebuild both CLI and serving guest.",
+        }];
+        #[derive(Deserialize, Serialize, edgezero_core::AppConfig)]
+        #[app_config(diagnostics = RULES)]
+        struct RefusedConfig {
+            implementation: String,
+        }
+        impl Validate for RefusedConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                let code = if self.implementation == "unapproved" {
+                    "unknown"
+                } else {
+                    "implementation_unavailable"
+                };
+                let mut error = validator::ValidationError::new(code);
+                error.message = Some(Cow::Borrowed("UNTRUSTED_CUSTOM_MESSAGE_CANARY"));
+                error.add_param(Cow::Borrowed("value"), &"REJECTED_URL_SECRET_CANARY");
+                let mut errors = validator::ValidationErrors::new();
+                errors.add("implementation", error);
+                Err(errors)
+            }
+        }
+        for selection in ["bidder-x", "unapproved"] {
+            let (dir, manifest, _) =
+                setup_project(PUSH_MANIFEST, &format!("implementation = {selection:?}\n"));
+            let diff = ConfigDiffArgs {
+                adapter: "axum".to_owned(),
+                app_config: None,
+                exit_code: false,
+                format: DiffFormat::Unified,
+                key: None,
+                local: false,
+                manifest: manifest.clone(),
+                no_env: true,
+                runtime_config: None,
+                store: None,
+                staging: false,
+            };
+            let errors = [
+                run_config_validate_typed::<RefusedConfig>(&args_for(&manifest))
+                    .expect_err("refused validate"),
+                run_config_push_typed::<RefusedConfig>(&push_args(&manifest, "axum"))
+                    .expect_err("refused push"),
+                run_config_diff_typed::<RefusedConfig>(&diff).expect_err("refused diff"),
+            ];
+            for error in errors {
+                assert!(error.contains("validation"));
+                assert_eq!(
+                    error.contains(
+                        "register matching diagnostics with #[app_config(diagnostics = ...)]"
+                    ),
+                    selection == "unapproved",
+                    "matching-registration hint must reflect diagnostic registration"
+                );
+                assert_eq!(
+                    error.contains(RULES[0].explanation),
+                    selection == "bidder-x"
+                );
+                for canary in [
+                    "UNTRUSTED_CUSTOM_MESSAGE_CANARY",
+                    "REJECTED_URL_SECRET_CANARY",
+                ] {
+                    assert!(
+                        !error.contains(canary),
+                        "validator output must omit untrusted messages and rejected values"
+                    );
+                }
+            }
+            let state_files: Vec<_> = fs::read_dir(dir.path().join(".edgezero"))
+                .expect("read project state")
+                .map(|entry| entry.expect("read project state entry").file_name())
+                .collect();
+            assert_eq!(
+                state_files,
+                ["provision.lock"],
+                "failed validation must leave only the provision lock"
+            );
+        }
     }
 
     #[test]
     fn typed_errors_on_validator_rule_failure() {
+        use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[
+                ValidationPathSegment::Field("service"),
+                ValidationPathSegment::Field("timeout_ms"),
+            ],
+            code: "range",
+            explanation: "Set timeout_ms between 100 and 60000.",
+        }];
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct RegisteredConfig(FixtureConfig);
+        impl Validate for RegisteredConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                self.0.validate()
+            }
+        }
+        impl AppConfigMeta for RegisteredConfig {
+            fn secret_fields() -> Vec<SecretField> {
+                FixtureConfig::secret_fields()
+            }
+            fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+                RULES
+            }
+        }
         let app_config = r#"
 api_token = "x"
 greeting = "hi"
@@ -4046,51 +4318,39 @@ timeout_ms = 50
         let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
             .expect_err("validator rule must error");
         assert!(
-            err.to_lowercase().contains("validation"),
-            "error mentions validation: {err}"
+            err.contains("register matching diagnostics with #[app_config(diagnostics = ...)]"),
+            "unregistered validator failures must explain diagnostic registration"
         );
-    }
-
-    #[test]
-    fn typed_errors_on_empty_secret_field() {
-        let app_config = r#"
-api_token = ""
-greeting = "hi"
-vault = "default"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("empty secret must error");
         assert!(
-            err.contains("api_token") && err.contains("non-empty"),
-            "error names the empty secret field: {err}"
+            !err.contains("service.timeout_ms"),
+            "unregistered validator paths must remain private"
         );
-    }
 
-    #[test]
-    fn typed_errors_when_store_ref_value_not_in_ids() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "missing-id"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("store_ref miss must error");
+        let approved = run_config_validate_typed::<RegisteredConfig>(&args_for(&manifest))
+            .expect_err("registered rule still rejects invalid config");
         assert!(
-            err.contains("vault") && err.contains("missing-id"),
-            "error names both the field and the bad value: {err}"
+            approved.contains("service.timeout_ms [range]: Set timeout_ms between 100 and 60000."),
+            "registered validator failures must include the approved diagnostic"
+        );
+        assert!(
+            !approved.contains("<redacted>"),
+            "approved diagnostics must preserve their registered paths"
+        );
+        assert!(
+            !approved.contains("register matching diagnostics"),
+            "registered validator failures must omit the registration hint"
         );
     }
 
     #[test]
-    fn typed_errors_when_secret_in_default_lacks_stores_secrets() {
+    fn typed_validation_error_cases() {
+        struct Case {
+            label: &'static str,
+            manifest: &'static str,
+            app_config: String,
+            matches_error: fn(&str) -> bool,
+        }
+
         let manifest_without_secrets = r#"
 [app]
 name = "demo-app"
@@ -4102,13 +4362,51 @@ build = "echo"
 deploy = "echo"
 serve = "echo"
 "#;
-        let (_dir, manifest, _) = setup_project(manifest_without_secrets, FIXTURE_APP_CONFIG);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("missing [stores.secrets] must error");
-        assert!(
-            err.contains("[stores.secrets]"),
-            "error names the missing manifest section: {err}"
-        );
+        for case in [
+            Case {
+                label: "unknown field",
+                manifest: VALID_MANIFEST,
+                app_config: format!("extra_unknown = \"rejected\"\n{FIXTURE_APP_CONFIG}"),
+                matches_error: |err| {
+                    err.contains("extra_unknown") || err.to_lowercase().contains("unknown")
+                },
+            },
+            Case {
+                label: "validator rule failure",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("timeout_ms = 1500", "timeout_ms = 50"),
+                matches_error: |err| err.to_lowercase().contains("validation"),
+            },
+            Case {
+                label: "empty secret field",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("demo_api_token", ""),
+                matches_error: |err| err.contains("api_token") && err.contains("non-empty"),
+            },
+            Case {
+                label: "store ref not in ids",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG
+                    .replace("vault = \"default\"", "vault = \"missing-id\""),
+                matches_error: |err| err.contains("vault") && err.contains("missing-id"),
+            },
+            Case {
+                label: "default secret lacks [stores.secrets]",
+                manifest: manifest_without_secrets,
+                app_config: FIXTURE_APP_CONFIG.to_owned(),
+                matches_error: |err| err.contains("[stores.secrets]"),
+            },
+        ] {
+            let (_dir, manifest, _) = setup_project(case.manifest, &case.app_config);
+            let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
+                .expect_err(&format!("{}: typed validation must fail", case.label));
+            // Report the case, not the error text: validation errors can carry secret values.
+            assert!(
+                (case.matches_error)(&err),
+                "{}: unexpected typed validation error",
+                case.label
+            );
+        }
     }
 
     /// Typed validate uses `validate_excluding_secrets`,

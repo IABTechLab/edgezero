@@ -51,30 +51,29 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_converts_to_target_type() {
-        let params = params(&[("id", "42")]);
-        let parsed: StringParams = params.deserialize().expect("params");
-        assert_eq!(parsed, StringParams { id: "42".into() });
-    }
-
-    #[test]
-    fn deserialize_propagates_errors() {
+    fn path_params_support_lookup_and_typed_deserialization() {
         #[expect(dead_code, reason = "field exercised only via Deserialize")]
         #[derive(Debug, Deserialize)]
         struct NumericParams {
             id: u32,
         }
 
-        let params = params(&[("id", "not-a-number")]);
-        params
-            .deserialize::<NumericParams>()
-            .expect_err("`id` is not a number");
-    }
-
-    #[test]
-    fn get_returns_expected_value() {
-        let params = params(&[("id", "7")]);
-        assert_eq!(params.get("id"), Some("7"));
-        assert_eq!(params.get("missing"), None);
+        for id in ["42", "7", "not-a-number"] {
+            let params = params(&[("id", id)]);
+            assert_eq!(params.get("id"), Some(id), "{id}: existing parameter");
+            assert_eq!(params.get("missing"), None, "{id}: absent parameter");
+            let value: StringParams = params
+                .deserialize()
+                .unwrap_or_else(|error| panic!("{id}: {error}"));
+            assert_eq!(
+                value,
+                StringParams { id: id.into() },
+                "{id}: string parameter"
+            );
+            assert!(
+                params.deserialize::<NumericParams>().is_err(),
+                "{id}: a string parameter does not deserialize as a number",
+            );
+        }
     }
 }

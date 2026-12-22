@@ -107,12 +107,6 @@ static FASTLY_DEPENDENCIES: &[DependencySpec] = &[
         features: &[],
     },
     DependencySpec {
-        key: "dep_edgezero_adapter_fastly",
-        repo_crate: "crates/edgezero-adapter-fastly",
-        fallback: "edgezero-adapter-fastly = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-fastly\", default-features = false }",
-        features: &[],
-    },
-    DependencySpec {
         key: "dep_edgezero_adapter_fastly_wasm",
         repo_crate: "crates/edgezero-adapter-fastly",
         fallback: "edgezero-adapter-fastly = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-fastly\", default-features = false, features = [\"fastly\"] }",
@@ -1695,6 +1689,10 @@ mod integrated_contract_tests {
                 CapabilitySupport::BestEffort,
             ),
             (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundPublicDestination,
+                CapabilitySupport::Unsupported,
+            ),
             (
                 Capability::OutboundClientIdentity,
                 CapabilitySupport::Native,

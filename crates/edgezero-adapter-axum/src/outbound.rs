@@ -1,10 +1,9 @@
-#![cfg_attr(
-    test,
-    expect(
-        clippy::self_named_module_files,
-        reason = "the established outbound module keeps private response fixtures in a submodule"
-    )
+#![expect(
+    clippy::self_named_module_files,
+    reason = "the established outbound module keeps private transport and response fixtures in submodules"
 )]
+
+mod destination;
 
 use crate::outbound_executor::AxumOutboundExecutorHandle;
 use async_stream::stream;
@@ -43,7 +42,7 @@ use std::panic::AssertUnwindSafe;
 #[cfg(test)]
 use std::panic::catch_unwind;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use tokio::runtime::Handle;
 #[cfg(test)]
@@ -58,6 +57,7 @@ mod testing;
 pub struct AxumOutboundClient {
     client: Arc<reqwest::Client>,
     executor: AxumOutboundExecutorHandle,
+    public_client: Arc<OnceLock<Result<reqwest::Client, reqwest::Error>>>,
     time: OutboundTime,
 }
 
@@ -73,6 +73,7 @@ impl AxumOutboundClient {
             host_authority_override,
             max_request_body_bytes,
             method,
+            require_public_destination,
             uri,
             ..
         } = parts;
@@ -84,13 +85,27 @@ impl AxumOutboundClient {
             let value = HeaderValue::from_str(authority.as_str()).map_err(EdgeError::internal)?;
             headers.insert(HOST, value);
         }
+        let public_url = require_public_destination
+            .then(|| destination::check_url(&uri.to_string()))
+            .transpose()?;
         let request_body =
             collect_request_body(body, max_request_body_bytes, budget, &time).await?;
-        let request_builder = self
-            .client
-            .request(reqwest_method(&method)?, uri.to_string())
-            .headers(headers)
-            .body(request_body);
+        let transport_method = reqwest_method(&method)?;
+        let request_builder = match public_url {
+            Some(url) => self
+                .public_client
+                .get_or_init(destination::try_transport)
+                .as_ref()
+                .map_err(|error| {
+                    EdgeError::internal(anyhow::anyhow!(
+                        "filtered outbound client setup failed: {error}"
+                    ))
+                })?
+                .request(transport_method, url),
+            None => self.client.request(transport_method, uri.to_string()),
+        }
+        .headers(headers)
+        .body(request_body);
         let mut previous = time.clock().now();
         let mut timer = time.wait_until(budget.deadline);
         let native_send = request_builder.send();
@@ -180,6 +195,7 @@ impl AxumOutboundClient {
         Self {
             client,
             executor,
+            public_client: Arc::new(OnceLock::new()),
             time,
         }
     }
@@ -455,6 +471,9 @@ fn classify_send_error(
     clock: &MonotonicClock,
     connect_timeout_configured: bool,
 ) -> EdgeError {
+    if destination::is_refusal(error) {
+        return EdgeError::OutboundDestinationRefused;
+    }
     let classified = if budget.deadline.is_expired_at(clock.now()) {
         timeout_error(budget.cause)
     } else if error.is_timeout() && error.is_connect() && connect_timeout_configured {
@@ -909,8 +928,8 @@ mod clock_tests {
         assert_eq!(polls.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn supplied_timer_setup_error_precedes_upload_polling() {
+    #[tokio::test]
+    async fn supplied_timer_setup_error_precedes_upload_polling() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
         let reads = Arc::new(AtomicUsize::new(0));
@@ -932,7 +951,7 @@ mod clock_tests {
         let request = OutboundRequest::post("http://127.0.0.1:9/upload")
             .unwrap()
             .body(Body::from_stream(source));
-        let error = block_on(client.send(request)).expect_err("timer setup");
+        let error = client.send(request).await.expect_err("timer setup");
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
@@ -1262,15 +1281,16 @@ mod clock_tests {
         );
     }
 
-    #[test]
-    fn zero_connect_timeout_rejects_before_transport() {
+    #[tokio::test]
+    async fn zero_connect_timeout_rejects_before_transport() {
         use edgezero_core::outbound::test_support::check_zero_connect_timeout_preflight;
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
 
-        block_on(check_zero_connect_timeout_preflight(|time| {
+        check_zero_connect_timeout_preflight(|time| {
             AxumOutboundClient::try_with_time(executor_handle.clone(), time).expect("client")
-        }))
+        })
+        .await
         .expect("zero connect timeout conformance");
     }
 
@@ -1296,14 +1316,13 @@ mod clock_tests {
         );
     }
 
-    #[test]
-    fn unsupported_optimizer_precedes_expiry_without_transport() {
+    #[tokio::test]
+    async fn unsupported_optimizer_precedes_expiry_without_transport() {
         use edgezero_core::outbound::test_support::check_unsupported_image_optimizer_preflight;
-        use futures::executor::block_on;
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
 
-        block_on(check_unsupported_image_optimizer_preflight(
+        check_unsupported_image_optimizer_preflight(
             |time| {
                 AxumOutboundClient::try_with_time(executor_handle.clone(), time).expect("client")
             },
@@ -1314,14 +1333,14 @@ mod clock_tests {
                 OutboundSendMode::Begin,
                 OutboundSendMode::Batch,
             ],
-        ))
+        )
+        .await
         .expect("unsupported-mode conformance");
     }
 
-    #[test]
-    fn image_optimizer_rejection_precedes_pending_body_and_expired_budget() {
+    #[tokio::test]
+    async fn image_optimizer_rejection_precedes_pending_body_and_expired_budget() {
         use edgezero_core::OutboundImageOptimizerOptions;
-        use futures::executor::block_on;
         use std::cell::Cell;
         use std::rc::Rc;
         let executor_owner = AxumOutboundExecutor::new();
@@ -1340,7 +1359,7 @@ mod clock_tests {
             .timeout(Duration::ZERO);
         let client =
             HttpClient::with_client(AxumOutboundClient::try_new(executor_handle.clone()).unwrap());
-        let error = block_on(client.send(request)).expect_err("unsupported");
+        let error = client.send(request).await.expect_err("unsupported");
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(error.message().contains("image_optimizer"));
@@ -2477,6 +2496,9 @@ mod clock_tests {
         );
     }
 
+    // Runs without a Tokio runtime on purpose: if equality expiry reached the
+    // native timer, it would fail with "requires a Tokio runtime" instead of
+    // GatewayTimeout.
     #[test]
     fn paired_timer_rejects_final_expiry_before_transport_poll() {
         let start = MonotonicInstant::now();

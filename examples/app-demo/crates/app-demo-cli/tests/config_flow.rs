@@ -20,6 +20,7 @@ use edgezero_core::Capability;
 use edgezero_core::manifest::ManifestLoader;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// `AppDemoConfig`-shaped TOML — exercises every field the macro
 /// emits: `greeting` (plain), `feature.new_checkout` (nested),
@@ -258,8 +259,8 @@ fn config_push_axum_writes_local_config_json_with_secret_key_names() {
     );
 }
 
-#[test]
-fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
+#[tokio::test]
+async fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
     // Verify the blob-model contract end-to-end: the `config_typed`
     // handler uses `AppConfig<AppDemoConfig>` to read the envelope,
     // perform the secret walk (resolving `api_token`), and return
@@ -278,7 +279,6 @@ fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
     use edgezero_core::store_registry::{
         BoundSecretStore, ConfigRegistry, ConfigStoreBinding, SecretRegistry, StoreRegistry,
     };
-    use futures::executor::block_on;
     use std::sync::Arc;
 
     // Hand-construct a blob envelope with api_token = "demo_api_token"
@@ -325,7 +325,7 @@ fn config_typed_handler_deserialises_blob_envelope_to_greeting() {
     request.extensions_mut().insert(secret_registry);
     let ctx = RequestContext::new(request, PathParams::default());
 
-    let response = block_on(config_typed(ctx)).expect("config_typed handler ok");
+    let response = config_typed(ctx).await.expect("config_typed handler ok");
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().into_bytes().expect("buffered");
     assert_eq!(
@@ -419,5 +419,42 @@ fn config_push_spin_writes_sqlite_round_tripped_via_rusqlite() {
     assert_eq!(
         data["vault"], "default",
         "`#[secret(store_ref)]` field must persist its store id at rest: {data}"
+    );
+}
+
+#[test]
+fn config_commands_reject_non_spin_runtime_config_through_demo_binary() {
+    let (dir, _) = write_app_demo_project("axum");
+    for command in ["push", "diff"] {
+        for adapter in ["axum", "Cloudflare", "FASTLY"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_app-demo-cli"))
+                .args([
+                    "config",
+                    command,
+                    "--adapter",
+                    adapter,
+                    "--manifest",
+                    "missing-manifest.toml",
+                    "--runtime-config",
+                    "missing-runtime.toml",
+                ])
+                .current_dir(dir.path())
+                .output()
+                .expect("run demo config command");
+            let diagnostic = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.status.code(), Some(2_i32), "{diagnostic}");
+            assert!(
+                diagnostic.contains(&format!("--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)")),
+                "{diagnostic}"
+            );
+        }
+    }
+    assert!(
+        !dir.path().join(".edgezero").exists(),
+        "invalid commands must not write config"
     );
 }

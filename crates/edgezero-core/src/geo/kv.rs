@@ -779,7 +779,6 @@ mod tests {
     use super::*;
     use crate::key_value_store::{KvError, KvPage, KvStore};
     use async_trait::async_trait;
-    use futures::executor::block_on;
     use std::{
         sync::{
             Arc, Mutex,
@@ -843,258 +842,242 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn round_trip_multilevel_cache_and_determinism() {
-        block_on(async {
-            let raw = Arc::new(MemoryStore::default());
-            let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
-            let ranges = ranges();
-            let (receipt, manifest, _) =
-                build(&kv, source(), &ranges, &ranges, 1024).await.unwrap();
-            assert!(manifest.ipv6.as_ref().unwrap().level >= 3);
-            let before = raw.0.lock().unwrap().clone();
-            let (again, _, _) = build(&kv, source(), &ranges, &ranges, 1024).await.unwrap();
-            assert_eq!(receipt, again);
-            assert_eq!(before, *raw.0.lock().unwrap());
-            for budget in [0, 1024, 1024 * 1024] {
-                let resolver = Resolver::open(kv.clone(), &receipt, limits(budget))
-                    .await
-                    .unwrap();
-                for family in [4_u8, 6] {
-                    for point in 0..410_u128 {
-                        let ip = if family == 4 {
-                            IpAddr::from(u32::try_from(point).unwrap().to_be_bytes())
-                        } else {
-                            IpAddr::from(point.to_be_bytes())
-                        };
-                        let expected = ranges
-                            .iter()
-                            .find(|range| range.start <= point && point <= range.end)
-                            .map(|range| range.location);
-                        assert_eq!(resolver.lookup(ip).await.unwrap(), expected);
-                    }
-                }
-                assert!(resolver.cache_stats().peak_payload_bytes <= budget);
-            }
-        });
-    }
-
-    #[test]
-    fn conflicting_rebuild_keeps_the_existing_pin_readable() {
-        block_on(async {
-            let kv = KvHandle::new(Arc::new(MemoryStore::default()));
-            let first = Range {
-                start: 0,
-                end: 0,
-                location: Location::new("US", "CA").unwrap(),
-            };
-            let (receipt, _, _) = build(&kv, source(), &[first], &[], 1024).await.unwrap();
-            let changed = Range {
-                location: Location::new("GB", "").unwrap(),
-                ..first
-            };
-            assert_eq!(
-                build(&kv, source(), &[changed], &[], 1024)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                "immutable Geo manifest conflict"
-            );
-            let resolver = Resolver::open(kv, &receipt, limits(0)).await.unwrap();
-            assert_eq!(
-                resolver.lookup("0.0.0.0".parse().unwrap()).await.unwrap(),
-                Some(first.location)
-            );
-        });
-    }
-
-    #[test]
-    fn repeated_lookup_uses_cache_without_backend_reads() {
-        block_on(async {
-            let raw = Arc::new(MemoryStore::default());
-            let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
-            let ranges = ranges();
-            let (receipt, manifest, _) =
-                build(&kv, source(), &ranges, &ranges, 1024).await.unwrap();
-            for budget in [0, 1024 * 1024] {
-                for (text, root) in [
-                    ("0.0.0.0", manifest.ipv4.as_ref().unwrap()),
-                    ("::", manifest.ipv6.as_ref().unwrap()),
-                ] {
-                    let before_open = raw.1.load(Ordering::Relaxed);
-                    let resolver = Resolver::open(kv.clone(), &receipt, limits(budget))
-                        .await
-                        .unwrap();
-                    assert_eq!(raw.1.load(Ordering::Relaxed), before_open + 1);
-                    let path_objects = usize::from(root.level) + 1;
-                    assert!(path_objects > 1);
-                    let ip = text.parse().unwrap();
-                    assert_eq!(resolver.lookup(ip).await.unwrap(), Some(ranges[0].location));
-                    let after_cold = raw.1.load(Ordering::Relaxed);
-                    assert_eq!(after_cold, before_open + 1 + path_objects);
-                    assert_eq!(resolver.cache_stats().hits, 0);
-                    assert_eq!(resolver.lookup(ip).await.unwrap(), Some(ranges[0].location));
-                    let stats = resolver.cache_stats();
-                    if budget == 0 {
-                        assert_eq!(raw.1.load(Ordering::Relaxed), after_cold + path_objects);
-                        assert_eq!(stats.hits, 0);
-                        assert_eq!(stats.peak_payload_bytes, 0);
-                    } else {
-                        assert_eq!(raw.1.load(Ordering::Relaxed), after_cold);
-                        assert_eq!(stats.hits, u64::try_from(path_objects).unwrap());
-                        assert!(stats.peak_payload_bytes > 0);
-                        assert!(stats.peak_payload_bytes <= budget);
-                    }
-                    assert!(stats.max_object_bytes > 0);
-                    assert!(stats.max_object_bytes <= 1024);
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn cache_evicts_least_recently_used_objects_at_both_limits() {
-        block_on(async {
-            let raw = Arc::new(MemoryStore::default());
-            let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
-            let leaf_capacity = (1024 - HEADER) / (2 * 4 + 6);
-            let ranges: Vec<_> = ranges().into_iter().take(3 * leaf_capacity).collect();
-            let (receipt, manifest, _) = build(&kv, source(), &ranges, &[], 1024).await.unwrap();
-            let reference = manifest.ipv4.as_ref().unwrap();
-            assert_eq!(reference.level, 1);
-            let root_bytes =
-                raw.0.lock().unwrap()[&node_key(&manifest.generation, 4, &reference.hash)].len();
-            let leaf_bytes = HEADER + leaf_capacity * (2 * 4 + 6);
-            let payload_bytes = root_bytes + 2 * leaf_bytes;
-            for cache_limits in [
-                IndexLimits {
-                    cache_entries: 3,
-                    ..limits(1024 * 1024)
-                },
-                limits(payload_bytes),
-            ] {
-                let resolver = Resolver::open(kv.clone(), &receipt, cache_limits)
-                    .await
-                    .unwrap();
-                let mut hits = 0;
-                for (slot, reads, new_hits) in [
-                    (0, 2, 0),                 // Load the root and leaf A.
-                    (leaf_capacity, 1, 1),     // Load B, retaining A.
-                    (0, 0, 2),                 // Refresh A so B becomes least recently used.
-                    (2 * leaf_capacity, 1, 1), // Load C, evicting B.
-                    (0, 0, 2),                 // A must still be cached.
-                    (leaf_capacity, 1, 1),     // B must be fetched again.
-                ] {
-                    let before = raw.1.load(Ordering::Relaxed);
-                    let ip = IpAddr::from(u32::try_from(ranges[slot].start).unwrap().to_be_bytes());
-                    assert_eq!(
-                        resolver.lookup(ip).await.unwrap(),
-                        Some(ranges[slot].location)
-                    );
-                    assert_eq!(raw.1.load(Ordering::Relaxed), before + reads);
-                    hits += new_hits;
-                    assert_eq!(resolver.cache_stats().hits, hits);
-                }
-                let stats = resolver.cache_stats();
-                assert_eq!(stats.peak_payload_bytes, payload_bytes);
-                assert_eq!(stats.max_object_bytes, leaf_bytes);
-            }
-        });
-    }
-
-    #[test]
-    fn full_family_and_empty_family() {
-        block_on(async {
-            for family in [4, 6] {
-                let kv = KvHandle::new(Arc::new(MemoryStore::default()));
-                let ranges = [Range {
-                    start: 0,
-                    end: max_address(family),
-                    location: Location::new("GB", "ENG").unwrap(),
-                }];
-                let (receipt, _, _) = build(
-                    &kv,
-                    source(),
-                    if family == 4 { &ranges } else { &[] },
-                    if family == 6 { &ranges } else { &[] },
-                    1024,
-                )
+    #[tokio::test]
+    async fn round_trip_multilevel_cache_and_determinism() {
+        let raw = Arc::new(MemoryStore::default());
+        let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
+        let ranges = ranges();
+        let (receipt, manifest, _) = build(&kv, source(), &ranges, &ranges, 1024).await.unwrap();
+        assert!(manifest.ipv6.as_ref().unwrap().level >= 3);
+        let before = raw.0.lock().unwrap().clone();
+        let (again, _, _) = build(&kv, source(), &ranges, &ranges, 1024).await.unwrap();
+        assert_eq!(receipt, again);
+        assert_eq!(before, *raw.0.lock().unwrap());
+        for budget in [0, 1024, 1024 * 1024] {
+            let resolver = Resolver::open(kv.clone(), &receipt, limits(budget))
                 .await
                 .unwrap();
-                let resolver = Resolver::open(kv, &receipt, limits(0)).await.unwrap();
-                for point in [0, max_address(family)] {
+            for family in [4_u8, 6] {
+                for point in 0..410_u128 {
                     let ip = if family == 4 {
                         IpAddr::from(u32::try_from(point).unwrap().to_be_bytes())
                     } else {
                         IpAddr::from(point.to_be_bytes())
                     };
-                    assert_eq!(resolver.lookup(ip).await.unwrap(), Some(ranges[0].location));
+                    let expected = ranges
+                        .iter()
+                        .find(|range| range.start <= point && point <= range.end)
+                        .map(|range| range.location);
+                    assert_eq!(resolver.lookup(ip).await.unwrap(), expected);
                 }
-                let empty = if family == 4 { "::1" } else { "1.0.0.1" };
-                assert_eq!(resolver.lookup(empty.parse().unwrap()).await.unwrap(), None);
             }
-        });
+            assert!(resolver.cache_stats().peak_payload_bytes <= budget);
+        }
     }
 
-    #[test]
-    fn source_country_roundtrip_does_not_claim_domain_acceptance() {
-        block_on(async {
+    #[tokio::test]
+    async fn conflicting_rebuild_keeps_the_existing_pin_readable() {
+        let kv = KvHandle::new(Arc::new(MemoryStore::default()));
+        let first = Range {
+            start: 0,
+            end: 0,
+            location: Location::new("US", "CA").unwrap(),
+        };
+        let (receipt, _, _) = build(&kv, source(), &[first], &[], 1024).await.unwrap();
+        let changed = Range {
+            location: Location::new("GB", "").unwrap(),
+            ..first
+        };
+        assert_eq!(
+            build(&kv, source(), &[changed], &[], 1024)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "immutable Geo manifest conflict"
+        );
+        let resolver = Resolver::open(kv, &receipt, limits(0)).await.unwrap();
+        assert_eq!(
+            resolver.lookup("0.0.0.0".parse().unwrap()).await.unwrap(),
+            Some(first.location)
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_lookup_uses_cache_without_backend_reads() {
+        let raw = Arc::new(MemoryStore::default());
+        let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
+        let ranges = ranges();
+        let (receipt, manifest, _) = build(&kv, source(), &ranges, &ranges, 1024).await.unwrap();
+        for budget in [0, 1024 * 1024] {
+            for (text, root) in [
+                ("0.0.0.0", manifest.ipv4.as_ref().unwrap()),
+                ("::", manifest.ipv6.as_ref().unwrap()),
+            ] {
+                let before_open = raw.1.load(Ordering::Relaxed);
+                let resolver = Resolver::open(kv.clone(), &receipt, limits(budget))
+                    .await
+                    .unwrap();
+                assert_eq!(raw.1.load(Ordering::Relaxed), before_open + 1);
+                let path_objects = usize::from(root.level) + 1;
+                assert!(path_objects > 1);
+                let ip = text.parse().unwrap();
+                assert_eq!(resolver.lookup(ip).await.unwrap(), Some(ranges[0].location));
+                let after_cold = raw.1.load(Ordering::Relaxed);
+                assert_eq!(after_cold, before_open + 1 + path_objects);
+                assert_eq!(resolver.cache_stats().hits, 0);
+                assert_eq!(resolver.lookup(ip).await.unwrap(), Some(ranges[0].location));
+                let stats = resolver.cache_stats();
+                if budget == 0 {
+                    assert_eq!(raw.1.load(Ordering::Relaxed), after_cold + path_objects);
+                    assert_eq!(stats.hits, 0);
+                    assert_eq!(stats.peak_payload_bytes, 0);
+                } else {
+                    assert_eq!(raw.1.load(Ordering::Relaxed), after_cold);
+                    assert_eq!(stats.hits, u64::try_from(path_objects).unwrap());
+                    assert!(stats.peak_payload_bytes > 0);
+                    assert!(stats.peak_payload_bytes <= budget);
+                }
+                assert!(stats.max_object_bytes > 0);
+                assert!(stats.max_object_bytes <= 1024);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_least_recently_used_objects_at_both_limits() {
+        let raw = Arc::new(MemoryStore::default());
+        let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
+        let leaf_capacity = (1024 - HEADER) / (2 * 4 + 6);
+        let ranges: Vec<_> = ranges().into_iter().take(3 * leaf_capacity).collect();
+        let (receipt, manifest, _) = build(&kv, source(), &ranges, &[], 1024).await.unwrap();
+        let reference = manifest.ipv4.as_ref().unwrap();
+        assert_eq!(reference.level, 1);
+        let root_bytes =
+            raw.0.lock().unwrap()[&node_key(&manifest.generation, 4, &reference.hash)].len();
+        let leaf_bytes = HEADER + leaf_capacity * (2 * 4 + 6);
+        let payload_bytes = root_bytes + 2 * leaf_bytes;
+        for cache_limits in [
+            IndexLimits {
+                cache_entries: 3,
+                ..limits(1024 * 1024)
+            },
+            limits(payload_bytes),
+        ] {
+            let resolver = Resolver::open(kv.clone(), &receipt, cache_limits)
+                .await
+                .unwrap();
+            let mut hits = 0;
+            for (slot, reads, new_hits) in [
+                (0, 2, 0),                 // Load the root and leaf A.
+                (leaf_capacity, 1, 1),     // Load B, retaining A.
+                (0, 0, 2),                 // Refresh A so B becomes least recently used.
+                (2 * leaf_capacity, 1, 1), // Load C, evicting B.
+                (0, 0, 2),                 // A must still be cached.
+                (leaf_capacity, 1, 1),     // B must be fetched again.
+            ] {
+                let before = raw.1.load(Ordering::Relaxed);
+                let ip = IpAddr::from(u32::try_from(ranges[slot].start).unwrap().to_be_bytes());
+                assert_eq!(
+                    resolver.lookup(ip).await.unwrap(),
+                    Some(ranges[slot].location)
+                );
+                assert_eq!(raw.1.load(Ordering::Relaxed), before + reads);
+                hits += new_hits;
+                assert_eq!(resolver.cache_stats().hits, hits);
+            }
+            let stats = resolver.cache_stats();
+            assert_eq!(stats.peak_payload_bytes, payload_bytes);
+            assert_eq!(stats.max_object_bytes, leaf_bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_family_and_empty_family() {
+        for family in [4, 6] {
             let kv = KvHandle::new(Arc::new(MemoryStore::default()));
             let ranges = [Range {
                 start: 0,
-                end: 1,
-                location: Location::new("XK", "").unwrap(),
+                end: max_address(family),
+                location: Location::new("GB", "ENG").unwrap(),
             }];
-            let (receipt, _, _) = build(&kv, source(), &ranges, &[], 1024).await.unwrap();
+            let (receipt, _, _) = build(
+                &kv,
+                source(),
+                if family == 4 { &ranges } else { &[] },
+                if family == 6 { &ranges } else { &[] },
+                1024,
+            )
+            .await
+            .unwrap();
             let resolver = Resolver::open(kv, &receipt, limits(0)).await.unwrap();
-            let location = resolver
-                .lookup("0.0.0.1".parse().unwrap())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(location, ranges[0].location);
-            assert!(!location.core_country_supported());
-        });
+            for point in [0, max_address(family)] {
+                let ip = if family == 4 {
+                    IpAddr::from(u32::try_from(point).unwrap().to_be_bytes())
+                } else {
+                    IpAddr::from(point.to_be_bytes())
+                };
+                assert_eq!(resolver.lookup(ip).await.unwrap(), Some(ranges[0].location));
+            }
+            let empty = if family == 4 { "::1" } else { "1.0.0.1" };
+            assert_eq!(resolver.lookup(empty.parse().unwrap()).await.unwrap(), None);
+        }
     }
 
-    #[test]
-    fn missing_and_corrupt_objects_are_errors_not_misses() {
-        block_on(async {
-            let raw = Arc::new(MemoryStore::default());
-            let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
-            let (receipt, manifest, _) = build(&kv, source(), &ranges(), &[], 1024).await.unwrap();
-            let key = node_key(
-                &manifest.generation,
-                4,
-                &manifest.ipv4.as_ref().unwrap().hash,
-            );
-            let old = raw.0.lock().unwrap().remove(&key).unwrap();
-            let resolver = Resolver::open(kv.clone(), &receipt, limits(0))
+    #[tokio::test]
+    async fn source_country_roundtrip_does_not_claim_domain_acceptance() {
+        let kv = KvHandle::new(Arc::new(MemoryStore::default()));
+        let ranges = [Range {
+            start: 0,
+            end: 1,
+            location: Location::new("XK", "").unwrap(),
+        }];
+        let (receipt, _, _) = build(&kv, source(), &ranges, &[], 1024).await.unwrap();
+        let resolver = Resolver::open(kv, &receipt, limits(0)).await.unwrap();
+        let location = resolver
+            .lookup("0.0.0.1".parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(location, ranges[0].location);
+        assert!(!location.core_country_supported());
+    }
+
+    #[tokio::test]
+    async fn missing_and_corrupt_objects_are_errors_not_misses() {
+        let raw = Arc::new(MemoryStore::default());
+        let kv = KvHandle::new(Arc::<MemoryStore>::clone(&raw));
+        let (receipt, manifest, _) = build(&kv, source(), &ranges(), &[], 1024).await.unwrap();
+        let key = node_key(
+            &manifest.generation,
+            4,
+            &manifest.ipv4.as_ref().unwrap().hash,
+        );
+        let old = raw.0.lock().unwrap().remove(&key).unwrap();
+        let resolver = Resolver::open(kv.clone(), &receipt, limits(0))
+            .await
+            .unwrap();
+        assert!(
+            resolver
+                .lookup("0.0.0.0".parse().unwrap())
                 .await
-                .unwrap();
-            assert!(
-                resolver
-                    .lookup("0.0.0.0".parse().unwrap())
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("missing required")
-            );
-            let mut corrupt = old.to_vec();
-            corrupt[0] ^= 1;
-            raw.0.lock().unwrap().insert(key, corrupt.into());
-            assert!(
-                resolver
-                    .lookup("0.0.0.0".parse().unwrap())
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("digest mismatch")
-            );
-            let mut bad_receipt = receipt.clone();
-            bad_receipt.manifest_hash[0] ^= 1;
-            assert!(Resolver::open(kv, &bad_receipt, limits(0)).await.is_err());
-        });
+                .unwrap_err()
+                .to_string()
+                .contains("missing required")
+        );
+        let mut corrupt = old.to_vec();
+        corrupt[0] ^= 1;
+        raw.0.lock().unwrap().insert(key, corrupt.into());
+        assert!(
+            resolver
+                .lookup("0.0.0.0".parse().unwrap())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("digest mismatch")
+        );
+        let mut bad_receipt = receipt.clone();
+        bad_receipt.manifest_hash[0] ^= 1;
+        assert!(Resolver::open(kv, &bad_receipt, limits(0)).await.is_err());
     }
 
     #[test]
@@ -1121,47 +1104,46 @@ mod tests {
         assert!(Object::decode(invalid.clone().into(), 4, &reference(&invalid), 140).is_err());
     }
 
-    #[test]
-    fn rejects_overlaps_with_a_compatible_object_budget() {
-        block_on(async {
-            for family in [4_u8, 6] {
-                let kv = KvHandle::new(Arc::new(MemoryStore::default()));
-                let valid: Vec<_> = ranges().into_iter().take(2).collect();
-                let mut overlapping = valid.clone();
-                overlapping[1].start = valid[0].end;
-                for input in [&valid, &overlapping] {
-                    let result = build(
-                        &kv,
-                        source(),
-                        if family == 4 { input } else { &[] },
-                        if family == 6 { input } else { &[] },
-                        1024,
-                    )
-                    .await;
-                    if input == &valid {
-                        result.unwrap();
-                    } else {
-                        assert_eq!(
-                            result.unwrap_err().to_string(),
-                            "overlapping or unordered ranges"
-                        );
-                    }
+    #[tokio::test]
+    async fn build_requires_an_object_budget_and_ordered_disjoint_ranges() {
+        for family in [4_u8, 6] {
+            let kv = KvHandle::new(Arc::new(MemoryStore::default()));
+            let valid: Vec<_> = ranges().into_iter().take(2).collect();
+            let mut overlapping = valid.clone();
+            overlapping[1].start = valid[0].end;
+            for (case, input, budget, error) in [
+                ("valid", valid.as_slice(), 1024, None),
+                (
+                    "overlap",
+                    overlapping.as_slice(),
+                    1024,
+                    Some("overlapping or unordered ranges"),
+                ),
+                (
+                    "below budget",
+                    &[][..],
+                    139,
+                    Some("invalid object byte budget"),
+                ),
+            ] {
+                let result = build(
+                    &kv,
+                    source(),
+                    if family == 4 { input } else { &[] },
+                    if family == 6 { input } else { &[] },
+                    budget,
+                )
+                .await;
+                if let Some(expected) = error {
+                    assert_eq!(
+                        result.expect_err(case).to_string(),
+                        expected,
+                        "{case}: address family {family}"
+                    );
+                } else {
+                    result.expect(case);
                 }
             }
-        });
-    }
-
-    #[test]
-    fn rejects_too_small_object_budget() {
-        block_on(async {
-            let kv = KvHandle::new(Arc::new(MemoryStore::default()));
-            assert_eq!(
-                build(&kv, source(), &[], &[], 139)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                "invalid object byte budget"
-            );
-        });
+        }
     }
 }

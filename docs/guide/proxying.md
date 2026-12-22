@@ -264,6 +264,42 @@ stay in `Display`, logs and `client_identity_error()`.
 Only Fastly presents identities today; Cloudflare, Spin and Axum reject them with `Unsupported`.
 See [Fastly client certificates](/guide/adapters/fastly#client-certificates) for its binding.
 
+## Public Outbound Destinations
+
+Call `require_public_destination()` on an `OutboundRequest` when its destination
+comes from an untrusted source. The option is off by default. The built-in Axum
+client checks IP literals, filters resolved addresses before connecting and
+ignores forward proxies for opted-in requests. A refused request returns
+`EdgeError::OutboundDestinationRefused` with kind `outbound_destination_refused`
+and status 403. The error contains no target URL. The shared `is_non_public_ip`
+predicate exposes the same address policy to applications.
+
+The policy refuses the address set from
+[#612](https://github.com/IABTechLab/edgezero/issues/612) (requirement R5), which
+matches the set Trusted Server refuses for literals:
+
+- IPv4 loopback (`127.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`), link-local (`169.254.0.0/16`), `0.0.0.0/8`, shared address
+  space (`100.64.0.0/10`) and `255.255.255.255`.
+- IPv6 loopback, unspecified, unique-local (`fc00::/7`) and unicast link-local
+  (`fe80::/10`).
+- IPv4-mapped IPv6 (`::ffff:0:0/96`), judged by its IPv4 form.
+
+It is not a general test for global routability. Every other address passes,
+including documentation, multicast and reserved IPv4 ranges. IPv6 forms that
+embed an IPv4 address in another way, such as NAT64 (`64:ff9b::/96`,
+`64:ff9b:1::/48`), IPv4-compatible (`::a.b.c.d`) and 6to4 (`2002::/16`), are
+judged as IPv6 and pass. On a host behind DNS64/NAT64, a name or a literal in a
+NAT64 prefix can reach private IPv4 addresses through the translator; block those
+prefixes in the network where that matters.
+
+Prepared redirects copy the option to each hop. Apply it yourself when
+constructing a hop or supplying a replacement request to a redirect callback.
+Fastly, Cloudflare and Spin reject the option before dispatch, since the
+guest cannot inspect the dialed address. Applications that install their own
+outbound client must enforce or reject the option in that client.
+See the [outbound capability matrix](/guide/capabilities#outbound-matrix).
+
 ## Following Redirects
 
 `HttpClient::follow` is an explicit per-call choice with a mandatory target policy and hop limit.
@@ -296,10 +332,11 @@ let result = client.follow(request, OutboundRedirectLimit::new(4)?, |hop| {
 ```
 
 The initial target is not passed to the redirect policy: authorize it before calling `follow`.
-The policy is the only target authorization policy. An open policy also follows private or
-link-local addresses. There is no built-in SSRF filter; select schemes, hosts, ports and any
-application-specific network restrictions deliberately. A platform host declaration is not a
-substitute for application authorization.
+By default, an open redirect policy can follow hops to private or link-local addresses.
+When `require_public_destination()` is set, the built-in Axum client checks each prepared
+redirect hop against the [public destination policy](#public-outbound-destinations). Use the
+redirect policy to authorize schemes, hosts, ports and any other targets your application
+restricts. Apply those rules alongside platform host declarations.
 
 ### Methods And Replay
 

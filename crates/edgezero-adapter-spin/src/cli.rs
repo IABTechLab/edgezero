@@ -102,12 +102,6 @@ static SPIN_DEPENDENCIES: &[DependencySpec] = &[
         features: &[],
     },
     DependencySpec {
-        key: "dep_edgezero_adapter_spin",
-        repo_crate: "crates/edgezero-adapter-spin",
-        fallback: "edgezero-adapter-spin = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-spin\", default-features = false }",
-        features: &[],
-    },
-    DependencySpec {
         key: "dep_edgezero_adapter_spin_wasm",
         repo_crate: "crates/edgezero-adapter-spin",
         fallback: "edgezero-adapter-spin = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-spin\", default-features = false, features = [\"spin\"] }",
@@ -1960,6 +1954,10 @@ mod integrated_contract_tests {
                 CapabilitySupport::Native,
             ),
             (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundPublicDestination,
+                CapabilitySupport::Unsupported,
+            ),
             (
                 Capability::OutboundClientIdentity,
                 CapabilitySupport::Unsupported,
