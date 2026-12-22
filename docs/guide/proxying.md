@@ -254,6 +254,8 @@ A rendered refusal carries only fixed text for its status (`internal server erro
 stay in `Display`, logs and `client_identity_error()`.
 
 Fastly and Cloudflare select identities per request, so two identities can target the same host.
+On Cloudflare, certificate presentation requires a Wrangler mTLS binding. The Worker cannot
+verify the binding type at runtime.
 Requests without an identity use the ordinary transport and present no client certificate. Spin
 and Axum reject identity requests with `Unsupported`. For setup, see
 [Fastly client certificates](/guide/adapters/fastly#client-certificates) and
