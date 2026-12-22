@@ -345,6 +345,11 @@ terminal report. The boundaries remain `BestEffort` because none proves end-clie
 Provider-owned buffering, SDK allocations, and bytes beyond each stated acceptance boundary are
 not included. These limitations block whole-response-lifetime certification.
 
+Delivery compression is a request extension, not a manifest capability, so it has no row in this
+matrix. Only Fastly advertises `DeliveryCompressionSupport::GzipBrotli`; Axum, Cloudflare and Spin
+report `Unavailable`, so applications keep their own encoder there. See
+[Fastly delivery compression](./adapters/fastly.md#delivery-compression).
+
 ## After-Response Task Matrix
 
 | Capability             | Axum               | Cloudflare         | Fastly             | Spin        |
