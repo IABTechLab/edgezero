@@ -25,6 +25,7 @@ use crate::config::{
     strict_handler_paths, validate_adapter_option_ownership, validate_deployed_field_ownership,
 };
 use crate::ensure_adapter_defined;
+use crate::output::{self, CommandName, Failure, Outcome, OutputScope, ProvisionResult};
 use crate::path_safety::{
     assert_provision_paths_contained, assert_provision_paths_safe, local_layout,
     reject_cross_directory_manifest_link, reject_symlink_components,
@@ -36,7 +37,8 @@ use edgezero_adapter::env_file::EDGEZERO_PROVISION_HEADER;
 use edgezero_adapter::env_records::redaction_records;
 use edgezero_adapter::local::{AdapterLocalContext, LocalArtifactKind};
 use edgezero_adapter::registry::{
-    self as adapter_registry, ProvisionOutcome, ProvisionStores, ResolvedStoreId, TypedSecretEntry,
+    self as adapter_registry, ProvisionEntry, ProvisionOutcome, ProvisionStores, ResolvedStoreId,
+    TypedSecretEntry,
 };
 use edgezero_adapter::{AdapterDeployedState, atomic_file};
 use edgezero_core::app_config::{self, AppConfigLoadOptions, AppConfigMeta};
@@ -173,6 +175,11 @@ fn acquire_provision_lock(args: &ProvisionArgs) -> Result<Option<ProvisionLock>,
 /// merge fails.
 #[inline]
 pub fn run_provision(args: &ProvisionArgs) -> Result<(), String> {
+    let _scope = OutputScope::enter(args.format);
+    output::finish(CommandName::Provision, args.format, provision(args))
+}
+
+fn provision(args: &ProvisionArgs) -> Outcome<ProvisionResult> {
     // Serialise concurrent invocations against the same tree so
     // read-modify-write on `.env` / `.dev.vars` / `edgezero.toml`
     // never silently drops a competing writer's edits. Dry-run skips the lock
@@ -209,7 +216,7 @@ fn validate_local_layout(
 fn run_provision_inner(
     args: &ProvisionArgs,
     typed_entries: Option<&[TypedSecretEntry<'_>]>,
-) -> Result<(), String> {
+) -> Outcome<ProvisionResult> {
     let manifest_loader = ManifestLoader::from_path(&args.manifest)
         .map_err(|err| format!("failed to load {}: {err}", args.manifest.display()))?;
     let manifest = manifest_loader.manifest();
@@ -326,29 +333,49 @@ fn run_provision_inner(
     if args.dry_run {
         log::info!("[edgezero] provision --dry-run for `{}`:", args.adapter);
     }
-    for line in &outcome.status_lines {
-        log::info!("{line}");
+    // A local dry run already printed its entries as the preview report.
+    if !(args.local && args.dry_run) {
+        for line in outcome.status_lines() {
+            log::info!("{line}");
+        }
     }
-    // Persist durable ids FIRST -- even on a partial failure (see
-    // `ProvisionOutcome::error`), so identifiers already created (e.g.
-    // Cloudflare namespaces) are checkpointed into tracked
-    // `edgezero.toml` and not lost -- THEN surface any error.
-    if let Some(deployed_writeback) = outcome.deployed.as_ref() {
-        let (canonical_adapter_key, _) = manifest
-            .adapter_entry(&args.adapter)
-            .ok_or_else(|| format!("adapter `{}` vanished from manifest", args.adapter))?;
-        merge_deployed_into_manifest(
-            &args.manifest,
-            canonical_adapter_key,
-            deployed_writeback,
-            adapter.deployed_fields(),
-            args.dry_run,
-        )?;
+    finish_provision(args, manifest, adapter, outcome)
+}
+
+/// Persist durable ids FIRST -- even on a partial failure (see
+/// `ProvisionOutcome::error`), so identifiers already created (e.g.
+/// Cloudflare namespaces) are checkpointed into tracked `edgezero.toml` and
+/// not lost -- THEN surface any error. Provision steps already ran, so a
+/// failure here still reports them.
+fn finish_provision(
+    args: &ProvisionArgs,
+    manifest: &Manifest,
+    adapter: &dyn adapter_registry::Adapter,
+    outcome: ProvisionOutcome,
+) -> Outcome<ProvisionResult> {
+    let writeback = outcome
+        .deployed
+        .as_ref()
+        .map_or(Ok(()), |deployed_writeback| {
+            let (canonical_adapter_key, _) = manifest
+                .adapter_entry(&args.adapter)
+                .ok_or_else(|| format!("adapter `{}` vanished from manifest", args.adapter))?;
+            merge_deployed_into_manifest(
+                &args.manifest,
+                canonical_adapter_key,
+                deployed_writeback,
+                adapter.deployed_fields(),
+                args.dry_run,
+            )
+        });
+    let result = ProvisionResult::new(&args.adapter, args.dry_run, args.local, &outcome);
+    if let Err(err) = writeback {
+        return Err(Failure::with_result(err, result));
     }
     if let Some(err) = outcome.error {
-        return Err(err);
+        return Err(Failure::with_result(err, result));
     }
-    Ok(())
+    Ok(result)
 }
 
 /// Typed-secret companion to [`run_provision`]. Only meaningful in
@@ -376,7 +403,18 @@ where
     if !args.local {
         return run_provision(args);
     }
+    let _scope = OutputScope::enter(args.format);
+    output::finish(
+        CommandName::Provision,
+        args.format,
+        provision_typed::<C>(args),
+    )
+}
 
+fn provision_typed<C>(args: &ProvisionArgs) -> Outcome<ProvisionResult>
+where
+    C: DeserializeOwned + Validate + AppConfigMeta,
+{
     // Acquire the cross-process lock ONCE and hold it for the entire
     // typed local flow: base run + typed writeback + deployed merge
     // are all read-modify-write against the same set of files, so a
@@ -463,7 +501,7 @@ where
         return run_provision_inner(args, Some(&entries));
     }
 
-    let (report, dry_run_error) = run_local_dry_run_typed(
+    let (report, steps, dry_run_error) = run_local_dry_run_typed(
         &DryRunTypedRequest {
             adapter,
             ctx: &ctx,
@@ -478,18 +516,25 @@ where
     if !report.is_empty() {
         write_preview(&report)?;
     }
+    let result = ProvisionResult::new(
+        &args.adapter,
+        true,
+        true,
+        &ProvisionOutcome::from_status_lines(steps),
+    );
     // A partial-failure error from the staged provision must fail the
     // dry-run AFTER the report is logged -- otherwise a broken provision
     // previews cleanly and exits zero.
     if let Some(err) = dry_run_error {
-        return Err(err);
+        return Err(Failure::with_result(err, result));
     }
-    Ok(())
+    Ok(result)
 }
 
 /// Merge the base + typed provision outcomes produced inside the staging
 /// tempdir, prepend the baseline "wrote …" lines, and render the dry-run
-/// report. Returns the rendered report AND any partial-failure `error`
+/// report. Returns the rendered report, its step lines AND any
+/// partial-failure `error`
 /// the adapters surfaced -- the caller propagates the latter so a
 /// dry-run over a failing provision exits non-zero instead of printing a
 /// report and returning success.
@@ -503,7 +548,7 @@ fn merge_and_render_typed_dry_run(
     // the restriction-lint limit now that the pristine snapshot is threaded.
     roots: (&Path, &Path),
     pristine: Option<&BTreeMap<PathBuf, String>>,
-) -> (String, Option<String>) {
+) -> (String, Vec<String>, Option<String>) {
     let (manifest_root, staged_root) = roots;
     let staged_str = staged_root.to_string_lossy().into_owned();
     let project_str = manifest_root.to_string_lossy().into_owned();
@@ -530,11 +575,12 @@ fn merge_and_render_typed_dry_run(
         context,
     ) {
         Ok(allow_list) => allow_list,
-        Err(error) => return (String::new(), Some(error)),
+        Err(error) => return (String::new(), Vec::new(), Some(error)),
     };
     let report =
         render_dry_run_report(manifest_root, staged_root, &allow_list, &combined, pristine);
-    (report, merged_error)
+    let steps = dry_run_step_lines(manifest_root, staged_root, &combined);
+    (report, steps, merged_error)
 }
 
 /// Stage base and typed provision together, then render before the temporary
@@ -542,7 +588,7 @@ fn merge_and_render_typed_dry_run(
 fn run_local_dry_run_typed(
     req: &DryRunTypedRequest<'_>,
     entries: &[TypedSecretEntry<'_>],
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Vec<String>, Option<String>), String> {
     let &DryRunTypedRequest {
         adapter,
         ctx,
@@ -565,7 +611,7 @@ fn run_local_dry_run_typed(
         &outbound_hosts_for(ctx.manifest(), canonical_adapter_name)?,
     )?;
 
-    let (report, _tempdir) = run_with_staging(
+    let (preview, _tempdir) = run_with_staging(
         manifest_root,
         adapter_crate_rel_path,
         |staged_root, _staged_crate| {
@@ -646,7 +692,7 @@ fn run_local_dry_run_typed(
             ))
         },
     )?;
-    Ok(report)
+    Ok(preview)
 }
 
 /// Pair each declared id in `declaration` with its platform name
@@ -704,30 +750,20 @@ fn prepend_baseline_status_lines_worktree(
 fn prepend_baseline_status_lines_with_rewrite(
     adapter_name: &str,
     synthesised: &[PathBuf],
-    outcome: adapter_registry::ProvisionOutcome,
+    mut outcome: adapter_registry::ProvisionOutcome,
     rewrite: impl Fn(&Path) -> String,
 ) -> adapter_registry::ProvisionOutcome {
-    let baseline_lines: Vec<String> = synthesised
-        .iter()
-        .map(|path| format!("{adapter_name}: wrote baseline {}", rewrite(path.as_path())))
-        .collect();
-    // Carry the partial-failure error across recomposition. Rebuilding
-    // from `status_lines` + `deployed` alone would drop it, reporting an
-    // adapter that returned `with_error` as a clean success.
-    let error = outcome.error;
-    let deployed = outcome.deployed;
-    let combined: Vec<String> = baseline_lines
-        .into_iter()
-        .chain(outcome.status_lines)
-        .collect();
-    let rebuilt = match deployed {
-        Some(state) => adapter_registry::ProvisionOutcome::with_deployed(combined, state),
-        None => adapter_registry::ProvisionOutcome::from_status_lines(combined),
-    };
-    match error {
-        Some(err) => rebuilt.with_error(err),
-        None => rebuilt,
-    }
+    outcome.entries.splice(
+        0..0,
+        synthesised.iter().map(|path| {
+            ProvisionEntry::note(format!(
+                "{adapter_name}: wrote baseline {}",
+                rewrite(path.as_path())
+            ))
+        }),
+    );
+    // The partial-failure error and the deployed ids carry over unchanged.
+    outcome
 }
 
 fn write_baseline_to_disk(
@@ -1126,7 +1162,7 @@ fn merge_provision_outcomes(
     mut base: ProvisionOutcome,
     typed: ProvisionOutcome,
 ) -> ProvisionOutcome {
-    base.status_lines.extend(typed.status_lines);
+    base.entries.extend(typed.entries);
     base.error = base.error.or(typed.error);
     if let Some(typed_state) = typed.deployed {
         let state = base
@@ -1223,9 +1259,45 @@ fn staged_mode_change(_proj_path: &Path, _staged_path: &Path) -> Option<(u32, u3
     None
 }
 
-/// Render the dry-run report: rewritten status lines + per-file
-/// unified diff. Status-line rewriting (`wrote X` → `would write X`)
-/// uses only the (`project_root`, `staged_root`) prefix swap plus a
+/// A dry run's step lines: each status line with staged-tempdir paths
+/// rewritten back to project-relative AND each verb prefixed with "would ".
+/// They open the dry-run report, and are the `--format json` entries.
+fn dry_run_step_lines(
+    project_root: &Path,
+    staged_root: &Path,
+    outcome: &adapter_registry::ProvisionOutcome,
+) -> Vec<String> {
+    outcome
+        .status_lines()
+        .into_iter()
+        .map(|line| dry_run_step_line(project_root, staged_root, line))
+        .collect()
+}
+
+fn dry_run_step_line(project_root: &Path, staged_root: &Path, line: &str) -> String {
+    let rewritten = line.replace(
+        staged_root.to_string_lossy().as_ref(),
+        project_root.to_string_lossy().as_ref(),
+    );
+    rewritten
+        .replacen("wrote ", "would write ", 1)
+        .replacen("created ", "would create ", 1)
+        .replacen("appended ", "would append ", 1)
+        // Fastly pins a deployed `service_id` into fastly.toml; Cloudflare
+        // upserts a `kv binding` into wrangler.toml; Axum `ensured` the
+        // `.edgezero/.env` file. All were reported in the factual past
+        // tense, so a dry-run read as if the write had already happened --
+        // rewrite them to the conditional too. `ensured` is applied before
+        // `wrote`/`appended` above already ran, so a line carrying both
+        // (`ensured X + appended Y`) gets both verbs rewritten.
+        .replacen("pinned ", "would pin ", 1)
+        .replacen("kv binding ", "would bind kv ", 1)
+        .replacen("ensured ", "would ensure ", 1)
+}
+
+/// Render the dry-run report: the step lines ([`dry_run_step_lines`]) +
+/// per-file unified diff. Status-line rewriting (`wrote X` → `would write
+/// X`) uses only the (`project_root`, `staged_root`) prefix swap plus a
 /// verb-prefix table.
 pub(crate) fn render_dry_run_report(
     project_root: &Path,
@@ -1236,28 +1308,8 @@ pub(crate) fn render_dry_run_report(
 ) -> String {
     let mut out = String::new();
 
-    // Status lines: rewrite staged-tempdir paths back to project-
-    // relative AND prefix each verb with "would ".
-    for line in &outcome.status_lines {
-        let rewritten = line.replace(
-            staged_root.to_string_lossy().as_ref(),
-            project_root.to_string_lossy().as_ref(),
-        );
-        let with_verb = rewritten
-            .replacen("wrote ", "would write ", 1)
-            .replacen("created ", "would create ", 1)
-            .replacen("appended ", "would append ", 1)
-            // Fastly pins a deployed `service_id` into fastly.toml; Cloudflare
-            // upserts a `kv binding` into wrangler.toml; Axum `ensured` the
-            // `.edgezero/.env` file. All were reported in the factual past
-            // tense, so a dry-run read as if the write had already happened --
-            // rewrite them to the conditional too. `ensured` is applied before
-            // `wrote`/`appended` above already ran, so a line carrying both
-            // (`ensured X + appended Y`) gets both verbs rewritten.
-            .replacen("pinned ", "would pin ", 1)
-            .replacen("kv binding ", "would bind kv ", 1)
-            .replacen("ensured ", "would ensure ", 1);
-        out.push_str(&with_verb);
+    for step in dry_run_step_lines(project_root, staged_root, outcome) {
+        out.push_str(&step);
         out.push('\n');
     }
 
@@ -1387,6 +1439,12 @@ fn redact_toml_values(value: &mut toml::Value) {
 }
 
 fn write_preview(report: &str) -> Result<(), String> {
+    // `--format json` keeps stdout for the envelope; the preview goes to
+    // stderr with the rest of the human-readable output.
+    if crate::info_to_stderr() {
+        stream::info_line(report);
+        return Ok(());
+    }
     stream::stdout_line(report).map_err(|err| format!("write provision preview: {err}"))
 }
 
@@ -1536,20 +1594,24 @@ fn run_local_dry_run(
     if !report.is_empty() {
         write_preview(&report)?;
     }
-    // Clear status_lines: the sanitized report already includes the
-    // rewritten "would write ..." lines with staged-tempdir paths
-    // swapped back to project-relative form. If we returned them
-    // untouched, `run_provision`'s trailing `for line in
-    // outcome.status_lines` loop would re-log the raw versions —
-    // leaking `/var/folders/…` tempdir paths to operators. Spec §"Dry-
-    // run": stdout must NEVER contain raw tempdir paths. The
-    // `deployed` payload is intentionally kept: cloud writeback under
-    // (false, _) uses it, and local dry-run today always sees `None`
-    // there (adapters populate `deployed` only when writing real
-    // cloud state).
+    // Replace the entries with the report's step lines: the rewritten
+    // "would write ..." lines with staged-tempdir paths swapped back to
+    // project-relative form. The raw entries would leak `/var/folders/…`
+    // tempdir paths to operators (spec §"Dry-run": output must NEVER contain
+    // raw tempdir paths), and `run_provision` does not re-log these, since
+    // the report above already showed them. The per-file diff stays in the
+    // report only. The `deployed` payload is intentionally kept: cloud
+    // writeback under (false, _) uses it, and local dry-run today always
+    // sees `None` there (adapters populate `deployed` only when writing
+    // real cloud state).
+    let previewed = adapter_registry::ProvisionOutcome::from_status_lines(dry_run_step_lines(
+        manifest_root,
+        staged_root,
+        &outcome,
+    ));
     let rebuilt = match outcome.deployed {
-        Some(state) => adapter_registry::ProvisionOutcome::with_deployed(Vec::new(), state),
-        None => adapter_registry::ProvisionOutcome::from_status_lines(Vec::new()),
+        Some(state) => previewed.with_deployed(state),
+        None => previewed,
     };
     // Carry a partial-failure error through: `run_provision` returns
     // `Err(outcome.error)` after writeback, so an adapter that reported
@@ -1707,13 +1769,13 @@ where
 )]
 mod tests {
     use super::*;
-    use crate::args::ProvisionArgs;
+    use crate::args::{OutputFormat, ProvisionArgs};
     use crate::test_support::{
         EnvOverride, LAYOUT_TEST_ADAPTER, PROVISION_MANIFEST, manifest_guard,
     };
     use edgezero_adapter::registry::{
-        Adapter, AdapterAction, AdapterExecContext, ProvisionMode, ProvisionOutcome, get_adapter,
-        register_adapter,
+        ActionOutcome, Adapter, AdapterAction, AdapterExecContext, ProvisionMode, ProvisionOutcome,
+        get_adapter, register_adapter,
     };
     use edgezero_core::app_config::{SecretField, SecretKind, SecretPathSegment};
     use std::borrow::Cow;
@@ -1829,8 +1891,8 @@ serve = "echo"
             _action: AdapterAction,
             _args: &[String],
             _ctx: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<ActionOutcome, String> {
+            Ok(ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -1945,8 +2007,8 @@ serve = "echo"
             _action: AdapterAction,
             _args: &[String],
             _ctx: &AdapterExecContext<'_>,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<ActionOutcome, String> {
+            Ok(ActionOutcome::Empty)
         }
 
         fn name(&self) -> &'static str {
@@ -2104,6 +2166,7 @@ ids = ["app_config"]
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: false,
             local: false,
@@ -2125,6 +2188,7 @@ ids = ["app_config"]
         fs::write(&manifest_path, manifest).expect("write manifest");
         for dry_run in [true, false] {
             run_provision(&ProvisionArgs {
+                format: OutputFormat::Text,
                 adapter: "axum".to_owned(),
                 dry_run,
                 manifest: manifest_path.clone(),
@@ -2144,6 +2208,7 @@ ids = ["app_config"]
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "wat".to_owned(),
             dry_run: false,
             local: false,
@@ -2187,6 +2252,7 @@ adapters = ["axum"]
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: true,
             local: false,
@@ -2227,6 +2293,7 @@ adapters = ["axum"]
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             dry_run: true,
             local: false,
@@ -2282,6 +2349,7 @@ default = "default"
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             dry_run: true,
             local: false,
@@ -2333,6 +2401,7 @@ ids = ["default"]
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             dry_run: true,
             local: false,
@@ -2387,6 +2456,7 @@ ids = ["default"]
             EnvOverride::set("EDGEZERO__STORES__CONFIG__APP_CONFIG__NAME", "shared");
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             dry_run: true,
             local: false,
@@ -2440,6 +2510,7 @@ ids = ["default"]
             EnvOverride::set("EDGEZERO__STORES__KV__SESSIONS__NAME", "custom_kv_platform");
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: false,
             local: true,
@@ -2475,6 +2546,7 @@ ids = ["default"]
         fs::write(&spin_path, SPIN_MANIFEST).expect("write spin manifest");
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             local: false,
             adapter: "spin".to_owned(),
             dry_run: false,
@@ -2511,6 +2583,7 @@ ids = ["default"]
         fs::write(&spin_path, SPIN_MANIFEST).expect("write spin manifest");
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             local: false,
             adapter: "spin".to_owned(),
             dry_run: false,
@@ -2541,6 +2614,7 @@ ids = ["default"]
         let before = fs::read_to_string(&spin_path).expect("read before");
 
         let error = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             local: false,
             adapter: "spin".to_owned(),
             dry_run: false,
@@ -2577,6 +2651,7 @@ ids = ["default"]
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             dry_run: true,
             local: false,
@@ -2623,6 +2698,7 @@ ids = ["default"]
         assert!(!outside_dir.exists(), "sentinel: outside/ absent pre-call");
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             dry_run: true,
             local: true,
@@ -2679,6 +2755,7 @@ ids = ["default"]
         );
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "spin".to_owned(),
             dry_run: true,
             local: true,
@@ -2728,6 +2805,7 @@ ids = ["default"]
         assert!(!escape_dir.exists(), "sentinel: escape/ absent pre-call");
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: true,
             local: true,
@@ -2777,6 +2855,7 @@ ids = ["default"]
         // path-safety passed, AND `run_with_staging` routed the
         // closure through validate + build_stores + provision.
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: true,
             local: true,
@@ -2804,6 +2883,7 @@ ids = ["default"]
         // same successful-Local-arm sentinel as the "_default"
         // sibling above.
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: true,
             local: true,
@@ -2829,6 +2909,7 @@ ids = ["default"]
         register_adapter(&FAKE_ADAPTER);
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: false,
             local: true,
@@ -2860,6 +2941,114 @@ ids = ["default"]
         );
     }
 
+    /// `--format json` keeps what a failed provision already did: the
+    /// baseline it wrote is still in the result, with `ok: false`.
+    #[test]
+    fn local_partial_failure_keeps_its_entries_in_the_json_result() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().expect("temp dir");
+        fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(&manifest_path, FAKE_MANIFEST_BODY).expect("write manifest");
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
+        reset_fake_state();
+        register_adapter(&FAKE_ADAPTER);
+        PROVISION_SHOULD_ERROR.store(true, Ordering::SeqCst);
+
+        let args = ProvisionArgs {
+            format: OutputFormat::Json,
+            adapter: "__test_bootstrap_fake__".to_owned(),
+            dry_run: false,
+            local: true,
+            manifest: manifest_path,
+        };
+        let rendered =
+            output::render_envelope(CommandName::Provision, &provision(&args)).expect("renders");
+        let envelope: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
+        assert_eq!(envelope["ok"], serde_json::json!(false), "{envelope}");
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(message.contains("base store failed"), "{message}");
+        assert_eq!(envelope["result"]["local"], serde_json::json!(true));
+        assert_eq!(envelope["result"]["dry_run"], serde_json::json!(false));
+        let entries = envelope["result"]["entries"]
+            .as_array()
+            .expect("entries survive the failure");
+        assert!(
+            entries.iter().any(|entry| {
+                entry["action"] == "note"
+                    && entry["store"].is_null()
+                    && entry["message"]
+                        .as_str()
+                        .is_some_and(|line| line.contains("wrote baseline"))
+            }),
+            "the baseline written before the failure is reported: {entries:?}"
+        );
+    }
+
+    /// A local dry run's entries are the preview's step lines, with the
+    /// staged tempdir rewritten to the project path; the diff stays in the
+    /// preview.
+    #[test]
+    fn local_dry_run_json_entries_are_the_sanitised_preview() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().expect("temp dir");
+        fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(&manifest_path, FAKE_MANIFEST_BODY).expect("write manifest");
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
+        reset_fake_state();
+        register_adapter(&FAKE_ADAPTER);
+
+        let args = ProvisionArgs {
+            format: OutputFormat::Json,
+            adapter: "__test_bootstrap_fake__".to_owned(),
+            dry_run: true,
+            local: true,
+            manifest: manifest_path,
+        };
+        let rendered =
+            output::render_envelope(CommandName::Provision, &provision(&args)).expect("renders");
+        let envelope: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
+        assert_eq!(envelope["ok"], serde_json::json!(true), "{envelope}");
+        let messages: Vec<&str> = envelope["result"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["message"].as_str().expect("message"))
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|line| line.contains("would write baseline")),
+            "the preview's would-write lines are the entries: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|line| line.starts_with("__test_bootstrap_fake__: would ")),
+            "only step lines, never the preview's diff: {messages:?}"
+        );
+        // The staged root is a sibling of the project under the temp dir, so
+        // every temp-dir path in an entry must be the project's.
+        let project = temp.path().to_string_lossy().into_owned();
+        let temp_root = env::temp_dir().to_string_lossy().into_owned();
+        for line in &messages {
+            for (at, _) in line.match_indices(&temp_root) {
+                assert!(
+                    line.get(at..)
+                        .is_some_and(|rest| rest.starts_with(&project)),
+                    "a staged tempdir path leaked into an entry: {line}"
+                );
+            }
+        }
+        assert!(
+            !temp.path().join("crates/spin/spin.toml").exists(),
+            "a dry run writes nothing"
+        );
+    }
+
     #[test]
     fn provision_local_bootstrap_is_a_no_op_when_manifest_already_present() {
         let _lock = manifest_guard().lock().expect("manifest guard");
@@ -2878,6 +3067,7 @@ ids = ["default"]
         register_adapter(&FAKE_ADAPTER);
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: false,
             local: true,
@@ -2912,6 +3102,7 @@ ids = ["default"]
         register_adapter(&FAKE_ADAPTER);
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: false,
             local: false,
@@ -2943,6 +3134,7 @@ ids = ["default"]
         fs::write(project.path().join("demo-app.toml"), TYPED_APP_CONFIG).unwrap();
         let _manifest = EnvOverride::set("EDGEZERO_MANIFEST", &manifest);
         let args = ProvisionArgs {
+            format: OutputFormat::Text,
             manifest,
             adapter: FAKE_ADAPTER.name().to_owned(),
             local: true,
@@ -2979,6 +3171,7 @@ ids = ["default"]
             register_adapter(&FAKE_ADAPTER);
             let _manifest = EnvOverride::set("EDGEZERO_MANIFEST", &manifest);
             let args = ProvisionArgs {
+                format: OutputFormat::Text,
                 manifest,
                 adapter: FAKE_ADAPTER.name().to_owned(),
                 local: true,
@@ -3015,6 +3208,10 @@ ids = ["default"]
                 "{}::provision_previews_propagate_closed_stdout",
                 module_path!().split_once("::").unwrap().1
             );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "stdout is piped and stderr is null, so the child never writes to our stdout"
+            )]
             let mut child = Command::new(env::current_exe().unwrap())
                 .args(["--exact", &test])
                 .env(CHILD, dir.path())
@@ -3164,6 +3361,7 @@ ids = ["default"]
     fn missing_manifest_does_not_create_provision_lock_directories() {
         let project = TempDir::new().unwrap();
         let args = ProvisionArgs {
+            format: OutputFormat::Text,
             manifest: project.path().join("typo/edgezero.toml"),
             adapter: "axum".to_owned(),
             local: true,
@@ -3242,6 +3440,7 @@ ids = ["default"]
             let _manifest = EnvOverride::set("EDGEZERO_MANIFEST", &manifest);
             fs::set_permissions(&restricted, fs::Permissions::from_mode(mode)).unwrap();
             let result = run_provision(&ProvisionArgs {
+                format: OutputFormat::Text,
                 manifest: manifest.clone(),
                 adapter: FAKE_ADAPTER.name().to_owned(),
                 local: false,
@@ -3274,6 +3473,7 @@ ids = ["default"]
         symlink("../app/edgezero.toml", &link).unwrap();
         for (local, dry_run) in [(true, false), (true, true), (false, false)] {
             let error = run_provision(&ProvisionArgs {
+                format: OutputFormat::Text,
                 manifest: link.clone(),
                 adapter: FAKE_ADAPTER.name().to_owned(),
                 local,
@@ -3410,6 +3610,7 @@ ids = ["default"]
         // and `let_underscore_must_use` — the Result is genuinely
         // irrelevant to the assertion below.
         let _result: Result<(), String> = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: true,
             local: true,
@@ -3447,6 +3648,7 @@ ids = ["default"]
         );
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: false,
             local: true,
@@ -3626,11 +3828,11 @@ ids = ["default"]
         );
         assert!(
             rebuilt
-                .status_lines
+                .status_lines()
                 .iter()
                 .any(|line| line.contains("wrote baseline")),
             "baseline line still prepended: {:?}",
-            rebuilt.status_lines
+            rebuilt.status_lines()
         );
     }
 
@@ -3643,7 +3845,7 @@ ids = ["default"]
         let base = ProvisionOutcome::from_status_lines(vec!["base ok".to_owned()])
             .with_error("kv store `sessions` failed".to_owned());
         let typed = ProvisionOutcome::from_status_lines(vec!["typed ok".to_owned()]);
-        let (_report, error) = merge_and_render_typed_dry_run(
+        let (_report, _steps, error) = merge_and_render_typed_dry_run(
             base,
             typed,
             &[],
@@ -3772,6 +3974,7 @@ ids = ["default"]
         fs::write(&manifest, "[app]\nname='demo'\n[adapters.__layout_test__.adapter]\ncrate='crate'\nmanifest='crate/provider.settings'\ncomponent='selected'\n").unwrap();
         for dry_run in [true, false] {
             let error = run_provision(&ProvisionArgs {
+                format: OutputFormat::Text,
                 adapter: adapter.name().to_owned(),
                 local: true,
                 dry_run,
@@ -4030,6 +4233,7 @@ ids = ["default"]
         fs::write(temp.path().join("crates/spin/spin.toml"), "# stub\n").unwrap();
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: true,
             local: false,
@@ -4071,6 +4275,7 @@ ids = ["default"]
         fs::create_dir_all(temp.path().join("crates/spin")).unwrap();
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: true,
             local: true,
@@ -4138,6 +4343,7 @@ ids = ["default"]
             // Err here means the dry-run path is broken, not merely that
             // it declined to touch disk.
             run_provision(&ProvisionArgs {
+                format: OutputFormat::Text,
                 adapter: (*adapter).to_owned(),
                 dry_run: true,
                 local: true,
@@ -4309,6 +4515,7 @@ service_id = "SVC1"
         fs::create_dir_all(temp.path().join("crates/spin")).unwrap();
 
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: false,
             local: true,
@@ -4366,6 +4573,7 @@ service_id = "SVC1"
         fs::create_dir_all(temp.path().join("crates/x")).unwrap();
 
         let err = run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_no_fields_fake__".to_owned(),
             dry_run: true,
             local: false,
@@ -4832,6 +5040,7 @@ ids = ["default"]
                     )).unwrap();
                     let before = snapshot_dir(root);
                     let args = ProvisionArgs {
+                        format: OutputFormat::Text,
                         adapter: "cloudflare".to_owned(),
                         local: true,
                         dry_run,
@@ -4891,6 +5100,7 @@ ids = ["default"]
         );
 
         run_provision_typed::<TypedTestConfig>(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: false,
             local: false,
@@ -4922,6 +5132,7 @@ ids = ["default"]
         fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
 
         let err = run_provision_typed::<TypedTestConfig>(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: true,
             local: true,
@@ -4953,6 +5164,7 @@ ids = ["default"]
         fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
 
         run_provision_typed::<TypedTestConfig>(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: false,
             local: true,
@@ -5011,6 +5223,7 @@ default = "default"
         fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
 
         let err = run_provision_typed::<TypedTestConfig>(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: true,
             local: true,
@@ -5061,6 +5274,7 @@ default = "default"
         fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
 
         let err = run_provision_typed::<TypedTestConfig>(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: true,
             local: true,
@@ -5126,6 +5340,7 @@ adapters = ["__test_bootstrap_fake__"]
         fs::create_dir_all(temp.path().join("crates/spin")).expect("create adapter crate dir");
 
         let err = run_provision_typed::<TypedTestConfig>(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "__test_bootstrap_fake__".to_owned(),
             dry_run: true,
             local: true,
@@ -5191,6 +5406,7 @@ ids = ["default"]
         let _env = EnvOverride::set("EDGEZERO_MANIFEST", &manifest_str);
 
         let args = ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "axum".to_owned(),
             dry_run: true,
             local: true,
@@ -5223,7 +5439,7 @@ ids = ["default"]
         let entries = build_typed_secret_entries::<TypedTestConfig>(&ctx)
             .expect("build typed secret entries");
         let manifest_root = manifest_root_from(&args.manifest);
-        let (report, dry_run_error) = run_local_dry_run_typed(
+        let (report, _steps, dry_run_error) = run_local_dry_run_typed(
             &DryRunTypedRequest {
                 adapter,
                 ctx: &ctx,
@@ -5274,6 +5490,7 @@ ids = ["default"]
 
         // All-caps arg against the lowercase manifest key `axum`.
         run_provision(&ProvisionArgs {
+            format: OutputFormat::Text,
             adapter: "AXUM".to_owned(),
             dry_run: false,
             local: true,
