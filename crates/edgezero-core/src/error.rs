@@ -654,6 +654,7 @@ impl EdgeError {
             | Self::MethodNotAllowed { .. }
             | Self::NotFound { .. }
             | Self::NotImplemented { .. }
+            | Self::OutboundDestinationRefused
             | Self::PayloadTooLarge { .. }
             | Self::RequestHeaderFieldsTooLarge { .. }
             | Self::RequestTimeout { .. }
@@ -921,6 +922,7 @@ impl EdgeError {
             | Self::MethodNotAllowed { .. }
             | Self::NotFound { .. }
             | Self::NotImplemented { .. }
+            | Self::OutboundDestinationRefused
             | Self::PayloadTooLarge { .. }
             | Self::RequestHeaderFieldsTooLarge { .. }
             | Self::RequestTimeout { .. }
