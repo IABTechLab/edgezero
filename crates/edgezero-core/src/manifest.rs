@@ -139,7 +139,7 @@ pub enum Capability {
     OutboundHeaderFidelity,
     OutboundHttp,
     OutboundImageOptimizer,
-    /// Refuses non-public outbound destinations when requested.
+    /// Refuses outbound destinations in the `is_non_public_ip` address set when a request opts in.
     OutboundPublicDestination,
     /// Shared explicit redirect policy; transport deadlines and cancellation stay separate.
     OutboundRedirectFollowing,

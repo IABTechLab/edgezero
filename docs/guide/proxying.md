@@ -266,6 +266,25 @@ ignores forward proxies for opted-in requests. A refused request returns
 and status 403. The error contains no target URL. The shared `is_non_public_ip`
 predicate exposes the same address policy to applications.
 
+The policy refuses the address set from
+[#612](https://github.com/IABTechLab/edgezero/issues/612) (requirement R5), which
+matches the set Trusted Server refuses for literals:
+
+- IPv4 loopback (`127.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`), link-local (`169.254.0.0/16`), `0.0.0.0/8`, shared address
+  space (`100.64.0.0/10`) and `255.255.255.255`.
+- IPv6 loopback, unspecified, unique-local (`fc00::/7`) and unicast link-local
+  (`fe80::/10`).
+- IPv4-mapped IPv6 (`::ffff:0:0/96`), judged by its IPv4 form.
+
+It is not a general test for global routability. Every other address passes,
+including documentation, multicast and reserved IPv4 ranges. IPv6 forms that
+embed an IPv4 address in another way, such as NAT64 (`64:ff9b::/96`,
+`64:ff9b:1::/48`), IPv4-compatible (`::a.b.c.d`) and 6to4 (`2002::/16`), are
+judged as IPv6 and pass. On a host behind DNS64/NAT64, a name or a literal in a
+NAT64 prefix can reach private IPv4 addresses through the translator; block those
+prefixes in the network where that matters.
+
 Prepared redirects copy the option to each hop. Apply it yourself when
 constructing a hop or supplying a replacement request to a redirect callback.
 Fastly, Cloudflare and Spin reject the option before dispatch, since the

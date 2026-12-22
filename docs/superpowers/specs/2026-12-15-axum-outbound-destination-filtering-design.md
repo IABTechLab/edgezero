@@ -19,6 +19,11 @@ source. Other requests can continue to reach private origins.
   loopback, unspecified, `fc00::/7` and `fe80::/10`. IPv4-mapped IPv6 uses
   the IPv4 rule. Every other address passes this predicate. This matches the
   [Trusted Server decision](https://github.com/IABTechLab/trusted-server/blob/2964150ddc982e4b92142a9d5ae337eb48845681/docs/superpowers/specs/2026-12-15-1855-proxy-resolved-address-filtering-design.md).
+  Other IPv6 forms that embed an IPv4 address, such as NAT64
+  (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-compatible and 6to4
+  (`2002::/16`) addresses, are judged as IPv6 and pass. Behind DNS64/NAT64
+  a NAT64 address can reach private IPv4 space through the translator;
+  extending the set would change the shared Trusted Server decision.
 - A blocked literal or a resolution whose addresses are all refused yields
   `EdgeError::OutboundDestinationRefused`. It has kind
   `outbound_destination_refused`, status 403 and a fixed display message.
@@ -50,11 +55,14 @@ and passes that URL to reqwest. This covers the URL representation the
 connector actually sees. Literal refusals can occur before collecting the
 request body.
 
-The pinned reqwest 0.13.4 connector intercepts proxied requests before
+The lockfile at the `4a8f9d391` baseline pinned reqwest 0.13.4 and
+hyper-util 0.1.20. The implementation's lockfile resolves reqwest 0.13.5 and
+hyper-util 0.1.22, and the connector behavior below holds for both pairs.
+The reqwest connector intercepts proxied requests before
 connecting to the origin. For an HTTP proxy the transport dials the proxy.
 For HTTPS it opens a tunnel through the proxy. Disabling proxies on the
-filtered client keeps origin resolution in the connector. The pinned
-hyper-util 0.1.20 connector uses literal IPs directly. For names it gets its
+filtered client keeps origin resolution in the connector. The
+hyper-util connector uses literal IPs directly. For names it gets its
 candidate addresses from the installed resolver and only changes the port.
 It partitions those candidates by family when racing or falling back between
 IPv4 and IPv6. Each connection attempt uses a candidate from that list.

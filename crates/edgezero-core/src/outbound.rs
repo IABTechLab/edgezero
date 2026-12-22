@@ -1683,6 +1683,11 @@ impl OutboundRequest {
 /// Covers IPv4 loopback, private, link-local, 0/8, shared address space and
 /// limited broadcast, plus IPv6 loopback, unspecified, unique-local and
 /// unicast link-local addresses. IPv4-mapped IPv6 uses the IPv4 rule.
+///
+/// This is a fixed policy set, not a test for global routability: every other
+/// address passes. Other IPv6 forms that embed an IPv4 address, such as NAT64
+/// (`64:ff9b::/96`), IPv4-compatible and 6to4 addresses, are judged as IPv6.
+/// Behind DNS64/NAT64, a NAT64 address can therefore reach a private IPv4 address.
 #[must_use]
 #[inline]
 pub fn is_non_public_ip(ip: IpAddr) -> bool {

@@ -82,7 +82,10 @@ pub(super) fn check_url(raw: &str) -> Result<Url, EdgeError> {
 
 pub(super) fn is_refusal(error: &reqwest::Error) -> bool {
     let mut source = error.source();
-    while let Some(cause) = source {
+    for _ in 0_u8..32 {
+        let Some(cause) = source else {
+            break;
+        };
         if cause.is::<DestinationRefused>() {
             return true;
         }

@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-- Axum outbound requests can opt in to public-destination filtering. Fastly,
-  Cloudflare and Spin reject the option explicitly before dispatch.
-
 ### Toolchain and dependency upgrades
 
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
@@ -355,6 +352,20 @@ settings, and request records.
   [Fastly client certificates](docs/guide/adapters/fastly.md#client-certificates).
 - Fastly dynamic backend names now use the `ez_b31v2_` prefix instead of `ez_b31v1_`. Hashes for
   backends without an identity are otherwise unchanged.
+
+### Outbound public destinations
+
+- `OutboundRequest::require_public_destination()` opts one request in to refusing destinations in
+  the `edgezero_core::is_non_public_ip` address set; `requires_public_destination()` reads it back.
+  The option is off by default, survives request parts and is copied to prepared redirect hops.
+  The new `outbound-public-destination` capability (`Capability::OutboundPublicDestination`) is
+  `Native` on Axum and `Unsupported` on Fastly, Cloudflare and Spin, which reject an opted-in
+  request with `not_implemented` (501) before dispatch.
+- On Axum, opted-in requests use a separate proxy-free client that checks IP literals and filters
+  resolved addresses before connecting. A refusal returns the new
+  `EdgeError::OutboundDestinationRefused` (403, kind `outbound_destination_refused`), which
+  carries no URL or address. See
+  [Public Outbound Destinations](docs/guide/proxying.md#public-outbound-destinations).
 
 ### Portable conditional KV records
 

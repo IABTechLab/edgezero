@@ -232,8 +232,11 @@ async fn flagged_names_and_literals_are_refused_without_a_connection() {
     for host in ["localhost", "127.0.0.1", "[::ffff:127.0.0.1]"] {
         assert_local_control(&client, &listener, host).await;
     }
-    let ipv6_listener = TcpListener::bind("[::1]:0").await.expect("IPv6 listener");
-    assert_local_control(&client, &ipv6_listener, "[::1]").await;
+    // Hosts without IPv6 loopback skip only this control; the mapped literal above and the
+    // predicate tests still cover IPv6 refusals.
+    if let Ok(ipv6_listener) = TcpListener::bind("[::1]:0").await {
+        assert_local_control(&client, &ipv6_listener, "[::1]").await;
+    }
     for host in ["169.254.169.254", "100.64.0.1"] {
         let target = format!(
             "http://{host}:{}/private-path?private-query",
