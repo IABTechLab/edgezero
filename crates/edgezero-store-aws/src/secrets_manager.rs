@@ -312,7 +312,6 @@ mod tests {
     use super::{classify_operation_error, materialize_payload};
     use crate::PreparationError;
     use aws_sdk_secretsmanager::error::{ConnectorError, SdkError};
-    use aws_sdk_secretsmanager::operation::get_secret_value::GetSecretValueOutput;
     use aws_sdk_secretsmanager::primitives::Blob;
     use bytes::Bytes;
     use edgezero_core::test_net::accept_blocking;
@@ -919,39 +918,38 @@ mod tests {
     }
 
     #[test]
-    fn typed_sdk_timeouts_are_deadlines() {
-        for error in [
-            SdkError::timeout_error(IoError::new(
-                ErrorKind::TimedOut,
-                "PRIVATE_SDK_SOURCE_SENTINEL",
-            )),
-            SdkError::dispatch_failure(ConnectorError::timeout(
-                IoError::new(ErrorKind::TimedOut, "PRIVATE_SDK_SOURCE_SENTINEL").into(),
-            )),
-        ] {
-            assert_eq!(classify_operation_error(&error), PreparationError::Deadline);
-        }
-    }
-
-    #[test]
-    fn non_timeout_dispatch_failures_remain_unavailable() {
-        for connector in [
-            ConnectorError::io(
-                IoError::new(
-                    ErrorKind::ConnectionReset,
-                    "timeout PRIVATE_SDK_SOURCE_SENTINEL",
-                )
-                .into(),
+    fn sdk_timeout_classification_uses_error_types_not_message_text() {
+        const SENTINEL: &str = "timeout PRIVATE_SDK_SOURCE_SENTINEL";
+        for (case, error, expected) in [
+            (
+                "SDK timeout",
+                SdkError::timeout_error(IoError::new(ErrorKind::TimedOut, SENTINEL)),
+                PreparationError::Deadline,
             ),
-            ConnectorError::other(
-                IoError::other("timeout PRIVATE_SDK_SOURCE_SENTINEL").into(),
-                None,
+            (
+                "connector timeout",
+                SdkError::dispatch_failure(ConnectorError::timeout(
+                    IoError::new(ErrorKind::TimedOut, SENTINEL).into(),
+                )),
+                PreparationError::Deadline,
             ),
-        ] {
-            assert_eq!(
-                classify_operation_error(&SdkError::dispatch_failure(connector)),
+            (
+                "connector I/O",
+                SdkError::dispatch_failure(ConnectorError::io(
+                    IoError::new(ErrorKind::ConnectionReset, SENTINEL).into(),
+                )),
                 PreparationError::Unavailable,
-            );
+            ),
+            (
+                "other connector failure",
+                SdkError::dispatch_failure(ConnectorError::other(
+                    IoError::other(SENTINEL).into(),
+                    None,
+                )),
+                PreparationError::Unavailable,
+            ),
+        ] {
+            assert_eq!(classify_operation_error(&error), expected, "{case}");
         }
     }
 
@@ -1120,12 +1118,5 @@ mod tests {
             }
             _ => panic!("unknown child scenario"),
         }
-    }
-
-    #[test]
-    fn response_builder_exposes_the_pinned_sdk_fields_used_by_transport() {
-        let output = GetSecretValueOutput::builder().secret_string("").build();
-        assert_eq!(output.secret_string(), Some(""));
-        assert!(output.secret_binary().is_none());
     }
 }

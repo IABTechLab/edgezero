@@ -579,22 +579,11 @@ mod tests {
             UNKNOWN.unknown_reason(),
             Some(PlatformUnknownReason::ProviderUnpublished)
         );
-    }
 
-    #[test]
-    fn platform_fact_accessors_support_non_copy_values() {
-        assert_eq!(
-            PlatformFact::known(String::from("value"), TEST_SOURCE).source(),
-            Some(TEST_SOURCE)
-        );
-        assert_eq!(
-            PlatformFact::known(String::from("value"), TEST_SOURCE).unknown_reason(),
-            None
-        );
-        assert_eq!(
-            PlatformFact::known(String::from("value"), TEST_SOURCE).value(),
-            Some(String::from("value"))
-        );
+        let owned = known(String::from("value"));
+        assert_eq!(owned.source(), Some(TEST_SOURCE));
+        assert_eq!(owned.unknown_reason(), None);
+        assert_eq!(owned.value(), Some(String::from("value")));
     }
 
     #[test]
@@ -647,55 +636,48 @@ mod tests {
     }
 
     #[test]
-    fn validation_fits_per_execution_with_counted_host_memory() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                100,
-                MemoryCeilingScope::PerExecution,
-                Some(20),
-            )),
-            known(population(1)),
-            known(HostIngressMemoryAccounting::CountsTowardCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerExecution, 40, 30, Some(15));
+    fn validation_fits_per_execution_and_per_instance_envelopes() {
+        use crate::MemoryEnvelopeValidation::Fits;
+        use HostIngressMemoryAccounting::{CountsTowardCeiling, OutsideCeiling};
+        use MemoryCeilingScope::{PerExecution, PerInstance};
 
         assert_eq!(population(1).max_live_requests(), NonZeroU32::MIN);
-        let validation: crate::MemoryEnvelopeValidation = metadata
-            .validate_memory_envelope(envelope)
-            .expect("valid envelope should produce a validation result");
-        assert_eq!(
-            validation,
-            crate::MemoryEnvelopeValidation::Fits {
-                available_primary_bytes: 100,
-                available_separate_stack_bytes: Some(20),
-                required_primary_bytes: 70,
-                required_separate_stack_bytes: Some(15),
-            }
-        );
-    }
-
-    #[test]
-    fn validation_fits_per_instance_with_host_memory_outside_ceiling() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                1_000,
-                MemoryCeilingScope::PerInstance,
-                None,
-            )),
-            known(population(3)),
-            known(HostIngressMemoryAccounting::OutsideCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerInstance, 100, 200, None);
-
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Ok(crate::MemoryEnvelopeValidation::Fits {
-                available_primary_bytes: 1_000,
-                available_separate_stack_bytes: None,
-                required_primary_bytes: 700,
-                required_separate_stack_bytes: None,
-            })
-        );
+        for (case, ceiling, live, host, envelope, expected) in [
+            (
+                "per execution with host memory inside",
+                MemoryCeiling::new(100, PerExecution, Some(20)),
+                1,
+                CountsTowardCeiling,
+                MemoryEnvelope::new(PerExecution, 40, 30, Some(15)),
+                Fits {
+                    available_primary_bytes: 100,
+                    available_separate_stack_bytes: Some(20),
+                    required_primary_bytes: 70,
+                    required_separate_stack_bytes: Some(15),
+                },
+            ),
+            (
+                "per instance with host memory outside",
+                MemoryCeiling::new(1_000, PerInstance, None),
+                3,
+                OutsideCeiling,
+                MemoryEnvelope::new(PerInstance, 100, 200, None),
+                Fits {
+                    available_primary_bytes: 1_000,
+                    available_separate_stack_bytes: None,
+                    required_primary_bytes: 700,
+                    required_separate_stack_bytes: None,
+                },
+            ),
+        ] {
+            let metadata =
+                PlatformMetadata::new(known(ceiling), known(population(live)), known(host));
+            assert_eq!(
+                metadata.validate_memory_envelope(envelope),
+                Ok(expected),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -742,167 +724,92 @@ mod tests {
     }
 
     #[test]
-    fn validation_missing_published_stack_requirement_is_indeterminate() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                100,
-                MemoryCeilingScope::PerExecution,
-                Some(20),
-            )),
-            known(population(1)),
-            known(HostIngressMemoryAccounting::OutsideCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerExecution, 20, 10, None);
+    fn validation_rejects_invalid_envelopes_and_overflow() {
+        use crate::MemoryEnvelopeValidationError::{
+            ArithmeticOverflow, NonUnitPerExecutionPopulation, ScopeMismatch,
+            UnexpectedSeparateStackRequirement,
+        };
+        use HostIngressMemoryAccounting::{CountsTowardCeiling, OutsideCeiling};
+        use MemoryCeilingScope::{PerExecution, PerInstance};
 
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Ok(crate::MemoryEnvelopeValidation::Indeterminate {
-                available_primary_bytes: Some(100),
-                minimum_required_primary_bytes: 30,
-                reasons: vec![
-                    crate::MemoryValidationIndeterminateReason::MissingSeparateStackRequirement,
-                ],
-            })
-        );
-    }
-
-    #[test]
-    fn validation_rejects_non_unit_per_execution_population() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                100,
-                MemoryCeilingScope::PerExecution,
-                None,
-            )),
-            known(population(2)),
-            known(HostIngressMemoryAccounting::OutsideCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerExecution, 20, 10, None);
-        let validation: Result<
-            crate::MemoryEnvelopeValidation,
-            crate::MemoryEnvelopeValidationError,
-        > = metadata.validate_memory_envelope(envelope);
-
-        assert_eq!(
-            validation,
-            Err(
-                crate::MemoryEnvelopeValidationError::NonUnitPerExecutionPopulation {
+        let execution = MemoryCeiling::new(100, PerExecution, None);
+        let instance = MemoryCeiling::new(u64::MAX, PerInstance, None);
+        let single = known(population(1));
+        let double = known(population(2));
+        for (case, ceiling, live, host, envelope, error) in [
+            (
+                "non-unit population",
+                execution,
+                double,
+                OutsideCeiling,
+                MemoryEnvelope::new(PerExecution, 20, 10, None),
+                NonUnitPerExecutionPopulation {
                     max_live_requests: population(2).max_live_requests(),
                 },
-            )
-        );
-    }
-
-    #[test]
-    fn validation_rejects_primary_arithmetic_overflow() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                u64::MAX,
-                MemoryCeilingScope::PerInstance,
-                None,
-            )),
-            known(population(1)),
-            known(HostIngressMemoryAccounting::CountsTowardCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerInstance, u64::MAX, 1, None);
-
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Err(crate::MemoryEnvelopeValidationError::ArithmeticOverflow {
-                fixed_bytes: u64::MAX,
-                max_live_requests: Some(NonZeroU32::MIN),
-                per_live_request_bytes: 1,
-            })
-        );
-
-        let multiplication_metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                u64::MAX,
-                MemoryCeilingScope::PerInstance,
-                None,
-            )),
-            known(population(2)),
-            known(HostIngressMemoryAccounting::CountsTowardCeiling),
-        );
-        let multiplication_envelope =
-            MemoryEnvelope::new(MemoryCeilingScope::PerInstance, 0, u64::MAX, None);
-
-        assert_eq!(
-            multiplication_metadata.validate_memory_envelope(multiplication_envelope),
-            Err(crate::MemoryEnvelopeValidationError::ArithmeticOverflow {
-                fixed_bytes: 0,
-                max_live_requests: Some(population(2).max_live_requests()),
-                per_live_request_bytes: u64::MAX,
-            })
-        );
-    }
-
-    #[test]
-    fn validation_rejects_scope_mismatch() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                100,
-                MemoryCeilingScope::PerExecution,
-                None,
-            )),
-            known(population(1)),
-            known(HostIngressMemoryAccounting::OutsideCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerInstance, 20, 10, None);
-
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Err(crate::MemoryEnvelopeValidationError::ScopeMismatch {
-                ceiling_scope: MemoryCeilingScope::PerExecution,
-                envelope_scope: MemoryCeilingScope::PerInstance,
-            })
-        );
-    }
-
-    #[test]
-    fn validation_rejects_stack_shape_mismatch() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                100,
-                MemoryCeilingScope::PerExecution,
-                None,
-            )),
-            known(population(1)),
-            known(HostIngressMemoryAccounting::OutsideCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerExecution, 20, 10, Some(5));
-
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Err(
-                crate::MemoryEnvelopeValidationError::UnexpectedSeparateStackRequirement {
-                    required_bytes: 5,
+            ),
+            (
+                "addition overflow",
+                instance,
+                single,
+                CountsTowardCeiling,
+                MemoryEnvelope::new(PerInstance, u64::MAX, 1, None),
+                ArithmeticOverflow {
+                    fixed_bytes: u64::MAX,
+                    max_live_requests: Some(NonZeroU32::MIN),
+                    per_live_request_bytes: 1,
                 },
-            )
-        );
-    }
-
-    #[test]
-    fn validation_rejects_unknown_population_lower_bound_overflow() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                u64::MAX,
-                MemoryCeilingScope::PerInstance,
-                None,
-            )),
-            PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
-            known(HostIngressMemoryAccounting::OutsideCeiling),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerInstance, u64::MAX, 1, None);
-
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Err(crate::MemoryEnvelopeValidationError::ArithmeticOverflow {
-                fixed_bytes: u64::MAX,
-                max_live_requests: None,
-                per_live_request_bytes: 1,
-            })
-        );
+            ),
+            (
+                "multiplication overflow",
+                instance,
+                double,
+                CountsTowardCeiling,
+                MemoryEnvelope::new(PerInstance, 0, u64::MAX, None),
+                ArithmeticOverflow {
+                    fixed_bytes: 0,
+                    max_live_requests: Some(population(2).max_live_requests()),
+                    per_live_request_bytes: u64::MAX,
+                },
+            ),
+            (
+                "mismatched scope",
+                execution,
+                single,
+                OutsideCeiling,
+                MemoryEnvelope::new(PerInstance, 20, 10, None),
+                ScopeMismatch {
+                    ceiling_scope: PerExecution,
+                    envelope_scope: PerInstance,
+                },
+            ),
+            (
+                "unexpected separate stack",
+                execution,
+                single,
+                OutsideCeiling,
+                MemoryEnvelope::new(PerExecution, 20, 10, Some(5)),
+                UnexpectedSeparateStackRequirement { required_bytes: 5 },
+            ),
+            (
+                "unknown population lower bound overflow",
+                instance,
+                PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
+                OutsideCeiling,
+                MemoryEnvelope::new(PerInstance, u64::MAX, 1, None),
+                ArithmeticOverflow {
+                    fixed_bytes: u64::MAX,
+                    max_live_requests: None,
+                    per_live_request_bytes: 1,
+                },
+            ),
+        ] {
+            let metadata = PlatformMetadata::new(known(ceiling), live, known(host));
+            let result: Result<
+                crate::MemoryEnvelopeValidation,
+                crate::MemoryEnvelopeValidationError,
+            > = metadata.validate_memory_envelope(envelope);
+            assert_eq!(result, Err(error), "{case}");
+        }
     }
 
     #[test]
@@ -959,89 +866,86 @@ mod tests {
     }
 
     #[test]
-    fn validation_unknown_ceiling_is_indeterminate() {
-        let metadata = PlatformMetadata::new(
-            PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
-            PlatformFact::unknown(PlatformUnknownReason::RuntimeConfigured),
-            PlatformFact::unknown(PlatformUnknownReason::OperatorConfigured),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerInstance, 10, 20, None);
+    fn validation_names_missing_facts_in_diagnostic_order() {
+        use crate::MemoryValidationIndeterminateReason::{
+            MissingSeparateStackRequirement, UnknownHostIngressMemoryAccounting,
+            UnknownInboundRequestPopulation, UnknownMemoryCeiling,
+        };
+        use MemoryCeilingScope::{PerExecution, PerInstance};
+        use PlatformUnknownReason::{OperatorConfigured, ProviderUnpublished, RuntimeConfigured};
 
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Ok(crate::MemoryEnvelopeValidation::Indeterminate {
-                available_primary_bytes: None,
-                minimum_required_primary_bytes: 30,
-                reasons: vec![
-                    crate::MemoryValidationIndeterminateReason::UnknownMemoryCeiling {
-                        reason: PlatformUnknownReason::ProviderUnpublished,
-                    },
-                    crate::MemoryValidationIndeterminateReason::UnknownInboundRequestPopulation {
-                        reason: PlatformUnknownReason::RuntimeConfigured,
-                    },
-                    crate::MemoryValidationIndeterminateReason::UnknownHostIngressMemoryAccounting {
-                        reason: PlatformUnknownReason::OperatorConfigured,
-                    },
-                ],
-            })
-        );
-    }
-
-    #[test]
-    fn validation_unknown_host_accounting_is_indeterminate() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                100,
-                MemoryCeilingScope::PerExecution,
+        let single = known(population(1));
+        let outside = known(HostIngressMemoryAccounting::OutsideCeiling);
+        let per_instance = MemoryEnvelope::new(PerInstance, 10, 20, None);
+        let per_execution = MemoryEnvelope::new(PerExecution, 20, 10, None);
+        for (case, ceiling, live, host, envelope, available, reasons) in [
+            (
+                "unpublished ceiling",
+                PlatformFact::unknown(ProviderUnpublished),
+                PlatformFact::unknown(RuntimeConfigured),
+                PlatformFact::unknown(OperatorConfigured),
+                per_instance,
                 None,
-            )),
-            known(population(1)),
-            PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerExecution, 20, 10, None);
-
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Ok(crate::MemoryEnvelopeValidation::Indeterminate {
-                available_primary_bytes: Some(100),
-                minimum_required_primary_bytes: 30,
-                reasons: vec![
-                    crate::MemoryValidationIndeterminateReason::UnknownHostIngressMemoryAccounting {
-                        reason: PlatformUnknownReason::ProviderUnpublished,
+                vec![
+                    UnknownMemoryCeiling {
+                        reason: ProviderUnpublished,
+                    },
+                    UnknownInboundRequestPopulation {
+                        reason: RuntimeConfigured,
+                    },
+                    UnknownHostIngressMemoryAccounting {
+                        reason: OperatorConfigured,
                     },
                 ],
-            })
-        );
-    }
-
-    #[test]
-    fn validation_unknown_population_is_indeterminate() {
-        let metadata = PlatformMetadata::new(
-            known(MemoryCeiling::new(
-                100,
-                MemoryCeilingScope::PerInstance,
-                Some(20),
-            )),
-            PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
-            PlatformFact::unknown(PlatformUnknownReason::RuntimeConfigured),
-        );
-        let envelope = MemoryEnvelope::new(MemoryCeilingScope::PerInstance, 10, 20, None);
-
-        assert_eq!(
-            metadata.validate_memory_envelope(envelope),
-            Ok(crate::MemoryEnvelopeValidation::Indeterminate {
-                available_primary_bytes: Some(100),
-                minimum_required_primary_bytes: 30,
-                reasons: vec![
-                    crate::MemoryValidationIndeterminateReason::UnknownInboundRequestPopulation {
-                        reason: PlatformUnknownReason::ProviderUnpublished,
+            ),
+            (
+                "unknown host accounting",
+                known(MemoryCeiling::new(100, PerExecution, None)),
+                single,
+                PlatformFact::unknown(ProviderUnpublished),
+                per_execution,
+                Some(100),
+                vec![UnknownHostIngressMemoryAccounting {
+                    reason: ProviderUnpublished,
+                }],
+            ),
+            (
+                "unknown population plus host and stack",
+                known(MemoryCeiling::new(100, PerInstance, Some(20))),
+                PlatformFact::unknown(ProviderUnpublished),
+                PlatformFact::unknown(RuntimeConfigured),
+                per_instance,
+                Some(100),
+                vec![
+                    UnknownInboundRequestPopulation {
+                        reason: ProviderUnpublished,
                     },
-                    crate::MemoryValidationIndeterminateReason::UnknownHostIngressMemoryAccounting {
-                        reason: PlatformUnknownReason::RuntimeConfigured,
+                    UnknownHostIngressMemoryAccounting {
+                        reason: RuntimeConfigured,
                     },
-                    crate::MemoryValidationIndeterminateReason::MissingSeparateStackRequirement,
+                    MissingSeparateStackRequirement,
                 ],
-            })
-        );
+            ),
+            (
+                "required stack omitted",
+                known(MemoryCeiling::new(100, PerExecution, Some(20))),
+                single,
+                outside,
+                per_execution,
+                Some(100),
+                vec![MissingSeparateStackRequirement],
+            ),
+        ] {
+            let metadata = PlatformMetadata::new(ceiling, live, host);
+            assert_eq!(
+                metadata.validate_memory_envelope(envelope),
+                Ok(crate::MemoryEnvelopeValidation::Indeterminate {
+                    available_primary_bytes: available,
+                    minimum_required_primary_bytes: 30,
+                    reasons,
+                }),
+                "{case}"
+            );
+        }
     }
 }

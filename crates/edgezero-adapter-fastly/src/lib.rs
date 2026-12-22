@@ -24,6 +24,7 @@ pub mod cli;
 pub mod config_store;
 pub mod context;
 pub mod delivery;
+pub mod delivery_compression;
 pub mod events;
 #[cfg(feature = "fastly")]
 pub mod key_value_store;

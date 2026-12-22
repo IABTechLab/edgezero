@@ -33,42 +33,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lowercase_key_maps_to_prefixed_uppercase_variable() {
-        assert_eq!(
-            secret_env_var("demo_api_token").unwrap(),
-            "EDGEZERO__SECRETS__DEMO_API_TOKEN"
-        );
+    fn secret_key_maps_to_prefixed_uppercase_variable() {
+        for (key, env) in [
+            ("demo_api_token", "EDGEZERO__SECRETS__DEMO_API_TOKEN"),
+            ("Api_Key", "EDGEZERO__SECRETS__API_KEY"),
+            ("_key_2", "EDGEZERO__SECRETS___KEY_2"),
+            ("123", "EDGEZERO__SECRETS__123"),
+        ] {
+            assert_eq!(secret_env_var(key).expect(key), env, "{key}");
+        }
     }
 
     #[test]
-    fn mixed_case_key_maps_to_uppercase_variable() {
-        assert_eq!(
-            secret_env_var("Api_Key").unwrap(),
-            "EDGEZERO__SECRETS__API_KEY"
-        );
-    }
-
-    #[test]
-    fn digits_and_underscores_are_kept() {
-        assert_eq!(
-            secret_env_var("_key_2").unwrap(),
-            "EDGEZERO__SECRETS___KEY_2"
-        );
-        assert_eq!(secret_env_var("123").unwrap(), "EDGEZERO__SECRETS__123");
-    }
-
-    #[test]
-    fn empty_key_is_rejected() {
-        let err = secret_env_var("").unwrap_err();
-        assert!(err.contains("\"\""), "{err}");
-    }
-
-    #[test]
-    fn keys_outside_ascii_alphanumeric_and_underscore_are_rejected() {
+    fn empty_and_non_ascii_identifier_keys_are_rejected() {
+        let empty = secret_env_var("").expect_err("empty key");
+        assert!(empty.contains("\"\""), "empty key: {empty}");
         for key in ["api-token", "api.token", "api token", "cl\u{e9}"] {
-            let err = secret_env_var(key).unwrap_err();
+            let err = secret_env_var(key).expect_err(key);
             assert!(err.contains(key), "{key}: {err}");
-            assert!(err.contains("ASCII letters, digits, or `_`"), "{err}");
+            assert!(
+                err.contains("ASCII letters, digits, or \u{60}_\u{60}"),
+                "{key}: {err}"
+            );
         }
     }
 }

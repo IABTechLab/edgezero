@@ -408,6 +408,17 @@ settings, and request records.
   See the [KV migration guidance](docs/guide/kv.md#retention-longer-than-one-year)
   for explicit retention-policy handling.
 
+### Surrogate-key size limits
+
+- **Behavior change:** `OutboundCachePolicy::PlatformDefaultWithSurrogateKey` now rejects a
+  key longer than 1,024 bytes, or a supplied value longer than 16,384 bytes including spaces,
+  with `BadRequest` before body polling or provider I/O. These are Fastly's documented
+  `Surrogate-Key` limits, past which Fastly ignores the overflowing key and every later one.
+  The check is shared preflight, so Send, Begin, Follow and Batch reject the same lists on
+  every adapter that accepts tags, Axum and Spin included. Lists within both limits are
+  unchanged, with spacing and duplicate keys preserved. Preflight cannot see keys the origin
+  adds; see [Request-local cache metadata](docs/guide/proxying.md#request-local-cache-metadata).
+
 ### Spin-only runtime config for config commands
 
 - **Behavior change:** `config push` and `config diff` accept `--runtime-config` only with

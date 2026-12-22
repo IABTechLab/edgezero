@@ -55,64 +55,22 @@ macro_rules! config_store_contract_tests {
             }
 
             #[$test_attr]
-            fn contract_get_returns_value_for_existing_key() {
-                let store = $factory;
-                run(async {
-                    assert_eq!(
-                        store.get("contract.key.a").await.expect("config value"),
-                        Some($crate::ConfigValue::from("value_a"))
-                    );
-                });
-            }
-
-            #[$test_attr]
-            fn contract_get_returns_none_for_missing_key() {
-                let store = $factory;
-                run(async {
-                    assert_eq!(
-                        store.get("contract.key.missing").await.expect("config miss"),
-                        None
-                    );
-                });
-            }
-
-            #[$test_attr]
             fn contract_multiple_keys_are_independent() {
                 let store = $factory;
                 run(async {
-                    assert_eq!(
-                        store.get("contract.key.a").await.expect("first config value"),
-                        Some($crate::ConfigValue::from("value_a"))
-                    );
-                    assert_eq!(
-                        store.get("contract.key.b").await.expect("second config value"),
-                        Some($crate::ConfigValue::from("value_b"))
-                    );
-                });
-            }
-
-            #[$test_attr]
-            fn contract_key_lookup_is_case_sensitive() {
-                let store = $factory;
-                run(async {
-                    // lowercase "contract.key.a" exists; uppercase must not match
-                    assert_eq!(
-                        store.get("CONTRACT.KEY.A").await.expect("case-sensitive miss"),
-                        None
-                    );
-                });
-            }
-
-            #[$test_attr]
-            fn contract_empty_key_returns_none_or_invalid_key() {
-                let store = $factory;
-                run(async {
-                    // Backends may either return Ok(None) or Err(InvalidKey) for an empty key.
-                    // Fastly's Config Store SDK may reject empty keys rather than returning None.
+                    for (key, expected) in [
+                        ("contract.key.a", Some("value_a")),
+                        ("contract.key.b", Some("value_b")),
+                        ("contract.key.missing", None),
+                        ("CONTRACT.KEY.A", None),
+                    ] {
+                        let actual = store.get(key).await;
+                        assert_eq!(actual.expect(key), expected.map($crate::ConfigValue::from), "{key}: value");
+                    }
+                    // Some providers reject empty keys instead of returning a miss.
                     match store.get("").await {
-                        Ok(None) => {}
+                        Ok(None) | Err($crate::config_store::ConfigStoreError::InvalidKey { .. }) => {}
                         Ok(Some(_)) => panic!("empty key should not return a value"),
-                        Err($crate::config_store::ConfigStoreError::InvalidKey { .. }) => {}
                         Err(err) => panic!("unexpected error for empty key: {}", err),
                     }
                 });
@@ -124,34 +82,16 @@ macro_rules! config_store_contract_tests {
                 use $crate::config_store::ConfigStoreHandle;
 
                 let handle = ConfigStoreHandle::new(Arc::new($factory));
+                let copy = handle.clone();
                 run(async {
-                    assert_eq!(
-                        handle.get("contract.key.a").await.expect("handle value"),
-                        Some($crate::ConfigValue::from("value_a"))
-                    );
-                    assert_eq!(
-                        handle.get("contract.key.missing").await.expect("handle miss"),
-                        None
-                    );
-                });
-            }
-
-            #[$test_attr]
-            fn contract_cloned_handle_delegates_consistently() {
-                use std::sync::Arc;
-                use $crate::config_store::ConfigStoreHandle;
-
-                let h1 = ConfigStoreHandle::new(Arc::new($factory));
-                let h2 = h1.clone();
-                run(async {
-                    assert_eq!(
-                        h1.get("contract.key.a").await.expect("first handle value"),
-                        h2.get("contract.key.a").await.expect("second handle value")
-                    );
-                    assert_eq!(
-                        h1.get("contract.key.missing").await.expect("first handle miss"),
-                        h2.get("contract.key.missing").await.expect("second handle miss")
-                    );
+                    for (key, expected) in [
+                        ("contract.key.a", Some("value_a")),
+                        ("contract.key.missing", None),
+                    ] {
+                        let actual = handle.get(key).await.expect(key);
+                        assert_eq!(actual, expected.map($crate::ConfigValue::from), "{key}: original");
+                        assert_eq!(copy.get(key).await.expect(key), actual, "{key}: clone");
+                    }
                 });
             }
         }
@@ -628,7 +568,6 @@ mod tests {
 
     use super::*;
     use crate::time::{Deadline, MonotonicClock, MonotonicInstant};
-    use futures::executor::block_on;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -736,72 +675,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn config_store_get_returns_none_for_missing_key() {
-        let store_handle = handle(&[]);
-        assert_eq!(
-            block_on(store_handle.get("nonexistent")).expect("missing config"),
-            None
-        );
-    }
-
-    #[test]
-    fn config_store_get_returns_value_for_existing_key() {
-        let store_handle = handle(&[("feature.checkout", "true")]);
-        assert_eq!(
-            block_on(store_handle.get("feature.checkout")).expect("config value"),
-            Some(ConfigValue::from("true"))
-        );
-    }
-
-    #[test]
-    fn bounded_exact_cap_succeeds_and_over_cap_discards_value() {
-        let store_handle = handle(&[("feature.checkout", "true")]);
-        let clock = MonotonicClock::default();
-        let exact = block_on(store_handle.get_bounded(
-            "feature.checkout",
-            &clock,
-            Deadline::after(Duration::from_secs(1)),
-            4,
-            4,
-        ))
-        .expect("exact bounded read");
-        assert_eq!(exact.backend_bytes, 4);
-        assert_eq!(exact.value.as_deref(), Some("true"));
-
-        let error = block_on(store_handle.get_bounded(
-            "feature.checkout",
-            &clock,
-            Deadline::after(Duration::from_secs(1)),
-            3,
-            4,
-        ))
-        .expect_err("backend cap");
-        assert!(matches!(error, ConfigStoreError::ValueTooLarge));
-    }
-
-    #[test]
-    fn bounded_read_uses_injected_clock() {
-        let store_handle = handle(&[("feature.checkout", "true")]);
-        let process_now = MonotonicInstant::now();
-        let injected_now = process_now
-            .checked_sub(Duration::from_mins(1))
-            .expect("injected instant");
-        let deadline = Deadline::at_instant(
-            injected_now
-                .checked_add(Duration::from_secs(1))
-                .expect("deadline instant"),
-        );
-        let clock = MonotonicClock::new(move || injected_now);
-
-        let read = block_on(store_handle.get_bounded("feature.checkout", &clock, deadline, 4, 4))
-            .expect("the application clock is still before its deadline");
-
-        assert_eq!(read.value.as_deref(), Some("true"));
-    }
-
-    #[test]
-    fn bounded_read_deadline_wins_ready_provider_error() {
+    #[tokio::test]
+    async fn bounded_config_reads_enforce_caps_and_the_injected_clock() {
         struct AdvancingErrorStore {
             now: Arc<Mutex<MonotonicInstant>>,
             terminal: MonotonicInstant,
@@ -820,6 +695,32 @@ mod tests {
             ready_config_store_bounded_read!();
         }
 
+        let injected_now = MonotonicInstant::now()
+            .checked_sub(Duration::from_mins(1))
+            .expect("injected instant");
+        let injected = MonotonicClock::new(move || injected_now);
+        let store = handle(&[("feature.checkout", "true")]);
+        for (case, clock, cap, fits) in [
+            ("exact cap", MonotonicClock::default(), 4, true),
+            ("overflow", MonotonicClock::default(), 3, false),
+            ("injected clock is live", injected, 4, true),
+        ] {
+            let deadline = clock.deadline_after(Duration::from_secs(1));
+            let result = store
+                .get_bounded("feature.checkout", &clock, deadline, cap, 4)
+                .await;
+            if fits {
+                let read = result.expect(case);
+                assert_eq!(read.backend_bytes, 4, "{case}: backend length");
+                assert_eq!(read.value.as_deref(), Some("true"), "{case}: value");
+            } else {
+                assert!(
+                    matches!(result, Err(ConfigStoreError::ValueTooLarge)),
+                    "{case}: cap failure"
+                );
+            }
+        }
+
         let start = MonotonicInstant::now();
         let terminal = start
             .checked_add(Duration::from_secs(1))
@@ -829,14 +730,16 @@ mod tests {
         let clock = MonotonicClock::new(move || *clock_now.lock().expect("clock lock"));
         let store_handle = ConfigStoreHandle::new(Arc::new(AdvancingErrorStore { now, terminal }));
 
-        let error = block_on(store_handle.get_bounded(
-            "feature.checkout",
-            &clock,
-            Deadline::at_instant(terminal),
-            4,
-            4,
-        ))
-        .expect_err("equality expiry must beat a ready provider error");
+        let error = store_handle
+            .get_bounded(
+                "feature.checkout",
+                &clock,
+                Deadline::at_instant(terminal),
+                4,
+                4,
+            )
+            .await
+            .expect_err("equality expiry must beat a ready provider error");
 
         assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
     }
@@ -885,147 +788,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn config_store_handle_debug_output() {
-        let store_handle = handle(&[]);
-        let debug = format!("{store_handle:?}");
+    #[tokio::test]
+    async fn config_store_handle_wraps_and_delegates() {
+        let store = Arc::new(TestConfigStore::new(&[
+            ("timeout_ms", "1500"),
+            ("feature.checkout", "true"),
+            ("a", "1"),
+            ("key", "val"),
+        ]));
+        let handle = ConfigStoreHandle::new(store);
+        let clone = handle.clone();
+        for (key, expected) in [
+            ("timeout_ms", Some("1500")),
+            ("feature.checkout", Some("true")),
+            ("a", Some("1")),
+            ("key", Some("val")),
+            ("nonexistent", None),
+        ] {
+            let value = handle.get(key).await.expect(key);
+            assert_eq!(value.as_deref(), expected, "{key}: value");
+            assert_eq!(clone.get(key).await.expect(key), value, "{key}: clone");
+        }
+        let debug = format!("{handle:?}");
         assert!(debug.contains("ConfigStoreHandle"));
-    }
+        assert!(!debug.contains("feature.checkout"));
 
-    #[test]
-    fn config_store_handle_is_cloneable() {
-        let h1 = handle(&[("key", "val")]);
-        let h2 = h1.clone();
-        assert_eq!(
-            block_on(h1.get("key")).expect("first handle value"),
-            block_on(h2.get("key")).expect("second handle value")
-        );
-    }
-
-    #[test]
-    fn config_store_handle_new_accepts_arc() {
-        let store = Arc::new(TestConfigStore::new(&[("a", "1")]));
-        let store_handle = ConfigStoreHandle::new(store);
-        assert_eq!(
-            block_on(store_handle.get("a")).expect("arc-backed config"),
-            Some(ConfigValue::from("1"))
-        );
-    }
-
-    #[test]
-    fn config_store_handle_propagates_backend_errors() {
-        let handle = ConfigStoreHandle::new(Arc::new(FailingConfigStore));
-        let err = block_on(handle.get("feature.checkout")).expect_err("expected backend error");
-        assert!(matches!(err, ConfigStoreError::Unavailable { .. }));
-    }
-
-    #[test]
-    fn declared_failed_open_remains_resolvable_and_typed() {
-        use crate::store_registry::{ConfigStoreBinding, StoreRegistry};
-
-        let binding = ConfigStoreBinding {
-            handle: ConfigStoreHandle::failed_open(ConfigStoreOpenFailure::Unavailable),
-            default_key: "config".to_owned(),
-        };
-        let registry = StoreRegistry::from_parts(
-            [("primary".to_owned(), binding)].into(),
-            "primary".to_owned(),
-        )
-        .expect("declared binding remains registered");
-
-        assert_eq!(registry.ids().collect::<Vec<_>>(), vec!["primary"]);
-        let clock = MonotonicClock::default();
-        let error = block_on(
-            registry
-                .default()
-                .expect("default handle")
-                .handle
-                .get_bounded(
-                    "config",
-                    &clock,
-                    Deadline::after(Duration::from_secs(1)),
-                    1,
-                    1,
-                ),
-        )
-        .expect_err("failed open is not a missing key");
+        let failing = ConfigStoreHandle::new(Arc::new(FailingConfigStore));
+        let error = failing
+            .get("feature.checkout")
+            .await
+            .expect_err("backend error");
         assert!(matches!(error, ConfigStoreError::Unavailable { .. }));
     }
 
-    #[test]
-    fn failed_named_open_does_not_disappear_beside_healthy_default() {
+    #[tokio::test]
+    async fn declared_failed_opens_remain_resolvable_and_typed() {
         use crate::store_registry::{ConfigStoreBinding, StoreRegistry};
+        use std::collections::BTreeMap;
 
-        let registry = StoreRegistry::from_parts(
-            [
-                (
+        let clock = MonotonicClock::default();
+        for (case, failed_id, failure, healthy_default) in [
+            (
+                "unavailable default",
+                "primary",
+                ConfigStoreOpenFailure::Unavailable,
+                false,
+            ),
+            (
+                "invalid named binding",
+                "named",
+                ConfigStoreOpenFailure::InvalidConfiguration,
+                true,
+            ),
+        ] {
+            let failed = ConfigStoreBinding {
+                handle: ConfigStoreHandle::failed_open(failure),
+                default_key: "config".to_owned(),
+            };
+            let mut bindings = [(failed_id.to_owned(), failed)]
+                .into_iter()
+                .collect::<BTreeMap<_, _>>();
+            let default_id = if healthy_default {
+                bindings.insert(
                     "default".to_owned(),
                     ConfigStoreBinding {
                         handle: handle(&[("config", "ready")]),
                         default_key: "config".to_owned(),
                     },
-                ),
-                (
-                    "named".to_owned(),
-                    ConfigStoreBinding {
-                        handle: ConfigStoreHandle::failed_open(
-                            ConfigStoreOpenFailure::InvalidConfiguration,
-                        ),
-                        default_key: "config".to_owned(),
-                    },
-                ),
-            ]
-            .into(),
-            "default".to_owned(),
-        )
-        .expect("healthy default registry");
-
-        assert_eq!(registry.ids().collect::<Vec<_>>(), vec!["default", "named"]);
-        let clock = MonotonicClock::default();
-        let error = block_on(
-            registry
-                .named("named")
-                .expect("failed declared id remains present")
-                .handle
-                .get_bounded(
-                    "config",
-                    &clock,
-                    Deadline::after(Duration::from_secs(1)),
-                    1,
-                    1,
-                ),
-        )
-        .expect_err("named open failed");
-        assert!(matches!(error, ConfigStoreError::Internal { .. }));
-    }
-
-    #[test]
-    fn failed_open_bounded_read_preserves_deadline_precedence() {
-        let handle = ConfigStoreHandle::failed_open(ConfigStoreOpenFailure::InvalidConfiguration);
-        let clock = MonotonicClock::default();
-        let deadline = Deadline::at_instant(clock.now());
-        let error = block_on(handle.get_bounded("config", &clock, deadline, 1, 1))
-            .expect_err("expired deadline wins");
-        assert!(matches!(error, ConfigStoreError::DeadlineExceeded));
-    }
-
-    #[test]
-    fn failed_open_structural_failure_is_typed() {
-        let handle = ConfigStoreHandle::failed_open(ConfigStoreOpenFailure::InvalidConfiguration);
-        let error = block_on(handle.get("config")).expect_err("open failure");
-        assert!(matches!(error, ConfigStoreError::Internal { .. }));
-    }
-
-    #[test]
-    fn config_store_handle_wraps_and_delegates() {
-        let store_handle = handle(&[("timeout_ms", "1500")]);
-        assert_eq!(
-            block_on(store_handle.get("timeout_ms")).expect("config value"),
-            Some(ConfigValue::from("1500"))
-        );
-        assert_eq!(
-            block_on(store_handle.get("missing")).expect("missing config"),
-            None
-        );
+                );
+                "default"
+            } else {
+                failed_id
+            };
+            let registry = StoreRegistry::from_parts(bindings, default_id.to_owned()).expect(case);
+            let failed_handle = if healthy_default {
+                assert_eq!(
+                    registry.ids().collect::<Vec<_>>(),
+                    ["default", "named"],
+                    "{case}: declared IDs"
+                );
+                registry.named(failed_id).expect(case).handle
+            } else {
+                assert_eq!(
+                    registry.ids().collect::<Vec<_>>(),
+                    ["primary"],
+                    "{case}: declared IDs"
+                );
+                registry.default().expect(case).handle
+            };
+            let live = clock.deadline_after(Duration::from_secs(1));
+            let error = failed_handle
+                .get_bounded("config", &clock, live, 1, 1)
+                .await
+                .expect_err(case);
+            if healthy_default {
+                assert!(
+                    matches!(error, ConfigStoreError::Internal { .. }),
+                    "{case}: bounded error"
+                );
+                let ordinary = failed_handle.get("config").await.expect_err(case);
+                assert!(
+                    matches!(ordinary, ConfigStoreError::Internal { .. }),
+                    "{case}: ordinary error"
+                );
+                let expired = Deadline::at_instant(clock.now());
+                let deadline = failed_handle
+                    .get_bounded("config", &clock, expired, 1, 1)
+                    .await
+                    .expect_err(case);
+                assert!(
+                    matches!(deadline, ConfigStoreError::DeadlineExceeded),
+                    "{case}: expiry wins"
+                );
+            } else {
+                assert!(
+                    matches!(error, ConfigStoreError::Unavailable { .. }),
+                    "{case}: bounded error"
+                );
+            }
+        }
     }
 }

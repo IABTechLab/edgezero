@@ -7,7 +7,7 @@ Review the current uncommitted changes as a staff engineer would. Run:
 Then provide a thorough code review covering:
 
 - Correctness: are the changes logically sound?
-- WASM compatibility: do changes avoid Tokio/runtime-specific deps in core/adapters?
+- WASM compatibility: do changes avoid Tokio/runtime-specific production deps in core/adapters?
 - Convention compliance: matchit `{id}` syntax, `edgezero_core` imports, `#[action]` macros?
 - Test coverage: are new code paths tested?
 - Minimal scope: are there unnecessary changes beyond what was requested?

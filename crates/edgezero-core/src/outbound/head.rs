@@ -1097,7 +1097,7 @@ mod tests {
         )
     }
 
-    fn assert_finalizer_scope_guard(cancel_at: CancelAt) {
+    async fn assert_finalizer_scope_guard(case: &str, cancel_at: CancelAt) {
         for status in [StatusCode::OK, StatusCode::RESET_CONTENT] {
             let callback = Rc::new(OutboundScopeOwner::callback());
             REENTRANT_OWNER.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&callback)));
@@ -1147,12 +1147,19 @@ mod tests {
                 owner(&releases),
             )
             .expect("head");
-            let result = block_on(callback.with(|| head.finish()));
+            let result = callback.with(|| head.finish()).await;
             REENTRANT_OWNER.with(|slot| drop(slot.borrow_mut().take()));
-            assert!(matches!(result, Err(EdgeError::Internal { .. })));
-            assert_eq!(polls.get(), 0, "closed finalization cannot poll the source");
-            assert_eq!(source_drops.get(), 1);
-            assert_eq!(releases.get(), 1);
+            assert!(
+                matches!(result, Err(EdgeError::Internal { .. })),
+                "{case}/{status}: error"
+            );
+            assert_eq!(polls.get(), 0, "{case}/{status}: no poll after close");
+            assert_eq!(
+                source_drops.get(),
+                1,
+                "{case}/{status}: source dropped once"
+            );
+            assert_eq!(releases.get(), 1, "{case}/{status}: exchange released once");
         }
     }
 
@@ -1163,33 +1170,21 @@ mod tests {
         callback.close();
     }
 
-    #[test]
-    fn finalizer_scope_closed_by_initial_clock_never_polls_source() {
-        assert_finalizer_scope_guard(CancelAt::FinalizerClock);
+    #[tokio::test]
+    async fn closing_scope_before_response_read_never_polls_the_source() {
+        for (case, trigger) in [
+            ("initial finalizer clock", CancelAt::FinalizerClock),
+            ("read clock", CancelAt::ReadClock),
+            ("timer creation clock", CancelAt::TimerCreationClock),
+            ("timer factory", CancelAt::TimerFactory),
+            ("timer poll", CancelAt::TimerPoll),
+        ] {
+            assert_finalizer_scope_guard(case, trigger).await;
+        }
     }
 
-    #[test]
-    fn finalizer_scope_closed_by_read_clock_never_polls_source() {
-        assert_finalizer_scope_guard(CancelAt::ReadClock);
-    }
-
-    #[test]
-    fn finalizer_scope_closed_by_timer_creation_clock_never_polls_source() {
-        assert_finalizer_scope_guard(CancelAt::TimerCreationClock);
-    }
-
-    #[test]
-    fn finalizer_scope_closed_by_timer_factory_never_polls_source() {
-        assert_finalizer_scope_guard(CancelAt::TimerFactory);
-    }
-
-    #[test]
-    fn finalizer_scope_closed_by_timer_poll_never_polls_source() {
-        assert_finalizer_scope_guard(CancelAt::TimerPoll);
-    }
-
-    #[test]
-    fn finalizer_cleanup_cannot_reset_observed_read_clock_history() {
+    #[tokio::test]
+    async fn finalizer_cleanup_cannot_reset_observed_read_clock_history() {
         for status in [StatusCode::OK, StatusCode::RESET_CONTENT] {
             let fake = FakeTime::new();
             let mut captured = fake.response_context();
@@ -1219,7 +1214,7 @@ mod tests {
                 transport_owner,
             )
             .expect("head");
-            let result = block_on(head.finish());
+            let result = head.finish().await;
             assert!(
                 matches!(result, Err(EdgeError::Internal { .. })),
                 "final checks must retain read-time history across transport cleanup"
@@ -1433,8 +1428,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn checkpoint_never_starts_after_owner_cleanup_closes_scope() {
+    #[tokio::test]
+    async fn checkpoint_never_starts_after_owner_cleanup_closes_scope() {
         let callback = Rc::new(OutboundScopeOwner::callback());
         let mut captured = context(ResponseMode::Buffered { max_bytes: 16 });
         captured.scope = callback.scope();
@@ -1453,7 +1448,7 @@ mod tests {
             observed.set(observed.get().saturating_add(1));
             Box::pin(pending())
         });
-        let error = block_on(head.finish()).unwrap_err();
+        let error = head.finish().await.unwrap_err();
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(
             checkpoints.get(),
@@ -1462,8 +1457,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn checkpoint_completion_cannot_read_again_after_closing_scope() {
+    #[tokio::test]
+    async fn checkpoint_completion_cannot_read_again_after_closing_scope() {
         let callback = Rc::new(OutboundScopeOwner::callback());
         let mut captured = context(ResponseMode::Buffered {
             max_bytes: 1024 * 1024,
@@ -1503,7 +1498,7 @@ mod tests {
             })
         });
         assert!(matches!(
-            block_on(head.finish()),
+            head.finish().await,
             Err(EdgeError::Internal { .. })
         ));
         assert_eq!(
@@ -1572,8 +1567,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collector_checkpoint_retains_the_existing_timer_and_clock_high_water() {
+    #[tokio::test]
+    async fn collector_checkpoint_retains_the_existing_timer_and_clock_high_water() {
         let start = MonotonicInstant::now();
         let now = Arc::new(Mutex::new(start));
         let sampled = Arc::clone(&now);
@@ -1604,7 +1599,7 @@ mod tests {
             *now.lock().unwrap() = start + Duration::from_millis(1);
             Box::pin(async { Ok(()) })
         });
-        let error = block_on(head.finish()).unwrap_err();
+        let error = head.finish().await.unwrap_err();
         assert!(matches!(error, EdgeError::Internal { .. }), "{error:?}");
         assert_eq!(releases.get(), 1);
     }
@@ -1727,8 +1722,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn terminal_checkpoint_runs_once_and_preserves_early_error_identity() {
+    #[tokio::test]
+    async fn terminal_checkpoint_runs_once_and_preserves_early_error_identity() {
         for source_error in [false, true] {
             let releases = Rc::new(Cell::new(0));
             let checkpoint_calls = Rc::new(Cell::new(0_usize));
@@ -1755,7 +1750,7 @@ mod tests {
                 observed.set(observed.get().saturating_add(1));
                 Box::pin(async { Ok(()) })
             });
-            let result = block_on(head.finish());
+            let result = head.finish().await;
             if source_error {
                 let error = result.unwrap_err();
                 let identity = error
@@ -1771,8 +1766,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn final_head_applies_declared_payload_limits_without_polling() {
+    #[tokio::test]
+    async fn final_head_applies_declared_payload_limits_without_polling() {
         let polls = Rc::new(Cell::new(0_usize));
         let counted = Rc::clone(&polls);
         let body = stream::poll_fn(move |_| {
@@ -1791,7 +1786,7 @@ mod tests {
             owner(&releases),
         )
         .expect("head");
-        let error = block_on(head.finish()).expect_err("final payload cap");
+        let error = head.finish().await.expect_err("final payload cap");
         assert!(matches!(
             error,
             EdgeError::ResponseTooLarge {
@@ -1834,8 +1829,8 @@ mod tests {
         assert_eq!(releases.get(), 1);
     }
 
-    #[test]
-    fn head_finalization_releases_buffered_owner_and_transfers_streamed_owner() {
+    #[tokio::test]
+    async fn head_finalization_releases_buffered_owner_and_transfers_streamed_owner() {
         for mode in [
             ResponseMode::Buffered { max_bytes: 16 },
             ResponseMode::Streamed,
@@ -1849,7 +1844,7 @@ mod tests {
                 owner(&releases),
             )
             .expect("head");
-            let response = block_on(head.finish()).expect("final response");
+            let response = head.finish().await.expect("final response");
             assert_eq!(
                 response.content_type_provenance(),
                 ContentTypeProvenance::Ineligible(crate::ContentTypeIneligibility::Missing)
@@ -1859,7 +1854,7 @@ mod tests {
                 usize::from(matches!(mode, ResponseMode::Buffered { .. }))
             );
             assert_eq!(
-                block_on(response.into_bytes_bounded(16)).expect("body"),
+                response.into_bytes_bounded(16).await.expect("body"),
                 b"body".as_slice()
             );
             assert_eq!(releases.get(), 1);
@@ -1944,8 +1939,8 @@ mod tests {
         assert_eq!(releases.get(), 1);
     }
 
-    #[test]
-    fn finalizer_timer_setup_error_precedes_body_poll_and_preserves_identity() {
+    #[tokio::test]
+    async fn finalizer_timer_setup_error_precedes_body_poll_and_preserves_identity() {
         let identity = Arc::new(());
         let timer_identity = Arc::clone(&identity);
         let mut captured = context(ResponseMode::Buffered { max_bytes: 16 });
@@ -1969,7 +1964,7 @@ mod tests {
             owner(&releases),
         )
         .expect("head");
-        let error = block_on(head.finish()).expect_err("timer setup");
+        let error = head.finish().await.expect_err("timer setup");
         let EdgeError::Internal { source, .. } = error else {
             panic!("original internal");
         };
@@ -2037,8 +2032,8 @@ mod tests {
         assert!(state.waker.is_none());
     }
 
-    #[test]
-    fn ready_body_at_deadline_never_becomes_late_success() {
+    #[tokio::test]
+    async fn ready_body_at_deadline_never_becomes_late_success() {
         let time = FakeTime::new();
         let advanced = time.clone();
         let body = stream::poll_fn(move |_| {
@@ -2056,7 +2051,7 @@ mod tests {
         )
         .expect("head");
         assert!(matches!(
-            block_on(head.finish()),
+            head.finish().await,
             Err(EdgeError::GatewayTimeout {
                 cause: BudgetSource::PerCallTimeout,
                 ..
@@ -2094,8 +2089,8 @@ mod tests {
         assert_eq!(releases.get(), 1);
     }
 
-    #[test]
-    fn bodyless_and_declared_reset_bodies_bypass_payload_processing() {
+    #[tokio::test]
+    async fn bodyless_and_declared_reset_bodies_bypass_payload_processing() {
         for decoding in [ResponseDecoding::Decode, ResponseDecoding::Original] {
             for mode in [
                 ResponseMode::Buffered { max_bytes: 0 },
@@ -2138,8 +2133,10 @@ mod tests {
                             ResponseBodyDisposition::FramingBodyless
                         }
                     );
-                    let response =
-                        block_on(head.finish()).expect("suppressed before all payload caps");
+                    let response = head
+                        .finish()
+                        .await
+                        .expect("suppressed before all payload caps");
                     assert_eq!(releases.get(), 1, "owner released before collection");
                     assert_eq!(source_drops.get(), 1, "source released before collection");
                     match status {
@@ -2153,7 +2150,9 @@ mod tests {
                     }
                     assert_eq!(response.headers()["content-encoding"], "br");
                     assert!(
-                        block_on(response.into_bytes_bounded(0))
+                        response
+                            .into_bytes_bounded(0)
+                            .await
                             .expect("empty")
                             .is_empty()
                     );
@@ -2163,8 +2162,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn head_undeclared_reset_body_settles_once_without_payload_caps() {
+    #[tokio::test]
+    async fn head_undeclared_reset_body_settles_once_without_payload_caps() {
         for decoding in [ResponseDecoding::Decode, ResponseDecoding::Original] {
             for mode in [
                 ResponseMode::Buffered { max_bytes: 0 },
@@ -2210,13 +2209,15 @@ mod tests {
                         }
                     );
                     assert_eq!(polls.get(), 0);
-                    let response = block_on(head.finish()).expect("single ready-item settlement");
+                    let response = head.finish().await.expect("single ready-item settlement");
                     assert_eq!(releases.get(), 1, "owner released before collection");
                     assert_eq!(source_drops.get(), 1, "source released before collection");
                     assert_eq!(response.headers()["content-length"], "0");
                     assert_eq!(response.headers()["content-encoding"], "br");
                     assert!(
-                        block_on(response.into_bytes_bounded(0))
+                        response
+                            .into_bytes_bounded(0)
+                            .await
                             .expect("empty reset")
                             .is_empty()
                     );
@@ -2227,8 +2228,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn location_evidence_distinguishes_absence_empty_removed_and_unknown() {
+    #[tokio::test]
+    async fn location_evidence_distinguishes_absence_empty_removed_and_unknown() {
         for (values, nominated, count, empty, retained) in [
             (vec![], false, 0, true, false),
             (vec![""], false, 1, true, true),
@@ -2263,7 +2264,7 @@ mod tests {
                 assert_eq!(evidence.is_missing_or_empty(), empty);
                 assert_eq!(evidence.retained_singleton(), retained);
                 assert_eq!(evidence.fidelity(), fidelity);
-                let response = block_on(head.finish()).expect("final");
+                let response = head.finish().await.expect("final");
                 assert_eq!(
                     response.content_type_provenance(),
                     if fidelity == OutboundHeaderFidelity::AdapterVisibleFields {
@@ -2318,8 +2319,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trailer_fields_share_head_filter_and_marker_budget() {
+    #[tokio::test]
+    async fn trailer_fields_share_head_filter_and_marker_budget() {
         for mode in [
             ResponseMode::Buffered { max_bytes: 8 },
             ResponseMode::Streamed,
@@ -2359,12 +2360,13 @@ mod tests {
                     owner(&releases),
                 )
                 .expect("head fits");
-                let outcome = block_on(async {
+                let outcome = (async {
                     let response = head.finish().await?;
                     assert!(!response.headers().contains_key("x-filtered"));
                     assert_eq!(response.headers()["x-edgezero-proxy"], "test");
                     response.into_body().into_bytes_bounded(8).await
-                });
+                })
+                .await;
                 match expected {
                     None => assert_eq!(outcome.expect("exact cumulative cap"), b"x".as_slice()),
                     Some(reason) => assert!(matches!(outcome,
@@ -2375,8 +2377,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn streamed_source_failure_releases_on_terminal_poll_without_rebuilding_error() {
+    #[tokio::test]
+    async fn streamed_source_failure_releases_on_terminal_poll_without_rebuilding_error() {
         let identity = Arc::new(());
         let source_identity = Arc::clone(&identity);
         let releases = Rc::new(Cell::new(0));
@@ -2388,10 +2390,12 @@ mod tests {
             owner(&releases),
         )
         .expect("head");
-        let response = block_on(head.finish()).expect("stream is lazy");
+        let response = head.finish().await.expect("stream is lazy");
         assert_eq!(releases.get(), 0);
         let mut body = response.into_body().into_stream().expect("streamed body");
-        let error = block_on(body.next())
+        let error = body
+            .next()
+            .await
             .expect("terminal item")
             .expect_err("source");
         let EdgeError::Internal { source, .. } = error else {
@@ -2406,13 +2410,13 @@ mod tests {
             1,
             "retaining the terminal stream retains no SDK owner"
         );
-        assert!(block_on(body.next()).is_none());
+        assert!(body.next().await.is_none());
         drop(body);
         assert_eq!(releases.get(), 1);
     }
 
-    #[test]
-    fn final_head_preserves_independent_observed_payload_caps() {
+    #[tokio::test]
+    async fn final_head_preserves_independent_observed_payload_caps() {
         for (reason, encoded_cap, decoded_cap, final_cap) in [
             (ResponseLimitReason::EncodedBody, 8, 16, 16),
             (ResponseLimitReason::DecodedBody, 32, 8, 16),
@@ -2433,14 +2437,14 @@ mod tests {
             )
             .expect("head");
             assert!(
-                matches!(block_on(head.finish()), Err(EdgeError::ResponseTooLarge { reason: actual, .. }) if actual == reason)
+                matches!(head.finish().await, Err(EdgeError::ResponseTooLarge { reason: actual, .. }) if actual == reason)
             );
             assert_eq!(releases.get(), 1);
         }
     }
 
-    #[test]
-    fn head_preserves_normalization_and_unknown_location_facts() {
+    #[tokio::test]
+    async fn head_preserves_normalization_and_unknown_location_facts() {
         for (value, non_text) in [
             (HeaderValue::from_bytes(&[0xff]).expect("opaque"), true),
             (
@@ -2472,7 +2476,7 @@ mod tests {
             assert_eq!(head.location_evidence().retained_singleton(), !non_text);
             assert!(!head.headers().contains_key("content-length"));
             assert!(!head.headers().contains_key("content-encoding"));
-            let response = block_on(head.finish()).expect("final");
+            let response = head.finish().await.expect("final");
             assert_eq!(
                 response.content_type_provenance(),
                 ContentTypeProvenance::Ineligible(crate::ContentTypeIneligibility::Removed)
@@ -2527,8 +2531,8 @@ mod tests {
         assert!(!format!("{captured:?} {receipt:?}").contains("secret-query-token"));
     }
 
-    #[test]
-    fn retained_failure_observation_controls_deadline_not_collection_time() {
+    #[tokio::test]
+    async fn retained_failure_observation_controls_deadline_not_collection_time() {
         for milliseconds in [4, 5, 6] {
             let fake = FakeTime::new();
             let mut captured = fake.response_context();
@@ -2559,7 +2563,7 @@ mod tests {
                 owner(&releases),
             )
             .unwrap();
-            let error = block_on(head.finish()).unwrap_err();
+            let error = head.finish().await.unwrap_err();
             if milliseconds < 5 {
                 assert!(matches!(
                     error,
@@ -2583,8 +2587,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_failure_rejects_future_observation_before_policy_error() {
+    #[tokio::test]
+    async fn retained_failure_rejects_future_observation_before_policy_error() {
         let fake = FakeTime::new();
         let captured = fake.response_context();
         let receipt = captured.exchange_failure();
@@ -2602,14 +2606,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            block_on(head.finish()),
+            head.finish().await,
             Err(EdgeError::Internal { .. })
         ));
         assert_eq!(releases.get(), 1);
     }
 
-    #[test]
-    fn retained_failure_recorded_during_source_poll_preserves_identity() {
+    #[tokio::test]
+    async fn retained_failure_recorded_during_source_poll_preserves_identity() {
         for coding in [
             None,
             Some("identity"),
@@ -2651,7 +2655,7 @@ mod tests {
                 owner(&releases),
             )
             .unwrap();
-            let EdgeError::Internal { source, .. } = block_on(head.finish()).unwrap_err() else {
+            let EdgeError::Internal { source, .. } = head.finish().await.unwrap_err() else {
                 panic!("retained source identity must survive late poll completion");
             };
             assert!(Arc::ptr_eq(
@@ -2665,8 +2669,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_failure_recorded_during_eager_policy_cleanup_wins() {
+    #[tokio::test]
+    async fn retained_failure_recorded_during_eager_policy_cleanup_wins() {
         let fake = FakeTime::new();
         let captured = fake.response_context();
         let receipt = captured.exchange_failure();
@@ -2692,7 +2696,7 @@ mod tests {
             owner(&releases),
         )
         .unwrap();
-        let EdgeError::Internal { source, .. } = block_on(head.finish()).unwrap_err() else {
+        let EdgeError::Internal { source, .. } = head.finish().await.unwrap_err() else {
             panic!("the original failure must survive policy cleanup");
         };
         assert!(Arc::ptr_eq(
@@ -2702,8 +2706,8 @@ mod tests {
         assert_eq!(releases.get(), 1);
     }
 
-    #[test]
-    fn retained_failure_never_bypasses_closed_scope_or_clock_regression() {
+    #[tokio::test]
+    async fn retained_failure_never_bypasses_closed_scope_or_clock_regression() {
         for close_scope in [false, true] {
             let callback = OutboundScopeOwner::callback();
             let fake = FakeTime::new();
@@ -2730,7 +2734,7 @@ mod tests {
                 state.now = state.now.checked_sub(Duration::from_millis(1)).unwrap();
             }
             assert!(matches!(
-                block_on(&mut finish),
+                (&mut finish).await,
                 Err(EdgeError::Internal { .. })
             ));
             assert_eq!(releases.get(), 1);
@@ -2738,8 +2742,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_failure_recorded_by_owner_on_eager_rejection_wins() {
+    #[tokio::test]
+    async fn retained_failure_recorded_by_owner_on_eager_rejection_wins() {
         let fake = FakeTime::new();
         let captured = fake.response_context();
         let receipt = captured.exchange_failure();
@@ -2762,7 +2766,7 @@ mod tests {
             cleanup,
         )
         .unwrap();
-        let EdgeError::Internal { source, .. } = block_on(head.finish()).unwrap_err() else {
+        let EdgeError::Internal { source, .. } = head.finish().await.unwrap_err() else {
             panic!("owner-recorded failure must survive policy rejection");
         };
         assert!(Arc::ptr_eq(
@@ -2817,8 +2821,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn equal_chain_deadline_keeps_the_selected_budget_cause() {
+    #[tokio::test]
+    async fn equal_chain_deadline_keeps_the_selected_budget_cause() {
         let time = FakeTime::new();
         let mut captured = time.response_context();
         captured.original_chain_deadline = Some(captured.budget.deadline);
@@ -2833,7 +2837,7 @@ mod tests {
         .expect("head");
         time.advance(Duration::from_millis(20));
         assert!(matches!(
-            block_on(head.finish()),
+            head.finish().await,
             Err(EdgeError::GatewayTimeout {
                 cause: BudgetSource::PerCallTimeout,
                 ..
@@ -2842,8 +2846,8 @@ mod tests {
         assert_eq!(releases.get(), 1);
     }
 
-    #[test]
-    fn original_coding_preserves_normalization_precedence() {
+    #[tokio::test]
+    async fn original_coding_preserves_normalization_precedence() {
         for decoding in [ResponseDecoding::Decode, ResponseDecoding::Original] {
             for mode in [
                 ResponseMode::Buffered { max_bytes: 32 },
@@ -2892,7 +2896,7 @@ mod tests {
                             {
                                 assert!(!head.headers().contains_key(name), "{name}");
                             }
-                            let result = block_on(async {
+                            let result = (async {
                                 let response = head.finish().await?;
                                 for name in
                                     ["connection", "content-encoding", "content-length", "etag"]
@@ -2907,7 +2911,8 @@ mod tests {
                                     "Wed, 21 Oct 2015 07:28:00 GMT"
                                 );
                                 response.into_bytes_bounded(32).await
-                            });
+                            })
+                            .await;
                             if cap == 1 {
                                 assert!(matches!(
                                     result,
@@ -2927,8 +2932,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn head_opaque_fields_keep_passthrough_without_restoring_etag() {
+    #[tokio::test]
+    async fn head_opaque_fields_keep_passthrough_without_restoring_etag() {
         for decoding in [ResponseDecoding::Decode, ResponseDecoding::Original] {
             for mode in [
                 ResponseMode::Buffered { max_bytes: 32 },
@@ -2970,7 +2975,7 @@ mod tests {
                                 ContentEncoding::Identity
                             }
                         );
-                        let response = block_on(head.finish()).expect("final head");
+                        let response = head.finish().await.expect("final head");
                         assert!(!response.headers().contains_key("etag"));
                         assert_eq!(response.headers()["content-length"], "2");
                         if opaque_coding {
@@ -2979,7 +2984,7 @@ mod tests {
                             assert!(!response.headers().contains_key("content-encoding"));
                         }
                         assert_eq!(
-                            block_on(response.into_bytes_bounded(32)).expect("body"),
+                            response.into_bytes_bounded(32).await.expect("body"),
                             b"ab".as_slice()
                         );
                         assert_eq!(releases.get(), 1);
@@ -3023,8 +3028,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn head_finalization_retains_coding_choices_and_partial_response_rules() {
+    #[tokio::test]
+    async fn head_finalization_retains_coding_choices_and_partial_response_rules() {
         let mut compressor = GzEncoder::new(Vec::new(), Compression::fast());
         compressor.write_all(b"body").expect("encode");
         let encoded = Bytes::from(compressor.finish().expect("gzip"));
@@ -3063,7 +3068,7 @@ mod tests {
                         owner(&releases),
                     )
                     .expect("head");
-                    let response = block_on(head.finish()).expect("finalized");
+                    let response = head.finish().await.expect("finalized");
                     let original = decoding == ResponseDecoding::Original
                         || status == StatusCode::PARTIAL_CONTENT;
                     assert_eq!(
@@ -3081,7 +3086,7 @@ mod tests {
                             assert_eq!(response.headers()[name], value, "{name}");
                         }
                     }
-                    let body = block_on(response.into_bytes_bounded(32)).expect("body");
+                    let body = response.into_bytes_bounded(32).await.expect("body");
                     assert_eq!(
                         body.as_ref(),
                         if original { encoded.as_ref() } else { b"body" }
