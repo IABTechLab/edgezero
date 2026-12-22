@@ -1,10 +1,9 @@
-#![cfg_attr(
-    test,
-    expect(
-        clippy::self_named_module_files,
-        reason = "the established outbound module keeps private response fixtures in a submodule"
-    )
+#![expect(
+    clippy::self_named_module_files,
+    reason = "the established outbound module keeps private transport and response fixtures in submodules"
 )]
+
+mod destination;
 
 use crate::outbound_executor::AxumOutboundExecutorHandle;
 use async_stream::stream;
@@ -43,7 +42,7 @@ use std::panic::AssertUnwindSafe;
 #[cfg(test)]
 use std::panic::catch_unwind;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use tokio::runtime::Handle;
 #[cfg(test)]
@@ -58,6 +57,7 @@ mod testing;
 pub struct AxumOutboundClient {
     client: Arc<reqwest::Client>,
     executor: AxumOutboundExecutorHandle,
+    public_client: Arc<OnceLock<Result<reqwest::Client, reqwest::Error>>>,
     time: OutboundTime,
 }
 
@@ -73,6 +73,7 @@ impl AxumOutboundClient {
             host_authority_override,
             max_request_body_bytes,
             method,
+            require_public_destination,
             uri,
             ..
         } = parts;
@@ -84,13 +85,27 @@ impl AxumOutboundClient {
             let value = HeaderValue::from_str(authority.as_str()).map_err(EdgeError::internal)?;
             headers.insert(HOST, value);
         }
+        let public_url = require_public_destination
+            .then(|| destination::check_url(&uri.to_string()))
+            .transpose()?;
         let request_body =
             collect_request_body(body, max_request_body_bytes, budget, &time).await?;
-        let request_builder = self
-            .client
-            .request(reqwest_method(&method)?, uri.to_string())
-            .headers(headers)
-            .body(request_body);
+        let transport_method = reqwest_method(&method)?;
+        let request_builder = match public_url {
+            Some(url) => self
+                .public_client
+                .get_or_init(destination::try_transport)
+                .as_ref()
+                .map_err(|error| {
+                    EdgeError::internal(anyhow::anyhow!(
+                        "filtered outbound client setup failed: {error}"
+                    ))
+                })?
+                .request(transport_method, url),
+            None => self.client.request(transport_method, uri.to_string()),
+        }
+        .headers(headers)
+        .body(request_body);
         let mut previous = time.clock().now();
         let mut timer = time.wait_until(budget.deadline);
         let native_send = request_builder.send();
@@ -180,6 +195,7 @@ impl AxumOutboundClient {
         Self {
             client,
             executor,
+            public_client: Arc::new(OnceLock::new()),
             time,
         }
     }
@@ -455,6 +471,9 @@ fn classify_send_error(
     clock: &MonotonicClock,
     connect_timeout_configured: bool,
 ) -> EdgeError {
+    if destination::is_refusal(error) {
+        return EdgeError::OutboundDestinationRefused;
+    }
     let classified = if budget.deadline.is_expired_at(clock.now()) {
         timeout_error(budget.cause)
     } else if error.is_timeout() && error.is_connect() && connect_timeout_configured {

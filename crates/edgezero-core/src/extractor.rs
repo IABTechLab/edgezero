@@ -13,6 +13,7 @@ use validator::Validate;
 
 use crate::app_config::{AppConfigMeta, SecretField, SecretKind, SecretPathSegment};
 use crate::blob_envelope::{BlobEnvelope, BlobEnvelopeError};
+use crate::config_diagnostics::ValidationReport;
 use crate::config_store::{ConfigExtractionLimits, ConfigStoreError, ConfigStoreHandle};
 use crate::context::{DEFAULT_INBOUND_FORM_BYTES, RequestContext};
 use crate::error::{EdgeError, StoreExtractionReason};
@@ -1361,17 +1362,10 @@ where
         let cfg: C = serde_path_to_error::deserialize(data.into_deserializer())
             .map_err(|serde_error| EdgeError::store_deserialization_from_serde(&serde_error))?;
         cfg.validate().map_err(|err| {
-            let field = first_violating_field(&err).unwrap_or_default();
-            let message = if field.is_empty() {
-                "app config failed validation".to_owned()
-            } else {
-                format!("app config failed validation for field `{field}`")
-            };
-            store_extraction_error(
-                StoreExtractionReason::Validation,
-                message,
-                (!field.is_empty()).then_some(field),
-            )
+            EdgeError::config_validation(ValidationReport::from_errors(
+                &err,
+                C::validation_diagnostics(),
+            ))
         })?;
         Ok::<_, EdgeError>(cfg)
     })();
@@ -1710,10 +1704,6 @@ pub(crate) fn validation_failure(errors: &validator::ValidationErrors) -> EdgeEr
     }
 }
 
-fn first_violating_field(errors: &validator::ValidationErrors) -> Option<String> {
-    first_violation(errors).map(|(field, _rule)| field)
-}
-
 /// Walk `errors` recursively and return the first violating field's DOTTED
 /// PATH (e.g. `"service.timeout_ms"` for a nested failure) with its first rule code.
 ///
@@ -1778,6 +1768,10 @@ fn first_violation(errors: &validator::ValidationErrors) -> Option<(String, Stri
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "fixtures exercise the default-empty diagnostic metadata contract"
+)]
 mod tests {
     use super::*;
     use crate::app_config::{AppConfigMeta, SecretField, SecretKind, SecretPathSegment};
@@ -3752,6 +3746,247 @@ mod tests {
         }
     }
 
+    // The existing test-utils feature stands in for a compiled implementation.
+    // Adapter dev-dependencies enable it during workspace feature unification,
+    // so CI also runs this test with core alone to exercise the refusal branch.
+    #[test]
+    fn runtime_approved_diagnostic_tracks_compiled_availability() {
+        use crate::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        use crate::response::IntoResponse as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[ValidationPathSegment::Field("implementation")],
+            code: "implementation_unavailable",
+            explanation: "Enable feature test-utils and rebuild both CLI and serving guest.",
+        }];
+        #[derive(Debug, Deserialize, crate::AppConfig)]
+        #[app_config(diagnostics = RULES)]
+        struct CompiledConfig {
+            implementation: String,
+            #[secret]
+            token: String,
+        }
+        impl Validate for CompiledConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                if self.implementation == "test-bidder" && !cfg!(feature = "test-utils") {
+                    let mut error = validator::ValidationError::new("implementation_unavailable");
+                    error.message = Some(Cow::Owned(format!("unsafe {}", self.token)));
+                    error.add_param(Cow::Borrowed("value"), &self.token);
+                    let mut errors = validator::ValidationErrors::new();
+                    errors.add("implementation", error);
+                    Err(errors)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        struct CountingStore(Arc<AtomicUsize>);
+        #[async_trait(?Send)]
+        impl ConfigStore for CountingStore {
+            async fn get(
+                &self,
+                _key: &str,
+            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(
+                    make_envelope(
+                        serde_json::json!({"implementation":"test-bidder", "token":"key"}),
+                    )
+                    .into(),
+                ))
+            }
+
+            ready_config_store_bounded_read!();
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let secrets = InMemorySecretStore::new([(
+            "vault/key",
+            bytes::Bytes::from_static(b"RESOLVED_SECRET_CANARY"),
+        )]);
+        let ctx =
+            ctx_with_config_and_secrets(CountingStore(Arc::clone(&reads)), "key", secrets, "vault");
+        let result = block_on(AppConfig::<CompiledConfig>::from_store(
+            &ctx,
+            "default",
+            Some("key"),
+        ));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        if cfg!(feature = "test-utils") {
+            let loaded = result.expect("compiled implementation accepts same policy");
+            assert_eq!(loaded.implementation, "test-bidder");
+            assert_eq!(loaded.token, "RESOLVED_SECRET_CANARY");
+        } else {
+            let error = result.expect_err("missing compiled implementation");
+            assert_eq!(error.validation_diagnostics().len(), 1);
+            assert!(error.operator_message().contains(RULES[0].explanation));
+            assert!(!error.message().contains(RULES[0].explanation));
+            assert!(!format!("{error:?} {error}").contains("RESOLVED_SECRET_CANARY"));
+            let response = error.into_response().expect("public error");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "60");
+            let payload: serde_json::Value =
+                serde_json::from_slice(response.body().as_bytes().expect("buffered"))
+                    .expect("JSON");
+            assert!(payload["error"].get("field_path").is_none());
+            assert_eq!(payload["error"]["message"], "app config failed validation");
+            let body = String::from_utf8_lossy(response.body().as_bytes().expect("buffered"));
+            for hidden in [
+                RULES[0].explanation,
+                RULES[0].code,
+                "RESOLVED_SECRET_CANARY",
+            ] {
+                assert!(!body.contains(hidden));
+            }
+        }
+    }
+
+    #[test]
+    fn from_store_preserves_approved_nested_list_diagnostic() {
+        use crate::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[
+                ValidationPathSegment::Field("bidders"),
+                ValidationPathSegment::Each,
+                ValidationPathSegment::Field("implementation"),
+            ],
+            code: "implementation_unavailable",
+            explanation: "Enable feature bidder-x and rebuild CLI and guest.",
+        }];
+        fn unavailable(_value: &str) -> Result<(), validator::ValidationError> {
+            Err(validator::ValidationError::new(
+                "implementation_unavailable",
+            ))
+        }
+        #[derive(Debug, Deserialize, Validate)]
+        struct Bidder {
+            #[validate(custom(function = "unavailable"))]
+            implementation: String,
+        }
+        #[derive(Debug, Deserialize, Validate, crate::AppConfig)]
+        #[app_config(diagnostics = RULES)]
+        struct NestedPolicy {
+            #[validate(nested)]
+            bidders: Vec<Bidder>,
+        }
+        struct NestedStore;
+        #[async_trait(?Send)]
+        impl ConfigStore for NestedStore {
+            async fn get(
+                &self,
+                _key: &str,
+            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
+                Ok(Some(
+                    make_envelope(serde_json::json!({"bidders":[{"implementation":"bidder-x"}]}))
+                        .into(),
+                ))
+            }
+
+            ready_config_store_bounded_read!();
+        }
+        let ctx = ctx_with_config_store(NestedStore, "key");
+        let error = block_on(AppConfig::<NestedPolicy>::from_store(&ctx, "default", None))
+            .expect_err("unavailable");
+        assert_eq!(error.validation_diagnostics().len(), 1);
+        assert_eq!(
+            error.validation_diagnostics()[0].field_path(),
+            "bidders[0].implementation"
+        );
+        assert_eq!(
+            error.validation_diagnostics()[0].explanation(),
+            RULES[0].explanation
+        );
+    }
+
+    #[test]
+    fn runtime_validation_redacts_untrusted_map_keys() {
+        use crate::response::IntoResponse as _;
+        use std::sync::OnceLock;
+        static RUNTIME_KEY: OnceLock<String> = OnceLock::new();
+        #[derive(Debug, Deserialize)]
+        struct HostileConfig {
+            borrowed: bool,
+            key: String,
+            nested: bool,
+        }
+        impl AppConfigMeta for HostileConfig {
+            fn secret_fields() -> Vec<SecretField> {
+                Vec::new()
+            }
+        }
+        impl Validate for HostileConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                let mut errors = validator::ValidationErrors::new();
+                let error = validator::ValidationError::new("custom");
+                if self.borrowed {
+                    // A static lifetime does not prove schema provenance: this
+                    // borrowed key was read from configuration at runtime.
+                    let key = RUNTIME_KEY.get_or_init(|| self.key.clone()).as_str();
+                    errors.add(key, error);
+                } else {
+                    errors.errors_mut().insert(
+                        Cow::Owned(self.key.clone()),
+                        validator::ValidationErrorsKind::Field(vec![error]),
+                    );
+                }
+                if self.nested {
+                    let mut parent = validator::ValidationErrors::new();
+                    parent.errors_mut().insert(
+                        Cow::Borrowed("items"),
+                        validator::ValidationErrorsKind::List(
+                            [(2, Box::new(errors))].into_iter().collect(),
+                        ),
+                    );
+                    errors = parent;
+                }
+                Err(errors)
+            }
+        }
+        struct HostileStore {
+            borrowed: bool,
+            nested: bool,
+        }
+        #[async_trait(?Send)]
+        impl ConfigStore for HostileStore {
+            async fn get(
+                &self,
+                _key: &str,
+            ) -> Result<Option<crate::ConfigValue>, ConfigStoreError> {
+                Ok(Some(
+                    make_envelope(serde_json::json!({
+                        "key": "SECRET_MAP_KEY_CANARY",
+                        "borrowed": self.borrowed,
+                        "nested": self.nested,
+                    }))
+                    .into(),
+                ))
+            }
+
+            ready_config_store_bounded_read!();
+        }
+        for borrowed in [true, false] {
+            for nested in [false, true] {
+                let ctx = ctx_with_config_store(HostileStore { borrowed, nested }, "key");
+                let error =
+                    block_on(AppConfig::<HostileConfig>::from_request(&ctx)).expect_err("invalid");
+                let output = format!(
+                    "{error:?} {error} {} {}",
+                    error.message(),
+                    error.operator_message()
+                );
+                assert!(!output.contains("SECRET_MAP_KEY_CANARY"), "{output}");
+                assert!(error.validation_diagnostics().is_empty());
+                let response = error.into_response().expect("public error");
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()["retry-after"], "60");
+                let body: serde_json::Value =
+                    serde_json::from_slice(response.body().as_bytes().expect("buffered"))
+                        .expect("JSON");
+                assert!(body["error"].get("field_path").is_none());
+                assert!(!body.to_string().contains("SECRET_MAP_KEY_CANARY"));
+            }
+        }
+    }
+
     #[test]
     fn app_config_extractor_returns_validation_on_validation_failure() {
         use crate::config_store::{ConfigStore, ConfigStoreError};
@@ -3781,8 +4016,8 @@ mod tests {
         if let EdgeError::StoreExtraction { field_path, .. } = &err {
             assert_eq!(
                 field_path.as_deref(),
-                Some("timeout_ms"),
-                "field_path names the violator: {err:?}"
+                None,
+                "unapproved validation path is omitted: {err:?}"
             );
         }
     }
@@ -4353,8 +4588,8 @@ mod tests {
         if let EdgeError::StoreExtraction { field_path, .. } = &err {
             assert_eq!(
                 field_path.as_deref(),
-                Some("api_token"),
-                "field_path names the violating secret field: {err:?}"
+                None,
+                "unapproved secret validation path is omitted: {err:?}"
             );
         }
     }
@@ -4362,7 +4597,7 @@ mod tests {
     /// SECURITY (P1): a resolved secret that FAILS a validator must NOT appear in
     /// the error message or the rendered HTTP response — `validator` echoes the
     /// rejected value in its params, and by this point the field holds the
-    /// resolved secret. The field PATH must still be reported.
+    /// resolved secret. Unapproved validator paths are omitted.
     #[test]
     fn runtime_validation_error_does_not_leak_resolved_secret() {
         use crate::config_store::{ConfigStore, ConfigStoreError};
@@ -4403,11 +4638,8 @@ mod tests {
         let err = block_on(AppConfig::<SecretLen>::from_request(&ctx))
             .expect_err("short resolved secret must fail validator");
 
-        // The error message names the field but NOT the secret.
-        assert!(
-            err.message().contains("api_token"),
-            "names the field: {err:?}"
-        );
+        // The public message carries neither validator structure nor the secret.
+        assert_eq!(err.message(), "app config failed validation");
         assert!(
             !err.message().contains(SECRET),
             "error message must not leak the resolved secret: {}",
