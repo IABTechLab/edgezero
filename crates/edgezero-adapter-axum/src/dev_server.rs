@@ -3386,8 +3386,8 @@ mod tests {
 mod bounded_ingress_tests {
     use std::future::pending;
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use bytes::Bytes;
@@ -3409,6 +3409,7 @@ mod bounded_ingress_tests {
     use tokio::time::{Instant, sleep, timeout};
 
     use super::{AxumDevServer, AxumDevServerConfig};
+    use crate::diagnostics::NativeDiagnosticsHandle;
     use crate::ingress_config::AxumIngressConfig;
 
     struct Server {
@@ -3424,7 +3425,7 @@ mod bounded_ingress_tests {
 
     #[derive(Clone, Default)]
     struct EgressProbes {
-        completions: Arc<AtomicUsize>,
+        completions: Arc<Mutex<Vec<ResponseEgressOutcome>>>,
         hook_reads: Arc<AtomicUsize>,
         polls: Arc<AtomicUsize>,
         resources: Arc<AtomicUsize>,
@@ -3497,6 +3498,19 @@ mod bounded_ingress_tests {
         timeout(Duration::from_secs(2), read).await.unwrap();
     }
 
+    // `run_owned` admits by `tasks.len()`, not by this counter. They agree because the connection
+    // guard drops inside the same `FuturesUnordered::poll_next` that has already unlinked the
+    // finished task, so a zero count means the next accept sees the freed slot.
+    async fn wait_for_connection_release(diagnostics: &NativeDiagnosticsHandle) {
+        timeout(Duration::from_secs(2), async {
+            while diagnostics.snapshot().active_connections != 0 {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("server must release the connection slot");
+    }
+
     fn stalled_egress_app(
         ready: bool,
         empty: bool,
@@ -3556,9 +3570,11 @@ mod bounded_ingress_tests {
                     let callback = Arc::clone(&completions);
                     let resource = DropProbe(Arc::clone(&resources));
                     move |report| {
-                        assert_eq!(report.outcome, expected);
-                        callback.fetch_add(1, Ordering::SeqCst);
                         drop(resource);
+                        callback
+                            .lock()
+                            .expect("completion reports")
+                            .push(report.outcome);
                     }
                 })
             } else {
@@ -3594,6 +3610,8 @@ mod bounded_ingress_tests {
                 ResponseEgressOutcome::DeadlineExceeded
             };
             let app = stalled_egress_app(ready, empty, expected, &probes);
+            let native = super::NativeHosting::default();
+            let diagnostics = native.diagnostics.clone();
             let task = tokio::spawn(super::serve_with_stores(
                 app,
                 listener,
@@ -3607,7 +3625,7 @@ mod bounded_ingress_tests {
                 .expect("ingress"),
                 super::Stores::default(),
                 super::JsonBodyLimit::DEFAULT,
-                super::NativeHosting::default(),
+                native,
                 pending(),
             ));
             if disconnect {
@@ -3625,15 +3643,22 @@ mod bounded_ingress_tests {
                         .await
                         .expect("original input deadline must wake the pending hook")
                         .expect("timeout response");
-                    assert!(wire.starts_with(b"HTTP/1.1 408"));
+                    assert!(
+                        wire.starts_with(b"HTTP/1.1 408"),
+                        "hook response: {:?}",
+                        String::from_utf8_lossy(&wire)
+                    );
                     assert_eq!(probes.hook_reads.load(Ordering::SeqCst), index + 1);
+                    drop(pending_body);
+                    // Reading the response to EOF or dropping a keep-alive client does not
+                    // prove that the server has released the only connection slot.
+                    wait_for_connection_release(&diagnostics).await;
                     let mut recovered = TcpStream::connect(address)
                         .await
                         .expect("capacity after hook timeout");
                     healthy(&mut recovered).await;
-                    // Wait for the keep-alive connection to release the sole slot.
-                    recovered.shutdown().await.expect("close recovery request stream");
-                    closed(&mut recovered).await;
+                    drop(recovered);
+                    wait_for_connection_release(&diagnostics).await;
                 }
             }
             let mut client = TcpStream::connect(address).await.expect("client");
@@ -3647,7 +3672,14 @@ mod bounded_ingress_tests {
                 }
             })
             .await
-            .expect("producer is live");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "producer is live: {error:?}; ready={ready} empty={empty} disconnect={disconnect}, polls={}, active_connections={}, completions={:?}",
+                    probes.polls.load(Ordering::SeqCst),
+                    diagnostics.snapshot().active_connections,
+                    *probes.completions.lock().expect("completion reports")
+                )
+            });
             if empty {
                 let mut concurrent = TcpStream::connect(address)
                     .await
@@ -3658,43 +3690,40 @@ mod bounded_ingress_tests {
                 drop(client);
             }
             timeout(Duration::from_secs(2), async {
-                while probes.completions.load(Ordering::SeqCst) != 1 {
+                while probes
+                    .completions
+                    .lock()
+                    .expect("completion reports")
+                    .is_empty()
+                {
                     yield_now().await;
                 }
             })
             .await
             .expect("terminal callback");
+            assert_eq!(
+                *probes.completions.lock().expect("completion reports"),
+                [expected]
+            );
             assert_eq!(probes.resources.load(Ordering::SeqCst), 1);
             assert_eq!(probes.sources.load(Ordering::SeqCst), 1);
             let stopped = probes.polls.load(Ordering::SeqCst);
-            timeout(Duration::from_secs(2), async {
-                loop {
-                    let mut recovered = TcpStream::connect(address)
-                        .await
-                        .expect("recovery connection");
-                    if recovered
-                        .write_all(
-                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        let mut wire = Vec::new();
-                        if recovered.read_to_end(&mut wire).await.is_ok() && wire.ends_with(b"ok") {
-                            break;
-                        }
-                    }
-                    yield_now().await;
-                }
-            })
-            .await
-            .expect("capacity recovery");
+            wait_for_connection_release(&diagnostics).await;
+            let mut recovered = TcpStream::connect(address)
+                .await
+                .expect("capacity recovery");
+            healthy(&mut recovered).await;
+            drop(recovered);
+            wait_for_connection_release(&diagnostics).await;
             assert_eq!(
                 probes.polls.load(Ordering::SeqCst),
                 stopped,
                 "terminated sources must stop"
             );
-            assert_eq!(probes.completions.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *probes.completions.lock().expect("completion reports"),
+                [expected]
+            );
             task.abort();
             let _shutdown = task.await;
         }
