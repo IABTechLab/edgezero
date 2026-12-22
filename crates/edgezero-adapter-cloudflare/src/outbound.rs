@@ -3915,6 +3915,11 @@ fn timeout_error(cause: BudgetSource) -> EdgeError {
     feature = "test-utils"
 ))]
 fn validate_supported_options(request: &OutboundRequest) -> Result<(), EdgeError> {
+    if request.requires_public_destination() {
+        return Err(EdgeError::not_implemented(
+            "outbound public destinations are not supported by cloudflare",
+        ));
+    }
     if let Some(name) = request.client_identity_name()
         && (request.image_optimizer_options().is_some()
             || matches!(
@@ -3979,6 +3984,16 @@ mod header_bridge_tests {
     use edgezero_core::http::{HeaderMap, HeaderValue};
 
     use super::*;
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn public_destination_is_rejected_in_preflight() {
+        let request = edgezero_core::OutboundRequest::get("https://example.com/resource")
+            .expect("request")
+            .require_public_destination();
+        let error = validate_supported_options(&request).expect_err("unsupported");
+        assert_eq!(error.kind(), "not_implemented");
+    }
 
     #[cfg(feature = "test-utils")]
     #[test]

@@ -2,6 +2,10 @@
 //! services. This test uses one real scaffold and one generated build with all three providers.
 //! Run with `node scripts/run_native_aws_integration.mjs`.
 //! No AWS SDK dependency is added to the CLI or to the temporary application.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(test)]
 #[cfg(unix)]

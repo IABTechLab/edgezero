@@ -22,6 +22,7 @@ pub mod body;
 pub mod canonical_form;
 pub mod client_info;
 pub mod compression;
+pub mod config_diagnostics;
 pub mod config_store;
 pub mod context;
 pub mod env_config;
@@ -118,7 +119,7 @@ pub use outbound::{
     PROXY_HEADER, ResponseBodyDisposition, ResponseBodyPolicy, ResponseDecoding,
     ResponseHeadNormalization, ResponseHeaderLimiter, ResponseMode, apply_response_body_policy,
     collect_response_stream, collect_response_stream_until_with_clock,
-    enforce_payload_content_length, limit_decoded_stream, limit_encoded_stream,
+    enforce_payload_content_length, is_non_public_ip, limit_decoded_stream, limit_encoded_stream,
     normalize_for_dispatch, rechunk_stream, validate_for_dispatch,
 };
 pub use platform::{

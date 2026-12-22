@@ -13,6 +13,7 @@ use crate::after_response::{AfterResponseHandle, schedule_with};
 use crate::app::FrameworkErrorDetail;
 use crate::body::{Body, BodyStream, BodyTransfer, BufferedJsonPolicy};
 use crate::client_info::ClientInfo;
+use crate::config_diagnostics::ValidationReport;
 use crate::config_store::ConfigExtractionLimits;
 use crate::error::{
     BadGatewayReason, BudgetSource, EdgeError, RequestBodyOverflowOrigin, ResponseLimitReason,
@@ -187,11 +188,13 @@ enum StoredError {
     BadRequest(String, Option<ProviderFailureDetail>),
     ClientIdentity(String, ClientIdentityError),
     ConfigOutOfDate(String, String),
+    ConfigValidation(ValidationReport),
     GatewayTimeout(String, BudgetSource, Option<ProviderFailureDetail>),
     Internal(String, Option<ProviderFailureDetail>),
     MethodNotAllowed(Method, Vec<Method>),
     NotFound(String),
     NotImplemented(String),
+    OutboundDestinationRefused,
     PayloadTooLarge(RequestBodyOverflowOrigin),
     RequestHeaderFieldsTooLarge(String),
     RequestTimeout(String),
@@ -222,6 +225,7 @@ impl StoredError {
                 message,
                 field_path,
             } => Self::ConfigOutOfDate(message.clone(), field_path.clone()),
+            EdgeError::ConfigValidation { report } => Self::ConfigValidation(report.clone()),
             EdgeError::GatewayTimeout {
                 message,
                 cause,
@@ -236,6 +240,7 @@ impl StoredError {
             }
             EdgeError::NotFound { path } => Self::NotFound(path.clone()),
             EdgeError::NotImplemented { message } => Self::NotImplemented(message.clone()),
+            EdgeError::OutboundDestinationRefused => Self::OutboundDestinationRefused,
             EdgeError::PayloadTooLarge { origin } => Self::PayloadTooLarge(*origin),
             EdgeError::RequestHeaderFieldsTooLarge { message } => {
                 Self::RequestHeaderFieldsTooLarge(message.clone())
@@ -273,6 +278,9 @@ impl StoredError {
             Self::ConfigOutOfDate(message, field_path) => {
                 EdgeError::config_out_of_date(message.clone(), field_path.clone())
             }
+            Self::ConfigValidation(report) => EdgeError::ConfigValidation {
+                report: report.clone(),
+            },
             Self::GatewayTimeout(message, cause, detail) => match detail {
                 Some(evidence) => {
                     EdgeError::gateway_timeout_with_detail(message.clone(), *cause, *evidence)
@@ -291,6 +299,7 @@ impl StoredError {
             },
             Self::NotFound(path) => EdgeError::not_found(path.clone()),
             Self::NotImplemented(message) => EdgeError::not_implemented(message.clone()),
+            Self::OutboundDestinationRefused => EdgeError::OutboundDestinationRefused,
             Self::PayloadTooLarge(origin) => EdgeError::payload_too_large(*origin),
             Self::RequestHeaderFieldsTooLarge(message) => {
                 EdgeError::request_header_fields_too_large(message.clone())

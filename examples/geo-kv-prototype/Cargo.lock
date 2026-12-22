@@ -877,7 +877,6 @@ dependencies = [
  "futures",
  "futures-util",
  "http",
- "http-body",
  "log",
  "matchit",
  "miniz_oxide",

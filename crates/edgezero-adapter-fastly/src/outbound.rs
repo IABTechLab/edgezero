@@ -7156,6 +7156,11 @@ fn validate_supported_options(
     request: &OutboundRequest,
     mode: OutboundSendMode,
 ) -> Result<(), EdgeError> {
+    if request.requires_public_destination() {
+        return Err(EdgeError::not_implemented(
+            "outbound public destinations are not supported by fastly",
+        ));
+    }
     if let Some(name) = request.client_identity_name()
         && (request.image_optimizer_options().is_some()
             || matches!(

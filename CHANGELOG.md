@@ -7,6 +7,10 @@
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
   `rest_pattern_accessible_field` restriction lint is allowed workspace-wide; generated
   projects that copy EdgeZero's strict lint table need the same allow.
+- Scaffolded Fastly, Cloudflare and Spin adapter crates declare every dependency for `wasm32` only.
+  Their host build is a stub, so Cargo 1.100's `unused_dependencies` lint no longer warns about
+  them. New projects no longer get `once_cell` or the Fastly adapter's `log`. Projects generated
+  earlier can make the same move by hand.
 - Node.js moves to `26.15.0` (the active LTS line) for docs, wrangler and scaffolded Cloudflare
   projects; the docs toolchain moves to the newest releases of its dev dependencies.
 - Fastly CLI moves to `17.3.0` in `.tool-versions`, scaffolded Fastly projects and the deploy
@@ -352,6 +356,20 @@ settings, and request records.
 - Fastly dynamic backend names now use the `ez_b31v2_` prefix instead of `ez_b31v1_`. Hashes for
   backends without an identity are otherwise unchanged.
 
+### Outbound public destinations
+
+- `OutboundRequest::require_public_destination()` opts one request in to refusing destinations in
+  the `edgezero_core::is_non_public_ip` address set; `requires_public_destination()` reads it back.
+  The option is off by default, survives request parts and is copied to prepared redirect hops.
+  The new `outbound-public-destination` capability (`Capability::OutboundPublicDestination`) is
+  `Native` on Axum and `Unsupported` on Fastly, Cloudflare and Spin, which reject an opted-in
+  request with `not_implemented` (501) before dispatch.
+- On Axum, opted-in requests use a separate proxy-free client that checks IP literals and filters
+  resolved addresses before connecting. A refusal returns the new
+  `EdgeError::OutboundDestinationRefused` (403, kind `outbound_destination_refused`), which
+  carries no URL or address. See
+  [Public Outbound Destinations](docs/guide/proxying.md#public-outbound-destinations).
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
@@ -392,6 +410,17 @@ settings, and request records.
   unchanged. Multi-year retention and configurable caps remain unsupported.
   See the [KV migration guidance](docs/guide/kv.md#retention-longer-than-one-year)
   for explicit retention-policy handling.
+
+### Spin-only runtime config for config commands
+
+- **Behavior change:** `config push` and `config diff` accept `--runtime-config` only with
+  `--adapter spin`. With Axum, Cloudflare or Fastly the option used to be accepted and ignored.
+  It now fails before the manifest, the runtime file or any provider is read, with
+  ``--runtime-config is only supported with --adapter spin (got `--adapter <name>`)``.
+  Generated CLIs and the demo exit `2`; direct callers of `run_config_push_typed` and
+  `run_config_diff_typed` get the same error. Drop the option from non-Spin invocations.
+  `--app-config` still works with every adapter, and Spin's explicit and default runtime-config
+  paths are unchanged.
 
 ### KV-backed Geo
 
@@ -1988,6 +2017,25 @@ checkpoints and unverified qualification gates rather than presenting them as ne
 - Race asynchronous Cloudflare/Spin reads with platform timers and recheck injected-clock expiry
   around ready results. Synchronous Axum/Fastly provider calls remain non-preemptible; byte and
   timeout controls do not certify provider allocation or finite cancellation latency.
+
+### Safe app-config validation diagnostics (#496)
+
+- **Breaking:** Typed app-config validator failures no longer publish the violating field.
+  The response stays HTTP 503 with kind `config_out_of_date` and `Retry-After: 60`, but the
+  message is always `app config failed validation` and `field_path` is omitted. Validator
+  keys can come from configuration data, such as map keys, so they are redacted.
+  Deserialization and missing-secret failures keep their field paths.
+- Applications can declare static approved diagnostics with
+  `#[app_config(diagnostics = RULES)]`. A failure matching an approved path and code returns
+  `EdgeError::ConfigValidation`, which renders publicly like the generic failure.
+  `validation_diagnostics()` and `operator_message()` expose the approved explanation to
+  operators, and `RequestLogger` and the CLI include it. Validator messages and parameters
+  are never retained.
+- `store_extraction_reason()` returns `Some(StoreExtractionReason::Validation)` for both
+  generic and approved validation failures. `is_config_out_of_date()` matches every failure
+  with the `config_out_of_date` kind.
+
+See [safe operator validation diagnostics](docs/guide/configuration.md#safe-operator-validation-diagnostics).
 
 ### Platform resource metadata
 
