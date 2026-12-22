@@ -38,6 +38,7 @@ use futures_util::StreamExt as _;
 use futures_util::future::poll_fn;
 
 use crate::delivery::{DeliveryError, FastlyResponseCommitState, FastlyResponseDelivery};
+use crate::delivery_compression;
 #[cfg(feature = "fastly")]
 use crate::outbound::{drive_callback, native_time};
 
@@ -321,12 +322,13 @@ mod platform {
 pub(crate) use platform::send_egress_response;
 
 fn send_egress_with<Committer>(
-    egress: ResponseEgressEnvelope,
+    mut egress: ResponseEgressEnvelope,
     committer: &mut Committer,
 ) -> FastlyResponseDelivery
 where
     Committer: EgressCommitter,
 {
+    delivery_compression::clear_stale_framing(egress.response_mut());
     let request_method = egress.request_method().clone();
     let (attempt, transmit_result) = match egress.begin(ResponseEgressFramingMode::HostAutomatic) {
         Ok((prepared, policy, mut attempt, clock)) => {
@@ -441,7 +443,10 @@ where
     }
 
     let transmits_body = prepared.transmits_body();
-    let (parts, body) = prepared.into_response().into_parts();
+    // Only now have synthesized fields been added and hop-by-hop fields stripped.
+    let mut response = prepared.into_response();
+    delivery_compression::finalize_response(&mut response);
+    let (parts, body) = response.into_parts();
     // Suppressed payload size is not representation size. An empty bulk body would
     // let HTTP/2 synthesize a false Content-Length: 0 on HEAD/304.
     let buffered_bytes = if transmits_body {
@@ -1311,6 +1316,333 @@ mod tests {
                 reports[0].bytes_written,
                 u64::try_from(bytes.len()).expect("length")
             );
+        }
+    }
+
+    fn delivery_envelope(method: Method, response: Response) -> ResponseEgressEnvelope {
+        let app = App::new(RouterService::builder().get("/", ordinary_response).build());
+        let request = request_builder()
+            .method(method)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let mut envelope = response_egress(
+            executor::block_on(app.dispatch_ingress(
+                request,
+                app.monotonic_now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            ))
+            .unwrap(),
+        );
+        *envelope.response_mut() = response;
+        envelope
+    }
+
+    #[test]
+    fn delivery_compression_runs_after_routed_effects_without_buffering() {
+        use crate::delivery::{DispatchOutcome, FastlyRequestDelivery, finish_request};
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+        for streaming in [false, true] {
+            let state = Rc::new(RefCell::new(SinkState::default()));
+            let observed = Rc::clone(&state);
+            let body = if streaming {
+                Body::stream(
+                    stream::iter([Bytes::from_static(b"first"), Bytes::from_static(b"second")])
+                        .inspect(move |_| assert_eq!(observed.borrow().commits.len(), 1)),
+                )
+            } else {
+                Body::from("firstsecond")
+            };
+            let mut response = response_builder()
+                .header("set-cookie", "a=1")
+                .header("set-cookie", "b=2")
+                .body(body)
+                .unwrap();
+            DeliveryCompressionSupport::GzipBrotli
+                .mark_identity_response(&mut response)
+                .unwrap();
+            let envelope = delivery_envelope(Method::GET, response);
+            let result = finish_request(
+                Ok(DispatchOutcome::Routed(envelope)),
+                |routed| {
+                    for (name, value) in [
+                        ("content-length", "9999"),
+                        ("content-encoding", "gzip"),
+                        ("x-compress-hint", "off"),
+                        ("etag", "\"late\""),
+                        ("cache-control", "private, no-store"),
+                        ("vary", "Origin"),
+                    ] {
+                        routed
+                            .headers_mut()
+                            .insert(name, HeaderValue::from_static(value));
+                    }
+                    42_u8
+                },
+                |egress| send_egress_with(egress, &mut MockCommitter::new(Rc::clone(&state))),
+            );
+            let FastlyRequestDelivery::Routed {
+                state: 42_u8,
+                delivery,
+            } = result
+            else {
+                panic!("lost routed hook state");
+            };
+            assert_eq!(delivery.report().outcome, ResponseEgressOutcome::Completed);
+            assert_eq!(
+                delivery.report().body_kind,
+                ResponseEgressBodyKind::Application
+            );
+            assert_eq!(delivery.report().bytes_written, 11);
+            let snapshot = state.borrow();
+            assert_eq!(snapshot.commits.len(), 1);
+            assert_eq!(snapshot.accepted, b"firstsecond");
+            assert_eq!(snapshot.staged.is_empty(), streaming);
+            let headers = &snapshot.commits[0].1;
+            assert_eq!(headers["x-compress-hint"], "on");
+            assert_eq!(headers["etag"], "W/\"late\"");
+            assert!(!headers.contains_key("content-length"));
+            assert!(!headers.contains_key("content-encoding"));
+            assert_eq!(headers["cache-control"], "private, no-store");
+            assert_eq!(
+                headers.get_all("vary").iter().collect::<Vec<_>>(),
+                ["Origin", "Accept-Encoding"]
+            );
+            assert_eq!(
+                headers.get_all("set-cookie").iter().collect::<Vec<_>>(),
+                ["a=1", "b=2"]
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_compression_uses_decorated_end_to_end_headers() {
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+        use edgezero_core::response_egress_framing::test_support::synthesized_error_fixture;
+
+        for (connection, vary, expected) in [
+            ("close", "Origin", vec!["Origin", "Accept-Encoding"]),
+            ("close", "*", vec!["*"]),
+            ("Vary, X-Compress-Hint", "Origin", vec!["Accept-Encoding"]),
+        ] {
+            let mut fields = HeaderMap::new();
+            fields.insert("etag", HeaderValue::from_static("\"generated\""));
+            fields.insert("vary", HeaderValue::from_static(vary));
+            let mut envelope = synthesized_error_fixture(EdgeError::bad_request("fixture"))
+                .unwrap()
+                .with_synthesized_response_headers(
+                    edgezero_core::SynthesizedResponseHeaders::new(fields).unwrap(),
+                );
+            let response = envelope.response_mut();
+            response
+                .headers_mut()
+                .insert("connection", HeaderValue::from_static(connection));
+            DeliveryCompressionSupport::GzipBrotli
+                .mark_identity_response(response)
+                .unwrap();
+            let state = Rc::new(RefCell::new(SinkState::default()));
+            let delivery = send_egress_with(envelope, &mut MockCommitter::new(Rc::clone(&state)));
+            assert_eq!(delivery.error(), None);
+            let snapshot = state.borrow();
+            let headers = &snapshot.commits[0].1;
+            assert!(!headers.contains_key("connection"));
+            assert_eq!(headers["x-compress-hint"], "on");
+            assert_eq!(headers["etag"], "W/\"generated\"");
+            assert_eq!(headers.get_all("vary").iter().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn delivery_compression_declines_a_synthesized_content_range() {
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+        use edgezero_core::response_egress_framing::test_support::synthesized_error_fixture;
+
+        let mut fields = HeaderMap::new();
+        fields.insert("content-range", HeaderValue::from_static("bytes 0-2/10"));
+        let mut envelope = synthesized_error_fixture(EdgeError::bad_request("fixture"))
+            .unwrap()
+            .with_synthesized_response_headers(
+                edgezero_core::SynthesizedResponseHeaders::new(fields).unwrap(),
+            );
+        let response = envelope.response_mut();
+        response
+            .headers_mut()
+            .insert("etag", HeaderValue::from_static("\"generated\""));
+        DeliveryCompressionSupport::GzipBrotli
+            .mark_identity_response(response)
+            .unwrap();
+        let state = Rc::new(RefCell::new(SinkState::default()));
+        let delivery = send_egress_with(envelope, &mut MockCommitter::new(Rc::clone(&state)));
+        assert_eq!(delivery.error(), None);
+        let snapshot = state.borrow();
+        let headers = &snapshot.commits[0].1;
+        assert_eq!(headers["content-range"], "bytes 0-2/10");
+        assert_eq!(headers["etag"], "\"generated\"");
+        assert!(!headers.contains_key("x-compress-hint"));
+        assert!(!headers.contains_key("vary"));
+    }
+
+    #[test]
+    fn delivery_compression_does_not_transfer_intent_to_fallback_or_retry_a_stream() {
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+        for precommit in [true, false] {
+            let mut response = Response::new(Body::from_stream(stream::iter([
+                Ok(Bytes::from_static(b"prefix")),
+                Err(EdgeError::internal(anyhow::anyhow!("failed source"))),
+            ])));
+            DeliveryCompressionSupport::GzipBrotli
+                .mark_identity_response(&mut response)
+                .unwrap();
+            if precommit {
+                response
+                    .headers_mut()
+                    .insert("trailer", HeaderValue::from_static("unsupported"));
+            }
+            let state = Rc::new(RefCell::new(SinkState::default()));
+            let delivery = send_egress_with(
+                delivery_envelope(Method::GET, response),
+                &mut MockCommitter::new(Rc::clone(&state)),
+            );
+            let snapshot = state.borrow();
+            assert_eq!(snapshot.commits.len(), 1);
+            let (status, headers, _) = &snapshot.commits[0];
+            if precommit {
+                assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(snapshot.accepted, INTERNAL_FALLBACK_BODY);
+                assert_eq!(
+                    delivery.report().body_kind,
+                    ResponseEgressBodyKind::Fallback
+                );
+                assert!(!headers.contains_key("x-compress-hint"));
+                assert!(!headers.contains_key("vary"));
+            } else {
+                assert_eq!(*status, StatusCode::OK);
+                assert_eq!(headers["x-compress-hint"], "on");
+                assert_eq!(snapshot.accepted, b"prefix");
+                assert_eq!(delivery.commitment(), FastlyResponseCommitState::Committed);
+                assert_eq!(
+                    delivery.report().outcome,
+                    ResponseEgressOutcome::SourceError
+                );
+                assert!(delivery.report().fallback_disposition.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_compression_respects_body_suppression() {
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+        for (method, status) in [
+            (Method::HEAD, StatusCode::OK),
+            (Method::GET, StatusCode::NOT_MODIFIED),
+            (Method::GET, StatusCode::NO_CONTENT),
+            (Method::GET, StatusCode::RESET_CONTENT),
+        ] {
+            let mut response = response_builder()
+                .status(status)
+                .header("etag", "\"version\"")
+                .body(Body::stream(poll_fn(|_| panic!("suppressed body polled"))))
+                .unwrap();
+            DeliveryCompressionSupport::GzipBrotli
+                .mark_identity_response(&mut response)
+                .unwrap();
+            let state = Rc::new(RefCell::new(SinkState::default()));
+            let delivery = send_egress_with(
+                delivery_envelope(method, response),
+                &mut MockCommitter::new(Rc::clone(&state)),
+            );
+            assert_eq!(delivery.report().outcome, ResponseEgressOutcome::Completed);
+            let snapshot = state.borrow();
+            assert!(snapshot.accepted.is_empty(), "{:?}", snapshot.accepted);
+            assert!(snapshot.staged.is_empty(), "{:?}", snapshot.staged);
+            let (actual, headers, transmits) = &snapshot.commits[0];
+            assert_eq!(*actual, status);
+            assert!(!transmits);
+            assert!(!headers.contains_key("content-length"));
+            assert_eq!(headers["etag"], "W/\"version\"");
+            assert_eq!(headers["vary"], "Accept-Encoding");
+        }
+    }
+
+    #[test]
+    fn delivery_compression_preserves_unmarked_gzip_and_ranges() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        let mut compressor = GzEncoder::new(Vec::new(), Compression::default());
+        compressor.write_all(b"encoded output").unwrap();
+        let encoded = compressor.finish().unwrap();
+        for streaming in [false, true] {
+            for partial in [false, true] {
+                let bytes = if partial {
+                    b"abc".to_vec()
+                } else {
+                    encoded.clone()
+                };
+                let body = if streaming {
+                    Body::stream(stream::iter([Bytes::from(bytes.clone())]))
+                } else {
+                    Body::from(bytes.clone())
+                };
+                let mut builder = response_builder()
+                    .header("etag", "\"strong\"")
+                    .header("content-length", bytes.len());
+                if partial {
+                    builder = builder
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header("content-range", "bytes 0-2/10");
+                } else {
+                    builder = builder.header("content-encoding", "gzip");
+                }
+                let response = builder.body(body).unwrap();
+                let expected = (response.status(), response.headers().clone(), true);
+                let state = Rc::new(RefCell::new(SinkState::default()));
+                let delivery = send_egress_with(
+                    delivery_envelope(Method::GET, response),
+                    &mut MockCommitter::new(Rc::clone(&state)),
+                );
+                assert_eq!(delivery.error(), None);
+                let snapshot = state.borrow();
+                assert_eq!(snapshot.commits, [expected]);
+                assert_eq!(snapshot.accepted, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_compression_leaves_marked_partial_content_untouched() {
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+        for streaming in [false, true] {
+            let body = if streaming {
+                Body::stream(stream::iter([Bytes::from_static(b"abc")]))
+            } else {
+                Body::from("abc")
+            };
+            let mut response = response_builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header("etag", "\"strong\"")
+                .header("content-length", "3")
+                .header("content-range", "bytes 0-2/10")
+                .body(body)
+                .unwrap();
+            DeliveryCompressionSupport::GzipBrotli
+                .mark_identity_response(&mut response)
+                .unwrap();
+            let expected = (response.status(), response.headers().clone(), true);
+            let state = Rc::new(RefCell::new(SinkState::default()));
+            let delivery = send_egress_with(
+                delivery_envelope(Method::GET, response),
+                &mut MockCommitter::new(Rc::clone(&state)),
+            );
+            assert_eq!(delivery.error(), None);
+            let snapshot = state.borrow();
+            assert_eq!(snapshot.commits, [expected]);
+            assert_eq!(snapshot.accepted, b"abc");
         }
     }
 

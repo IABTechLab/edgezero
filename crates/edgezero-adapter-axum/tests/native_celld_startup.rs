@@ -1,7 +1,10 @@
 //! Deterministic loopback HTTP fixtures through the public native runner.
 //! This is not real celld, the store service, TLS, fleet, persistence or
 //! generated-consumer acceptance.
-
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 #![cfg(feature = "celld-kv")]
 #![expect(
     clippy::arbitrary_source_item_ordering,

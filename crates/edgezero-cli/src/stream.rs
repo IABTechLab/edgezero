@@ -46,6 +46,10 @@ pub fn prompt(msg: &str) {
 #[inline]
 pub fn stdout_line(msg: &str) -> io::Result<()> {
     use std::io::stdout;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the text-mode stdout writer; `--format json` callers route around it (see `write_preview` and the CLI logger)"
+    )]
     let handle = stdout();
     let mut locked = handle.lock();
     writeln!(locked, "{msg}")

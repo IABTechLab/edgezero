@@ -10,6 +10,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::process;
+use crate::registry::{AuthState, AuthStatusOutcome};
 #[cfg(test)]
 use edgezero_core::manifest::ManifestLoader;
 use edgezero_core::manifest::{Manifest, canonicalize_outbound_host, canonicalize_outbound_hosts};
@@ -465,21 +467,43 @@ pub fn path_distance(left: &Path, right: &Path) -> usize {
 /// the child fails to spawn, or it exits non-zero.
 #[inline]
 pub fn run_native_cli(program: &str, args: &[&str], install_hint: &str) -> Result<(), String> {
-    let status = Command::new(program).args(args).status().map_err(|err| {
+    match native_auth_status(program, args, install_hint)?.state {
+        AuthState::Unauthenticated { reason } => Err(reason),
+        AuthState::Authenticated | AuthState::NotApplicable => Ok(()),
+    }
+}
+
+/// [`run_native_cli`] for a session probe (`fastly profile list`, …): a non-zero
+/// exit is a RESULT (`Unauthenticated`, carrying the same message
+/// `run_native_cli` would return), not an error.
+///
+/// # Errors
+/// Returns an error string if the binary is missing from `PATH` or the child
+/// fails to spawn.
+#[inline]
+pub fn native_auth_status(
+    program: &str,
+    args: &[&str],
+    install_hint: &str,
+) -> Result<AuthStatusOutcome, String> {
+    let status = process::status(Command::new(program).args(args)).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             format!("`{program}` not found on PATH; {install_hint}")
         } else {
             format!("failed to spawn `{program}`: {err}")
         }
     })?;
-    if status.success() {
-        Ok(())
+    Ok(if status.success() {
+        AuthStatusOutcome {
+            state: AuthState::Authenticated,
+        }
     } else {
-        Err(format!(
-            "`{program} {}` exited with status {status}",
-            args.join(" ")
-        ))
-    }
+        AuthStatusOutcome {
+            state: AuthState::Unauthenticated {
+                reason: format!("`{program} {}` exited with status {status}", args.join(" ")),
+            },
+        }
+    })
 }
 
 /// Read the crate name from the DECLARED `.crate` directory's
@@ -1545,6 +1569,23 @@ mod tests {
             let error = run_native_cli(command, &[], hint).expect_err(command);
             assert!(error.contains(expected), "{command}: {error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_auth_status_maps_exit_status_to_state() {
+        let ok = native_auth_status("true", &[], "hint").expect("spawns");
+        assert_eq!(ok.state, AuthState::Authenticated);
+
+        let unauthenticated = native_auth_status("false", &[], "hint").expect("spawns");
+        let AuthState::Unauthenticated { reason } = unauthenticated.state else {
+            panic!("expected Unauthenticated, got {:?}", unauthenticated.state);
+        };
+        assert!(reason.contains("exited with status"), "got: {reason}");
+
+        let missing = native_auth_status("edgezero-no-such-program-xyz", &[], "install it")
+            .expect_err("missing program is an error, not a state");
+        assert!(missing.contains("install it"), "got: {missing}");
     }
 
     #[test]

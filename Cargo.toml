@@ -58,7 +58,6 @@ compression-codecs = { version = "=0.4.49", default-features = false, features =
 compression-core = "=0.4.34"
 crc32fast = "=1.5.6"
 ctor = "1.0"
-edgezero-adapter = { path = "crates/edgezero-adapter" }
 edgezero-adapter-axum = { path = "crates/edgezero-adapter-axum", default-features = false }
 edgezero-adapter-cloudflare = { path = "crates/edgezero-adapter-cloudflare", default-features = false }
 edgezero-adapter-fastly = { path = "crates/edgezero-adapter-fastly", default-features = false }
@@ -66,7 +65,6 @@ edgezero-adapter-spin = { path = "crates/edgezero-adapter-spin", default-feature
 edgezero-core = { path = "crates/edgezero-core", default-features = false }
 edgezero-store-aws = { path = "crates/edgezero-store-aws", default-features = false }
 edgezero-store-celld = { path = "crates/edgezero-store-celld", default-features = false }
-edgezero-cli = { path = "crates/edgezero-cli", default-features = false }
 fastly = "=0.13.3"
 fastly-shared = "=0.13.3"
 fastly-sys = "=0.13.3"
@@ -90,7 +88,6 @@ miniz_oxide = { version = "=0.9.1", default-features = false, features = ["simd"
 log-fastly = "=0.13.3"
 matchit = "0.9"
 mime = "0.3"
-once_cell = "1"
 # 4.2 added the assertion that no read reference outlives its
 # transaction, which caught the `AccessGuard` bug in the axum KV store; 5.x
 # keeps it. 5.0 also changed how `Option<&str>` is stored, so records tables
@@ -135,7 +132,6 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls
 trybuild = "1"
 toml = { version = "1.2" }
 tower = { version = "0.5", features = ["util"] }
-tower-layer = "0.3"
 tower-service = "0.3"
 tracing = "0.1"
 url = "=2.5.9"
@@ -144,6 +140,11 @@ walkdir = { version = "3" }
 web-time = "1"
 worker = { version = "=0.9.0", default-features = false, features = ["http"] }
 wasm-streams = "=0.7.1"
+
+# `unused_dependencies` stays at Cargo's default warning: it flags `worker` and `spin-sdk`,
+# which host tests use, so denying it would fail CI on false positives.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "deny"
 
 [workspace.lints.clippy]
 # Same strict gate as the demo workspace. Allow-list mirrors the demo's

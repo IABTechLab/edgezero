@@ -1,5 +1,9 @@
 //! Real local processes, public entrypoints and ordinary main termination output.
 #![cfg(all(feature = "axum", feature = "test-utils", unix))]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(all(test, feature = "geo-kv"))]
 #[path = "fixtures/geo_artifact.rs"]

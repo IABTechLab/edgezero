@@ -16,6 +16,7 @@ use edgezero_core::client_info::{
     ViewerTlsValue,
 };
 use edgezero_core::config_store::{ConfigStoreHandle, ConfigStoreOpenFailure};
+use edgezero_core::delivery_compression::DeliveryCompressionSupport;
 use edgezero_core::error::EdgeError;
 use edgezero_core::geo::{GeoOutcome, GeoSource};
 use edgezero_core::http::header::HOST;
@@ -543,6 +544,7 @@ where
     let client_info = request_client_info(&req);
     let mut scratch = apply_request_prepare(&mut req, prepare);
     scratch.remove::<RequestIngress>();
+    scratch.remove::<DeliveryCompressionSupport>();
     let synthesized_headers = scratch.remove::<edgezero_core::SynthesizedResponseHeaders>();
     let mut head_request =
         into_core_request_head(&req, app.monotonic_clock(), ingress).map_err(|failure| {
@@ -1015,6 +1017,9 @@ fn into_core_request_head(
         .extensions_mut()
         .insert(outbound_client(outbound_clock));
     request.extensions_mut().insert(ingress);
+    request
+        .extensions_mut()
+        .insert(DeliveryCompressionSupport::GzipBrotli);
 
     Ok(request)
 }

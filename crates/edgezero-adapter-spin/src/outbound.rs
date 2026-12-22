@@ -1607,6 +1607,11 @@ fn validate_batch_request(request: &OutboundRequest) -> Result<(), EdgeError> {
 
 #[cfg(any(feature = "test-utils", all(feature = "spin", target_arch = "wasm32")))]
 fn validate_request(request: &OutboundRequest, mode: OutboundSendMode) -> Result<(), EdgeError> {
+    if request.requires_public_destination() {
+        return Err(EdgeError::not_implemented(
+            "outbound public destinations are not supported by spin",
+        ));
+    }
     if let Some(name) = request.client_identity_name() {
         return Err(EdgeError::client_identity(
             name,
@@ -1649,6 +1654,17 @@ mod exchange_tests {
         cooperative_stream, cooperative_yield_once, deadline_stream, duration_nanos, race_deadline,
         request_timeouts, run_exchange, settle_reset_content, should_emit_response_chunk,
     };
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn public_destination_is_rejected_in_preflight() {
+        let request = edgezero_core::OutboundRequest::get("https://example.com/resource")
+            .expect("request")
+            .require_public_destination();
+        let error = super::validate_request(&request, edgezero_core::OutboundSendMode::Send)
+            .expect_err("unsupported");
+        assert_eq!(error.kind(), "not_implemented");
+    }
 
     #[cfg(feature = "test-utils")]
     #[test]

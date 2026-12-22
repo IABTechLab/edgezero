@@ -121,8 +121,6 @@ dependencies = [
  "edgezero-adapter-fastly",
  "edgezero-core",
  "fastly",
- "log",
- "once_cell",
 ]
 
 [[package]]
@@ -1367,10 +1365,8 @@ dependencies = [
  "log",
  "rusqlite",
  "serde",
- "serde_json",
  "spin-sdk",
  "subtle",
- "thiserror 2.0.21",
  "toml",
  "toml_edit",
  "walkdir 3.1.0",
@@ -1428,7 +1424,6 @@ dependencies = [
  "futures",
  "futures-util",
  "http",
- "http-body",
  "log",
  "matchit 0.9.2",
  "miniz_oxide",

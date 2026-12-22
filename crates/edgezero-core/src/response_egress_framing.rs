@@ -284,6 +284,7 @@ pub fn response_egress_source_error_category(error: &EdgeError) -> &'static str 
         EdgeError::MethodNotAllowed { .. } => "method_not_allowed",
         EdgeError::NotFound { .. } => "not_found",
         EdgeError::NotImplemented { .. } => "not_implemented",
+        EdgeError::OutboundDestinationRefused => "outbound_destination_refused",
         EdgeError::PayloadTooLarge { .. } => "payload_too_large",
         EdgeError::RequestHeaderFieldsTooLarge { .. } => "request_header_fields_too_large",
         EdgeError::RequestTimeout { .. } => "request_timeout",
@@ -298,7 +299,9 @@ pub fn response_egress_source_error_category(error: &EdgeError) -> &'static str 
             ResponseLimitReason::Unspecified => "response_too_large_unspecified",
         },
         EdgeError::ServiceUnavailable { .. } => "service_unavailable",
-        EdgeError::StoreExtraction { .. } => "store_extraction",
+        EdgeError::ConfigValidation { .. } | EdgeError::StoreExtraction { .. } => {
+            "store_extraction"
+        }
         EdgeError::UriTooLong { .. } => "uri_too_long",
         EdgeError::Validation { .. } => "validation",
     }
