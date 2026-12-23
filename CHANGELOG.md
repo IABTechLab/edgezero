@@ -353,6 +353,20 @@ settings, and request records.
 - Fastly dynamic backend names now use the `ez_b31v2_` prefix instead of `ez_b31v1_`. Hashes for
   backends without an identity are otherwise unchanged.
 
+### Outbound public destinations
+
+- `OutboundRequest::require_public_destination()` opts one request in to refusing destinations in
+  the `edgezero_core::is_non_public_ip` address set; `requires_public_destination()` reads it back.
+  The option is off by default, survives request parts and is copied to prepared redirect hops.
+  The new `outbound-public-destination` capability (`Capability::OutboundPublicDestination`) is
+  `Native` on Axum and `Unsupported` on Fastly, Cloudflare and Spin, which reject an opted-in
+  request with `not_implemented` (501) before dispatch.
+- On Axum, opted-in requests use a separate proxy-free client that checks IP literals and filters
+  resolved addresses before connecting. A refusal returns the new
+  `EdgeError::OutboundDestinationRefused` (403, kind `outbound_destination_refused`), which
+  carries no URL or address. See
+  [Public Outbound Destinations](docs/guide/proxying.md#public-outbound-destinations).
+
 ### Portable conditional KV records
 
 - Declare a record layout for a logical KV ID with `App::require_record_store(id, layout)` in
@@ -393,6 +407,38 @@ settings, and request records.
   unchanged. Multi-year retention and configurable caps remain unsupported.
   See the [KV migration guidance](docs/guide/kv.md#retention-longer-than-one-year)
   for explicit retention-policy handling.
+
+### Surrogate-key size limits
+
+- **Behavior change:** `OutboundCachePolicy::PlatformDefaultWithSurrogateKey` now rejects a
+  key longer than 1,024 bytes, or a supplied value longer than 16,384 bytes including spaces,
+  with `BadRequest` before body polling or provider I/O. These are Fastly's documented
+  `Surrogate-Key` limits, past which Fastly ignores the overflowing key and every later one.
+  The check is shared preflight, so Send, Begin, Follow and Batch reject the same lists on
+  every adapter that accepts tags, Axum and Spin included. Lists within both limits are
+  unchanged, with spacing and duplicate keys preserved. Preflight cannot see keys the origin
+  adds; see [Request-local cache metadata](docs/guide/proxying.md#request-local-cache-metadata).
+
+### Application event writers
+
+- `edgezero_core::events` adds a portable writer for application records: `EventBindings` for
+  logical destinations in the app's runtime config, `EventRegistry` and `EventWriter` to submit
+  one opaque UTF-8 record, payload-free `EventError` categories, and `RequestContext::events()`.
+  Adapters without event writing report `UnsupportedTarget`; records never fall back to
+  diagnostic logging. The `test-utils` feature adds `events::testing::RecordingEventWriter`.
+- `edgezero_adapter_fastly::events::event_registry` submits each record to a Fastly named
+  logging endpoint with one host write. It rejects a literal LF and reports short writes and
+  host size rejections.
+- Typed CLIs can opt in to endpoint checks by passing an `EventConfigProjection` to
+  `run_config_push_with_events`, `run_deploy_with_events` and `run_rollback_with_events`. On
+  Fastly, selected endpoints must exist on every deployed version that consumes the pushed
+  store, on the managed draft before publication, and on the rollback target. Missing
+  endpoints, unavailable verification and visible Config Store sharing with another service
+  stop the command before any write or activation. A deploy that is not adapter-managed
+  refuses a projection. See [Application events](docs/guide/application-events.md).
+- **Behavior change:** managed Fastly deploys also preserve and revalidate Fastly Object Storage
+  logging endpoints (`/logging/fos`), one more logging API read per version snapshot. Fastly
+  API responses must be valid UTF-8; a non-UTF-8 body is refused instead of decoded lossily.
 
 ### Spin-only runtime config for config commands
 
@@ -2000,6 +2046,25 @@ checkpoints and unverified qualification gates rather than presenting them as ne
 - Race asynchronous Cloudflare/Spin reads with platform timers and recheck injected-clock expiry
   around ready results. Synchronous Axum/Fastly provider calls remain non-preemptible; byte and
   timeout controls do not certify provider allocation or finite cancellation latency.
+
+### Safe app-config validation diagnostics (#496)
+
+- **Breaking:** Typed app-config validator failures no longer publish the violating field.
+  The response stays HTTP 503 with kind `config_out_of_date` and `Retry-After: 60`, but the
+  message is always `app config failed validation` and `field_path` is omitted. Validator
+  keys can come from configuration data, such as map keys, so they are redacted.
+  Deserialization and missing-secret failures keep their field paths.
+- Applications can declare static approved diagnostics with
+  `#[app_config(diagnostics = RULES)]`. A failure matching an approved path and code returns
+  `EdgeError::ConfigValidation`, which renders publicly like the generic failure.
+  `validation_diagnostics()` and `operator_message()` expose the approved explanation to
+  operators, and `RequestLogger` and the CLI include it. Validator messages and parameters
+  are never retained.
+- `store_extraction_reason()` returns `Some(StoreExtractionReason::Validation)` for both
+  generic and approved validation failures. `is_config_out_of_date()` matches every failure
+  with the `config_out_of_date` kind.
+
+See [safe operator validation diagnostics](docs/guide/configuration.md#safe-operator-validation-diagnostics).
 
 ### Platform resource metadata
 

@@ -150,6 +150,13 @@ Entries with another literal scheme, such as `redis://cache:6379` or `postgres:/
 Spin's non-HTTP outbound APIs and are never consulted for outbound HTTP, so the check ignores them. Wildcard-scheme (`*://`), templated (Spin variable), CIDR and
 port-range entries fail, because EdgeZero cannot verify them against `[capabilities.outbound].hosts`.
 
+Spin rejects `OutboundRequest::require_public_destination()` during preflight
+because WASI HTTP does not expose the resolved address to the guest. On
+self-hosted Spin 4.1.0, operators can configure `block_networks` under
+`[outbound_networking]` in the host runtime configuration. The host setting
+has its own address rules and applies independently of EdgeZero request options.
+[Spin 4.1.0 runtime configuration](https://github.com/spinframework/spin/blob/v4.1.0/crates/factor-outbound-networking/src/runtime_config/spin.rs)
+
 Spin exposes raw header bytes and drives isolated batch slots in completion order. Cache bypass
 adds no synthetic origin header because the adapter owns no intermediary cache. A wire-authority
 override is rejected during preflight: WASI HTTP uses the same authority for connection routing,

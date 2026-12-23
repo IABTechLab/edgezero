@@ -1208,6 +1208,10 @@ mod integrated_contract_tests {
             ),
             (Capability::OutboundCacheBypass, CapabilitySupport::Native),
             (
+                Capability::OutboundPublicDestination,
+                CapabilitySupport::Unsupported,
+            ),
+            (
                 Capability::OutboundClientIdentity,
                 CapabilitySupport::Unsupported,
             ),

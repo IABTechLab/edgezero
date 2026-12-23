@@ -15,6 +15,7 @@ mod tests {
 
     use super::fixture;
 
+    /// Runs the shared handlers with no async runtime, as the WASM hosts do.
     #[test]
     fn shared_state_config_and_probe_actions_use_portable_routes() {
         let router = RouterService::builder()
@@ -37,5 +38,16 @@ mod tests {
             let response = block_on(router.oneshot(request)).expect("response");
             assert_eq!(response.status(), status);
         }
+    }
+
+    /// Core's Tokio dev-dependency is visible to this test crate on every target, so
+    /// the WASM `cargo check` of this file no longer rejects a Tokio call in the fixture.
+    #[test]
+    fn shared_fixture_names_no_native_runtime() {
+        let source = include_str!("fixtures/production_handlers.rs");
+        assert!(
+            !source.contains("tokio"),
+            "the shared WASM fixture must not use Tokio"
+        );
     }
 }

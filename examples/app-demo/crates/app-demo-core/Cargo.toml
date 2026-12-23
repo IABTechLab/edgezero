@@ -22,3 +22,4 @@ validator = { workspace = true }
 async-trait = { workspace = true }
 edgezero-core = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }
+tokio = { version = "1", features = ["rt", "macros"] }

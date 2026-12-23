@@ -324,6 +324,7 @@ fn map_resolve_failure(key: &str, transient: bool, error: ResolveFailure) -> Con
 
 #[cfg(test)]
 mod tests {
+    // Drive reads with Fastly's futures executor, without a Tokio runtime.
     use super::*;
     use edgezero_core::{Deadline, MonotonicClock, MonotonicInstant};
     use std::sync::{Arc, Mutex};

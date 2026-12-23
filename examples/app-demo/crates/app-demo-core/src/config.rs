@@ -104,22 +104,26 @@ mod tests {
 
     #[test]
     fn loads_app_demo_toml_round_trip() {
+        const KEY: &str = "APP_DEMO__SERVICE__TIMEOUT_MS";
+        let _guard = env_lock().lock().unwrap_or_else(PoisonError::into_inner);
+        let _override = EnvOverride::set(KEY, "2500");
         let path = app_demo_toml_path();
-        // Disable the process-env overlay so a stray env var on the
-        // developer's machine (or the sibling overlay test) can't
-        // break this round-trip — we're asserting the on-disk values.
-        // `AppConfigLoadOptions` is `#[non_exhaustive]`, so it must be
-        // constructed via `Default::default()` and mutated.
-        let mut opts = AppConfigLoadOptions::default();
-        opts.env_overlay = false;
-        let cfg = load_app_config_with_options::<AppDemoConfig>(&path, "app-demo", &opts)
-            .expect("load AppDemoConfig from app-demo.toml");
-
-        assert_eq!(cfg.greeting, "hello from app-demo");
-        assert!(!cfg.feature.new_checkout);
-        assert_eq!(cfg.api_token, "demo_api_token");
-        assert_eq!(cfg.vault, "default");
-        assert_eq!(cfg.service.timeout_ms, 1500);
+        for (case, timeout, overlay) in [("file only", 1500, false), ("env overlay", 2500, true)] {
+            let cfg = if overlay {
+                load_app_config::<AppDemoConfig>(&path, "app-demo").expect(case)
+            } else {
+                let mut opts = AppConfigLoadOptions::default();
+                opts.env_overlay = false;
+                load_app_config_with_options::<AppDemoConfig>(&path, "app-demo", &opts).expect(case)
+            };
+            assert_eq!(cfg.greeting, "hello from app-demo", "{case}: greeting");
+            assert_eq!(cfg.service.timeout_ms, timeout, "{case}: timeout");
+            if !overlay {
+                assert!(!cfg.feature.new_checkout, "{case}: feature default");
+                assert_eq!(cfg.api_token, "demo_api_token", "{case}: token key");
+                assert_eq!(cfg.vault, "default", "{case}: vault");
+            }
+        }
     }
 
     #[test]
@@ -181,24 +185,5 @@ timeout_ms = 50
             message.contains("timeout_ms"),
             "error names the failing nested field: {message}"
         );
-    }
-
-    #[test]
-    fn env_overlay_overrides_nested_value() {
-        // The overlay reads process env, so this test has to set a real
-        // variable. `env_lock` serialises it against any other test that
-        // touches the environment, and `EnvOverride` restores the previous
-        // value on drop -- including when an assertion below panics.
-        const KEY: &str = "APP_DEMO__SERVICE__TIMEOUT_MS";
-        let _guard = env_lock().lock().unwrap_or_else(PoisonError::into_inner);
-        let _override = EnvOverride::set(KEY, "2500");
-
-        let path = app_demo_toml_path();
-        let cfg = load_app_config::<AppDemoConfig>(&path, "app-demo")
-            .expect("load with env-overlay override");
-
-        assert_eq!(cfg.service.timeout_ms, 2500);
-        // Unrelated keys keep their on-disk values.
-        assert_eq!(cfg.greeting, "hello from app-demo");
     }
 }
