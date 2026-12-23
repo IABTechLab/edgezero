@@ -14,6 +14,8 @@ pub mod env_records;
 #[cfg(feature = "cli")]
 pub mod local;
 
+pub mod process;
+
 pub mod registry;
 
 #[cfg(feature = "cli")]
@@ -28,6 +30,8 @@ pub mod cli_support;
 // `edgezero_adapter::TypeName` instead of
 // `edgezero_adapter::registry::TypeName`. Mirrors the surface
 // adapters already touch via `registry::*` imports today.
+#[cfg(feature = "cli")]
+pub use registry::EventConfigProjection;
 pub use registry::{
     Adapter, AdapterDeployedState, ProvisionMode, ProvisionOutcome, ProvisionStores,
     ResolvedStoreId, TypedSecretEntry, get_adapter,

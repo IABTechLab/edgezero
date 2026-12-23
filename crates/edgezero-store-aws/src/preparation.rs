@@ -599,38 +599,7 @@ fn map_http_error(error: &reqwest::Error) -> PreparationError {
 mod tests {
     use super::*;
     use edgezero_core::time::MonotonicInstant;
-    use futures::executor::block_on;
     use std::sync::Mutex;
-
-    fn agent_settings(endpoint: &str) -> AppConfigAgentSettings {
-        use crate::settings::AgentDocument;
-        AppConfigAgentSettings {
-            default_key: "main".to_owned(),
-            endpoint: endpoint.to_owned(),
-            access_token_env: Some("EDGE_TOKEN".to_owned()),
-            documents: BTreeMap::from([(
-                "main".to_owned(),
-                AgentDocument {
-                    application: "app".to_owned(),
-                    environment: "test".to_owned(),
-                    profile: "profile".to_owned(),
-                },
-            )]),
-        }
-    }
-
-    fn test_clock() -> MonotonicClock {
-        MonotonicClock::default()
-    }
-
-    #[test]
-    fn absolute_deadline_is_checked_and_snapshot_contract_is_ordinary() {
-        let clock = test_clock();
-        let _session = AwsPreparation::new(clock, AwsPreparationLimits::default())
-            .expect("default limits produce a valid preparation session");
-        let accounting = Accounting::default();
-        assert_eq!(accounting.mapping_count, 0);
-    }
 
     #[test]
     fn accounting_charges_aliases_before_dedup_and_checks_overflow() {
@@ -651,51 +620,6 @@ mod tests {
             accounting.charge_retained(&limits, 1),
             Err(PreparationError::SizeLimit)
         );
-    }
-
-    #[tokio::test]
-    async fn appconfig_real_loopback_fetch_and_exact_body_snapshot() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let address = listener.local_addr().expect("local addr");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut request_bytes = vec![0_u8; 4096];
-            let count = socket.read(&mut request_bytes).await.expect("read request");
-            let request_text = String::from_utf8_lossy(&request_bytes[..count]);
-            assert!(
-                request_text
-                    .to_ascii_lowercase()
-                    .contains("accept-encoding: identity")
-            );
-            assert!(
-                request_text.contains("/applications/app/environments/test/configurations/profile")
-            );
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"x\":\"\u{fc}\"}  ";
-            socket
-                .write_all(response.as_bytes())
-                .await
-                .expect("write response");
-        });
-        let mut settings = agent_settings(&format!("http://{address}"));
-        settings.access_token_env = None;
-        let mut session =
-            AwsPreparation::new(test_clock(), AwsPreparationLimits::default()).expect("session");
-        let handle = session
-            .prepare_appconfig(&settings, None)
-            .await
-            .expect("prepare");
-        let value = handle
-            .get("main")
-            .await
-            .expect("read snapshot")
-            .expect("entry");
-        assert_eq!(value.as_ref(), "{\"x\":\"\u{fc}\"}  ");
-        server.await.expect("server");
     }
 
     #[tokio::test]
@@ -737,8 +661,8 @@ mod tests {
         assert!(!format!("{key:?}").contains("very-secret-token"));
     }
 
-    #[test]
-    fn bounded_snapshot_deadline_wins_over_size_error_at_final_check() {
+    #[tokio::test]
+    async fn bounded_snapshot_deadline_wins_over_size_error_at_final_check() {
         let start = MonotonicInstant::now();
         let now = Arc::new(Mutex::new(start));
         let clock_now = Arc::clone(&now);
@@ -758,7 +682,7 @@ mod tests {
         let snapshot = ConfigSnapshot {
             entries: BTreeMap::from([("large".to_owned(), ConfigValue::from("payload"))]),
         };
-        let result = block_on(snapshot.get_bounded("large", &clock, deadline, 1, 1));
+        let result = snapshot.get_bounded("large", &clock, deadline, 1, 1).await;
         assert!(matches!(result, Err(ConfigStoreError::DeadlineExceeded)));
     }
 

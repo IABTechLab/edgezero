@@ -899,8 +899,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn late_operational_timer_error_completes_at_the_retained_own_deadline() {
+    #[tokio::test]
+    async fn late_operational_timer_error_completes_at_the_retained_own_deadline() {
         let start = MonotonicInstant::now();
         let end = start
             .checked_add(Duration::from_millis(10))
@@ -926,12 +926,11 @@ mod tests {
         let request = OutboundRequest::get("https://example.com/")
             .expect("request")
             .timeout(Duration::from_millis(5));
-        let result = block_on(
-            client
-                .start_batch_until(vec![request], Deadline::at_instant(end))
-                .collect(),
-        )
-        .expect("own timeout completes the batch without a trailing cutoff");
+        let result = client
+            .start_batch_until(vec![request], Deadline::at_instant(end))
+            .collect()
+            .await
+            .expect("own timeout completes the batch without a trailing cutoff");
         assert_eq!(result.termination(), OutboundBatchTermination::Completed);
         let [OutboundCollectedSlot::Resolved(slot)] = result.slots() else {
             panic!("one resolved own-deadline timeout");
@@ -946,8 +945,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn collect_keeps_unnotified_own_timeout_and_unresolved_cutoff_sibling() {
+    #[tokio::test]
+    async fn collect_keeps_unnotified_own_timeout_and_unresolved_cutoff_sibling() {
         let start = MonotonicInstant::now();
         let end = start
             .checked_add(Duration::from_millis(10))
@@ -989,12 +988,11 @@ mod tests {
                     .timeout(Duration::from_millis(millis))
             })
             .collect();
-        let result = block_on(
-            client
-                .start_batch_until(requests, Deadline::at_instant(end))
-                .collect(),
-        )
-        .expect("retain earlier own timeout before cutoff");
+        let result = client
+            .start_batch_until(requests, Deadline::at_instant(end))
+            .collect()
+            .await
+            .expect("retain earlier own timeout before cutoff");
         assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
         let [
             OutboundCollectedSlot::Resolved(slot),

@@ -345,6 +345,11 @@ terminal report. The boundaries remain `BestEffort` because none proves end-clie
 Provider-owned buffering, SDK allocations, and bytes beyond each stated acceptance boundary are
 not included. These limitations block whole-response-lifetime certification.
 
+Delivery compression is a request extension, not a manifest capability, so it has no row in this
+matrix. Only Fastly advertises `DeliveryCompressionSupport::GzipBrotli`; Axum, Cloudflare and Spin
+report `Unavailable`, so applications keep their own encoder there. See
+[Fastly delivery compression](./adapters/fastly.md#delivery-compression).
+
 ## After-Response Task Matrix
 
 | Capability             | Axum               | Cloudflare         | Fastly             | Spin        |
@@ -411,6 +416,7 @@ so CPU-bound or blocking work overruns it.
 | `outbound-deadlines`                    | Native                            | BestEffort⁸                       | BestEffort¹                         | BestEffort⁸                       |
 | `outbound-failure-diagnostics`          | BestEffort                        | BestEffort                        | Native                              | Native                            |
 | `outbound-image-optimizer`              | Unsupported                       | Unsupported                       | BestEffort[^native-image-optimizer] | Unsupported                       |
+| `outbound-public-destination`           | Native                            | Unsupported                       | Unsupported                         | Unsupported                       |
 | `outbound-redirect-following`           | Native                            | Native                            | Native                              | Native                            |
 | `outbound-flexible-phase-budget`        | Native                            | Native                            | Native                              | BestEffort⁵                       |
 | `streamed-upload-deadlines`             | Native                            | BestEffort⁸                       | BestEffort²                         | BestEffort⁸                       |
@@ -712,6 +718,13 @@ Spin receives the canonicalized entries through `allowed_outbound_hosts`. Cloudf
 need a build-time destination list. Fastly creates deterministic dynamic backends from the
 canonical target. Axum applies the same manifest validation even though the native client does
 not require provider host registration.
+
+## Public Outbound Destinations
+
+`outbound-public-destination` covers per-request destination filtering by the built-in
+Axum transport. Fastly, Cloudflare and Spin cannot inspect the resolved destination in
+the guest and reject requests that select the option with `not_implemented` (501).
+See [Public Outbound Destinations](/guide/proxying#public-outbound-destinations).
 
 ## Client Identities
 

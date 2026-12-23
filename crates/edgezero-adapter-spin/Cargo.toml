@@ -28,10 +28,8 @@ futures-util = { workspace = true }
 fern = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 spin-sdk = { workspace = true, optional = true }
 subtle = { workspace = true }
-thiserror = { workspace = true }
 ctor = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 toml_edit = { workspace = true, optional = true }
@@ -48,3 +46,4 @@ rusqlite = { workspace = true, optional = true }
 edgezero-core = { path = "../edgezero-core", features = ["test-utils", "geo-kv-build"] }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }

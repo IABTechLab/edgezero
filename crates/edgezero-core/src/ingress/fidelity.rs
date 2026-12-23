@@ -473,17 +473,12 @@ mod tests {
     use crate::ja4::tests::FOXIO_EXAMPLE;
 
     #[test]
-    fn ingress_fidelity_defaults_are_unknown() {
-        let fidelity = HeaderFidelity::default();
-        assert_eq!(fidelity.octets(), Preservation::Unknown);
-        assert_eq!(fidelity.field_multiplicity(), Preservation::Unknown);
-        assert_eq!(fidelity.same_name_order(), Preservation::Unknown);
-        assert_eq!(fidelity.global_field_order(), Preservation::Unknown);
-    }
-
-    #[test]
     fn ingress_header_override_is_field_specific() {
         let common = HeaderFidelity::default();
+        assert_eq!(common.octets(), Preservation::Unknown);
+        assert_eq!(common.field_multiplicity(), Preservation::Unknown);
+        assert_eq!(common.same_name_order(), Preservation::Unknown);
+        assert_eq!(common.global_field_order(), Preservation::Unknown);
         let folded = HeaderFidelity::new(
             Preservation::Unknown,
             Preservation::Transformed,
@@ -610,21 +605,30 @@ mod tests {
 
     #[test]
     fn ingress_target_bound_is_atomic() {
-        let mut value = "a".repeat(16 * 1024);
-        let target =
-            CapturedTarget::capture(&value, TargetSource::RuntimeUrl, Preservation::Transformed);
-        assert!(
-            matches!(&target, CapturedTarget::Complete(complete) if complete.value() == value),
-            "should preserve the entire value at the bound",
-        );
-        value.push('b');
-        assert!(
-            matches!(
-                CapturedTarget::capture(&value, TargetSource::RuntimeUrl, Preservation::Unknown,),
-                CapturedTarget::Unavailable(TargetUnavailable::TooLarge),
-            ),
-            "should retain no truncated prefix",
-        );
+        for (case, unit, count) in [("ASCII", "a", 16 * 1024), ("UTF-8", "\u{e9}", 8192)] {
+            let mut value = unit.repeat(count);
+            let exact = CapturedTarget::capture(
+                &value,
+                TargetSource::RuntimeUrl,
+                Preservation::Transformed,
+            );
+            assert!(
+                matches!(&exact, CapturedTarget::Complete(complete) if complete.value() == value),
+                "{case}: preserve the full target at the byte bound",
+            );
+            value.push_str(unit);
+            assert!(
+                matches!(
+                    CapturedTarget::capture(
+                        &value,
+                        TargetSource::RuntimeUrl,
+                        Preservation::Unknown
+                    ),
+                    CapturedTarget::Unavailable(TargetUnavailable::TooLarge),
+                ),
+                "{case}: no truncated prefix above the byte bound",
+            );
+        }
     }
 
     #[test]
@@ -642,17 +646,5 @@ mod tests {
         assert!(output.contains("RuntimeTls"));
         assert!(!output.contains(FOXIO_EXAMPLE));
         assert!(!output.contains("t13d1516h2"));
-    }
-
-    #[test]
-    fn ingress_target_counts_utf8_bytes() {
-        let value = "\u{e9}".repeat(8193);
-        assert!(
-            matches!(
-                CapturedTarget::capture(&value, TargetSource::RuntimeUrl, Preservation::Unknown,),
-                CapturedTarget::Unavailable(TargetUnavailable::TooLarge),
-            ),
-            "should bound bytes rather than Unicode characters",
-        );
     }
 }
