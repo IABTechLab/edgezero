@@ -77,8 +77,10 @@ pub use auth::run_auth;
 #[cfg(feature = "cli")]
 pub use config::{
     DiffExit, run_config_diff_typed, run_config_gc, run_config_push, run_config_push_typed,
-    run_config_validate, run_config_validate_typed,
+    run_config_push_with_events, run_config_validate, run_config_validate_typed,
 };
+#[cfg(feature = "cli")]
+pub use edgezero_adapter::EventConfigProjection;
 #[cfg(feature = "cli")]
 pub use provision::{run_provision, run_provision_typed};
 
@@ -271,12 +273,25 @@ fn assert_adapter_declared_paths_safe(
 #[cfg(feature = "cli")]
 #[inline]
 pub fn run_deploy(args: &DeployArgs) -> Result<(), String> {
+    run_deploy_with_events(args, None)
+}
+
+/// Run `deploy` with an optional projection of the target's linked configuration.
+///
+/// # Errors
+/// Returns the usual deploy errors or an error validating active event destinations.
+#[cfg(feature = "cli")]
+#[inline]
+pub fn run_deploy_with_events(
+    args: &DeployArgs,
+    events: Option<EventConfigProjection>,
+) -> Result<(), String> {
     let _scope = OutputScope::enter(args.format);
-    output::finish(CommandName::Deploy, args.format, deploy(args))
+    output::finish(CommandName::Deploy, args.format, deploy(args, events))
 }
 
 #[cfg(feature = "cli")]
-fn deploy(args: &DeployArgs) -> Outcome<DeployResult> {
+fn deploy(args: &DeployArgs, events: Option<EventConfigProjection>) -> Outcome<DeployResult> {
     // `service_id`: the id the adapter resolved, else `--service-id` as passed.
     let result = |deployed: DeployOutcome| {
         DeployResult::new(
@@ -324,6 +339,7 @@ fn deploy(args: &DeployArgs) -> Outcome<DeployResult> {
         &context,
         adapter_manifest_path_error.as_deref(),
         &args.adapter_args,
+        events,
     ) {
         Ok(outcome) => {
             let mut deployed = deployed(outcome);
@@ -603,12 +619,25 @@ fn healthcheck(args: &HealthcheckArgs) -> Outcome<HealthcheckResult> {
 #[cfg(feature = "cli")]
 #[inline]
 pub fn run_rollback(args: &RollbackArgs) -> Result<(), String> {
+    run_rollback_with_events(args, None)
+}
+
+/// Run `rollback` with an optional projection of the target's linked configuration.
+///
+/// # Errors
+/// Returns the usual rollback errors or an error validating active event destinations.
+#[cfg(feature = "cli")]
+#[inline]
+pub fn run_rollback_with_events(
+    args: &RollbackArgs,
+    events: Option<EventConfigProjection>,
+) -> Result<(), String> {
     let _scope = OutputScope::enter(args.format);
-    output::finish(CommandName::Rollback, args.format, rollback(args))
+    output::finish(CommandName::Rollback, args.format, rollback(args, events))
 }
 
 #[cfg(feature = "cli")]
-fn rollback(args: &RollbackArgs) -> Outcome<RollbackResult> {
+fn rollback(args: &RollbackArgs, events: Option<EventConfigProjection>) -> Outcome<RollbackResult> {
     // Manifest-independent, like `active-version` / `healthcheck`: a pure API
     // operation keyed on explicit flags, never a manifest-command override.
     let mut passthrough: Vec<String> = vec![
@@ -628,8 +657,14 @@ fn rollback(args: &RollbackArgs) -> Outcome<RollbackResult> {
     } else {
         // The selected adapter determines whether an implicit rollback is supported.
     }
-    let ActionOutcome::Rollback(outcome) =
-        adapter::execute(&args.adapter, adapter::Action::Rollback, None, &passthrough)?
+    let ActionOutcome::Rollback(outcome) = adapter::execute_with_env_overlay(
+        &args.adapter,
+        adapter::Action::Rollback,
+        None,
+        &passthrough,
+        &[],
+        events,
+    )?
     else {
         return Err(unexpected_outcome(&args.adapter, adapter::Action::Rollback).into());
     };
@@ -1033,8 +1068,11 @@ serve = "echo"
             &self,
             context: &AdapterDeployContext,
             _args: &[String],
-            _ctx: &AdapterExecContext<'_>,
+            exec: &AdapterExecContext<'_>,
         ) -> Result<ActionOutcome, String> {
+            if let Some(events) = exec.event_config() {
+                (events.project)(&serde_json::Value::Null)?;
+            }
             *DEPLOY_CONTEXT
                 .lock()
                 .map_err(|err| format!("deploy context lock poisoned: {err}"))? =
@@ -1051,8 +1089,13 @@ serve = "echo"
             &self,
             action: AdapterAction,
             _args: &[String],
-            _ctx: &AdapterExecContext<'_>,
+            ctx: &AdapterExecContext<'_>,
         ) -> Result<ActionOutcome, String> {
+            if action == AdapterAction::Rollback
+                && let Some(events) = ctx.event_config()
+            {
+                (events.project)(&serde_json::Value::Null)?;
+            }
             if action == AdapterAction::Deploy {
                 return Err("managed deployment must call Adapter::deploy".to_owned());
             }
@@ -1523,7 +1566,7 @@ deploy = "touch '{}'"
 
     fn deploy_envelope(args: &DeployArgs) -> serde_json::Value {
         let rendered =
-            output::render_envelope(CommandName::Deploy, &deploy(args)).expect("renders");
+            output::render_envelope(CommandName::Deploy, &deploy(args, None)).expect("renders");
         serde_json::from_str(&rendered).expect("valid JSON")
     }
 
@@ -1532,6 +1575,76 @@ deploy = "touch '{}'"
             adapter: "recording_deploy_test".to_owned(),
             ..DeployArgs::default()
         }
+    }
+
+    #[test]
+    fn deploy_and_manifest_independent_rollback_forward_event_projection() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_ADAPTER_MANAGED);
+        let temp = TempDir::new().expect("temp dir");
+        let env = recording_adapter_manifest(&temp);
+        let projection = Some(EventConfigProjection {
+            store_alias: "app_config",
+            project: |_| Err("event projection rejected".to_owned()),
+        });
+        let err = run_deploy_with_events(&recording_deploy_args(), projection).unwrap_err();
+        assert!(err.contains("event projection rejected"), "{err}");
+        drop(env);
+        let args = RollbackArgs {
+            adapter: "recording_deploy_test".to_owned(),
+            format: OutputFormat::Text,
+            service_id: "service".to_owned(),
+            version: "42".to_owned(),
+            rollback_to: Some("41".to_owned()),
+            staging: false,
+        };
+        let rollback_err = run_rollback_with_events(&args, projection).unwrap_err();
+        assert!(
+            rollback_err.contains("event projection rejected"),
+            "{rollback_err}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn deploy_with_events_refuses_paths_that_never_read_the_projection() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        reset_recording_deploy_adapter(PREFLIGHT_MANIFEST_COMMAND);
+        let temp = TempDir::new().expect("temp dir");
+        let marker = temp.path().join("manifest-deploy-ran");
+        let manifest_path = temp.path().join("edgezero.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "[app]\nname = \"demo\"\n[adapters.recording_deploy_test.adapter]\ncrate = \"crates/demo\"\nmanifest = \"adapter.toml\"\n[adapters.recording_deploy_test.commands]\ndeploy = \"touch '{}'\"\n",
+                marker.display()
+            ),
+        )
+        .expect("write manifest");
+        fs::write(temp.path().join("adapter.toml"), "").expect("write adapter manifest");
+        let _env = EnvOverride::set(
+            "EDGEZERO_MANIFEST",
+            manifest_path.to_string_lossy().into_owned(),
+        );
+        let projection = EventConfigProjection {
+            store_alias: "app_config",
+            project: |_| Ok(vec!["warehouse".to_owned()]),
+        };
+
+        let err = run_deploy_with_events(&recording_deploy_args(), Some(projection)).unwrap_err();
+        assert_eq!(
+            err,
+            "event validation requires an adapter-managed deployment"
+        );
+        assert!(!marker.exists(), "the manifest command must not publish");
+        assert_eq!(DEPLOY_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(DEPLOY_FINALIZE_CALLS.load(Ordering::SeqCst), 0);
+
+        run_deploy(&recording_deploy_args()).expect("a deploy without events is unchanged");
+        assert!(
+            marker.exists(),
+            "the same manifest command runs without a projection"
+        );
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub mod delivery_compression;
 pub mod env_config;
 pub mod error;
 pub mod error_detail;
+pub mod events;
 pub mod extractor;
 pub mod geo;
 pub mod handler;

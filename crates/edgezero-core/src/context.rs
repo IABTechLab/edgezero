@@ -20,6 +20,7 @@ use crate::error::{
     StoreExtractionReason,
 };
 use crate::error_detail::ProviderFailureDetail;
+use crate::events::EventRegistry;
 use crate::extractor::validation_failure;
 use crate::geo::GeoOutcome;
 use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
@@ -592,6 +593,14 @@ impl RequestContext {
             return Ok(outcome);
         }
         result.map(|()| FallbackDrainOutcome::Complete)
+    }
+
+    /// Clone this request's application event registry, or return an unsupported registry
+    /// when the adapter or application did not install one.
+    #[must_use]
+    #[inline]
+    pub fn events(&self) -> EventRegistry {
+        self.extension().unwrap_or_default()
     }
 
     /// Clone a request extension of type `T`, if present. Used by the
