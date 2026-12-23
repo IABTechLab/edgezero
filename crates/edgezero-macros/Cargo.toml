@@ -33,4 +33,5 @@ async-trait = { workspace = true }
 edgezero-core = { workspace = true, features = ["test-utils"] }
 futures = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
 trybuild = { workspace = true }

@@ -57,44 +57,28 @@ macro_rules! secret_store_contract_tests {
             }
 
             #[test]
-            fn contract_get_existing_returns_bytes() {
+            fn contract_secret_lookup_is_scoped_by_store_and_key() {
                 let provider = $factory;
                 run(async {
-                    let result = provider.get_bytes("mystore", "contract_key").await.unwrap();
-                    assert_eq!(result, Some(Bytes::from("contract_value")));
-                });
-            }
-
-            #[test]
-            fn contract_get_second_key_returns_bytes() {
-                let provider = $factory;
-                run(async {
-                    let result = provider
-                        .get_bytes("mystore", "contract_key_2")
-                        .await
-                        .unwrap();
-                    assert_eq!(result, Some(Bytes::from("another_value")));
-                });
-            }
-
-            #[test]
-            fn contract_get_missing_returns_none() {
-                let provider = $factory;
-                run(async {
-                    let result = provider.get_bytes("mystore", "missing_key").await.unwrap();
-                    assert!(result.is_none());
-                });
-            }
-
-            #[test]
-            fn contract_wrong_store_returns_none() {
-                let provider = $factory;
-                run(async {
-                    let result = provider
-                        .get_bytes("other_store", "contract_key")
-                        .await
-                        .unwrap();
-                    assert!(result.is_none());
+                    for (case, store, key, expected) in [
+                        (
+                            "first key",
+                            "mystore",
+                            "contract_key",
+                            Some("contract_value"),
+                        ),
+                        (
+                            "second key",
+                            "mystore",
+                            "contract_key_2",
+                            Some("another_value"),
+                        ),
+                        ("missing key", "mystore", "missing_key", None),
+                        ("wrong store", "other_store", "contract_key", None),
+                    ] {
+                        let value = provider.get_bytes(store, key).await.expect(case);
+                        assert_eq!(value, expected.map(Bytes::from), "{case}: value");
+                    }
                 });
             }
         }
@@ -520,7 +504,6 @@ mod tests {
     use crate::http::StatusCode;
     use crate::time::{MonotonicClock, MonotonicInstant};
     use bytes::Bytes;
-    use futures::executor::block_on;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -533,86 +516,41 @@ mod tests {
         SecretHandle::new(Arc::new(provider))
     }
 
-    #[test]
-    fn noop_provider_always_returns_none() {
-        let provider = NoopSecretStore;
-        block_on(async {
-            let result = provider.get_bytes("any_store", "any_key").await.unwrap();
-            assert!(result.is_none());
-        });
-    }
-
-    #[test]
-    fn provider_handle_get_bytes_returns_none_for_missing() {
-        let handle = provider_handle_with(&[]);
-        block_on(async {
-            let result = handle.get_bytes("store", "missing").await.unwrap();
-            assert!(result.is_none());
-        });
-    }
-
-    #[test]
-    fn provider_handle_get_bytes_returns_value() {
-        let handle = provider_handle_with(&[("signing-keys/current", "abc123")]);
-        block_on(async {
-            let result = handle.get_bytes("signing-keys", "current").await.unwrap();
-            assert_eq!(result, Some(Bytes::from("abc123")));
-        });
-    }
-
-    #[test]
-    fn bounded_secret_exact_cap_succeeds_and_over_cap_discards_value() {
-        use crate::time::Deadline;
-
-        let handle = provider_handle_with(&[("signing-keys/current", "abc123")]);
-        let clock = MonotonicClock::default();
-        let exact = block_on(handle.get_bytes_bounded(
-            "signing-keys",
-            "current",
-            &clock,
-            Deadline::after(Duration::from_secs(1)),
-            6,
-            6,
-        ))
-        .expect("exact bounded read");
-        assert_eq!(exact.backend_bytes, 6);
-        assert_eq!(exact.value, Some(Bytes::from_static(b"abc123")));
-
-        let error = block_on(handle.get_bytes_bounded(
-            "signing-keys",
-            "current",
-            &clock,
-            Deadline::after(Duration::from_secs(1)),
-            6,
-            5,
-        ))
-        .expect_err("value cap");
-        assert!(matches!(error, SecretError::ValueTooLarge));
-    }
-
-    #[test]
-    fn bounded_secret_read_uses_injected_clock() {
-        let handle = provider_handle_with(&[("signing-keys/current", "abc123")]);
-        let process_now = MonotonicInstant::now();
-        let injected_now = process_now
-            .checked_sub(Duration::from_mins(1))
-            .expect("injected instant");
-        let deadline = Deadline::at_instant(
-            injected_now
-                .checked_add(Duration::from_secs(1))
-                .expect("deadline instant"),
+    #[tokio::test]
+    async fn provider_handle_distinguishes_value_missing_and_required() {
+        let handle = provider_handle_with(&[
+            ("signing-keys/current", "abc123"),
+            ("api-keys/prod", "secret_val"),
+        ]);
+        assert_eq!(
+            handle.get_bytes("signing-keys", "current").await.unwrap(),
+            Some(Bytes::from("abc123"))
         );
-        let clock = MonotonicClock::new(move || injected_now);
+        assert!(
+            handle
+                .get_bytes("store", "missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let missing = handle.require_bytes("store", "missing").await.unwrap_err();
+        assert!(matches!(missing, SecretError::NotFound { .. }));
+        assert_eq!(
+            handle.require_str("api-keys", "prod").await.unwrap(),
+            "secret_val"
+        );
 
-        let read =
-            block_on(handle.get_bytes_bounded("signing-keys", "current", &clock, deadline, 6, 6))
-                .expect("the application clock is still before its deadline");
-
-        assert_eq!(read.value, Some(Bytes::from_static(b"abc123")));
+        let noop = SecretHandle::new(Arc::new(NoopSecretStore));
+        assert!(
+            noop.get_bytes("any_store", "any_key")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
-    #[test]
-    fn bounded_secret_read_deadline_wins_ready_provider_error() {
+    #[tokio::test]
+    async fn bounded_secret_reads_enforce_caps_and_the_injected_clock() {
         struct AdvancingErrorStore {
             now: Arc<Mutex<MonotonicInstant>>,
             terminal: MonotonicInstant,
@@ -632,6 +570,36 @@ mod tests {
             ready_secret_store_bounded_read!();
         }
 
+        let injected_now = MonotonicInstant::now()
+            .checked_sub(Duration::from_mins(1))
+            .expect("injected instant");
+        let injected = MonotonicClock::new(move || injected_now);
+        let store = provider_handle_with(&[("signing-keys/current", "abc123")]);
+        for (case, clock, cap, fits) in [
+            ("exact cap", MonotonicClock::default(), 6, true),
+            ("overflow", MonotonicClock::default(), 5, false),
+            ("injected clock is live", injected, 6, true),
+        ] {
+            let deadline = clock.deadline_after(Duration::from_secs(1));
+            let result = store
+                .get_bytes_bounded("signing-keys", "current", &clock, deadline, 6, cap)
+                .await;
+            if fits {
+                let read = result.expect(case);
+                assert_eq!(read.backend_bytes, 6, "{case}: backend length");
+                assert_eq!(
+                    read.value,
+                    Some(Bytes::from_static(b"abc123")),
+                    "{case}: value"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(SecretError::ValueTooLarge)),
+                    "{case}: cap failure"
+                );
+            }
+        }
+
         let start = MonotonicInstant::now();
         let terminal = start
             .checked_add(Duration::from_secs(1))
@@ -641,15 +609,17 @@ mod tests {
         let clock = MonotonicClock::new(move || *clock_now.lock().expect("clock lock"));
         let handle = SecretHandle::new(Arc::new(AdvancingErrorStore { now, terminal }));
 
-        let error = block_on(handle.get_bytes_bounded(
-            "signing-keys",
-            "current",
-            &clock,
-            Deadline::at_instant(terminal),
-            6,
-            6,
-        ))
-        .expect_err("equality expiry must beat a ready provider error");
+        let error = handle
+            .get_bytes_bounded(
+                "signing-keys",
+                "current",
+                &clock,
+                Deadline::at_instant(terminal),
+                6,
+                6,
+            )
+            .await
+            .expect_err("equality expiry must beat a ready provider error");
 
         assert!(matches!(error, SecretError::DeadlineExceeded));
     }
@@ -694,111 +664,51 @@ mod tests {
         assert_eq!(missing.value, None);
     }
 
-    #[test]
-    fn provider_handle_require_bytes_errors_for_missing() {
+    #[tokio::test]
+    async fn provider_handle_validates_store_names_and_keys() {
         let handle = provider_handle_with(&[]);
-        block_on(async {
-            let err = handle.require_bytes("store", "missing").await.unwrap_err();
-            assert!(matches!(err, SecretError::NotFound { .. }));
-        });
-    }
-
-    #[test]
-    fn provider_handle_require_str_returns_value() {
-        let handle = provider_handle_with(&[("api-keys/prod", "secret_val")]);
-        block_on(async {
-            let val = handle.require_str("api-keys", "prod").await.unwrap();
-            assert_eq!(val, "secret_val");
-        });
-    }
-
-    #[test]
-    fn provider_handle_validates_control_chars_in_key() {
-        let handle = provider_handle_with(&[]);
-        block_on(async {
-            let err = handle.get_bytes("store", "bad\x00key").await.unwrap_err();
-            assert!(matches!(err, SecretError::Validation(_)));
-        });
-    }
-
-    #[test]
-    fn provider_handle_validates_control_chars_in_store_name() {
-        let handle = provider_handle_with(&[]);
-        block_on(async {
-            let err = handle.get_bytes("bad\x00store", "key").await.unwrap_err();
-            assert!(matches!(err, SecretError::Validation(_)));
-        });
-    }
-
-    #[test]
-    fn provider_handle_validates_empty_key() {
-        let handle = provider_handle_with(&[]);
-        block_on(async {
-            let err = handle.get_bytes("store", "").await.unwrap_err();
-            assert!(matches!(err, SecretError::Validation(_)));
-        });
-    }
-
-    #[test]
-    fn provider_handle_validates_empty_store_name() {
-        let handle = provider_handle_with(&[]);
-        block_on(async {
-            let err = handle.get_bytes("", "key").await.unwrap_err();
-            assert!(matches!(err, SecretError::Validation(_)));
-        });
-    }
-
-    #[test]
-    fn provider_handle_validates_oversized_name() {
-        let handle = provider_handle_with(&[]);
-        block_on(async {
-            let name = "x".repeat(MAX_NAME_LEN + 1);
-            let err = handle.get_bytes(&name, "key").await.unwrap_err();
-            assert!(matches!(err, SecretError::Validation(_)));
-        });
-    }
-
-    #[test]
-    fn provider_in_memory_returns_none_for_missing_key() {
-        let provider = InMemorySecretStore::new([("store/key", Bytes::from("hello"))]);
-        block_on(async {
-            let result = provider.get_bytes("store", "missing").await.unwrap();
-            assert!(result.is_none());
-        });
-    }
-
-    #[test]
-    fn provider_in_memory_returns_none_for_wrong_store() {
-        let provider = InMemorySecretStore::new([("store/key", Bytes::from("hello"))]);
-        block_on(async {
-            let result = provider.get_bytes("other", "key").await.unwrap();
-            assert!(result.is_none());
-        });
-    }
-
-    #[test]
-    fn provider_in_memory_returns_value_for_existing_key() {
-        let provider = InMemorySecretStore::new([("store/key", Bytes::from("hello"))]);
-        block_on(async {
-            let result = provider.get_bytes("store", "key").await.unwrap();
-            assert_eq!(result, Some(Bytes::from("hello")));
-        });
-    }
-
-    #[test]
-    fn secret_error_not_found_does_not_leak_secret_name() {
-        let err: EdgeError = SecretError::NotFound {
-            name: "API_KEY".to_owned(),
+        let long = "x".repeat(MAX_NAME_LEN + 1);
+        for (case, store, key) in [
+            ("control in key", "store", "bad\x00key"),
+            ("control in name", "bad\x00store", "key"),
+            ("empty key", "store", ""),
+            ("empty name", "", "key"),
+            ("long name", long.as_str(), "key"),
+        ] {
+            let error = handle.get_bytes(store, key).await.expect_err(case);
+            assert!(
+                matches!(error, SecretError::Validation(_)),
+                "{case}: category"
+            );
         }
-        .into();
-        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!err.message().contains("API_KEY"));
     }
 
     #[test]
-    fn secret_error_validation_does_not_leak_details() {
-        let err: EdgeError = SecretError::Validation("bad\x00name".to_owned()).into();
-        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!err.message().contains("bad"));
+    fn secret_errors_do_not_disclose_secret_names_or_validation_details() {
+        for (case, source, redacted) in [
+            (
+                "not found",
+                SecretError::NotFound {
+                    name: "API_KEY".to_owned(),
+                },
+                "API_KEY",
+            ),
+            (
+                "validation",
+                SecretError::Validation("bad\x00name".to_owned()),
+                "bad",
+            ),
+        ] {
+            let error: EdgeError = source.into();
+            assert_eq!(
+                error.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: status"
+            );
+            assert!(
+                !error.message().contains(redacted),
+                "{case}: secret information was exposed"
+            );
+        }
     }
 }

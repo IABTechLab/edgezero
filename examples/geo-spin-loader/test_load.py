@@ -1,5 +1,3 @@
-import http.server
-import threading
 import importlib.util
 import json
 import os
@@ -61,7 +59,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
 Path(os.environ["GEO_TEST_PORT"]).write_text(str(server.server_port))
-print(json.dumps({"base_url":"http://127.0.0.1:"+str(server.server_port),"routes":[{"component":"loader"}]}, indent=2), flush=True)
+host = "127.0.0.2" if mode == "foreign_authority" else "127.0.0.1"
+print(json.dumps({"base_url":f"http://{host}:{server.server_port}","routes":[{"component":"loader"}]}, indent=2), flush=True)
 server.serve_forever()
 '''
 
@@ -122,37 +121,41 @@ class RunnerTests(unittest.TestCase):
                     else: os.environ[key] = value
 
     def check_result(self, mode, fake, wasm, artifact, config):
-                if mode in ("success", "relative", "shim"):
-                    self.assertEqual(loader.publish(os.path.relpath(fake) if mode == "relative" else str(fake), wasm, artifact, config, "geo", 2, 2)["objects"], 1)
-                else:
-                    with self.assertRaises((TimeoutError, OSError, ValueError)):
-                        loader.publish(str(fake), wasm, artifact, config, "geo", 0.4 if mode == "readiness" else 2, 0.4)
-    def test_foreign_listener_does_not_receive_credential(self):
-        delivered = []
-        class Foreign(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                delivered.append(self.headers.get("x-edgezero-loader-token"))
-                self.send_response(200); self.end_headers()
-            def log_message(self, *_): pass
-        server = http.server.HTTPServer(("127.0.0.1", 0), Foreign)
-        worker = threading.Thread(target=server.serve_forever)
-        worker.start()
-        try:
-            self.run_case("success")
-            self.assertEqual(delivered, [])
-        finally:
-            server.shutdown(); worker.join(); server.server_close()
+        def publish(readiness=2, publication=2):
+            executable = os.path.relpath(fake) if mode == "relative" else str(fake)
+            return loader.publish(executable, wasm, artifact, config, "geo", readiness, publication)
 
-    def test_symlink_dispatcher_keeps_invoked_name_and_caller_cwd(self): self.run_case("shim")
-    def test_redirect_is_rejected_without_sending_token(self): self.run_case("redirect")
-    def test_pin_is_validated(self): self.run_case("bad_pin")
-    def test_counts_are_validated(self): self.run_case("bad_count")
-    def test_boolean_count_is_rejected(self): self.run_case("bool_count")
-    def test_exited_launcher_does_not_leave_listener(self): self.run_case("early_exit")
-    def test_relative_executable_survives_temporary_cwd(self): self.run_case("relative")
-    def test_success_stops_child(self): self.run_case("success")
-    def test_readiness_timeout_stops_child(self): self.run_case("readiness")
-    def test_publication_timeout_stops_child(self): self.run_case("publication")
-    def test_total_deadline_stops_a_dripping_response(self): self.run_case("drip")
+        if mode in ("success", "relative", "shim"):
+            self.assertEqual(publish()["objects"], 1, mode)
+        elif mode == "redirect":
+            with self.assertRaisesRegex(OSError, "^publication redirects are forbidden$"):
+                publish()
+        elif mode in ("bad_pin", "bad_count", "bool_count"):
+            with self.assertRaisesRegex(ValueError, "^invalid publication report$"):
+                publish()
+        elif mode == "foreign_authority":
+            with patch.object(loader.urllib.request, "Request") as request:
+                with self.assertRaisesRegex(ValueError, "^invalid loader bound address$"):
+                    publish()
+                request.assert_not_called()
+        elif mode == "early_exit":
+            with self.assertRaisesRegex(OSError, "loader runtime exited"):
+                publish()
+        elif mode == "readiness":
+            with self.assertRaisesRegex(TimeoutError, "loader readiness deadline exceeded"):
+                publish(readiness=0.4)
+        else:
+            self.assertIn(mode, ("publication", "drip"))
+            with self.assertRaisesRegex(TimeoutError, "publication deadline exceeded"):
+                publish(publication=0.4)
+
+    def test_run_lifecycle_and_publication_outcome(self):
+        for mode in ("success", "shim", "relative", "redirect", "bad_pin", "bad_count",
+                     "bool_count", "early_exit", "readiness", "publication", "drip"):
+            with self.subTest(mode=mode):
+                self.run_case(mode)
+
+    def test_foreign_authority_is_rejected_before_building_request(self):
+        self.run_case("foreign_authority")
 
 if __name__ == "__main__": unittest.main()

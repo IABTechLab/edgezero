@@ -3,6 +3,10 @@
 //! These tests require `aws-stores` and `test-utils` and launch `fixtures/native_aws_host.rs`.
 //! They exercise the public runner and real pinned SDK, not a provider seam. No AWS account,
 //! DNS hostname, external socket, image, or real cloud credential is used.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(test)]
 #[expect(
