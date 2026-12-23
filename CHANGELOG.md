@@ -9,7 +9,8 @@
   `EdgeError::UnsupportedMediaType` (kind `unsupported_media_type`). Clients that omit
   `Content-Type` or send `text/plain` must now send `application/json`. This stops cross-site
   HTML forms from posting JSON-shaped bodies to cookie-authenticated handlers.
-  `RequestContext::json_within` still accepts any type for explicit callers. The RFC 9110
+  `RequestContext::json_within` still accepts any type for explicit callers; the scaffolded
+  `/fanout` handler, which uses it, now makes the same check. The RFC 9110
   media-type parser moved from the Axum adapter to `edgezero_core::media_type`.
 
 ### Toolchain and dependency upgrades
