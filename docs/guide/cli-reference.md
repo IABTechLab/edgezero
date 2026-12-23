@@ -88,6 +88,7 @@ edgezero build --adapter <name>
 **Arguments:**
 
 - `--adapter <name>` - Target adapter (`fastly`, `cloudflare`, `spin`, `axum`)
+- `--format <text|json>` - output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr. Must come before any passthrough argument.
 
 **Examples:**
 
@@ -112,7 +113,8 @@ Generated and built-in Axum `build` and `serve` commands use
 Cargo `--features` flags. The CLI warns when it ignores the manifest feature list
 for a custom command. See [native AWS stores](./native-aws-stores#build-the-providers-you-use).
 
-Any arguments after `--` are forwarded to the adapter command:
+Any arguments after `--` are forwarded to the adapter command, except
+`--format`, which is rejected there (see [`build`](#results) under Results):
 
 ```bash
 edgezero build --adapter fastly -- --flag value
@@ -167,6 +169,7 @@ edgezero deploy --adapter <name>
 **Arguments:**
 
 - `--adapter <name>` - Target adapter (`fastly`, `cloudflare`, `spin`)
+- `--format <text|json>` - output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr.
 - `--service-id <id>` - Platform service id the deploy targets (Fastly). Passed
   through to the provider; adapters that don't need one ignore it.
 - `--application-release <path>` - Extracted application release root. The
@@ -211,7 +214,7 @@ edgezero deploy --adapter spin
   Only a direct, store-free production call without a release retains the
   manifest command for compatibility.
 - **Cloudflare**: Runs `wrangler deploy`
-- **Spin**: Runs `spin deploy`
+- **Spin**: Runs `spin deploy --from <manifest>`, which uses the plugin named by `SPIN_DEPLOY_PLUGIN` (default `cloud`, Fermyon Cloud)
 
 Deployment ownership is resolved through the adapter registry. This is
 provider-neutral deployment ownership: the generic CLI has no Fastly branch or
@@ -262,13 +265,14 @@ infer it afterward. The `deploy-fastly` recovery snippets in the
 [GitHub Actions guide](/guide/deploy-github-actions) invoke it directly.
 
 ```bash
-edgezero active-version --adapter <name> --service-id <id>
+edgezero active-version --adapter <name> --service-id <id> [--format <text|json>]
 ```
 
 **Arguments:**
 
 - `--adapter <name>` — target adapter (required). Fastly implements it; other adapters have no active-version concept.
 - `--service-id <id>` — platform service id whose active version to resolve (required).
+- `--format <text|json>` — output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr.
 
 Reads the Fastly API token from `FASTLY_API_TOKEN` in the environment. Emits
 `version=<N>` on stdout, or an empty `version=` when the service has no active
@@ -283,7 +287,7 @@ when the deployment is not provably healthy** — that non-zero exit is what
 gates a rollback.
 
 ```bash
-edgezero healthcheck --adapter <name> --service-id <id> --version <n> --domain <domain> [--path </>] [--staging] [--retry <n>] [--retry-delay <secs>] [--timeout <secs>]
+edgezero healthcheck --adapter <name> --service-id <id> --version <n> --domain <domain> [--path </>] [--staging] [--retry <n>] [--retry-delay <secs>] [--timeout <secs>] [--format <text|json>]
 ```
 
 **Arguments:**
@@ -297,6 +301,7 @@ edgezero healthcheck --adapter <name> --service-id <id> --version <n> --domain <
 - `--retry <n>` — total number of attempts before declaring the probe unhealthy. Default: `3`.
 - `--retry-delay <secs>` — seconds to wait between attempts. Default: `5`.
 - `--timeout <secs>` — per-attempt connect/read timeout in seconds. Default: `10`.
+- `--format <text|json>` — output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr.
 
 Only a **staging** probe needs `FASTLY_API_TOKEN` (to resolve the staging IP). A
 production probe curls the domain; with the token present it also verifies that
@@ -312,7 +317,7 @@ Roll a service back to a previous version, or deactivate a staged version
 (Fastly staging lifecycle).
 
 ```bash
-edgezero rollback --adapter <name> --service-id <id> --version <n> [--rollback-to <n>] [--staging]
+edgezero rollback --adapter <name> --service-id <id> --version <n> [--rollback-to <n>] [--staging] [--format <text|json>]
 ```
 
 **Arguments:**
@@ -322,6 +327,7 @@ edgezero rollback --adapter <name> --service-id <id> --version <n> [--rollback-t
 - `--version <n>` — the current (bad) version to roll back **from** (required; staging deactivates it).
 - `--rollback-to <n>` — **production only:** the version to re-activate. Fastly cannot tell a previously-live version from a staged draft, so the target **cannot be inferred** — capture it before the superseding deploy (run [`active-version`](#edgezero-active-version), or use `deploy-fastly`'s `previous-version` output) and pass it here. Required for a production rollback; ignored for staging.
 - `--staging` — deactivate the staged version instead of activating `--rollback-to`.
+- `--format <text|json>` — output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr.
 
 Reads the Fastly API token from `FASTLY_API_TOKEN` in the environment. A
 production rollback emits `rolled-back-to=<N>` (the version it activated). Exits
@@ -337,15 +343,16 @@ Validate `edgezero.toml` together with the typed `<name>.toml` app
 config (see [Application config](/guide/configuration#application-config)).
 
 ```bash
-edgezero config validate [--manifest <path>] [--app-config <path>] [--strict] [--no-env]
+edgezero config validate [--manifest <path>] [--app-config <path>] [--strict] [--no-env] [--format <text|json>]
 ```
 
 **Arguments:**
 
 - `--manifest <path>` — manifest path (default: `edgezero.toml`).
-- `--app-config <path>` — typed app-config path (default: `<app_name>.toml` next to the manifest).
+- `--app-config <path>` — typed application configuration payload, supported by all four adapters (default: `<app_name>.toml` next to the manifest).
 - `--strict` — additionally check capability-aware completeness for the declared adapter set (spec §6.6) and well-formed Rust handler paths.
 - `--no-env` — skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the app config. By default the validator reads the overlay so it sees the same values the runtime would.
+- `--format <text|json>` — output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr.
 
 **Two flavours:**
 
@@ -406,7 +413,7 @@ flags and exits `2` with a pointer to the typed CLI — it cannot push (see
   passing push does not prove portability; run `config validate --strict` in CI
   for that.
 - `--manifest <path>` — manifest path (default: `edgezero.toml`).
-- `--app-config <path>` — typed app-config path (default: `<app_name>.toml` next to the manifest).
+- `--app-config <path>` — typed application configuration payload, supported by all four adapters (default: `<app_name>.toml` next to the manifest).
 - `--store <id>` — logical config-store id to push to. Defaults to `[stores.config].default` (or the only declared id when `[stores.config].ids` has length 1).
 - `--store-bindings <absolute-path>` is an Axum-only guard on typed push. If the
   selected ID is bound to AWS by this file, push stops before reading back, diffing,
@@ -420,7 +427,7 @@ flags and exits `2` with a pointer to the typed CLI — it cannot push (see
   [the blob migration guide](./blob-app-config-migration.md#per-environment-key-override)).
 - `--no-env` — skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the app config. By default the loader reads the overlay so the push sends the same values the runtime would.
 - `--local` — push into the adapter's local-emulator state instead of the live platform. Fastly edits `[local_server.config_stores]` in `fastly.toml` (Viceroy reads it on startup); Cloudflare runs `wrangler kv bulk put --local` so writes land in `.wrangler/state`; Spin forces SQLite-direct against `<spin.toml dir>/.spin/sqlite_key_value.db` even when the manifest's deploy command targets Fermyon Cloud (the runtime-config `[key_value_store.<label>].type` is also ignored for SQLite path resolution); Axum is local-only already so it's a no-op there.
-- `--runtime-config <path>` — adapter runtime configuration file. Currently only consumed by Spin, which reads `[key_value_store.<label>]` stanzas to dispatch per-backend (`type = "spin"` → SQLite-direct, `redis` / `azure_cosmos` / other → error pointing at the native backend CLI). Default: `runtime-config.toml` next to the adapter manifest. Ignored by the Fermyon Cloud branch — cloud pushes consult only `spin.toml`'s `[application].name`.
+- `--runtime-config <path>` — Spin only. Selects Spin's host-side key-value backend settings; it is not application configuration to publish. Other adapters reject this option before runtime-file access or provider activity. Spin reads `[key_value_store.<label>]` stanzas to dispatch per-backend (`type = "spin"` → SQLite-direct, `redis` / `azure_cosmos` / other → error pointing at the native backend CLI). Default: `runtime-config.toml` next to the adapter manifest. Ignored by the Fermyon Cloud branch — cloud pushes consult only `spin.toml`'s `[application].name`.
 - `--no-diff` — skip the inline diff render of local-vs-remote before writing. By default the push reads back the current remote blob and shows what would change.
 - `--yes` / `-y` — skip the confirmation prompt and write unconditionally (for non-interactive/CI use). Without it, an interactive push prompts before overwriting a differing remote blob — but with **no TTY** (a CI runner, a piped shell) there is no prompt to answer, so a push **without `--yes` fails closed** with `non-interactive run requires --yes`. Always pass `--yes` when invoking `config push` yourself in CI. The `config-push-fastly` action appends `--yes --no-diff` for you, so a push run through the action needs neither flag.
 - `--dry-run` — print the would-be operations without performing them. It makes **no WRITE and no delete** — but it is NOT fully offline: because dry-run's contract is to show the diff, it does a **read-only** remote read-back (a shell-out on Fastly/Cloudflare). That read is **one logical read** but may be **several provider calls** for a chunked Fastly value (describe the root pointer, then describe each referenced chunk to reassemble it). It errors against **Spin Cloud** (whose read-back is unsupported); use `--local` for the on-disk SQLite write, or drop `--dry-run` and write unconditionally with `--yes`.
@@ -436,12 +443,12 @@ Reclaiming the superseded chunks differs by target: a **`--local`** re-push prun
 
 The store-resolution and shell mechanics below are unchanged; see [the blob migration guide](./blob-app-config-migration.md#per-adapter-mechanics) for the authoritative per-adapter blob details, including Fastly's oversized-envelope chunking.
 
-| `--adapter`  | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `axum`       | Writes the envelope JSON to `.edgezero/local-config-<id>.json` (the file `AxumConfigStore` reads back). Creates `.edgezero/` on first use. No shell-out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `cloudflare` | Reads the namespace id from `wrangler.toml` (matched by `binding = <platform-name>`, where `<platform-name>` resolves from `EDGEZERO__STORES__CONFIG__<ID>__NAME` or falls back to the logical `<id>`), writes the single-entry bulk file (`[{"key": "<key>", "value": "<envelope_json>"}]`), and runs `wrangler kv bulk put <tempfile> --namespace-id=<id> --remote` (live) or `wrangler kv bulk put <tempfile> --binding <platform-name> --local` (against `.wrangler/state`). Errors with "did you run `provision`?" if the binding is absent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `fastly`     | Resolves the platform config-store id on demand via `fastly config-store list --json` (matched by `name = <platform-name>`, where `<platform-name>` resolves from `EDGEZERO__STORES__CONFIG__<ID>__NAME` or falls back to the logical `<id>`), then upserts the envelope with `fastly config-store-entry update --store-id=<id> --key=<key> --upsert --stdin`. `--upsert` makes re-runs idempotent. Errors with "did you run `provision`?" if the store name isn't found. Oversized envelopes are auto-chunked (see [the blob migration guide](./blob-app-config-migration.md#fastly)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `spin`       | Reads `runtime-config.toml` (default: next to `spin.toml`, override with `--runtime-config <path>`) to dispatch per-backend. **`--local` forces SQLite-direct** writes into `<spin.toml dir>/.spin/sqlite_key_value.db` (Spin's local KV file) regardless of manifest deploy config; non-`default` labels still require a `[key_value_store.<label>]` stanza or the dispatcher refuses to write a file Spin can't read. Otherwise, if `[adapters.spin.commands].deploy` shells to `spin deploy` / `spin cloud deploy`, push writes the single envelope entry via `spin cloud key-value set --app <APP> --label <LABEL> <KEY>=<envelope_json>`. `<APP>` from `[application].name` in spin.toml; `<LABEL>` is the env-resolved platform label that must be pre-linked to a cloud KV store (`spin cloud link key-value`); auth via `spin cloud login`. Otherwise dispatches on `runtime-config.toml`'s `[key_value_store.<label>].type`: `type = "spin"` → SQLite-direct (still requires the stanza for non-`default` labels); `type = "redis"` / `azure_cosmos` / unknown → error pointing at the backend's native CLI. SQLite writer uses Spin's vendored `spin_key_value(store, key, value)` schema (drift-tested at build time). |
+| `--adapter`  | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `axum`       | Writes the envelope JSON to `.edgezero/local-config-<id>.json` (the file `AxumConfigStore` reads back). Creates `.edgezero/` on first use. No shell-out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `cloudflare` | Reads the namespace id from `wrangler.toml` (matched by `binding = <platform-name>`, where `<platform-name>` resolves from `EDGEZERO__STORES__CONFIG__<ID>__NAME` or falls back to the logical `<id>`), writes the single-entry bulk file (`[{"key": "<key>", "value": "<envelope_json>"}]`), and runs `wrangler kv bulk put <tempfile> --namespace-id=<id>` (`--remote` live, `--binding <platform-name> --local` against `.wrangler/state`). Errors with "did you run `provision`?" if the binding is absent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `fastly`     | Resolves the platform config-store id on demand via `fastly config-store list --json` (matched by `name = <platform-name>`, where `<platform-name>` resolves from `EDGEZERO__STORES__CONFIG__<ID>__NAME` or falls back to the logical `<id>`), then upserts the envelope with `fastly config-store-entry update --store-id=<id> --key=<key> --upsert --stdin`. `--upsert` makes re-runs idempotent. Errors with "did you run `provision`?" if the store name isn't found. Oversized envelopes are auto-chunked (see [the blob migration guide](./blob-app-config-migration.md#fastly)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `spin`       | Reads `runtime-config.toml` (default: next to `spin.toml`, override with `--runtime-config <path>`) to dispatch per-backend. **`--local` forces SQLite-direct** writes into `<spin.toml dir>/.spin/sqlite_key_value.db` (Spin's local KV file) regardless of manifest deploy config; non-`default` labels still require a `[key_value_store.<label>]` stanza or the dispatcher refuses to write a file Spin can't read. Otherwise, if `[adapters.spin.adapter].cloud = true` (the SOLE Fermyon Cloud selector — no deploy-command heuristic), push writes the single envelope entry via `spin cloud key-value set --app <APP> --label <LABEL> <KEY>=<envelope_json>`. `<APP>` from `[application].name` in spin.toml; `<LABEL>` is the env-resolved platform label that must be pre-linked to a cloud KV store (`spin cloud link key-value`); auth via `spin cloud login`. Otherwise dispatches on `runtime-config.toml`'s `[key_value_store.<label>].type`: `type = "spin"` → SQLite-direct (still requires the stanza for non-`default` labels); `type = "redis"` / `azure_cosmos` / unknown → error pointing at the backend's native CLI. SQLite writer uses Spin's vendored `spin_key_value(store, key, value)` schema (drift-tested at build time). |
 
 **Examples:**
 
@@ -485,7 +492,7 @@ stub that absorbs its flags and exits `2` with a pointer to the typed CLI.
   checks still apply. `diff` runs no `--strict` capability checks; a clean diff
   does not prove portability. Run `config validate --strict` in CI for that.
 - `--manifest <path>` — manifest path (default: `edgezero.toml`).
-- `--app-config <path>` — typed app-config path (default: `<app_name>.toml` next to the manifest).
+- `--app-config <path>` — typed application configuration payload, supported by all four adapters (default: `<app_name>.toml` next to the manifest).
 - `--store <id>` — logical config-store id to diff against. Defaults to `[stores.config].default` (or the only declared id when `[stores.config].ids` has length 1).
 - `--key <key>` — override the config-store key to diff against (spec §5.4). Defaults to the logical store id; matches `config push --key`.
 - `--staging` — diff against the physical Config Store selected by the staging
@@ -493,7 +500,7 @@ stub that absorbs its flags and exits `2` with a pointer to the typed CLI.
   `config push --staging`, and the flag remains mutually exclusive with `--key`.
 - `--no-env` — skip the `<APP_NAME>__…__<KEY>` env-var overlay when loading the app config.
 - `--local` — diff against the adapter's local-emulator state instead of the live platform (same resolution as `config push --local`).
-- `--runtime-config <path>` — adapter runtime configuration file (Spin only; same semantics as `config push`).
+- `--runtime-config <path>` — Spin only. Selects host-side key-value backend settings, not the app-config payload (same semantics as `config push`). Other adapters reject this option before runtime-file access or provider activity.
 - `--format <fmt>` — output format: `unified` (default, POSIX unified-diff text), `json` (`{ local_sha256, remote_sha256, added, removed, changed }`), or `structured` (key/old/new triples).
 - `--exit-code` — exit `1` when the local and remote blobs differ, for CI gating (like `git diff --exit-code`). Without it, a completed diff exits `0` whether or not there are changes. Either way, if the adapter cannot read back the remote (an **`Unsupported`** outcome — e.g. Spin Cloud), the diff is structurally impossible and exits `2` regardless of `--exit-code`.
 
@@ -527,7 +534,7 @@ Local (`fastly.toml`) pushes prune their own prior chunks eagerly and never
 need `gc`.
 
 ```bash
-edgezero config gc --adapter fastly [--manifest <path>] [--store <id>] [--older-than <dur>] [--no-env] [--dry-run] [--yes]
+edgezero config gc --adapter fastly [--manifest <path>] [--store <id>] [--older-than <dur>] [--no-env] [--dry-run] [--yes] [--format <text|json>]
 ```
 
 **Arguments:**
@@ -539,6 +546,7 @@ edgezero config gc --adapter fastly [--manifest <path>] [--store <id>] [--older-
 - `--no-env` — ignore `EDGEZERO__STORES__CONFIG__<ID>__NAME`, so the logical store id `<ID>` is used as the physical store name. This is **not** the app-config overlay that `validate`/`push`/`diff` mean by `--no-env` — `gc` never loads your typed app config. Because that variable is normally what maps a logical id onto the real store, `--no-env` **changes which store is swept**, and this command deletes. Check the store id `gc` reports before passing `--yes`.
 - `--dry-run` — preview only: name every key and age it would delete, and delete nothing. This is already the **default** (a run without `--yes` never deletes); the flag just states that intent explicitly to double-check a sweep. It **conflicts with `--yes`** — a single run cannot both preview and delete.
 - `--yes` — actually delete. **Without it, `config gc` is a dry run** that names every key and age it would delete and deletes nothing.
+- `--format <text|json>` — output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr.
 
 **`--older-than` is an assertion only you can make, and it covers the whole
 store.** Fastly's config store is eventually consistent and offers no
@@ -605,23 +613,79 @@ manifest declares — KV namespaces, config stores, secret stores
 crate owns its own implementation, the CLI is a thin delegate.
 
 ```bash
-edgezero provision --adapter <name> [--manifest <path>] [--dry-run]
+edgezero provision --adapter <name> [--manifest <path>] [--local] [--dry-run] [--format <text|json>]
 ```
 
-**Per-adapter behaviour:**
+**Arguments:**
+
+- `--adapter <name>` — target adapter (`axum`, `cloudflare`, `fastly`, `spin`). Case-insensitive.
+- `--manifest <path>` — manifest path (default: `edgezero.toml`).
+- `--local` — synthesise/refresh the adapter's local manifest
+  (Axum `axum.toml`, Cloudflare `wrangler.toml`, Fastly `fastly.toml`,
+  Spin `spin.toml` + `runtime-config.toml`) plus its companion `.env` /
+  `.dev.vars` / `.edgezero/.env` files, merging per-store bindings
+  from `edgezero.toml`. **No cloud shell-outs.** Safe to re-run:
+  bindings are upserted, existing operator edits are preserved.
+  `edgezero new` runs this for every selected adapter as part of
+  scaffolding, so fresh clones only need `provision --local` (not
+  the cloud-touching form) to get back to a runnable local state.
+- `--dry-run` — print what each adapter _would_ do without
+  performing it. Combines with `--local`: `provision --local
+--dry-run` stages every write into a tempdir and prints a diff
+  report; the worktree stays byte-identical. No file writes, no
+  shell-outs. Adapter-declared sensitive TOML previews redact scalar values
+  and omit comments; env-file previews redact assignment values. Changes hidden
+  by redaction still produce a change notice.
+- `--format <text|json>` — output format (default `text`). `json` writes one [JSON envelope](#machine-readable-output) to stdout and moves all other output to stderr, including the `--local --dry-run` preview report.
+
+All adapter manifests (`axum.toml`, `wrangler.toml`, `fastly.toml`,
+`spin.toml`, `runtime-config.toml`) are gitignored, so teammates
+regenerate them via `<app>-cli provision --adapter <name> --local`
+after cloning. The scaffold-time provision loop writes each on
+`edgezero new`, and the single source of truth for each generated
+file is the adapter's `synthesise_baseline_manifest` (no scaffold
+`.hbs` template for the manifest itself).
+
+**Per-adapter behaviour (cloud form — no `--local`):**
 
 | `--adapter`  | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `axum`       | Local-only — prints one note per declared store id and exits 0 (KV persists in `.edgezero/kv-<slug>-<hash>.redb`; config in `.edgezero/local-config-<id>.json`; secrets read env vars).                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `cloudflare` | For each KV id + config id: shells out to `wrangler kv namespace create <platform-name>` (where `<platform-name>` resolves from `EDGEZERO__STORES__<KIND>__<ID>__NAME` or falls back to the logical `<id>`), parses the namespace id from stdout, appends `[[kv_namespaces]] binding = "<platform-name>", id = "<extracted>"` to `wrangler.toml` (idempotent on the binding name; preserves existing entries and comments). Secrets are runtime-managed via `wrangler secret put` — no-op.                                                                                                                                         |
 | `fastly`     | Creates the selected physical KV / Config / Secret Store. When physical and logical names match, it appends `[setup.<kind>_stores.<logical-id>]`. A different physical name requires an existing service because Fastly setup cannot express a physical-to-logical mapping; provision then leaves `fastly.toml` unchanged and prints the audited `service resource-link create` command with the physical resource id and logical alias. Provision writes no local-server data; `config push --local` writes local Config Store data. Managed deploy resolves physical stores and reconciles logical resource links automatically. |
-| `spin`       | Pure `spin.toml` editing — no shell-out (Spin KV stores are runtime-resolved). For each declared KV id AND each declared `[stores.config]` id (both KV-backed at runtime), appends the platform-resolved label to the resolved `[component.<component>].key_value_stores = [...]` array (idempotent on the label). Secret variables are still manual: `[stores.secrets]` ids get a `nothing to do here` status line and the operator declares `[variables].<name> = { secret = true }` + the per-component binding by hand.                                                                                                        |
+| `spin`       | Pure `spin.toml` editing — no shell-out (Spin KV stores are runtime-resolved). For each declared KV id AND each declared `[stores.config]` id (both KV-backed at runtime), appends the platform-resolved label to the resolved `[component.<component>].key_value_stores = [...]` array (idempotent on the label). Secret variables are still manual: `[stores.secrets]` ids get a `nothing to do here` status line and the operator declares `[variables].<name> = { required = true, secret = true }` + the per-component binding by hand.                                                                                       |
 
-**`--dry-run`** prints what each adapter _would_ do without
-performing it. For `axum` the output is identical to a real run
-(there's nothing to actually perform). For `cloudflare`,
-`fastly`, and `spin`, dry-run does not invoke any native CLI and
-does not edit the adapter manifest.
+**`--local` per-adapter behaviour:**
+
+`provision --local` has TWO layers, and this table splits them so
+operators know which entry point emits which side effects:
+
+- **Base (bundled `edgezero provision --local`)** synthesises
+  adapter manifests when missing, merges per-store bindings, and
+  writes the runtime env-label lines (`EDGEZERO__STORES__<KIND>__<ID>__NAME`
+  values) that the runtime needs to resolve stores. It does NOT
+  emit `#[secret]` / `[variables]` / `SPIN_VARIABLE_*` placeholders
+  — the bundled binary has no downstream typed app-config to walk.
+- **Typed (downstream `<app>-cli provision --local`, which routes
+  through `run_provision_typed::<AppConfig>`)** runs base first,
+  then additionally emits per-secret placeholder lines derived
+  from your typed `AppConfig`'s `#[secret]` / `#[secret(store_ref)]`
+  fields. The generated CLI dispatches this because it owns the
+  concrete `AppConfig` type; the bundled `edgezero` binary
+  intentionally does not.
+
+| `--adapter`  | Base `provision --local`                                                                                                                                                                                                                                                          | Typed additions (via `<app>-cli`)                                                                                                                                                      |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `axum`       | Synthesises `axum.toml` if missing (`crate` / `crate_dir` / `host` / `port` defaults) and writes `.edgezero/.env` with the `__NAME` env-label lines per declared store id so `run_serve` can source them. Merge path is a no-op on existing `axum.toml` (operator edits survive). | Appends `EDGEZERO__SECRETS__<KEY_UPPER>=` placeholder lines to `.edgezero/.env` — one per `#[secret]` field on `AppConfig`.                                                            |
+| `cloudflare` | Synthesises `wrangler.toml` if missing and merges `[[kv_namespaces]]` bindings per declared KV / config id.                                                                                                                                                                       | Writes `.dev.vars` with `<key_value>=""` placeholders — one per `#[secret]` field (the file `wrangler dev` reads for secret variables).                                                |
+| `fastly`     | Synthesises `fastly.toml` if missing and merges `[local_server.kv_stores.*]` + `[local_server.config_stores.*]` tables per declared id (Viceroy state — `[setup.*]` belongs to cloud provision).                                                                                  | Appends `[[local_server.secret_stores.<store_id>]]` entries — one per `#[secret]` field — so Viceroy resolves them locally.                                                            |
+| `spin`       | Synthesises `spin.toml` + `runtime-config.toml` if missing and merges `key_value_stores` labels into the resolved `[component.<id>]`.                                                                                                                                             | Appends lowercased `[variables]` + `[component.<id>.variables]` entries in `spin.toml` and `SPIN_VARIABLE_<NAME>` placeholder lines in `<spin_crate>/.env`. Operator edits stay local. |
+
+**`--dry-run`** works with either form: without `--local` it does
+not invoke any native CLI and does not edit the adapter manifest;
+with `--local` every write is staged into a tempdir and a diff
+report is printed instead of applied. The worktree stays
+byte-identical either way.
 
 The `cloudflare` flow requires `wrangler` on `PATH` and
 `[adapters.cloudflare.adapter].manifest` pointing at the project's
@@ -657,8 +721,12 @@ platform CLI, hit an HTTP API, or no-op (spec §11).
 ```bash
 edgezero auth login  --adapter <name>
 edgezero auth logout --adapter <name>
-edgezero auth status --adapter <name>
+edgezero auth status --adapter <name> [--format <text|json>]
 ```
+
+`auth status` accepts `--format <text|json>` (default `text`); `json` writes
+one [JSON envelope](#machine-readable-output) to stdout. `login` and `logout`
+have no machine-readable mode.
 
 Dispatch follows the same path as `build` / `deploy` / `serve`:
 the CLI looks up `[adapters.<name>.commands].auth-login` (or
@@ -667,12 +735,12 @@ it delegates to the adapter crate's built-in implementation.
 
 **Adapter built-ins:**
 
-| `--adapter`  | `login`                 | `logout`                | `status`              |
-| ------------ | ----------------------- | ----------------------- | --------------------- |
-| `axum`       | no-op (no remote auth)  | no-op                   | no-op                 |
-| `cloudflare` | `wrangler login`        | `wrangler logout`       | `wrangler whoami`     |
-| `fastly`     | `fastly profile create` | `fastly profile delete` | `fastly profile list` |
-| `spin`       | `spin cloud login`      | `spin cloud logout`     | `spin cloud info`     |
+| `--adapter`  | `login`                 | `logout`                | `status`                 |
+| ------------ | ----------------------- | ----------------------- | ------------------------ |
+| `axum`       | no-op (no remote auth)  | no-op                   | no-op                    |
+| `cloudflare` | `wrangler login`        | `wrangler logout`       | `wrangler whoami --json` |
+| `fastly`     | `fastly profile create` | `fastly profile delete` | `fastly profile list`    |
+| `spin`       | `spin cloud login`      | `spin cloud logout`     | `spin cloud info`        |
 
 **Per-project override** — pin to a script or a different binary in
 `edgezero.toml` (same precedence as `build` / `deploy` / `serve`
@@ -685,13 +753,342 @@ auth-status = "wrangler whoami --json"
 ```
 
 The native CLI must be on `PATH`; a missing binary surfaces with an
-install hint. A non-zero exit propagates with its stderr verbatim.
+install hint. A non-zero exit propagates with its stderr verbatim, except for
+Cloudflare's built-in `auth status`, which captures `wrangler whoami --json`
+(see [Machine-readable output](#machine-readable-output)).
 
 ::: tip Axum is local-only
 `auth --adapter axum` is intentionally a no-op — the native dev
 server reads secrets from process env vars (`EDGEZERO__SECRETS__<KEY>`),
 not from a remote auth provider.
 :::
+
+## Machine-readable output
+
+Nine commands accept `--format json` so that scripts and CI can gate on
+structured results instead of parsing log lines: `active-version`,
+`auth status`, `build`, `config gc`, `config validate`, `deploy`,
+`healthcheck`, `provision`, and `rollback`. `--format text` is the default and
+leaves each command's output exactly as it was, with two exceptions: `build`
+rejects a `--format` among its passthrough arguments, and Cloudflare's built-in
+`auth status` changed as described under `auth status` below.
+
+```bash
+edgezero healthcheck --adapter fastly --service-id "$SID" --version 7 \
+  --domain www.example.com --format json | jq -e '.ok'
+```
+
+`config diff` keeps its own `--format <unified|json|structured>` and its own
+JSON shape (`{ local_sha256, remote_sha256, added, removed, changed }`). It is
+not wrapped in the envelope described here.
+
+### Streams
+
+With `--format json`:
+
+- **stdout** holds exactly one JSON document, the envelope. It is
+  pretty-printed, ends with a newline, and is written once when the command
+  finishes.
+- **stderr** gets everything else: the human-readable output the command
+  prints in `text` mode (including `key=value` lines such as `version=<N>`),
+  progress and warnings, the output of child processes (`cargo`, `fastly`,
+  `wrangler`, `spin`, and manifest `[adapters.<name>.commands]`), and the final
+  error line.
+
+An **empty stdout** with a non-zero exit means no envelope was produced. That
+happens on command-line usage errors (clap reports them before `--format` is
+read), on the bundled binary's `config push` / `config diff` stubs, on a
+`build` that rejects a `--format` among its passthrough arguments (a non-zero
+exit, see [`build`](#results)), and on a crash. Treat it as a failure.
+
+`--help` is handled by clap before `--format` is read: it prints clap's text to
+stdout and exits `0`, with no envelope.
+
+With stdout closed (`>&-`), writes to it are silently dropped, so a command
+that succeeds still exits `0` with no envelope. Keep stdout open when you
+need the result.
+
+The routing relies on the EdgeZero logger (`edgezero_cli::init_cli_logger()`).
+A downstream CLI that installs a different logger, such as `simple_logger`,
+which writes every level to stdout, will put log lines on stdout and break the
+one-document rule.
+
+### The envelope
+
+```json
+{
+  "command": "healthcheck",
+  "error": null,
+  "ok": true,
+  "result": { "adapter": "fastly", "healthy": true, "status_code": 200 },
+  "schema_version": 1
+}
+```
+
+The `result` above is shortened; the full shape of each command's result is
+listed under [Results](#results).
+
+| Key              | Type           | Meaning                                                                                                                                                                                                                                                                                                                                      |
+| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version` | integer        | Version of the JSON surface. Currently `1`.                                                                                                                                                                                                                                                                                                  |
+| `command`        | string         | The command, spelled as typed: `active-version`, `auth status`, `build`, `config gc`, `config validate`, `deploy`, `healthcheck`, `provision`, `rollback`.                                                                                                                                                                                   |
+| `ok`             | boolean        | `true` exactly when the process exits `0`.                                                                                                                                                                                                                                                                                                   |
+| `result`         | object or null | Never null when `ok` is `true`. When `ok` is `false` it holds the partial result if the command still measured something (an unhealthy healthcheck, a partly failed `config gc`, an unauthenticated `auth status`, a `deploy` that failed after a version existed, a `provision` that failed after some steps ran), and is `null` otherwise. |
+| `error`          | object or null | `null` exactly when `ok` is `true`; otherwise `{ "message": string }`, the same message printed to stderr.                                                                                                                                                                                                                                   |
+
+Every key listed for a result is always present: an unknown value is `null`,
+never a missing key, and an empty list is `[]`. Durations are whole seconds in
+keys ending `_secs`. Enum-like values are lowercase `snake_case` strings. Key
+order is not part of the contract.
+
+**Exit codes** are the same in both formats: `0` on success, and non-zero on
+failure (`1` for the bundled `edgezero` binary, `2` for a CLI generated from the
+template). Branch on `ok` rather than on the specific non-zero code. In a
+generated CLI, `2` also means a usage error or an unsupported `config diff`;
+only the envelope tells them apart, and an empty stdout means there is none.
+In the bundled binary, a `1` with an empty stdout usually means a `build` that
+rejected a late `--format`.
+
+### Compatibility
+
+`schema_version` covers the envelope and every command's result.
+
+- **Not breaking, no version bump:** adding a key, adding `error.code`, making
+  a nullable key always non-null, adding a value to a string enum.
+- **Breaking, version bump:** removing or renaming a key, changing a key's type
+  or meaning, making a non-null key nullable, removing a value from a string
+  enum, or changing what `ok` / `result` mean.
+
+Consumers should ignore unknown keys, handle unknown enum values, and check
+`schema_version`.
+
+### Results
+
+Each table lists every key of a command's `result`. **Nullable** says whether
+the key can be `null` under schema version `1`; a key marked "no" never is.
+Every result except `config validate`'s also has a non-null `adapter` string.
+
+**`active-version`**
+
+| Key          | Type    | Nullable | Meaning                                             |
+| ------------ | ------- | -------- | --------------------------------------------------- |
+| `service_id` | string  | no       | The service queried.                                |
+| `version`    | integer | yes      | The active version; `null` when none is active yet. |
+
+**`auth status`**
+
+| Key     | Type   | Nullable | Meaning                                                         |
+| ------- | ------ | -------- | --------------------------------------------------------------- |
+| `state` | string | no       | `authenticated`, `unauthenticated`, or `not_applicable` (axum). |
+
+For Cloudflare, `state` is the `loggedIn` field of `wrangler whoami --json`;
+output without that field (for example from a Wrangler too old for `--json`),
+and `loggedIn: true` from a `wrangler` that exited non-zero, give
+`result: null`. This changes the text mode of the built-in probe too:
+
+- `auth status` exits non-zero (`1` for the bundled binary, `2` for a
+  generated CLI) when logged out, even though plain `wrangler whoami` exits `0`
+  there. Output without `loggedIn` also exits non-zero.
+- wrangler's output is captured, not echoed. A logged-in run prints
+  `[edgezero] wrangler is logged in as <email>` when wrangler reports an
+  `email`, and prints nothing otherwise (for example with API-token auth).
+- A logged-out result's error is a fixed message telling you to run
+  `wrangler login`. A failed probe's error quotes wrangler's exit status,
+  stdout and stderr, each cut to its first 400 characters. When stdout parsed
+  as the whoami JSON it is omitted, because it carries account details.
+
+For the other adapters, and for a manifest `auth-status` override (which keeps
+the old behaviour), `state` reflects the probe command's exit status only (the
+probes are listed under [Adapter built-ins](#edgezero-auth)): `authenticated` means the
+probe exited `0`, not that a token was checked, and `fastly profile list` only
+lists saved profiles. `unauthenticated` gives `ok: false` with the result
+present. A missing native CLI gives `result: null`.
+
+**`build`**
+
+| Key        | Type   | Nullable | Meaning                                                                                                              |
+| ---------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------- |
+| `artifact` | string | yes      | The built file's path; `null` when a manifest `commands.build` override ran or the adapter does not track it (axum). |
+
+`--format` must come before the first passthrough argument. A `--format` (or
+`--format=…`) among the passthrough arguments is rejected with a non-zero exit
+(see **Exit codes** above) rather than forwarded to the build command; stdout
+is empty unless `--format json` also came before the passthrough arguments.
+This includes `build --adapter <name> -- --format json`: `build` cannot forward
+a `--format`.
+
+**`deploy`**
+
+| Key              | Type    | Nullable | Meaning                                                                                                                  |
+| ---------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `service_id`     | string  | yes      | The service the deploy targeted (see below), else `--service-id` as passed, else `null`.                                 |
+| `staging`        | boolean | no       | Whether `--staging` was passed.                                                                                          |
+| `version`        | integer | yes      | The version the deploy created, staged or activated (see below); `null` when none is known.                              |
+| `version_state`  | string  | yes      | `published`, `draft` or `unknown` (see below). `null` exactly when `version` is.                                         |
+| `package_sha256` | string  | yes      | The verified package's SHA-256 for a managed Fastly deploy (the text output's `package-sha256=` line); `null` otherwise. |
+
+A Fastly deploy takes one of two paths:
+
+- **Managed** (any `--staging`, any `--application-release`, or an app that
+  declares stores): `service_id` is the id the deploy used: `--service-id`,
+  else the release's `fastly.toml` `service_id`, else `FASTLY_SERVICE_ID`.
+  `version` is the staged or activated version.
+- **Legacy** (a store-free production deploy without `--application-release`,
+  run by a manifest `deploy` command or the built-in `fastly compute deploy`):
+  only `--service-id` is read, so a deploy that relies on `FASTLY_SERVICE_ID`
+  reports `service_id: null` and `version: null`. With `--service-id`,
+  `version` is the activated version.
+
+`--application-release` is not echoed in the result.
+
+`version_state` means:
+
+- `published`: the version is live on the deploy's target. It is the active
+  version for a production deploy, or the active staging version for
+  `--staging`.
+- `draft`: the deploy's target draft, which Fastly still shows as unlocked,
+  inactive and not staged.
+- `unknown`: EdgeZero could not confirm whether the version is published.
+  Either staging or activation was attempted, or the readback found the
+  version locked, published only to the other target, or missing from the list,
+  or the read failed. A legacy reported version that could not be verified
+  active is also `unknown`.
+
+A deploy that fails can still have changed the service, so check `result`, not
+only `ok`, before assuming nothing was deployed:
+
+- A managed deploy that fails after creating its draft gives `ok: false` with
+  the result present: `version` is that draft. If staging or activation was
+  attempted, `version_state` is `unknown` (the request may have committed
+  before failing). Otherwise EdgeZero reads the version back from Fastly and
+  reports it as defined above. `published` here means another actor published
+  it to this deploy's target. The readback runs only under `--format json`,
+  so text mode makes no extra provider call.
+- A legacy deploy that went live but whose version could not be resolved gives
+  `ok: false` with the result present and `version: null`. When the deploy
+  command reported a version that could not be verified active, `version` is
+  that version with `version_state: unknown`.
+- `result: null` means EdgeZero has no version to report. A deploy command
+  that failed, or a clone request whose response could not be read, may still
+  have changed the service.
+
+**`healthcheck`**
+
+| Key                | Type    | Nullable | Meaning                                                                                                                                             |
+| ------------------ | ------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `service_id`       | string  | no       | The service probed.                                                                                                                                 |
+| `domain`           | string  | no       | The probed domain.                                                                                                                                  |
+| `path`             | string  | no       | The probed path.                                                                                                                                    |
+| `version`          | integer | no       | The version under test.                                                                                                                             |
+| `staging`          | boolean | no       | Whether the staging IP was probed.                                                                                                                  |
+| `staging_ip`       | string  | yes      | The resolved staging IP; `null` for a production probe.                                                                                             |
+| `healthy`          | boolean | no       | Whether the probe passed.                                                                                                                           |
+| `status_code`      | integer | yes      | The last HTTP status any probe received; `null` if none did, or if the last parsed status was curl's `000`.                                         |
+| `attempts`         | integer | no       | The number of probes actually made.                                                                                                                 |
+| `version_verified` | boolean | no       | `true` when the version was confirmed active before and after the probe: a healthy production probe with `FASTLY_API_TOKEN` set. Otherwise `false`. |
+
+An unhealthy probe gives `ok: false` with the result present. A failure that
+leaves no probe result gives `result: null`: a version check before the probe,
+or the after-probe version check of a healthy production probe (another version
+went active during the probe).
+
+A transport failure (curl exiting non-zero) does not reset `status_code`: `503`
+then a connection error reports `503`. curl's `000` does, giving `null`; the
+text output prints that as `status-code=0`, as before.
+
+A missing `curl` is a transport failure on every attempt, not a missing
+result: the probe reports `healthy: false`, `status_code: null` and the
+attempts it made, and `error.message` says `curl` was not found.
+
+**`rollback`**
+
+| Key              | Type    | Nullable | Meaning                                                          |
+| ---------------- | ------- | -------- | ---------------------------------------------------------------- |
+| `service_id`     | string  | no       | The service rolled back.                                         |
+| `staging`        | boolean | no       | Whether a staged version was deactivated.                        |
+| `version`        | integer | no       | The version rolled back from, or the staged version deactivated. |
+| `rolled_back_to` | integer | yes      | The re-activated version; `null` for `--staging`.                |
+
+**`provision`**
+
+| Key       | Type    | Nullable | Meaning                                                                                 |
+| --------- | ------- | -------- | --------------------------------------------------------------------------------------- |
+| `dry_run` | boolean | no       | Whether `--dry-run` was passed.                                                         |
+| `local`   | boolean | no       | Whether `--local` was passed: the entries describe local files, not platform resources. |
+| `entries` | array   | no       | One entry per step, in order.                                                           |
+
+Each entry:
+
+| Key              | Type   | Nullable | Meaning                                                                                                                                                                                                  |
+| ---------------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `action`         | string | no       | `created`, `already_present`, `would_create`, `not_applicable`, or `note`. `not_applicable`: provision has nothing to do for the store (the platform manages it, or the message describes manual setup). |
+| `store`          | object | yes      | `{ kind, logical, platform }`; `null` for an adapter-level note.                                                                                                                                         |
+| `store.kind`     | string | no       | `config`, `kv`, or `secrets`.                                                                                                                                                                            |
+| `store.logical`  | string | no       | The manifest id.                                                                                                                                                                                         |
+| `store.platform` | string | no       | The platform name the runtime resolves.                                                                                                                                                                  |
+| `message`        | string | no       | The line `text` mode prints. It may span several lines and is meant for people, not parsing.                                                                                                             |
+
+A dry run's `would_create` pairs with a real run's `created` or
+`already_present`. The Spin dry run reports the plan without checking the
+current state, so a label that is already present still shows `would_create`.
+Cloudflare reports a namespace restored from the tracked
+`[adapters.cloudflare.deployed]` id, or a local id it will not promote, as
+`already_present`: no namespace is created.
+
+With `--local`, every entry is a `note` with `store: null`, one per step line
+the text output prints. For `--local --dry-run` those are the preview's
+"would …" step lines; the per-file diff that follows them stays in the
+preview, which goes to stderr under `--format json`.
+
+A provision keeps the entries that ran when it fails after them, with
+`ok: false`, in two cases: the adapter reported a partial failure (Cloudflare
+cloud provision, after it created or restored a namespace), or the
+`edgezero.toml` writeback failed. Identifiers already created are written to
+`edgezero.toml` before the error is reported. Other adapter failures give
+`result: null`, as text mode prints no step lines for them.
+
+**`config gc`**
+
+| Key                 | Type    | Nullable | Meaning                                                                                                                               |
+| ------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `store`             | object  | no       | `{ logical, platform, id }`. `id`, the platform's store id, is nullable.                                                              |
+| `dry_run`           | boolean | no       | `true` unless `--yes` was passed.                                                                                                     |
+| `older_than_secs`   | integer | yes      | The `--older-than` window; `null` without `--older-than`.                                                                             |
+| `summary`           | object  | no       | The counts `entries`, `roots`, `referenced_chunks`, `orphans_planned`, `generations_planned`, `orphans_too_recent`, and `unprovable`. |
+| `kept_roots`        | array   | no       | The retained root keys.                                                                                                               |
+| `planned_deletions` | array   | no       | `{ key, age_secs }` for each planned delete.                                                                                          |
+| `deleted`           | integer | yes      | Entries deleted; `null` on a dry run, and `0` for a real run with nothing to reclaim.                                                 |
+| `failed`            | array   | no       | Keys whose delete failed.                                                                                                             |
+| `stranded`          | array   | no       | Keys left in a generation that lost a sibling to a confirmed delete. Remove these by hand.                                            |
+| `uncertain`         | array   | no       | Keys whose delete outcome is unknown; a re-run may reclaim them.                                                                      |
+| `warnings`          | array   | no       | Warnings about the store's contents.                                                                                                  |
+
+If any delete failed, the command gives `ok: false` with the result present,
+and `error.message` carries the recovery commands. A key whose delete failed
+is listed in `failed` and also in `stranded` or `uncertain`, with the rest of
+its generation: the arrays overlap.
+
+**`config validate`**
+
+| Key              | Type    | Nullable | Meaning                                                                                                     |
+| ---------------- | ------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `mode`           | string  | no       | `raw` for the bundled binary, `typed` for a generated CLI, `bindings` for `--adapter` / `--store-bindings`. |
+| `manifest`       | string  | no       | The validated manifest.                                                                                     |
+| `app_config`     | string  | yes      | The app-config file `raw` and `typed` read and require; `null` for `bindings`.                              |
+| `app_name`       | string  | yes      | The app name from the manifest; `null` for `bindings`.                                                      |
+| `store_bindings` | string  | yes      | The validated native store bindings file; `null` unless `bindings`.                                         |
+| `strict`         | boolean | no       | Whether `--strict` was passed (always `false` for `bindings`, which rejects it).                            |
+
+A validation failure gives `ok: false` and `result: null`, with the first
+failing check in `error.message`.
+
+### Schema changelog
+
+- **1**: initial version. Before its first release, v1 was narrowed:
+  `provision.entries[].action` lost `updated` / `would_update`, and
+  `store.logical` became non-null. It also gained `provision.local` and the
+  `config validate` `bindings` mode (`store_bindings`, with `app_config` and
+  `app_name` nullable).
 
 ## Environment Variables
 

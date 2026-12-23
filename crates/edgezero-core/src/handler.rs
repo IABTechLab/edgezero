@@ -80,7 +80,6 @@ mod tests {
     use crate::body::Body;
     use crate::http::{Method, StatusCode, request_builder};
     use crate::params::PathParams;
-    use futures::executor::block_on;
 
     fn ctx() -> RequestContext {
         let request = request_builder()
@@ -91,43 +90,40 @@ mod tests {
         RequestContext::new(request, PathParams::default())
     }
 
-    #[test]
-    fn into_handler_wraps_closure_and_call_runs_it() {
-        async fn ok(_ctx: RequestContext) -> Result<&'static str, EdgeError> {
-            Ok("hi")
-        }
-        let handler = ok.into_handler();
-        let response = block_on(handler.call(ctx())).expect("ok response");
-        assert_eq!(response.status(), StatusCode::OK);
-        // Prove the closure's return value actually flowed through
-        // `into_response` — not just that *some* default-OK response came
-        // back. A bridge that dropped the body would still be status 200.
-        assert_eq!(response.body().as_bytes(), Some(&b"hi"[..]));
-    }
+    #[tokio::test]
+    async fn into_handler_wraps_closure_and_preserves_outcomes() {
+        for (case, outcome) in [("success", Ok("hi")), ("error", Err("boom"))] {
+            let handler = move |_ctx: RequestContext| async move {
+                outcome.map_err(|message| EdgeError::internal(anyhow::anyhow!(message)))
+            };
+            assert_eq!(
+                DynHandler::introspection_needs(&handler),
+                IntrospectionNeeds::default(),
+                "{case}: ordinary handlers report default introspection needs",
+            );
+            assert!(
+                !IntrospectionNeeds::default().any(),
+                "{case}: no introspection needs"
+            );
 
-    #[test]
-    fn call_propagates_handler_error() {
-        async fn boom(_ctx: RequestContext) -> Result<&'static str, EdgeError> {
-            // `EdgeError::internal` takes `E: Into<anyhow::Error>`; a bare
-            // `&str` does not satisfy that bound, so wrap with `anyhow!`.
-            Err(EdgeError::internal(anyhow::anyhow!("boom")))
+            match (outcome, handler.into_handler().call(ctx()).await) {
+                (Ok(expected), Ok(response)) => {
+                    assert_eq!(response.status(), StatusCode::OK, "{case}: status");
+                    assert_eq!(
+                        response.body().as_bytes(),
+                        Some(expected.as_bytes()),
+                        "{case}: body"
+                    );
+                }
+                (Err(_), Err(error)) => {
+                    assert_eq!(
+                        error.status(),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "{case}: status"
+                    );
+                }
+                _ => panic!("{case}: unexpected handler outcome"),
+            }
         }
-        let handler = boom.into_handler();
-        let Err(error) = block_on(handler.call(ctx())) else {
-            panic!("expected error");
-        };
-        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn fn_handler_reports_default_introspection_needs() {
-        // A plain closure handler uses the blanket `DynHandler` impl, which must
-        // report no introspection needs. (`&str: IntoResponse` satisfies the bound.)
-        let handler = |_ctx: RequestContext| async { Ok::<&'static str, EdgeError>("ok") };
-        assert_eq!(
-            DynHandler::introspection_needs(&handler),
-            IntrospectionNeeds::default()
-        );
-        assert!(!IntrospectionNeeds::default().any());
     }
 }

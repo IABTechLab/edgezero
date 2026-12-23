@@ -915,7 +915,7 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, [0, 255, 1]);
         fixture.seed("state", key, b"").await;
-        assert!(
+        assert_eq!(
             client
                 .execute(
                     Method::GET,
@@ -928,8 +928,8 @@ mod tests {
                 .await
                 .unwrap()
                 .body
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            b""
         );
         assert_eq!(fixture.value("state", key).await.unwrap(), b"");
         let requests = fixture.requests().await;
@@ -944,6 +944,21 @@ mod tests {
         );
         assert_eq!(requests[0].connection, requests[1].connection);
         assert!(requests[0].target.contains("%2B"));
+
+        assert_eq!(read(&fixture, 1).await.expect("missing key"), None);
+        for status in [201, 204, 206, 302, 500] {
+            let invalid = Fixture::new(vec![Reply::response(
+                status,
+                "application/octet-stream",
+                b"",
+            )])
+            .await;
+            assert_eq!(
+                read(&invalid, 10).await,
+                Err(PreparationError::Malformed),
+                "unexpected status {status}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1018,21 +1033,6 @@ mod tests {
         )])
         .await;
         assert_eq!(read(&fixture, 100).await, Err(PreparationError::SizeLimit));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn misses_are_distinct_from_empty_and_bad_statuses() {
-        let missing_fixture = Fixture::new(vec![]).await;
-        assert_eq!(read(&missing_fixture, 1).await.unwrap(), None);
-        for status in [201, 204, 206, 302, 500] {
-            let fixture = Fixture::new(vec![Reply::response(
-                status,
-                "application/octet-stream",
-                b"",
-            )])
-            .await;
-            assert_eq!(read(&fixture, 10).await, Err(PreparationError::Malformed));
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]

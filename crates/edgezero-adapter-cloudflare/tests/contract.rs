@@ -7,6 +7,10 @@
 
 #[cfg(all(test, feature = "cloudflare", target_arch = "wasm32"))]
 #[path = "../src/test_runtime.rs"]
+#[expect(
+    dead_code,
+    reason = "the contract tests do not use the rejecting context the crate's own tests share"
+)]
 mod test_runtime;
 
 // Compile-time check: CloudflareSecretStore implements SecretStore.
@@ -246,7 +250,7 @@ mod tests {
             } else {
                 let mut response = result.expect("detached response");
                 assert_eq!(response.status_code(), 400);
-                assert!(!response.bytes().await.expect("error body").is_empty());
+                assert_ne!(response.bytes().await.expect("error body"), b"");
                 let notification = terminal_receiver.next();
                 let timeout = worker::Delay::from(Duration::from_secs(1));
                 pin_mut!(notification, timeout);
@@ -437,6 +441,50 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn approved_config_diagnostics_stay_private_after_conversion() {
+        use edgezero_core::config_diagnostics::contract_fixture::{self, CANARY, EXPLANATION};
+        #[edgezero_core::action]
+        async fn refused() -> Result<Response, EdgeError> {
+            Err(contract_fixture::extraction_error()
+                .await
+                .expect("extraction failure"))
+        }
+        struct TestApp;
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "test uses default application metadata"
+        )]
+        impl Hooks for TestApp {
+            fn routes() -> Result<RouterService, EdgeError> {
+                Ok(RouterService::builder().get("/config", refused).build())
+            }
+        }
+        let error = contract_fixture::extraction_error()
+            .await
+            .expect("extraction failure");
+        assert_eq!(error.validation_diagnostics().len(), 1);
+        assert!(error.operator_message().contains(EXPLANATION));
+        let app = App::build::<TestApp>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
+            .expect("application");
+        let (env, ctx, _promises, _timers) = recording_context();
+        let req = cf_request(CfMethod::Get, "/config", None);
+        let mut response = CloudflareService::new(&app)
+            .dispatch(req, env, ctx)
+            .await
+            .expect("worker response");
+        assert_eq!(response.status_code(), 503);
+        assert_eq!(
+            response.headers().get("retry-after").expect("header"),
+            Some("60".to_owned())
+        );
+        let body = response.text().await.expect("body");
+        assert!(body.contains("config_out_of_date"));
+        for hidden in [CANARY, EXPLANATION, "implementation_unavailable"] {
+            assert!(!body.contains(hidden));
+        }
+    }
+
+    #[wasm_bindgen_test]
     async fn after_response_runs_through_service_and_prebuilt_dispatch() {
         static COMPLETED: AtomicUsize = AtomicUsize::new(0);
         #[edgezero_core::action]
@@ -498,7 +546,6 @@ mod tests {
             started_early: AtomicUsize,
         }
         struct DropProbe(Arc<State>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for DropProbe {
             fn drop(&mut self) {
                 self.0.cancelled.fetch_add(1, Ordering::SeqCst);
@@ -587,7 +634,6 @@ mod tests {
     #[wasm_bindgen_test]
     async fn after_response_owns_fresh_outbound_scope_and_aborts_timed_out_fetch() {
         struct FetchProbe(JsValue);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for FetchProbe {
             fn drop(&mut self) {
                 let restore = Reflect::get(&self.0, &JsValue::from_str("restore"))
@@ -1748,10 +1794,6 @@ mod tests {
 
         struct DropSignal(Arc<AtomicUsize>);
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -2634,3 +2676,27 @@ mod native_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+mod timing_tests {
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn request_timing_clock_handle_and_attachment_work_on_runtime() {
+        super::request_timing_tests::clock_handle_and_attachment_work_on_runtime();
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn request_timing_clock_advances_in_browser_harness() {
+        use worker::Date;
+
+        let deadline = Date::now().as_millis().saturating_add(2_000_u64);
+        super::request_timing_tests::clock_advances_on_local_runtime(|| {
+            Date::now().as_millis() >= deadline
+        });
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "cloudflare", target_arch = "wasm32"))]
+#[path = "../../edgezero-core/tests/support/request_timing.rs"]
+mod request_timing_tests;

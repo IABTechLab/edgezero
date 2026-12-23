@@ -19,6 +19,10 @@
 mod fallback_tcp;
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test harness runs `cargo` with inherited stdio to show build output; the `--format json` stdout policy does not apply"
+)]
 mod tests {
     use std::env;
     use std::fs;
@@ -66,8 +70,7 @@ mod tests {
             .args(["target", "list", "--installed"])
             .current_dir(project)
             .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default()
+            .map_or_default(|out| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// Run the generated `scaffold-probe-cli` with `args` in `project`.
@@ -78,6 +81,45 @@ mod tests {
             .current_dir(project)
             .status()
             .unwrap_or_else(|err| panic!("run generated CLI with {args:?}: {err}"))
+    }
+
+    fn assert_runtime_config_rejected(project: &Path) {
+        // The generated CLI inherits shared typed validation, including failures
+        // before manifest access. A missing manifest also prevents real provider
+        // calls if this validation regresses.
+        for command in ["push", "diff"] {
+            for adapter in ["axum", "cloudflare", "fastly"] {
+                let output = Command::new(env!("CARGO"))
+                    .args([
+                        "run",
+                        "-p",
+                        "scaffold-probe-cli",
+                        "--quiet",
+                        "--",
+                        "config",
+                        command,
+                        "--adapter",
+                        adapter,
+                        "--manifest",
+                        "missing-manifest.toml",
+                        "--runtime-config",
+                        "missing-runtime.toml",
+                    ])
+                    .current_dir(project)
+                    .output()
+                    .expect("run generated config command");
+                let diagnostic = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(output.status.code(), Some(2_i32), "{diagnostic}");
+                assert!(
+                    diagnostic.contains(&format!("--runtime-config is only supported with --adapter spin (got `--adapter {adapter}`)")),
+                    "{diagnostic}"
+                );
+            }
+        }
     }
 
     fn assert_cargo_success(project: &Path, args: &[&str], expectation: &str) {
@@ -305,6 +347,17 @@ mod tests {
             "generated workspace should pass `edgezero config validate --strict`",
         );
 
+        // Cargo's own lints sit outside `-D warnings`; deny them here so the
+        // host and wasm checks below fail on the unused dependencies Cargo
+        // reports. Cargo skips `[dev-dependencies]`, so an unused
+        // dev-dependency still passes.
+        let root_manifest = project.join("Cargo.toml");
+        let mut manifest = fs::read_to_string(&root_manifest).expect("read generated Cargo.toml");
+        manifest.push_str(
+            "\n[workspace.lints.cargo]\nunused_dependencies = \"deny\"\nunused_workspace_dependencies = \"deny\"\n",
+        );
+        fs::write(&root_manifest, manifest).expect("deny Cargo's unused-dependency lints");
+
         assert_cargo_success(
             &project,
             &["fmt", "--all", "--", "--check"],
@@ -353,6 +406,8 @@ mod tests {
             run_scaffold_probe(&project, &["config", "gc", "--help"]).success(),
             "generated typed CLI should parse `config gc --help`",
         );
+
+        assert_runtime_config_rejected(&project);
 
         // Per-adapter wasm targets: where target-gated template code lives
         // (entrypoint signatures, macro-generated unsafe exports).

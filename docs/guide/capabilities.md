@@ -218,7 +218,7 @@ An acquisition owner cancels any stream that arrives after abandonment. Cancel-p
 rejections are consumed without publishing provider diagnostics. Ready reads check the
 application clock before and after each pull and yield to the task queue every 16 chunks.
 Bounded KV reads require `FinalizationRegistry` and fail before provider dispatch without it.
-Generated/demo Workers explicitly enable `enable_weak_ref`; GC timing remains nondeterministic,
+Generated/demo Workers get it from their compatibility date (older dates need `enable_weak_ref`); GC timing remains nondeterministic,
 not part of the payload charge. See [Workers compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
 Opaque KV buffering, JS wrapper/GC retention and host teardown remain unqualified.
 
@@ -345,6 +345,11 @@ terminal report. The boundaries remain `BestEffort` because none proves end-clie
 Provider-owned buffering, SDK allocations, and bytes beyond each stated acceptance boundary are
 not included. These limitations block whole-response-lifetime certification.
 
+Delivery compression is a request extension, not a manifest capability, so it has no row in this
+matrix. Only Fastly advertises `DeliveryCompressionSupport::GzipBrotli`; Axum, Cloudflare and Spin
+report `Unavailable`, so applications keep their own encoder there. See
+[Fastly delivery compression](./adapters/fastly.md#delivery-compression).
+
 ## After-Response Task Matrix
 
 | Capability             | Axum               | Cloudflare         | Fastly             | Spin        |
@@ -411,6 +416,7 @@ so CPU-bound or blocking work overruns it.
 | `outbound-deadlines`                    | Native                            | BestEffort⁸                       | BestEffort¹                         | BestEffort⁸                       |
 | `outbound-failure-diagnostics`          | BestEffort                        | BestEffort                        | Native                              | Native                            |
 | `outbound-image-optimizer`              | Unsupported                       | Unsupported                       | BestEffort[^native-image-optimizer] | Unsupported                       |
+| `outbound-public-destination`           | Native                            | Unsupported                       | Unsupported                         | Unsupported                       |
 | `outbound-redirect-following`           | Native                            | Native                            | Native                              | Native                            |
 | `outbound-flexible-phase-budget`        | Native                            | Native                            | Native                              | BestEffort⁵                       |
 | `streamed-upload-deadlines`             | Native                            | BestEffort⁸                       | BestEffort²                         | BestEffort⁸                       |
@@ -507,11 +513,13 @@ a separate measured policy decision. Native Image Optimizer dispatch remains syn
 Cold backend registration can still delay dispatch; synchronous provider work and SDK cleanup
 remain non-preemptible. Progress is cooperative, not autonomous during application CPU work,
 and does not establish hosted isolation.
-Local error-preserving readiness and bounded subsequent reads require the explicitly selected
-[Viceroy repair](https://github.com/IABTechLab/edgezero/blob/main/patches/viceroy/README.md);
-stock Viceroy 0.22.0, like 0.21.0, both loses source errors and can report empty frames as ready even though
-the SDK read skips them and waits again. A stock-runtime read after fresh readiness can therefore
-block past the deadline or cutoff; it does not establish the bounded-read guarantee.
+Local bounded readiness requires the explicitly selected
+[Viceroy repair](https://github.com/IABTechLab/edgezero/blob/main/patches/viceroy/README.md).
+Stock Viceroy 0.23.0 keeps source errors and no longer reports empty frames as ready, but its
+readiness poll keeps polling a live source through empty frames, or through compressed input that
+decodes to nothing yet, without yielding. While such a source stays ready, the deadline, the
+cutoff and sibling exchanges cannot run, so a stock-runtime wait does not establish the
+bounded-read guarantee.
 Hosted runtime behavior and resource ownership remain unqualified, so support stays BestEffort.
 
 ⁵ Spin's host may reject phase
@@ -711,6 +719,13 @@ need a build-time destination list. Fastly creates deterministic dynamic backend
 canonical target. Axum applies the same manifest validation even though the native client does
 not require provider host registration.
 
+## Public Outbound Destinations
+
+`outbound-public-destination` covers per-request destination filtering by the built-in
+Axum transport. Fastly, Cloudflare and Spin cannot inspect the resolved destination in
+the guest and reject requests that select the option with `not_implemented` (501).
+See [Public Outbound Destinations](/guide/proxying#public-outbound-destinations).
+
 ## Client Identities
 
 `outbound-client-identity` covers presenting a declared TLS client certificate on outbound
@@ -735,6 +750,10 @@ Each `OutboundRequest` owns independent limits:
 | `max_brotli_window_bits`     | Brotli stream header checked before decoder allocation                                                      | 24                       |
 | `max_decoder_bytes`          | Pinned policy charge for Brotli/gzip/deflate decoder state                                                  | 32 MiB                   |
 | `max_chunk_bytes`            | Maximum emitted item size after decoding or passthrough                                                     | Unset                    |
+
+`max_brotli_window_bits` accepts 10 to 30, but the pinned Brotli decoder is strict (RFC 7932).
+A stream whose window exceeds 24 bits never decodes: within the limit it fails as
+`Decode(Brotli)`, so values from 25 to 30 decode nothing that 24 does not.
 
 Request upload overflow is `EdgeError::PayloadTooLarge` with typed `OutboundUpload` origin;
 inbound reader overflow carries `Inbound` instead. Buffered uploads over their cap reject

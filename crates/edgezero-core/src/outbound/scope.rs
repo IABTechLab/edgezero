@@ -301,7 +301,6 @@ impl fmt::Debug for OutboundScopeOwner {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for OutboundScopeOwner {
     #[inline]
     fn drop(&mut self) {
@@ -472,7 +471,6 @@ impl OutboundScope {
 
     /// Runs an already-owned provider task with scope/progress activation, without registering
     /// another cancellation root. Pending handles and batch producers own that registration.
-    #[must_use]
     #[inline]
     pub fn run<T>(
         &self,
@@ -703,7 +701,6 @@ impl<T: 'static> fmt::Debug for Revocable<T> {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl<T: 'static> Drop for Revocable<T> {
     fn drop(&mut self) {
         self.revoke();
@@ -717,7 +714,6 @@ impl Cleanup {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for WakeOnDrop {
     fn drop(&mut self) {
         if let Some(waiting) = self.0.take() {
@@ -726,7 +722,6 @@ impl Drop for WakeOnDrop {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for Provisional {
     fn drop(&mut self) {
         if self.armed
@@ -757,14 +752,12 @@ impl<T: 'static> Root for Node<T> {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for RestoreCurrent {
     fn drop(&mut self) {
         CURRENT.with(|current| current.replace(self.0.take()));
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for RestoreActive<'_> {
     fn drop(&mut self) {
         self.0.set(false);
@@ -839,7 +832,6 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use futures::executor::block_on;
     use futures_util::future::{pending, poll_fn};
     use futures_util::task::{ArcWake, waker};
 
@@ -894,7 +886,6 @@ mod tests {
         static WAKE_ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for DropAction {
         fn drop(&mut self) {
             if let Some(action) = self.0.take() {
@@ -903,7 +894,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for WakeAction {
         fn drop(&mut self) {
             let action = DROP_ACTION.with(|stored| stored.borrow_mut().take());
@@ -973,7 +963,6 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Release {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -1118,8 +1107,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn closing_owner_releases_unpolled_owned_future() {
+    #[tokio::test]
+    async fn closing_owner_releases_unpolled_owned_future() {
         let owner = OutboundScopeOwner::callback();
         let scope = owner.with(capture);
         let releases = Rc::new(Cell::new(0_usize));
@@ -1136,10 +1125,7 @@ mod tests {
             1,
             "close must not wait for polling or handle drop"
         );
-        assert!(matches!(
-            block_on(retained),
-            Err(EdgeError::Internal { .. })
-        ));
+        assert!(matches!(retained.await, Err(EdgeError::Internal { .. })));
         assert_eq!(releases.get(), 1);
     }
 
@@ -1818,8 +1804,8 @@ mod tests {
         assert!(retained.is_revoked());
     }
 
-    #[test]
-    fn dropping_unhanded_response_closes_precreated_unpolled_body_work() {
+    #[tokio::test]
+    async fn dropping_unhanded_response_closes_precreated_unpolled_body_work() {
         let owner = OutboundScopeOwner::response_body();
         let scope = owner.scope();
         let releases = Rc::new(Cell::new(0_usize));
@@ -1839,10 +1825,7 @@ mod tests {
         drop(response);
         assert_eq!(releases.get(), 1);
         assert!(matches!(scope.check(), Err(EdgeError::Internal { .. })));
-        assert!(matches!(
-            block_on(retained),
-            Err(EdgeError::Internal { .. })
-        ));
+        assert!(matches!(retained.await, Err(EdgeError::Internal { .. })));
     }
 
     #[test]

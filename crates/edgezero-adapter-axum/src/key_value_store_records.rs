@@ -9,18 +9,22 @@ use edgezero_core::record_store::{
     Record, RecordBinding, RecordGeneration, RecordPage, RecordPartition, RecordWrite,
     RecordWriteMode, RecordWriteOutcome,
 };
-use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableError};
+use redb::{Legacy, ReadableDatabase as _, ReadableTable as _, TableDefinition, TableError};
 use serde::{Deserialize, Serialize};
 
 use super::PersistentKvStore;
 
 const ROWS: TableDefinition<&str, RecordRow<'static>> = TableDefinition::new("edgezero-records-v1");
+/// The row table as releases before redb 5 encoded it, opened only to recognize such a file.
+const LEGACY_ROWS: TableDefinition<&str, LegacyRecordRow<'static>> =
+    TableDefinition::new("edgezero-records-v1");
 const STATE: TableDefinition<&str, (u64, &str, u32)> =
     TableDefinition::new("edgezero-records-state-v1");
 const STATE_KEY: &str = "state";
 pub(super) const FORMAT: &str = "redb-records-v1";
 
 type RecordRow<'row> = (&'row [u8], Option<&'row str>, u64, Option<u128>);
+type LegacyRecordRow<'row> = (&'row [u8], Option<Legacy<&'row str>>, u64, Option<u128>);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +55,9 @@ pub(super) fn initialize(store: &PersistentKvStore) -> Result<(), KvError> {
     let rows_exist = match read.open_table(ROWS) {
         Ok(_) => true,
         Err(TableError::TableDoesNotExist(_)) => false,
+        Err(TableError::TableTypeMismatch(_)) if read.open_table(LEGACY_ROWS).is_ok() => {
+            return Err(upgrade_required());
+        }
         Err(_) => return Err(KvError::Unavailable),
     };
     let state_exists = match read.open_table(STATE) {
@@ -99,6 +106,10 @@ pub(super) fn initialize(store: &PersistentKvStore) -> Result<(), KvError> {
 
 fn invalid(message: &str) -> KvError {
     KvError::Validation(message.to_owned())
+}
+
+fn upgrade_required() -> KvError {
+    KvError::Internal(super::RecordsUpgradeRequired.into())
 }
 
 fn validate_partition(
@@ -399,7 +410,7 @@ pub(super) fn page(
         .open_table(ROWS)
         .map_err(|_error| KvError::Unavailable)?;
     let mut range = match after.as_deref() {
-        Some(position) => table.range::<&str>((Bound::Excluded(position), Bound::Unbounded)),
+        Some(position) => table.range((Bound::Excluded(position), Bound::Unbounded)),
         None => table.range(prefix..),
     }
     .map_err(|_error| KvError::Unavailable)?;
@@ -524,12 +535,12 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn ordinary_overwrite_shares_row_clears_metadata_and_invalidates_generation() {
+    #[tokio::test]
+    async fn ordinary_overwrite_shares_row_clears_metadata_and_invalidates_generation() {
         let dir = tempfile::tempdir().expect("should create directory");
         let kv = open(&dir.path().join("records.redb"));
         let records = kv.require_records().expect("should require records");
-        block_on(async {
+        {
             assert_eq!(
                 records
                     .insert(
@@ -580,17 +591,17 @@ mod tests {
                 kv.get_bytes("a/key").await.expect("should read ordinary"),
                 Some(Bytes::from_static(b"two"))
             );
-        });
+        };
     }
 
-    #[test]
-    fn generation_history_survives_delete_and_reopen() {
+    #[tokio::test]
+    async fn generation_history_survives_delete_and_reopen() {
         let dir = tempfile::tempdir().expect("should create directory");
         let path = dir.path().join("records.redb");
         let old = {
             let kv = open(&path);
             let records = kv.require_records().expect("should require records");
-            block_on(async {
+            {
                 kv.put_bytes("a/key", Bytes::from_static(b"one"))
                     .await
                     .expect("should write");
@@ -602,11 +613,11 @@ mod tests {
                     .generation;
                 records.delete("a/key").await.expect("should delete");
                 old
-            })
+            }
         };
         let kv = open(&path);
         let records = kv.require_records().expect("should require records");
-        block_on(async {
+        {
             kv.put_bytes("a/key", Bytes::from_static(b"two"))
                 .await
                 .expect("should recreate");
@@ -634,15 +645,15 @@ mod tests {
                     .expect("should reject stale token"),
                 RecordWriteOutcome::PreconditionFailed
             );
-        });
+        };
     }
 
-    #[test]
-    fn record_and_global_pages_have_complete_separate_continuation() {
+    #[tokio::test]
+    async fn record_and_global_pages_have_complete_separate_continuation() {
         let dir = tempfile::tempdir().expect("should create directory");
         let kv = open(&dir.path().join("records.redb"));
         let records = kv.require_records().expect("should require records");
-        block_on(async {
+        {
             for key in ["a/one", "a/two", "b/three", "b/four"] {
                 kv.put_bytes(key, Bytes::from_static(b"value"))
                     .await
@@ -692,7 +703,7 @@ mod tests {
             }
             global_keys.sort();
             assert_eq!(global_keys, vec!["a/one", "a/two", "b/four", "b/three"]);
-        });
+        };
     }
 
     #[test]
@@ -727,11 +738,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn public_handle_shared_record_contract() {
+    #[tokio::test]
+    async fn public_handle_shared_record_contract() {
         let dir = tempfile::tempdir().expect("should create directory");
         let kv = open(&dir.path().join("records.redb"));
-        block_on(assert_record_contract(&kv, "a/"));
+        assert_record_contract(&kv, "a/").await;
     }
 
     fn race(kv: &KvHandle, mode: RecordWriteMode) -> Vec<RecordWriteOutcome> {
@@ -764,8 +775,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn independent_writers_have_one_add_and_one_cas_winner() {
+    #[tokio::test]
+    async fn independent_writers_have_one_add_and_one_cas_winner() {
         let dir = tempfile::tempdir().expect("should create directory");
         let kv = open(&dir.path().join("records.redb"));
         let records = kv.require_records().expect("should require records");
@@ -784,7 +795,9 @@ mod tests {
                 .count(),
             1
         );
-        let generation = block_on(records.lookup("a/race"))
+        let generation = records
+            .lookup("a/race")
+            .await
             .expect("should read")
             .expect("should find row")
             .generation;
@@ -826,12 +839,14 @@ mod tests {
         assert!(PersistentKvStore::new_records(&path, layout()).is_err());
     }
 
-    #[test]
-    fn explicit_record_format_does_not_convert_ordinary_rows() {
+    #[tokio::test]
+    async fn explicit_record_format_does_not_convert_ordinary_rows() {
         let dir = tempfile::tempdir().expect("should create directory");
         let path = dir.path().join("records.redb");
         let ordinary = PersistentKvStore::new(&path).expect("should open ordinary store");
-        block_on(ordinary.put_bytes("a/key", Bytes::from_static(b"ordinary")))
+        ordinary
+            .put_bytes("a/key", Bytes::from_static(b"ordinary"))
+            .await
             .expect("should write ordinary row");
         drop(ordinary);
         let records = PersistentKvStore::new_records(&path, layout())
@@ -844,13 +859,16 @@ mod tests {
         drop(records);
         let reopened = PersistentKvStore::new(&path).expect("should reopen ordinary format");
         assert_eq!(
-            block_on(reopened.get_bytes("a/key")).expect("should preserve ordinary row"),
+            reopened
+                .get_bytes("a/key")
+                .await
+                .expect("should preserve ordinary row"),
             Some(Bytes::from_static(b"ordinary"))
         );
     }
 
-    #[test]
-    fn empty_expired_page_keeps_continuation_and_cleanup_cannot_reset_generation() {
+    #[tokio::test]
+    async fn empty_expired_page_keeps_continuation_and_cleanup_cannot_reset_generation() {
         let dir = tempfile::tempdir().expect("should create directory");
         let store = PersistentKvStore::new_records(dir.path().join("records.redb"), layout())
             .expect("should open");
@@ -888,7 +906,7 @@ mod tests {
         );
         ordinary_put(&store, "a/zzz", b"live", None).expect("should insert live tail");
         let first = page(&store, "a/", None, 1, "partition").expect("should scan first page");
-        assert!(first.keys.is_empty());
+        assert!(first.keys.is_empty(), "{:?}", first.keys);
         assert!(first.cursor.is_some());
         let second =
             page(&store, "a/", first.cursor.as_deref(), 1, "partition").expect("should continue");
@@ -899,7 +917,7 @@ mod tests {
         );
         let kv = KvHandle::new(Arc::new(store));
         let records = kv.require_records().expect("should require records");
-        block_on(async {
+        {
             assert_eq!(
                 records
                     .insert(
@@ -936,6 +954,6 @@ mod tests {
                     .expect("should reject stale generation after expiry"),
                 RecordWriteOutcome::PreconditionFailed
             );
-        });
+        };
     }
 }

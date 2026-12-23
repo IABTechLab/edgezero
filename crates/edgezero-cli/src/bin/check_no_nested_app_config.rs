@@ -24,18 +24,17 @@
 //! Exit codes:
 //! - 0 — no violations found.
 //! - 1 — one or more violations; violation lines written to stdout.
-//! - 2 — one or more files could not be parsed; errors on stderr.
+//! - 2 — a read, parse, or output operation failed; errors on stderr.
 //!
 //! Enabled only behind the `nested-app-config-check` feature so that the
 //! normal workspace build does not pull in `syn` / `walkdir` / `proc-macro2`.
 
 #![cfg(feature = "nested-app-config-check")]
-// This is a CLI diagnostic binary; printing to stdout/stderr is its purpose.
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "CLI diagnostic binary — stdout/stderr output is intentional"
-)]
+// stdout/stderr writes go through `edgezero_cli::stream::{stdout_line,
+// info_line}` so the workspace-wide `clippy::print_stdout` /
+// `clippy::print_stderr` restrictions still catch stray `println!` /
+// `eprintln!` regressions. The stream helpers wrap the writes with the
+// `#[expect]` at their definition site.
 // Free helpers (`struct_derives_app_config`, `type_contains_app_config_struct`,
 // `rs_files_in`) are grouped with the pass they belong to, so they sit
 // between the visitor `impl` blocks rather than below them. Reads better than
@@ -48,11 +47,13 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::result::Result;
 use std::string::ToString;
 
+use edgezero_cli::stream::{info_line, stdout_line};
 use proc_macro2::{Ident, Span};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -124,6 +125,12 @@ fn struct_derives_app_config(item: &syn::ItemStruct) -> bool {
     false
 }
 
+fn audit_output(message: &str) -> io::Result<()> {
+    stdout_line(message).inspect_err(|error| {
+        info_line(&format!("failed to write audit output: {error}"));
+    })
+}
+
 impl<'src, 'set> NestedAppConfigVisitor<'src, 'set> {
     fn new(source_path: &'src Path, app_config_structs: &'set HashSet<String>) -> Self {
         Self {
@@ -136,13 +143,17 @@ impl<'src, 'set> NestedAppConfigVisitor<'src, 'set> {
 
     fn report(&mut self, span: Span, outer: &str, field_name: &str, inner: &str) {
         let lc = span.start();
-        println!(
+        if audit_output(&format!(
             "{}:{}:{}: nested AppConfig: struct `{outer}` field `{field_name}` \
              references AppConfig-derived struct `{inner}`",
             self.source_path.display(),
             lc.line,
             lc.column.saturating_add(1),
-        );
+        ))
+        .is_err()
+        {
+            self.parse_errors = self.parse_errors.saturating_add(1);
+        }
         self.violations = self.violations.saturating_add(1);
     }
 }
@@ -268,7 +279,7 @@ fn collect_app_config_structs(path: &Path, set: &mut HashSet<String>, parse_erro
     let source = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => {
-            eprintln!("{}: read error: {err}", path.display());
+            info_line(&format!("{}: read error: {err}", path.display()));
             *parse_errors = parse_errors.saturating_add(1);
             return;
         }
@@ -276,7 +287,7 @@ fn collect_app_config_structs(path: &Path, set: &mut HashSet<String>, parse_erro
     let file = match syn::parse_file(&source) {
         Ok(ff) => ff,
         Err(err) => {
-            eprintln!("{}: parse error: {err}", path.display());
+            info_line(&format!("{}: parse error: {err}", path.display()));
             *parse_errors = parse_errors.saturating_add(1);
             return;
         }
@@ -295,7 +306,7 @@ fn check_file(
     let source = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => {
-            eprintln!("{}: read error: {err}", path.display());
+            info_line(&format!("{}: read error: {err}", path.display()));
             *parse_errors = parse_errors.saturating_add(1);
             return;
         }
@@ -303,7 +314,7 @@ fn check_file(
     let file = match syn::parse_file(&source) {
         Ok(ff) => ff,
         Err(err) => {
-            eprintln!("{}: parse error: {err}", path.display());
+            info_line(&format!("{}: parse error: {err}", path.display()));
             *parse_errors = parse_errors.saturating_add(1);
             return;
         }
@@ -367,22 +378,23 @@ fn main() {
         }
     }
 
+    if parse_errors > 0 {
+        process::exit(2);
+    }
     if violations > 0 {
-        eprintln!(
+        info_line(&format!(
             "\n{violations} nested-AppConfig violation(s). \
              A field whose type resolves to another #[derive(AppConfig)] struct \
              (detected even through Option/Vec/Box wrappers) must opt in with \
              #[app_config(nested)]. Opt-in supports a direct `T` or `Vec<T>` field \
              only — restructure Option/Box-wrapped nesting to one of those. \
              Otherwise nesting is rejected (spec \u{00a7}3.3)."
-        );
+        ));
         process::exit(1);
     }
-    if parse_errors > 0 {
+    if audit_output("check_no_nested_app_config: OK").is_err() {
         process::exit(2);
     }
-
-    println!("check_no_nested_app_config: OK");
 }
 
 #[cfg(test)]
@@ -413,117 +425,49 @@ mod tests {
     }
 
     #[test]
-    fn struct_derives_app_config_detects_path_suffixed_derive() {
-        let item: syn::ItemStruct =
-            syn::parse_str("#[derive(Debug, edgezero_core::AppConfig)] struct C { x: u8 }")
-                .expect("struct parse");
-        assert!(struct_derives_app_config(&item));
+    fn struct_derives_app_config_matches_exact_derive_names() {
+        for (attr, expected) in [
+            ("#[derive(Debug, edgezero_core::AppConfig)]", true),
+            ("#[derive(Debug)]", false),
+            ("#[derive(AppConfig)]", true),
+            ("#[derive(Debug)] #[derive(Clone, AppConfig)]", true),
+            ("#[derive(AppConfigExt)]", false),
+            ("#[repr(C)]", false),
+        ] {
+            let item: syn::ItemStruct =
+                syn::parse_str(&format!("{attr} struct C {{ x: u8 }}")).expect(attr);
+            assert_eq!(struct_derives_app_config(&item), expected, "{attr}");
+        }
     }
 
     #[test]
-    fn struct_derives_app_config_false_without_it() {
-        let item: syn::ItemStruct =
-            syn::parse_str("#[derive(Debug)] struct C { x: u8 }").expect("struct parse");
-        assert!(!struct_derives_app_config(&item));
-    }
-
-    #[test]
-    fn type_contains_app_config_unwraps_nested_wrappers() {
+    fn type_contains_app_config_unwraps_supported_containers_only() {
         let set = known(&["ChildConfig"]);
-        assert_eq!(
-            type_contains_app_config_struct(&ty("ChildConfig"), &set).as_deref(),
-            Some("ChildConfig")
-        );
-        assert_eq!(
-            type_contains_app_config_struct(&ty("Option<Vec<Box<ChildConfig>>>"), &set).as_deref(),
-            Some("ChildConfig")
-        );
-    }
-
-    #[test]
-    fn type_contains_app_config_none_for_unrelated_types() {
-        let set = known(&["ChildConfig"]);
-        assert_eq!(type_contains_app_config_struct(&ty("String"), &set), None);
-        assert_eq!(
-            type_contains_app_config_struct(&ty("Vec<String>"), &set),
-            None
-        );
-    }
-
-    #[test]
-    fn type_contains_app_config_unwraps_every_container_arm() {
-        // Each of these exercises a distinct arm of the recursive match
-        // (Rc/Arc path-wrappers, array, slice, reference, paren, tuple in
-        // either position, and cross-arm combinations). A regression that
-        // deleted any arm — e.g. stops detecting `(ChildConfig, u8)` —
-        // would defeat the CI gate and ship green without these.
-        let set = known(&["ChildConfig"]);
-        for src in [
-            "Rc<ChildConfig>",
-            "Arc<ChildConfig>",
-            "[ChildConfig; 4]",                // Type::Array
-            "[ChildConfig]",                   // Type::Slice
-            "&ChildConfig",                    // Type::Reference
-            "(ChildConfig)",                   // Type::Paren
-            "(ChildConfig, u8)",               // tuple, first position
-            "(u8, ChildConfig)",               // tuple, second position
-            "Vec<(String, Arc<ChildConfig>)>", // path -> tuple -> path
-            "Option<[Box<ChildConfig>; 2]>",   // path -> array -> path
+        for (src, detects_child) in [
+            ("ChildConfig", true),
+            ("Option<Vec<Box<ChildConfig>>>", true),
+            ("String", false),
+            ("Vec<String>", false),
+            ("Rc<ChildConfig>", true),
+            ("Arc<ChildConfig>", true),
+            ("[ChildConfig; 4]", true),
+            ("[ChildConfig]", true),
+            ("&ChildConfig", true),
+            ("(ChildConfig)", true),
+            ("(ChildConfig, u8)", true),
+            ("(u8, ChildConfig)", true),
+            ("Vec<(String, Arc<ChildConfig>)>", true),
+            ("Option<[Box<ChildConfig>; 2]>", true),
+            ("(u8, String)", false),
+            ("[u8; 4]", false),
+            ("HashMap<String, ChildConfig>", false),
         ] {
             assert_eq!(
                 type_contains_app_config_struct(&ty(src), &set).as_deref(),
-                Some("ChildConfig"),
-                "should detect ChildConfig in `{src}`"
+                detects_child.then_some("ChildConfig"),
+                "{src}"
             );
         }
-    }
-
-    #[test]
-    fn type_contains_app_config_negatives_including_unwrapped_generic() {
-        let set = known(&["ChildConfig"]);
-        for src in ["String", "Vec<String>", "(u8, String)", "[u8; 4]"] {
-            assert_eq!(
-                type_contains_app_config_struct(&ty(src), &set),
-                None,
-                "should NOT detect ChildConfig in `{src}`"
-            );
-        }
-        // Documented limitation: arbitrary generics (not the whitelisted
-        // transparent wrappers) are NOT unwrapped, so an AppConfig buried
-        // in a `HashMap` value is intentionally not flagged.
-        assert_eq!(
-            type_contains_app_config_struct(&ty("HashMap<String, ChildConfig>"), &set),
-            None
-        );
-    }
-
-    #[test]
-    fn struct_derives_app_config_handles_bare_ident_and_multi_derive() {
-        let bare: syn::ItemStruct =
-            syn::parse_str("#[derive(AppConfig)] struct C { x: u8 }").expect("parse");
-        assert!(struct_derives_app_config(&bare), "bare `AppConfig` ident");
-
-        let multi: syn::ItemStruct =
-            syn::parse_str("#[derive(Debug)] #[derive(Clone, AppConfig)] struct C { x: u8 }")
-                .expect("parse");
-        assert!(
-            struct_derives_app_config(&multi),
-            "AppConfig in a second derive attribute"
-        );
-    }
-
-    #[test]
-    fn struct_derives_app_config_rejects_suffix_collision_and_non_derive() {
-        let suffix: syn::ItemStruct =
-            syn::parse_str("#[derive(AppConfigExt)] struct C { x: u8 }").expect("parse");
-        assert!(
-            !struct_derives_app_config(&suffix),
-            "must be an exact ident match, not a substring"
-        );
-
-        let non_derive: syn::ItemStruct =
-            syn::parse_str("#[repr(C)] struct C { x: u8 }").expect("parse");
-        assert!(!struct_derives_app_config(&non_derive));
     }
 
     // --- end-to-end detection: the two-pass visitor pipeline ---
@@ -542,99 +486,56 @@ mod tests {
     }
 
     #[test]
-    fn allows_nesting_with_opt_in() {
-        assert_eq!(violations_in(NESTED_WITH_OPT_IN), 0);
-    }
-
-    #[test]
-    fn allows_vec_nesting_with_opt_in() {
-        assert_eq!(violations_in(NESTED_VEC_WITH_OPT_IN), 0);
+    fn allows_opt_in_nesting_and_ignores_unrelated_types() {
+        for (case, src) in [
+            ("direct opt-in", NESTED_WITH_OPT_IN),
+            ("vector opt-in", NESTED_VEC_WITH_OPT_IN),
+            (
+                "field is not AppConfig",
+                "struct Plain { x: u8 } #[derive(edgezero_core::AppConfig)] struct Outer { plain: Plain }",
+            ),
+            (
+                "outer is not AppConfig",
+                "#[derive(edgezero_core::AppConfig)] struct Inner { secret: String } struct Outer { inner: Inner }",
+            ),
+            (
+                "mention in doc comment",
+                "#[derive(edgezero_core::AppConfig)] struct Outer {
+/// mentions AppConfig in prose, but the field type is String
+note: String,
+}",
+            ),
+        ] {
+            assert_eq!(violations_in(src), 0, "{case}");
+        }
     }
 
     #[test]
     fn flags_nesting_without_opt_in() {
-        assert_eq!(violations_in(NESTED_WITHOUT_OPT_IN), 1);
-    }
-
-    #[test]
-    fn detects_nested_app_config_through_wrapper() {
-        let src = "
-            #[derive(edgezero_core::AppConfig)]
-            struct Inner { secret: String }
-            #[derive(edgezero_core::AppConfig)]
-            struct Outer { inner: Option<Inner> }
-        ";
-        assert_eq!(violations_in(src), 1);
-    }
-
-    #[test]
-    fn no_violation_when_field_type_is_not_app_config() {
-        let src = "
-            struct Plain { x: u8 }
-            #[derive(edgezero_core::AppConfig)]
-            struct Outer { plain: Plain }
-        ";
-        assert_eq!(violations_in(src), 0);
-    }
-
-    #[test]
-    fn no_violation_when_outer_struct_is_not_app_config() {
-        let src = "
-            #[derive(edgezero_core::AppConfig)]
-            struct Inner { secret: String }
-            struct Outer { inner: Inner }
-        ";
-        assert_eq!(violations_in(src), 0);
-    }
-
-    #[test]
-    fn counts_multiple_nested_violations() {
-        let src = "
-            #[derive(edgezero_core::AppConfig)]
-            struct Inner { secret: String }
-            #[derive(edgezero_core::AppConfig)]
-            struct Outer { a: Inner, b: Vec<Inner> }
-        ";
-        assert_eq!(violations_in(src), 2);
-    }
-
-    #[test]
-    fn detects_violation_regardless_of_definition_order() {
-        // Inner defined AFTER Outer: the two-pass (collect-all-then-check)
-        // design must still catch it; a naive single pass would miss it.
-        let src = "
-            #[derive(edgezero_core::AppConfig)]
-            struct Outer { inner: Inner }
-            #[derive(edgezero_core::AppConfig)]
-            struct Inner { secret: String }
-        ";
-        assert_eq!(violations_in(src), 1);
-    }
-
-    #[test]
-    fn no_false_positive_from_appconfig_in_doc_comment() {
-        // The walk inspects field TYPES only — `AppConfig` appearing in a
-        // doc comment is not a violation (the module's headline property).
-        let src = "
-            #[derive(edgezero_core::AppConfig)]
-            struct Outer {
-                /// mentions AppConfig in prose, but the field type is String
-                note: String,
-            }
-        ";
-        assert_eq!(violations_in(src), 0);
-    }
-
-    #[test]
-    fn detects_nested_in_tuple_struct_unnamed_field() {
-        // Exercises the `<unnamed>` field-name branch + Span::call_site
-        // fallback in the visitor.
-        let src = "
-            #[derive(edgezero_core::AppConfig)]
-            struct Inner { secret: String }
-            #[derive(edgezero_core::AppConfig)]
-            struct Outer(Inner);
-        ";
-        assert_eq!(violations_in(src), 1);
+        for (case, src, expected) in [
+            ("direct nesting", NESTED_WITHOUT_OPT_IN, 1),
+            (
+                "optional wrapper",
+                "#[derive(edgezero_core::AppConfig)] struct Inner { secret: String } #[derive(edgezero_core::AppConfig)] struct Outer { inner: Option<Inner> }",
+                1,
+            ),
+            (
+                "multiple violations",
+                "#[derive(edgezero_core::AppConfig)] struct Inner { secret: String } #[derive(edgezero_core::AppConfig)] struct Outer { a: Inner, b: Vec<Inner> }",
+                2,
+            ),
+            (
+                "inner defined last",
+                "#[derive(edgezero_core::AppConfig)] struct Outer { inner: Inner } #[derive(edgezero_core::AppConfig)] struct Inner { secret: String }",
+                1,
+            ),
+            (
+                "tuple struct",
+                "#[derive(edgezero_core::AppConfig)] struct Inner { secret: String } #[derive(edgezero_core::AppConfig)] struct Outer(Inner);",
+                1,
+            ),
+        ] {
+            assert_eq!(violations_in(src), expected, "{case}");
+        }
     }
 }

@@ -263,21 +263,35 @@ mod exchange {
         .boxed_local()
     }
 
-    pub(super) async fn run_exchange<Send, Pump, RequestDone, Output, HostError, MapError>(
+    /// A request-completion error that does not describe the request body is the host
+    /// reporting the whole exchange's failure, so the response future decides the phase:
+    /// its own error is a `Send` failure, while a received head keeps the upload failure.
+    pub(super) async fn run_exchange<
+        Send,
+        Pump,
+        RequestDone,
+        Output,
+        HostError,
+        DescribesBody,
+        MapError,
+    >(
         send_future: Send,
         pump_future: Pump,
         request_done_reader: RequestDone,
+        describes_request_body: DescribesBody,
         map_error: MapError,
     ) -> Result<Output, EdgeError>
     where
         Send: Future<Output = Result<Output, HostError>>,
         Pump: Future<Output = Result<UploadCompletion, EdgeError>>,
         RequestDone: IntoFuture<Output = Result<(), HostError>>,
+        DescribesBody: Fn(&HostError) -> bool,
         MapError: Fn(&HostError, ProviderFailurePhase) -> EdgeError,
     {
         #[derive(Clone, Copy)]
         enum State {
             AwaitingRequestDone,
+            AwaitingResponse,
             ReaderGone,
             RequestComplete,
             Uploading,
@@ -291,6 +305,7 @@ mod exchange {
 
         let mut state = State::Uploading;
         let mut retained_send = None;
+        let mut transmission_error = None;
         let mut send = Box::pin(send_future);
         let mut pump = Box::pin(pump_future);
         let mut request_done = Box::pin(request_done_reader.into_future());
@@ -312,9 +327,16 @@ mod exchange {
                         },
                     },
                     State::AwaitingRequestDone => match request_done.as_mut().poll(context) {
-                        Poll::Ready(Err(error)) => {
-                            return Poll::Ready(Outcome::RequestDoneError(error));
-                        }
+                        Poll::Ready(Err(error)) => match retained_send.take() {
+                            Some(Err(send_error)) if !describes_request_body(&error) => {
+                                return Poll::Ready(Outcome::Send(Err(send_error)));
+                            }
+                            None if !describes_request_body(&error) => {
+                                transmission_error = Some(error);
+                                state = State::AwaitingResponse;
+                            }
+                            _ => return Poll::Ready(Outcome::RequestDoneError(error)),
+                        },
                         Poll::Ready(Ok(())) => state = State::RequestComplete,
                         Poll::Pending => {
                             if retained_send.is_none()
@@ -325,6 +347,15 @@ mod exchange {
                             return Poll::Pending;
                         }
                     },
+                    State::AwaitingResponse => {
+                        let Poll::Ready(response) = send.as_mut().poll(context) else {
+                            return Poll::Pending;
+                        };
+                        return Poll::Ready(match (response, transmission_error.take()) {
+                            (Ok(_head), Some(error)) => Outcome::RequestDoneError(error),
+                            (settled, _) => Outcome::Send(settled),
+                        });
+                    }
                     State::ReaderGone | State::RequestComplete => {
                         if let Some(result) = retained_send.take() {
                             return Poll::Ready(Outcome::Send(result));
@@ -418,7 +449,6 @@ mod response_probe {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for ProbeInstallation {
         fn drop(&mut self) {
             INSTALLED.with(|slot| {
@@ -428,7 +458,6 @@ mod response_probe {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for SourceLease {
         fn drop(&mut self) {
             self.0.released.set(true);
@@ -491,14 +520,16 @@ mod response_probe {
         use futures_util::future::pending;
         use futures_util::stream::{empty, iter};
 
-        #[test]
-        fn response_probe_rejects_an_operation_without_a_native_head() {
-            block_on(observe_operation(async {})).expect_err("native head is required");
+        #[tokio::test]
+        async fn response_probe_rejects_an_operation_without_a_native_head() {
+            observe_operation(async {})
+                .await
+                .expect_err("native head is required");
         }
 
-        #[test]
-        fn response_probe_distinguishes_pending_polls_from_delivered_items() {
-            let ((), polls, items, released) = block_on(observe_operation(async {
+        #[tokio::test]
+        async fn response_probe_distinguishes_pending_polls_from_delivered_items() {
+            let ((), polls, items, released) = observe_operation(async {
                 let mut pending_once = true;
                 let mut source = observe_response_head(
                     poll_fn(move |context| {
@@ -516,17 +547,18 @@ mod response_probe {
                     source.next().await.expect("item").expect("bytes"),
                     b"x".as_slice()
                 );
-            }))
+            })
+            .await
             .expect("attached source");
             assert_eq!(polls, 2);
             assert_eq!(items, 1);
             assert!(released);
         }
 
-        #[test]
-        fn response_probe_tracks_unread_and_consumed_source_release() {
+        #[tokio::test]
+        async fn response_probe_tracks_unread_and_consumed_source_release() {
             for consume in [false, true] {
-                let ((), polls, items, released) = block_on(observe_operation(async {
+                let ((), polls, items, released) = observe_operation(async {
                     let mut source =
                         observe_response_head(iter([Ok(Bytes::from_static(b"x"))]).boxed_local());
                     if consume {
@@ -536,7 +568,8 @@ mod response_probe {
                         );
                     }
                     drop(source);
-                }))
+                })
+                .await
                 .expect("attached source");
                 assert_eq!(polls, usize::from(consume));
                 assert_eq!(items, usize::from(consume));
@@ -612,8 +645,8 @@ mod spin_impl {
 
     use super::{
         UploadCompletion, cooperate_after_response_read, cooperative_yield_once,
-        map_spin_dispatch_error, map_spin_host_error, race_deadline, run_exchange,
-        should_emit_response_chunk, timeout_error,
+        describes_request_body, map_spin_dispatch_error, map_spin_host_error, race_deadline,
+        run_exchange, should_emit_response_chunk, timeout_error,
     };
 
     const RESPONSE_READ_BYTES: usize = 16 * 1024;
@@ -773,16 +806,22 @@ mod spin_impl {
                 let send = own_sdk_operation(Box::pin(native_send), recorder);
                 #[cfg(not(feature = "test-utils"))]
                 let send = native_send;
-                run_exchange(send, upload, request_done, |error, phase| {
-                    map_spin_dispatch_error(
-                        error,
-                        budget.deadline,
-                        budget.cause,
-                        exchange_time.clock().now(),
-                        phase,
-                        accepted_explicit_connect,
-                    )
-                })
+                run_exchange(
+                    send,
+                    upload,
+                    request_done,
+                    describes_request_body,
+                    |error, phase| {
+                        map_spin_dispatch_error(
+                            error,
+                            budget.deadline,
+                            budget.cause,
+                            exchange_time.clock().now(),
+                            phase,
+                            accepted_explicit_connect,
+                        )
+                    },
+                )
                 .await
             };
             let response = race_deadline(exchange, budget, &time, &mut previous, |result| {
@@ -1367,6 +1406,19 @@ fn map_spin_dispatch_error(
     map_spin_host_error(error, deadline, cause, observed_at, phase)
 }
 
+/// Request-completion codes that describe the request body itself. Wasmtime 50+ also fails
+/// request completion with the response future's own error when the exchange fails before a
+/// response head; those codes defer to the response future instead.
+#[cfg(all(feature = "spin", any(feature = "test-utils", target_arch = "wasm32")))]
+fn describes_request_body(error: &ErrorCode) -> bool {
+    matches!(
+        error,
+        ErrorCode::HttpRequestBodySize(_)
+            | ErrorCode::HttpRequestTrailerSectionSize(_)
+            | ErrorCode::HttpRequestTrailerSize(_)
+    )
+}
+
 #[cfg(all(feature = "spin", any(feature = "test-utils", target_arch = "wasm32")))]
 fn map_spin_host_error(
     error: &ErrorCode,
@@ -1555,6 +1607,11 @@ fn validate_batch_request(request: &OutboundRequest) -> Result<(), EdgeError> {
 
 #[cfg(any(feature = "test-utils", all(feature = "spin", target_arch = "wasm32")))]
 fn validate_request(request: &OutboundRequest, mode: OutboundSendMode) -> Result<(), EdgeError> {
+    if request.requires_public_destination() {
+        return Err(EdgeError::not_implemented(
+            "outbound public destinations are not supported by spin",
+        ));
+    }
     if let Some(name) = request.client_identity_name() {
         return Err(EdgeError::client_identity(
             name,
@@ -1597,6 +1654,17 @@ mod exchange_tests {
         cooperative_stream, cooperative_yield_once, deadline_stream, duration_nanos, race_deadline,
         request_timeouts, run_exchange, settle_reset_content, should_emit_response_chunk,
     };
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn public_destination_is_rejected_in_preflight() {
+        let request = edgezero_core::OutboundRequest::get("https://example.com/resource")
+            .expect("request")
+            .require_public_destination();
+        let error = super::validate_request(&request, edgezero_core::OutboundSendMode::Send)
+            .expect_err("unsupported");
+        assert_eq!(error.kind(), "not_implemented");
+    }
 
     #[cfg(feature = "test-utils")]
     #[test]
@@ -1673,10 +1741,6 @@ mod exchange_tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl<Output> Drop for ScriptedFuture<Output> {
         fn drop(&mut self) {
             self.drops.set(self.drops.get().saturating_add(1));
@@ -1694,6 +1758,49 @@ mod exchange_tests {
         EdgeError::bad_gateway("scripted host failure")
     }
 
+    /// Scripted request-completion failures describe the request body unless a test says otherwise.
+    fn body_failure(_error: &&'static str) -> bool {
+        true
+    }
+
+    /// Runs a completed upload whose request completion fails and reports the mapped
+    /// phase, the host error handed to the mapper and the number of `send` polls.
+    fn completion_failure<const DONE: usize, const SEND: usize>(
+        describes_body: bool,
+        done_steps: [Poll<Result<(), &'static str>>; DONE],
+        send_steps: [Poll<Result<u8, &'static str>>; SEND],
+    ) -> (edgezero_core::ProviderFailurePhase, &'static str, u32) {
+        let (send_polls, send_drops) = counters();
+        let (pump_polls, pump_drops) = counters();
+        let (done_polls, done_drops) = counters();
+        let send = ScriptedFuture::new(send_steps, Rc::clone(&send_polls), Rc::clone(&send_drops));
+        let pump = ScriptedFuture::new(
+            [Poll::Ready(Ok(UploadCompletion::Complete))],
+            pump_polls,
+            Rc::clone(&pump_drops),
+        );
+        let done = ScriptedFuture::new(done_steps, done_polls, Rc::clone(&done_drops));
+        let mapped = Cell::new(None);
+        let outcome = block_on(run_exchange(
+            send,
+            pump,
+            done,
+            |_error| describes_body,
+            |error, phase| {
+                assert_eq!(
+                    (send_drops.get(), pump_drops.get(), done_drops.get()),
+                    (1, 1, 1),
+                    "every exchange future is released before mapping"
+                );
+                mapped.set(Some((phase, *error)));
+                EdgeError::bad_gateway("scripted host failure")
+            },
+        ));
+        assert!(matches!(outcome, Err(EdgeError::BadGateway { .. })));
+        let (phase, error) = mapped.get().expect("mapped host failure");
+        (phase, error, send_polls.get())
+    }
+
     struct TimerState {
         creations: usize,
         drops: usize,
@@ -1703,7 +1810,6 @@ mod exchange_tests {
 
     struct TimerRegistration(Arc<Mutex<TimerState>>);
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for TimerRegistration {
         fn drop(&mut self) {
             let mut state = self.0.lock().expect("timer registration");
@@ -1756,8 +1862,8 @@ mod exchange_tests {
         (time, state, budget)
     }
 
-    #[test]
-    fn paired_timer_failure_precedes_ready_source_and_releases_it() {
+    #[tokio::test]
+    async fn paired_timer_failure_precedes_ready_source_and_releases_it() {
         let clock = MonotonicClock::default();
         let budget = DispatchBudget {
             cause: BudgetSource::PerCallTimeout,
@@ -1773,7 +1879,7 @@ mod exchange_tests {
         let mut guarded = Box::pin(race_deadline(source, budget, &time, &mut previous, |_| {
             None
         }));
-        let error = block_on(&mut guarded).expect_err("timer setup must win");
+        let error = (&mut guarded).await.expect_err("timer setup must win");
         assert_eq!(error.message(), "paired timer failed");
         assert_eq!(polls.get(), 0);
         assert_eq!(drops.get(), 1, "release before completed future is dropped");
@@ -1838,8 +1944,8 @@ mod exchange_tests {
         assert!(released.waiter.is_none());
     }
 
-    #[test]
-    fn paired_guard_rechecks_ready_source_for_expiry_and_backwards_time() {
+    #[tokio::test]
+    async fn paired_guard_rechecks_ready_source_for_expiry_and_backwards_time() {
         use edgezero_core::{
             BadGatewayReason, ProviderFailureDetail, ProviderFailurePhase, SpinFailureCause,
         };
@@ -1868,19 +1974,14 @@ mod exchange_tests {
                 ))
             };
             let mut previous = time.clock().now();
-            let error = block_on(race_deadline(
-                source,
-                budget,
-                &time,
-                &mut previous,
-                |result| {
-                    result
-                        .as_ref()
-                        .err()
-                        .and_then(EdgeError::provider_failure_detail)
-                        .copied()
-                },
-            ))
+            let error = race_deadline(source, budget, &time, &mut previous, |result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(EdgeError::provider_failure_detail)
+                    .copied()
+            })
+            .await
             .expect_err("post-ready clock check");
             if backwards {
                 assert!(matches!(error, EdgeError::Internal { .. }));
@@ -1898,17 +1999,15 @@ mod exchange_tests {
         }
     }
 
-    #[test]
-    fn already_expired_pair_drops_source_without_registering_timer() {
+    #[tokio::test]
+    async fn already_expired_pair_drops_source_without_registering_timer() {
         let (time, state, budget) = paired_time();
         state.lock().expect("expired clock").now = budget.deadline.instant();
         let (polls, drops) = counters();
         let source = ScriptedFuture::new([Poll::Ready(())], Rc::clone(&polls), Rc::clone(&drops));
         let mut previous = time.clock().now();
         assert!(matches!(
-            block_on(race_deadline(source, budget, &time, &mut previous, |()| {
-                None
-            })),
+            race_deadline(source, budget, &time, &mut previous, |()| { None }).await,
             Err(EdgeError::GatewayTimeout { .. })
         ));
         assert_eq!(polls.get(), 0);
@@ -1916,8 +2015,8 @@ mod exchange_tests {
         assert_eq!(state.lock().expect("no timer").creations, 0);
     }
 
-    #[test]
-    fn review_cross_chunk_regression_is_rejected_between_races() {
+    #[tokio::test]
+    async fn review_cross_chunk_regression_is_rejected_between_races() {
         let (time, state, budget) = paired_time();
         let start = state.lock().unwrap().now;
         let mut previous = start;
@@ -1929,23 +2028,20 @@ mod exchange_tests {
             1_u8
         };
         assert_eq!(
-            block_on(race_deadline(first, budget, &time, &mut previous, |_| None)).unwrap(),
+            race_deadline(first, budget, &time, &mut previous, |_| None)
+                .await
+                .unwrap(),
             1
         );
         state.lock().unwrap().now = regressed;
-        let error = block_on(race_deadline(
-            async { 2_u8 },
-            budget,
-            &time,
-            &mut previous,
-            |_| None,
-        ))
-        .expect_err("cross-chunk clock regression");
+        let error = race_deadline(async { 2_u8 }, budget, &time, &mut previous, |_| None)
+            .await
+            .expect_err("cross-chunk clock regression");
         assert!(matches!(error, EdgeError::Internal { .. }));
     }
 
-    #[test]
-    fn review_cross_chunk_regression_releases_retained_source() {
+    #[tokio::test]
+    async fn review_cross_chunk_regression_releases_retained_source() {
         use std::future::pending;
 
         use bytes::Bytes;
@@ -1968,11 +2064,13 @@ mod exchange_tests {
         .boxed_local();
         let mut guarded = deadline_stream(source, budget, time);
         assert_eq!(
-            block_on(guarded.next()).unwrap().unwrap(),
+            guarded.next().await.unwrap().unwrap(),
             Bytes::from_static(b"first")
         );
         state.lock().unwrap().now = regressed;
-        let error = block_on(guarded.next())
+        let error = guarded
+            .next()
+            .await
             .unwrap()
             .expect_err("cross-chunk clock regression");
         assert!(matches!(error, EdgeError::Internal { .. }));
@@ -1982,8 +2080,8 @@ mod exchange_tests {
         );
     }
 
-    #[test]
-    fn provider_diagnostics_distinguish_send_and_request_completion_phases() {
+    #[tokio::test]
+    async fn provider_diagnostics_distinguish_send_and_request_completion_phases() {
         for send_fails in [false, true] {
             let (send_polls, send_drops) = counters();
             let (pump_polls, pump_drops) = counters();
@@ -2009,10 +2107,11 @@ mod exchange_tests {
             } else {
                 edgezero_core::ProviderFailurePhase::RequestBodyUpload
             };
-            let outcome = block_on(run_exchange(send, pump, done, |_error, phase| {
+            let outcome = run_exchange(send, pump, done, body_failure, |_error, phase| {
                 assert_eq!(phase, expected);
                 EdgeError::bad_gateway("host failed")
-            }));
+            })
+            .await;
             assert_eq!(outcome.expect_err("host error").message(), "host failed");
         }
     }
@@ -2073,8 +2172,8 @@ mod exchange_tests {
         assert_eq!(duration_nanos(Duration::MAX), u64::MAX);
     }
 
-    #[test]
-    fn cooperative_stream_stops_after_the_first_error() {
+    #[tokio::test]
+    async fn cooperative_stream_stops_after_the_first_error() {
         use bytes::Bytes;
         use futures_util::StreamExt as _;
         use futures_util::stream;
@@ -2087,10 +2186,10 @@ mod exchange_tests {
         let mut cooperative = cooperative_stream(source);
 
         assert!(matches!(
-            block_on(cooperative.next()),
+            cooperative.next().await,
             Some(Err(EdgeError::BadGateway { .. }))
         ));
-        assert!(block_on(cooperative.next()).is_none());
+        assert!(cooperative.next().await.is_none());
     }
 
     #[test]
@@ -2099,18 +2198,14 @@ mod exchange_tests {
         assert!(should_emit_response_chunk(1));
     }
 
-    #[test]
-    fn reset_content_settlement_is_bounded_and_releases_source() {
+    #[tokio::test]
+    async fn reset_content_settlement_is_bounded_and_releases_source() {
         use bytes::Bytes;
         use futures_util::StreamExt as _;
         use futures_util::stream::poll_fn;
 
         struct DropSignal(Rc<Cell<u32>>);
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.set(self.0.get().saturating_add(1));
@@ -2128,7 +2223,9 @@ mod exchange_tests {
         })
         .boxed_local();
 
-        block_on(settle_reset_content(source, false)).expect("205 settlement");
+        settle_reset_content(source, false)
+            .await
+            .expect("205 settlement");
 
         assert_eq!(polls.get(), 1);
         assert_eq!(drops.get(), 1);
@@ -2144,7 +2241,9 @@ mod exchange_tests {
         })
         .boxed_local();
 
-        block_on(settle_reset_content(declared_source, true)).expect("declared 205 settlement");
+        settle_reset_content(declared_source, true)
+            .await
+            .expect("declared 205 settlement");
 
         assert_eq!(declared_polls.get(), 0);
         assert_eq!(declared_drops.get(), 1);
@@ -2157,7 +2256,9 @@ mod exchange_tests {
         })
         .boxed_local();
 
-        block_on(settle_reset_content(error_source, false)).expect_err("205 source error");
+        settle_reset_content(error_source, false)
+            .await
+            .expect_err("205 source error");
 
         assert_eq!(error_drops.get(), 1);
     }
@@ -2216,8 +2317,8 @@ mod exchange_tests {
         ));
     }
 
-    #[test]
-    fn upload_failure_wins_over_simultaneously_ready_send() {
+    #[tokio::test]
+    async fn upload_failure_wins_over_simultaneously_ready_send() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2239,7 +2340,7 @@ mod exchange_tests {
             Rc::clone(&done_drops),
         );
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, body_failure, map_host_error).await;
 
         assert!(matches!(
             outcome,
@@ -2255,8 +2356,8 @@ mod exchange_tests {
         assert_eq!(done_drops.get(), 1);
     }
 
-    #[test]
-    fn ready_send_after_pending_upload_is_authoritative() {
+    #[tokio::test]
+    async fn ready_send_after_pending_upload_is_authoritative() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2279,7 +2380,7 @@ mod exchange_tests {
             Rc::clone(&done_drops),
         );
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, body_failure, map_host_error).await;
 
         assert_eq!(outcome.expect("send result"), 7);
         assert_eq!(pump_polls.get(), 1);
@@ -2290,8 +2391,8 @@ mod exchange_tests {
         assert_eq!(done_drops.get(), 1);
     }
 
-    #[test]
-    fn request_done_error_wins_over_retained_send() {
+    #[tokio::test]
+    async fn request_done_error_wins_over_retained_send() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2314,7 +2415,7 @@ mod exchange_tests {
         let observed_send_drops = Rc::clone(&send_drops);
         let observed_pump_drops = Rc::clone(&pump_drops);
         let observed_done_drops = Rc::clone(&done_drops);
-        let outcome = block_on(run_exchange(send, pump, done, move |_error, phase| {
+        let outcome = run_exchange(send, pump, done, body_failure, move |_error, phase| {
             assert_eq!(
                 phase,
                 edgezero_core::ProviderFailurePhase::RequestBodyUpload
@@ -2323,15 +2424,16 @@ mod exchange_tests {
             assert_eq!(observed_pump_drops.get(), 1);
             assert_eq!(observed_done_drops.get(), 1);
             EdgeError::bad_gateway("scripted host failure")
-        }));
+        })
+        .await;
 
         assert!(matches!(outcome, Err(EdgeError::BadGateway { .. })));
         assert_eq!(send_polls.get(), 1);
         assert_eq!(done_polls.get(), 2);
     }
 
-    #[test]
-    fn request_done_success_releases_retained_send_without_repolling_it() {
+    #[tokio::test]
+    async fn request_done_success_releases_retained_send_without_repolling_it() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2347,7 +2449,7 @@ mod exchange_tests {
             done_drops,
         );
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, body_failure, map_host_error).await;
 
         assert_eq!(outcome.expect("retained send result"), 7);
         assert_eq!(send_polls.get(), 1);
@@ -2355,7 +2457,54 @@ mod exchange_tests {
     }
 
     #[test]
-    fn reader_gone_never_polls_request_done() {
+    fn request_completion_failure_outside_the_body_defers_to_the_response() {
+        use edgezero_core::ProviderFailurePhase::{RequestBodyUpload, Send};
+
+        let failed = Poll::Ready(Err("transmission failed"));
+        let send_failed = Poll::Ready(Err("send failed"));
+        let head = Poll::Ready(Ok(7));
+        // Same-poll, later and retained response failures keep the response's own error.
+        assert_eq!(
+            completion_failure(false, [failed], [send_failed]),
+            (Send, "send failed", 1)
+        );
+        assert_eq!(
+            completion_failure(false, [failed], [Poll::Pending, send_failed]),
+            (Send, "send failed", 2)
+        );
+        assert_eq!(
+            completion_failure(false, [Poll::Pending, failed], [send_failed]),
+            (Send, "send failed", 1)
+        );
+        // A response head, later or retained, keeps the request-completion failure.
+        assert_eq!(
+            completion_failure(false, [failed], [Poll::Pending, head]),
+            (RequestBodyUpload, "transmission failed", 2)
+        );
+        assert_eq!(
+            completion_failure(false, [Poll::Pending, failed], [head]),
+            (RequestBodyUpload, "transmission failed", 1)
+        );
+    }
+
+    #[test]
+    fn request_body_completion_failure_keeps_upload_phase_over_response_failure() {
+        use edgezero_core::ProviderFailurePhase::RequestBodyUpload;
+
+        let failed = Poll::Ready(Err("body size"));
+        let send_failed = Poll::Ready(Err("send failed"));
+        assert_eq!(
+            completion_failure(true, [failed], [send_failed]),
+            (RequestBodyUpload, "body size", 0)
+        );
+        assert_eq!(
+            completion_failure(true, [Poll::Pending, failed], [send_failed]),
+            (RequestBodyUpload, "body size", 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_gone_never_polls_request_done() {
         let (send_polls, send_drops) = counters();
         let (pump_polls, pump_drops) = counters();
         let (done_polls, done_drops) = counters();
@@ -2371,7 +2520,7 @@ mod exchange_tests {
         );
         let done = ScriptedFuture::new([Poll::Ready(Ok(()))], Rc::clone(&done_polls), done_drops);
 
-        let outcome = block_on(run_exchange(send, pump, done, map_host_error));
+        let outcome = run_exchange(send, pump, done, body_failure, map_host_error).await;
 
         assert_eq!(outcome.expect("early response"), 7);
         assert_eq!(send_polls.get(), 2);

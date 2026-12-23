@@ -44,10 +44,7 @@ impl ArmedQueue {
     )]
     pub(crate) fn take(&self) -> Vec<Queued> {
         QUEUE.with(|queue| match queue.try_borrow_mut() {
-            Ok(mut queued) => queued
-                .take()
-                .map(|lifecycle| lifecycle.tasks)
-                .unwrap_or_default(),
+            Ok(mut queued) => queued.take().map_or_default(|lifecycle| lifecycle.tasks),
             Err(_borrowed) => {
                 log::warn!("after-response queue was busy; queued tasks were dropped");
                 Vec::new()
@@ -56,10 +53,6 @@ impl ArmedQueue {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for ArmedQueue {
     fn drop(&mut self) {
         let previous = self.previous.take();
@@ -187,7 +180,6 @@ mod tests {
         writes: Rc<Cell<bool>>,
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "pin_drop is unstable")]
     impl Drop for TaskProbe {
         fn drop(&mut self) {
             self.drops.set(self.drops.get().saturating_add(1));
@@ -315,26 +307,17 @@ mod tests {
     }
 
     #[test]
-    fn ready_task_at_its_deadline_is_cancelled_before_its_next_poll() {
-        assert_eq!(
-            observe_task_budget(Duration::from_millis(50), true),
-            (false, 1, 1)
-        );
-    }
-
-    #[test]
-    fn ready_task_before_its_deadline_completes() {
-        assert_eq!(
-            observe_task_budget(Duration::from_millis(49), true),
-            (true, 2, 1)
-        );
-    }
-
-    #[test]
-    fn expired_budget_before_the_first_executor_turn_drops_unpolled() {
-        assert_eq!(
-            observe_task_budget(Duration::from_millis(50), false),
-            (false, 0, 1)
-        );
+    fn task_budget_checks_expiry_before_each_poll() {
+        for (case, elapsed, first_poll, expected) in [
+            ("ready at deadline", 50, true, (false, 1, 1)),
+            ("ready before deadline", 49, true, (true, 2, 1)),
+            ("expired before first poll", 50, false, (false, 0, 1)),
+        ] {
+            assert_eq!(
+                observe_task_budget(Duration::from_millis(elapsed), first_poll),
+                expected,
+                "{case}"
+            );
+        }
     }
 }

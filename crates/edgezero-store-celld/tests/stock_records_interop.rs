@@ -7,6 +7,10 @@ mod tests {
         clippy::arbitrary_source_item_ordering,
         reason = "keep local service and lost-reply fixture lifecycles before public contract assertions"
     )]
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "test harness runs celld with captured stdio; the `--format json` stdout policy does not apply"
+    )]
 
     use std::env;
     use std::fmt::Write as _;
@@ -49,10 +53,6 @@ mod tests {
         _directory: TempDir,
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable and conflicts with the required drop method"
-    )]
     impl Drop for LocalService {
         fn drop(&mut self) {
             #[cfg(unix)]
@@ -231,10 +231,6 @@ mod tests {
         mutations: Arc<AtomicUsize>,
         task: JoinHandle<()>,
     }
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable and conflicts with the required drop method"
-    )]
     impl Drop for LoseMutationReply {
         fn drop(&mut self) {
             self.task.abort();

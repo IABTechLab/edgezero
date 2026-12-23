@@ -472,10 +472,6 @@ impl AxumEgressBody {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for AxumEgressBody {
     fn drop(&mut self) {
         if self.active.is_none() {
@@ -586,7 +582,6 @@ struct PendingValidation<'attempt> {
     finished: bool,
 }
 
-#[expect(clippy::missing_trait_methods, reason = "`Drop::pin_drop` is unstable")]
 impl Drop for PendingValidation<'_> {
     fn drop(&mut self) {
         if !self.finished {
@@ -961,6 +956,12 @@ mod tests {
             .header("content-length", case.declared)
             .body(Body::from_stream(prefix.chain(source)))
             .map_err(EdgeError::internal)
+    }
+
+    #[action]
+    async fn approved_config_failure() -> Result<CoreResponse, EdgeError> {
+        use edgezero_core::config_diagnostics::contract_fixture::extraction_error;
+        Err(extraction_error().await.expect("extraction failure"))
     }
 
     #[action]
@@ -1498,6 +1499,54 @@ mod tests {
                 assert!(connection.is_empty());
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn approved_config_diagnostics_stay_private_after_conversion() {
+        use edgezero_core::config_diagnostics::contract_fixture::{self, CANARY, EXPLANATION};
+        let error = contract_fixture::extraction_error()
+            .await
+            .expect("extraction failure");
+        assert_eq!(error.validation_diagnostics().len(), 1);
+        assert!(error.operator_message().contains(EXPLANATION));
+        let app = App::new(
+            RouterService::builder()
+                .get("/", approved_config_failure)
+                .build(),
+        );
+        let request = request_builder()
+            .uri("/")
+            .body(Body::empty())
+            .expect("request");
+        let outcome = app
+            .dispatch_ingress(
+                request,
+                MonotonicInstant::now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+            .expect("dispatch");
+        let IngressDispatchOutcome::Response(envelope) = outcome else {
+            panic!("response envelope")
+        };
+        let connection = EgressConnection::default();
+        let response = super::prepare_egress_response(*envelope, &connection, None).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "60");
+        let mut pinned = Box::pin(response.into_body());
+        let mut bytes = Vec::new();
+        while let Some(frame) = poll_future(|cx| pinned.as_mut().poll_frame(cx)).await {
+            bytes.extend_from_slice(frame.expect("rendered frame").data_ref().expect("data"));
+            assert!(bytes.len() <= 4096);
+        }
+        drop(pinned);
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("config_out_of_date"));
+        for hidden in [CANARY, EXPLANATION, "implementation_unavailable"] {
+            assert!(!body.contains(hidden));
+        }
+        assert!(connection.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2102,10 +2151,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn declared_stream_is_incremental_and_releases_staged_data_on_failure() {
         struct DropProbe(Arc<AtomicUsize>);
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropProbe {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);

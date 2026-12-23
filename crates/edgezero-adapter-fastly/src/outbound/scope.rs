@@ -44,7 +44,6 @@ struct Scheduled {
 
 struct Pumping(Rc<Drivers>);
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for Pumping {
     fn drop(&mut self) {
         self.0.pumping.set(false);
@@ -59,7 +58,6 @@ impl Scheduled {
     }
 }
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for Scheduled {
     fn drop(&mut self) {
         self.unregister();
@@ -418,6 +416,7 @@ mod tests {
         OutboundBatchTermination, OutboundCollectedSlot, OutboundScope, OutboundScopeKind,
         OutboundScopeOwner,
     };
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::StreamExt as _;
     use futures_util::stream::{LocalBoxStream, Stream, iter, pending as pending_stream, poll_fn};
@@ -457,13 +456,11 @@ mod tests {
         static CLONE_ACTION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for Release {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
         }
     }
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for CloseOnDrop {
         fn drop(&mut self) {
             drop(CLOSE_ON_WAKER_DROP.with(|saved| saved.borrow_mut().take()));
@@ -801,7 +798,6 @@ mod tests {
             scope: OutboundScope,
             sibling: Rc<RefCell<Option<OutboundBatch>>>,
         }
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 self.rejected.set(self.scope.check().is_err());

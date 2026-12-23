@@ -32,7 +32,6 @@ struct Boundary<Client> {
 
 struct SourceDrop(Arc<Calls>);
 
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for SourceDrop {
     fn drop(&mut self) {
         self.0.bodies_dropped.fetch_add(1, Ordering::SeqCst);
@@ -316,17 +315,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::executor::block_on;
     use std::cell::Cell;
 
-    #[test]
-    fn pending_preflight_has_a_finite_poll_bound() {
+    #[tokio::test]
+    async fn pending_preflight_has_a_finite_poll_bound() {
         let polls = Cell::new(0_usize);
         let pending = poll_fn(|_| {
             polls.set(polls.get().saturating_add(1));
             Poll::<Result<EdgeError, EdgeError>>::Pending
         });
-        let error = block_on(bounded_error(pending)).expect_err("pending preflight must fail");
+        let error = bounded_error(pending)
+            .await
+            .expect_err("pending preflight must fail");
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(polls.get(), 16);
     }

@@ -78,6 +78,10 @@ mod tests {
         endpoint
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test spawns a helper process with inherited stdio; the `--format json` stdout policy does not apply"
+    )]
     fn isolated_child(test: &str) -> bool {
         let endpoint = endpoint();
         if env::var("EDGEZERO_DYNAMODB_RECORDS_CHILD").as_deref() == Ok(test) {
@@ -117,7 +121,7 @@ mod tests {
     }
 
     async fn admin() -> Client {
-        let config = aws_config::defaults(aws_config::BehaviorVersion::v2026_01_12())
+        let config = aws_config::defaults(aws_config::BehaviorVersion::v2026_11_17())
             .region(Region::new("us-east-1"))
             .credentials_provider(Credentials::new(
                 "DUMMYLOCAL",

@@ -280,10 +280,6 @@ mod worker_impl {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for HostEventYield {
         fn drop(&mut self) {
             self.release();
@@ -381,10 +377,6 @@ mod worker_impl {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for AbortGuard {
         fn drop(&mut self) {
             if let Some(controller) = self.controller.take() {
@@ -2274,10 +2266,6 @@ mod worker_impl {
             assert_eq!(registrations.as_f64(), Some(0.0_f64));
         }
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for RestoreGlobal {
             fn drop(&mut self) {
                 let _restored = self.0.call0(&JsValue::UNDEFINED);
@@ -3676,10 +3664,6 @@ mod worker_impl {
                     Poll::Pending
                 }
             }
-            #[expect(
-                clippy::missing_trait_methods,
-                reason = "Drop::pin_drop is unstable and conflicts with drop"
-            )]
             impl Drop for ExpireOnDrop {
                 fn drop(&mut self) {
                     *self.observed.lock().expect("clock") = self.deadline;
@@ -3899,6 +3883,11 @@ fn timeout_error(cause: BudgetSource) -> EdgeError {
     feature = "test-utils"
 ))]
 fn validate_supported_options(request: &OutboundRequest) -> Result<(), EdgeError> {
+    if request.requires_public_destination() {
+        return Err(EdgeError::not_implemented(
+            "outbound public destinations are not supported by cloudflare",
+        ));
+    }
     if let Some(name) = request.client_identity_name() {
         return Err(EdgeError::client_identity(
             name,
@@ -3957,6 +3946,16 @@ mod header_bridge_tests {
     use edgezero_core::http::{HeaderMap, HeaderValue};
 
     use super::*;
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn public_destination_is_rejected_in_preflight() {
+        let request = edgezero_core::OutboundRequest::get("https://example.com/resource")
+            .expect("request")
+            .require_public_destination();
+        let error = validate_supported_options(&request).expect_err("unsupported");
+        assert_eq!(error.kind(), "not_implemented");
+    }
 
     #[cfg(feature = "test-utils")]
     #[test]

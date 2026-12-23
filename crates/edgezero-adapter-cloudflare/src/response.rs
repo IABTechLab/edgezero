@@ -106,6 +106,7 @@ enum StartOutcome<PlatformResponse> {
 trait CloudflareEgressCommitter {
     type Io: CloudflareEgressIo + 'static;
     type Response;
+    type Slot;
 
     fn prepare(
         &mut self,
@@ -115,7 +116,10 @@ trait CloudflareEgressCommitter {
         transmits_body: bool,
     ) -> Result<(Self::Response, Self::Io), DeliveryError>;
 
-    fn spawn(&mut self, task: LocalBoxFuture<'static, ()>);
+    /// Asks the host to keep the invocation alive for one body pump, before the response commits.
+    fn reserve(&mut self) -> Result<Self::Slot, DeliveryError>;
+
+    fn spawn(&mut self, slot: Self::Slot, task: LocalBoxFuture<'static, ()>);
 }
 
 #[async_trait::async_trait(?Send)]
@@ -352,6 +356,16 @@ where
             cause: error.delivery_error().outcome(),
         };
     }
+    let reserved = match transmits_body.then(|| committer.reserve()).transpose() {
+        Ok(reserved) => reserved,
+        Err(error) => {
+            abort(&mut io);
+            return StartOutcome::Precommit {
+                attempt: Box::new(attempt),
+                cause: error.outcome(),
+            };
+        }
+    };
     if !attempt.begin_writing() {
         abort(&mut io);
         return StartOutcome::Precommit {
@@ -359,10 +373,10 @@ where
             cause: ResponseEgressOutcome::ConversionError,
         };
     }
-    if !transmits_body {
+    let Some(slot) = reserved else {
         settle_success(kind, &mut attempt, clock.now());
         return StartOutcome::Started(platform_response);
-    }
+    };
     let task = AssertUnwindSafe(transmit_committed(body, policy, attempt, clock, kind, io))
         .catch_unwind()
         .map(|result| {
@@ -371,7 +385,7 @@ where
             }
         })
         .boxed_local();
-    committer.spawn(task);
+    committer.spawn(slot, task);
     StartOutcome::Started(platform_response)
 }
 
@@ -466,7 +480,7 @@ mod platform {
     use worker::worker_sys::FixedLengthStream;
     use worker::{AbortSignal, Context, Delay, EncodeBody, Response as CfResponse};
 
-    use crate::after_response::ReleaseGuard;
+    use crate::after_response::{ReleaseGuard, WaitUntilSlot, reserve_wait_until};
     use crate::outbound::{copy_header_values, native_time};
 
     const fn public_message(error: DeliveryError) -> &'static str {
@@ -505,6 +519,7 @@ mod platform {
     impl CloudflareEgressCommitter for WorkersCommitter {
         type Io = WorkersEgressIo;
         type Response = CfResponse;
+        type Slot = WaitUntilSlot;
 
         fn prepare(
             &mut self,
@@ -565,10 +580,17 @@ mod platform {
             ))
         }
 
-        fn spawn(&mut self, task: LocalBoxFuture<'static, ()>) {
+        fn reserve(&mut self) -> Result<WaitUntilSlot, DeliveryError> {
+            reserve_wait_until(&self.0.context).map_err(|error| {
+                log::warn!("Workers waitUntil rejected the response body pump: {error:?}");
+                DeliveryError::Transport
+            })
+        }
+
+        fn spawn(&mut self, slot: WaitUntilSlot, task: LocalBoxFuture<'static, ()>) {
             let release = self.0.release.take();
             let identity = release.as_ref().map(ReleaseGuard::identity);
-            self.0.context.wait_until(async move {
+            slot.start(Box::pin(async move {
                 let retained = async move {
                     let _release = release;
                     task.await;
@@ -578,7 +600,7 @@ mod platform {
                 } else {
                     retained.await;
                 }
-            });
+            }));
         }
     }
 
@@ -609,10 +631,6 @@ mod platform {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for WorkersEgressIo {
         fn drop(&mut self) {
             self.abort();
@@ -724,10 +742,6 @@ mod platform {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for AbortWait {
         fn drop(&mut self) {
             let waiting = self.waker.borrow_mut().take();
@@ -1053,7 +1067,7 @@ mod platform {
     #[cfg(test)]
     mod race_tests {
         use crate::after_response;
-        use crate::test_runtime::recording_context;
+        use crate::test_runtime::{recording_context, rejecting_context};
         use futures::executor::block_on;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -1196,6 +1210,54 @@ mod platform {
             assert!(ran.get());
         }
 
+        #[wasm_bindgen_test]
+        async fn rejected_body_pump_registration_fails_before_handoff() {
+            let _timers = NumericTimeoutGuard::install();
+            let controller = web_sys::AbortController::new().expect("controller");
+            let (context, tasks) = rejecting_context();
+            let mut committer = WorkersCommitter(CloudflareEgressRuntime::new(
+                controller.signal(),
+                Arc::new(context),
+            ));
+            let polled = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&polled);
+            let body = Body::from_stream(stream::once(async move {
+                observed.set(true);
+                Ok::<_, EdgeError>(Bytes::from_static(b"application"))
+            }));
+            let fixture = status_fixture(Response::new(body), &Method::GET);
+            let StartOutcome::Precommit { attempt, cause } = start_prepared(
+                fixture.prepared,
+                fixture.policy,
+                fixture.attempt,
+                fixture.clock.clone(),
+                EgressKind::Application,
+                &mut committer,
+            ) else {
+                panic!("a body pump the host rejected must not be handed off");
+            };
+            assert_eq!(cause, ResponseEgressOutcome::TransportError);
+            assert_eq!(
+                start_fallback(
+                    &Method::GET,
+                    cause,
+                    *attempt,
+                    &fixture.clock,
+                    &mut committer
+                )
+                .expect_err("a transport failure has no fallback response"),
+                DeliveryError::Transport
+            );
+            JsFuture::from(Promise::all(&tasks))
+                .await
+                .expect("the rejected registration's promise settles");
+            assert!(!polled.get(), "the body source must never be polled");
+            for reports in [fixture.completed.reports(), fixture.observed.reports()] {
+                assert_eq!(reports.len(), 1, "{reports:?}");
+                assert_eq!(reports[0].outcome, ResponseEgressOutcome::TransportError);
+            }
+        }
+
         fn sdk_io(signal: web_sys::AbortSignal) -> (WorkersEgressIo, wasm_streams::ReadableStream) {
             let (mut committer, _) = sdk_committer(signal);
             let (response, io) = committer
@@ -1211,6 +1273,7 @@ mod platform {
         }
 
         async fn assert_status_handoff(status: u16, streamed: bool, method: &Method) {
+            let case = format!("{status}, streamed={streamed}, {method}");
             let _timers = NumericTimeoutGuard::install();
             Function::new_no_args(include_str!("../tests/worker_runtime.js"))
                 .call0(&JsValue::UNDEFINED)
@@ -1248,17 +1311,17 @@ mod platform {
             ) {
                 StartOutcome::Started(response) => response,
                 StartOutcome::Precommit { attempt, cause } => {
-                    assert_eq!(cause, ResponseEgressOutcome::ConversionError);
-                    assert_eq!(polls.get(), 0);
-                    assert!(retained.upgrade().is_none());
-                    assert!(fixture.completed.reports().is_empty());
-                    assert!(fixture.observed.reports().is_empty());
+                    assert_eq!(cause, ResponseEgressOutcome::ConversionError, "{case}");
+                    assert_eq!(polls.get(), 0, "{case}");
+                    assert!(retained.upgrade().is_none(), "{case}");
+                    assert!(fixture.completed.reports().is_empty(), "{case}");
+                    assert!(fixture.observed.reports().is_empty(), "{case}");
                     start_fallback(method, cause, *attempt, &fixture.clock, &mut committer)
                         .expect("status conversion fallback")
                 }
             };
             let Ok(raw) = worker::IntoResponse::into_raw(response) else {
-                panic!("SDK native response conversion must succeed");
+                panic!("{case}: SDK native response conversion must succeed");
             };
             let bytes = Uint8Array::new(
                 &JsFuture::from(raw.array_buffer().expect("JS response body"))
@@ -1270,7 +1333,7 @@ mod platform {
                 .await
                 .expect("response writer tasks");
             let rejected = status != 599;
-            assert_eq!(raw.status(), if rejected { 500 } else { status });
+            assert_eq!(raw.status(), if rejected { 500 } else { status }, "{case}");
             let expected_body = if *method == Method::HEAD {
                 b"".as_slice()
             } else if rejected {
@@ -1278,13 +1341,15 @@ mod platform {
             } else {
                 b"application body".as_slice()
             };
-            assert_eq!(bytes, expected_body);
+            assert_eq!(bytes, expected_body, "{case}");
             assert_eq!(
                 polls.get(),
-                usize::from(streamed && !rejected && *method != Method::HEAD)
+                usize::from(streamed && !rejected && *method != Method::HEAD),
+                "{case}"
             );
-            assert!(retained.upgrade().is_none());
+            assert!(retained.upgrade().is_none(), "{case}");
             assert_status_report(
+                &case,
                 &fixture.completed,
                 &fixture.observed,
                 rejected,
@@ -1293,25 +1358,28 @@ mod platform {
         }
 
         fn assert_status_report(
+            case: &str,
             completed: &RecordingObserver,
             observed: &RecordingObserver,
             rejected: bool,
             expected_bytes: usize,
         ) {
             let reports = observed.reports();
-            assert_eq!(reports.len(), 1);
-            assert_eq!(completed.reports(), reports);
+            assert_eq!(reports.len(), 1, "{case}");
+            assert_eq!(completed.reports(), reports, "{case}");
             assert_eq!(
                 reports[0].outcome,
                 if rejected {
                     ResponseEgressOutcome::ConversionError
                 } else {
                     ResponseEgressOutcome::HostHandoff
-                }
+                },
+                "{case}"
             );
             assert_eq!(
                 reports[0].fallback_disposition,
-                rejected.then_some(ResponseEgressFallbackDisposition::Completed)
+                rejected.then_some(ResponseEgressFallbackDisposition::Completed),
+                "{case}"
             );
             assert_eq!(
                 reports[0].body_kind,
@@ -1319,14 +1387,16 @@ mod platform {
                     ResponseEgressBodyKind::Fallback
                 } else {
                     ResponseEgressBodyKind::Application
-                }
+                },
+                "{case}"
             );
             assert_eq!(
                 reports[0].bytes_written,
-                u64::try_from(expected_bytes).expect("byte count")
+                u64::try_from(expected_bytes).expect("byte count"),
+                "{case}"
             );
-            assert_eq!(reports[0].framing_failures.application(), None);
-            assert_eq!(reports[0].framing_failures.fallback(), None);
+            assert_eq!(reports[0].framing_failures.application(), None, "{case}");
+            assert_eq!(reports[0].framing_failures.fallback(), None, "{case}");
         }
 
         #[wasm_bindgen_test]
@@ -1365,7 +1435,6 @@ mod platform {
 
         struct DropCounter(Rc<Cell<usize>>);
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for DropCounter {
             fn drop(&mut self) {
                 self.0.set(self.0.get().checked_add(1).expect("drop count"));
@@ -1452,7 +1521,11 @@ mod platform {
             entered_pending
                 .await
                 .expect("source actually returned Pending");
-            assert!(fixture.observed.reports().is_empty());
+            assert!(
+                fixture.observed.reports().is_empty(),
+                "{:?}",
+                fixture.observed.reports()
+            );
             assert_eq!(source_drops.get(), 0);
             assert_eq!(owner_drops.get(), 0);
             assert!(!controller.signal().aborted());
@@ -1614,43 +1687,14 @@ mod platform {
         }
 
         #[wasm_bindgen_test]
-        async fn status_600_buffered_get_uses_conversion_fallback() {
-            assert_status_handoff(600, false, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_600_streamed_get_uses_conversion_fallback() {
-            assert_status_handoff(600, true, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_600_buffered_head_uses_conversion_fallback() {
-            assert_status_handoff(600, false, &Method::HEAD).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_600_streamed_head_uses_conversion_fallback() {
-            assert_status_handoff(600, true, &Method::HEAD).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_buffered_get_uses_conversion_fallback() {
-            assert_status_handoff(999, false, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_streamed_get_uses_conversion_fallback() {
-            assert_status_handoff(999, true, &Method::GET).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_buffered_head_uses_conversion_fallback() {
-            assert_status_handoff(999, false, &Method::HEAD).await;
-        }
-
-        #[wasm_bindgen_test]
-        async fn status_999_streamed_head_uses_conversion_fallback() {
-            assert_status_handoff(999, true, &Method::HEAD).await;
+        async fn unsupported_status_uses_conversion_fallback() {
+            for status in [600, 999] {
+                for streamed in [false, true] {
+                    for method in [Method::GET, Method::HEAD] {
+                        assert_status_handoff(status, streamed, &method).await;
+                    }
+                }
+            }
         }
 
         #[wasm_bindgen_test]
@@ -1819,16 +1863,13 @@ mod platform {
         }
 
         #[wasm_bindgen_test]
-        fn response_egress_deadline_includes_operation_factory_work() {
-            assert_pending_operation_expiry(true);
+        fn response_egress_deadline_includes_operation_setup_and_poll() {
+            for (case, condition) in [("factory", true), ("pending operation", false)] {
+                assert_pending_operation_expiry(case, condition);
+            }
         }
 
-        #[wasm_bindgen_test]
-        fn response_egress_deadline_includes_pending_operation_work() {
-            assert_pending_operation_expiry(false);
-        }
-
-        fn assert_pending_operation_expiry(expire_in_factory: bool) {
+        fn assert_pending_operation_expiry(case: &str, expire_in_factory: bool) {
             let _timers = NumericTimeoutGuard::install();
             let controller = web_sys::AbortController::new().expect("abort controller");
             let signal: AbortSignal = controller.signal().into();
@@ -1849,7 +1890,7 @@ mod platform {
                         *now.lock().expect("factory clock") = until;
                     }
                     poll_fn(move |_context| {
-                        assert_eq!(Rc::strong_count(&resource), 1);
+                        assert_eq!(Rc::strong_count(&resource), 1, "{case}");
                         observed.set(observed.get().checked_add(1).expect("poll count"));
                         *now.lock().expect("operation clock") = until;
                         Poll::<()>::Pending
@@ -1866,22 +1907,22 @@ mod platform {
                 .poll(&mut TaskContext::from_waker(Waker::noop()));
             let released_at_terminal = released.upgrade().is_none();
             drop(operation);
-            assert!(matches!(outcome, Poll::Ready(RaceEvent::Deadline)));
-            assert_eq!(polls.get(), usize::from(!expire_in_factory));
-            assert!(released_at_terminal);
+            assert!(
+                matches!(outcome, Poll::Ready(RaceEvent::Deadline)),
+                "{case}"
+            );
+            assert_eq!(polls.get(), usize::from(!expire_in_factory), "{case}");
+            assert!(released_at_terminal, "{case}");
         }
 
         #[wasm_bindgen_test]
-        fn response_egress_rechecks_deadline_without_timer_notification() {
-            assert_response_egress_repoll(false);
+        fn response_egress_rechecks_deadline_and_cancellation_without_timer_notification() {
+            for (case, condition) in [("deadline", false), ("cancellation", true)] {
+                assert_response_egress_repoll(case, condition);
+            }
         }
 
-        #[wasm_bindgen_test]
-        fn response_egress_cancellation_wins_expiry_without_timer_notification() {
-            assert_response_egress_repoll(true);
-        }
-
-        fn assert_response_egress_repoll(cancel: bool) {
+        fn assert_response_egress_repoll(case: &str, cancel: bool) {
             let _timers = NumericTimeoutGuard::install();
             let controller = web_sys::AbortController::new().expect("abort controller");
             let signal: AbortSignal = controller.signal().into();
@@ -1908,19 +1949,22 @@ mod platform {
                 None,
             ));
             let mut context = TaskContext::from_waker(Waker::noop());
-            assert!(operation.as_mut().poll(&mut context).is_pending());
+            assert!(operation.as_mut().poll(&mut context).is_pending(), "{case}");
             *now.lock().expect("advance clock") = until;
             if cancel {
                 controller.abort();
             }
             let outcome = operation.as_mut().poll(&mut context);
             drop(operation);
-            assert!(matches!(
-                (cancel, outcome),
-                (true, Poll::Ready(RaceEvent::Cancelled))
-                    | (false, Poll::Ready(RaceEvent::Deadline))
-            ));
-            assert_eq!(polls.get(), 1);
+            assert!(
+                matches!(
+                    (cancel, outcome),
+                    (true, Poll::Ready(RaceEvent::Cancelled))
+                        | (false, Poll::Ready(RaceEvent::Deadline))
+                ),
+                "{case}"
+            );
+            assert_eq!(polls.get(), 1, "{case}");
         }
 
         #[wasm_bindgen_test]
@@ -1981,16 +2025,13 @@ mod platform {
         }
 
         #[wasm_bindgen_test]
-        fn response_egress_deadline_timer_failure_is_transport_failure() {
-            assert_response_egress_timer_failure(false);
+        fn response_egress_timer_failure_preserves_cancellation_precedence() {
+            for (case, condition) in [("transport failure", false), ("cancellation", true)] {
+                assert_response_egress_timer_failure(case, condition);
+            }
         }
 
-        #[wasm_bindgen_test]
-        fn response_egress_cancellation_during_timer_failure_keeps_precedence() {
-            assert_response_egress_timer_failure(true);
-        }
-
-        fn assert_response_egress_timer_failure(cancel: bool) {
+        fn assert_response_egress_timer_failure(case: &str, cancel: bool) {
             let _timers = NumericTimeoutGuard::install();
             let controller = web_sys::AbortController::new().expect("abort controller");
             let signal: AbortSignal = controller.signal().into();
@@ -2010,7 +2051,8 @@ mod platform {
             .expect("failing deadline timer");
             assert!(
                 Reflect::set(&scope, &JsValue::from_str("setTimeout"), &failing,)
-                    .expect("install timer failure")
+                    .expect("install timer failure"),
+                "{case}"
             );
             let start = MonotonicInstant::now();
             let clock = MonotonicClock::new(move || start);
@@ -2021,7 +2063,7 @@ mod platform {
             let mut operation = Box::pin(race_operation(
                 move || {
                     poll_fn(move |_context| {
-                        assert_eq!(Rc::strong_count(&resource), 1);
+                        assert_eq!(Rc::strong_count(&resource), 1, "{case}");
                         observed.set(observed.get().checked_add(1).expect("poll count"));
                         Poll::<()>::Pending
                     })
@@ -2037,13 +2079,16 @@ mod platform {
                 .poll(&mut TaskContext::from_waker(Waker::noop()));
             let released_at_terminal = released.upgrade().is_none();
             drop(operation);
-            assert!(matches!(
-                (cancel, outcome),
-                (true, Poll::Ready(RaceEvent::Cancelled))
-                    | (false, Poll::Ready(RaceEvent::TransportFailed))
-            ));
-            assert_eq!(polls.get(), 0);
-            assert!(released_at_terminal);
+            assert!(
+                matches!(
+                    (cancel, outcome),
+                    (true, Poll::Ready(RaceEvent::Cancelled))
+                        | (false, Poll::Ready(RaceEvent::TransportFailed))
+                ),
+                "{case}"
+            );
+            assert_eq!(polls.get(), 0, "{case}");
+            assert!(released_at_terminal, "{case}");
         }
 
         #[wasm_bindgen_test]
@@ -2532,6 +2577,7 @@ mod tests {
         close_error: Option<IoFailureKind>,
         preflight_error: Option<IoFailureKind>,
         prepare_error: Option<DeliveryError>,
+        reserve_error: Option<DeliveryError>,
         state: Rc<RefCell<MockState>>,
         writes: VecDeque<MockWrite>,
     }
@@ -2544,6 +2590,7 @@ mod tests {
                     close_error: None,
                     preflight_error: None,
                     prepare_error: None,
+                    reserve_error: None,
                     state: Rc::clone(&state),
                     writes: VecDeque::new(),
                 },
@@ -2555,6 +2602,7 @@ mod tests {
     impl CloudflareEgressCommitter for MockCommitter {
         type Io = MockIo;
         type Response = MockResponse;
+        type Slot = ();
 
         fn prepare(
             &mut self,
@@ -2582,7 +2630,11 @@ mod tests {
             ))
         }
 
-        fn spawn(&mut self, task: LocalBoxFuture<'static, ()>) {
+        fn reserve(&mut self) -> Result<(), DeliveryError> {
+            self.reserve_error.take().map_or(Ok(()), Err)
+        }
+
+        fn spawn(&mut self, (): (), task: LocalBoxFuture<'static, ()>) {
             block_on(task);
         }
     }
@@ -2716,89 +2768,92 @@ mod tests {
 
     #[test]
     fn provider_diagnostics_reach_response_observer_before_deadline_arbitration() {
-        use edgezero_core::error::BadGatewayReason;
-        use edgezero_core::error_detail::{
-            CloudflareFailureCause, ProviderFailureDetail, ProviderFailurePhase,
-        };
-        use std::sync::atomic::{AtomicBool, Ordering};
+        block_on(async {
+            use edgezero_core::error::BadGatewayReason;
+            use edgezero_core::error_detail::{
+                CloudflareFailureCause, ProviderFailureDetail, ProviderFailurePhase,
+            };
+            use std::sync::atomic::{AtomicBool, Ordering};
 
-        let detail = ProviderFailureDetail::Cloudflare {
-            phase: ProviderFailurePhase::ResponseBodyRead,
-            cause: CloudflareFailureCause::TypeError,
-        };
-        for with_detail in [false, true] {
-            for late in [false, true] {
-                let now = MonotonicInstant::now();
-                let deadline = now.checked_add(Duration::from_secs(10)).expect("deadline");
-                let expired = Arc::new(AtomicBool::new(false));
-                let clock_expired = Arc::clone(&expired);
-                let clock = MonotonicClock::new(move || {
-                    if clock_expired.load(Ordering::SeqCst) {
-                        deadline
+            let detail = ProviderFailureDetail::Cloudflare {
+                phase: ProviderFailurePhase::ResponseBodyRead,
+                cause: CloudflareFailureCause::TypeError,
+            };
+            for with_detail in [false, true] {
+                for late in [false, true] {
+                    let now = MonotonicInstant::now();
+                    let deadline = now.checked_add(Duration::from_secs(10)).expect("deadline");
+                    let expired = Arc::new(AtomicBool::new(false));
+                    let clock_expired = Arc::clone(&expired);
+                    let clock = MonotonicClock::new(move || {
+                        if clock_expired.load(Ordering::SeqCst) {
+                            deadline
+                        } else {
+                            now
+                        }
+                    });
+                    let error = if with_detail {
+                        EdgeError::bad_gateway_with_detail(
+                            "provider-secret-token",
+                            BadGatewayReason::Transport,
+                            detail,
+                        )
                     } else {
-                        now
-                    }
-                });
-                let error = if with_detail {
-                    EdgeError::bad_gateway_with_detail(
-                        "provider-secret-token",
-                        BadGatewayReason::Transport,
-                        detail,
+                        EdgeError::bad_gateway_with_reason(
+                            "provider-secret-token",
+                            BadGatewayReason::Transport,
+                        )
+                    };
+                    let body = Body::from_stream(stream::once(async move {
+                        expired.store(late, Ordering::SeqCst);
+                        Err(error)
+                    }));
+                    let observer = RecordingObserver::default();
+                    let mut attempt = attempt(&observer, now);
+                    assert!(attempt.begin_writing());
+                    let (committer, state) = MockCommitter::new();
+                    let io = MockIo {
+                        close_error: None,
+                        preflight_error: None,
+                        state: Rc::clone(&state),
+                        writes: committer.writes,
+                    };
+                    let result = transmit_committed(
+                        body,
+                        policy(deadline),
+                        attempt,
+                        clock,
+                        EgressKind::Application,
+                        io,
                     )
-                } else {
-                    EdgeError::bad_gateway_with_reason(
-                        "provider-secret-token",
-                        BadGatewayReason::Transport,
-                    )
-                };
-                let body = Body::from_stream(stream::once(async move {
-                    expired.store(late, Ordering::SeqCst);
-                    Err(error)
-                }));
-                let observer = RecordingObserver::default();
-                let mut attempt = attempt(&observer, now);
-                assert!(attempt.begin_writing());
-                let (committer, state) = MockCommitter::new();
-                let io = MockIo {
-                    close_error: None,
-                    preflight_error: None,
-                    state: Rc::clone(&state),
-                    writes: committer.writes,
-                };
-                let result = block_on(transmit_committed(
-                    body,
-                    policy(deadline),
-                    attempt,
-                    clock,
-                    EgressKind::Application,
-                    io,
-                ));
-                assert!(result.is_err());
-                let reports = observer.reports();
-                assert_eq!(reports.len(), 1);
-                assert_eq!(
-                    reports[0].outcome,
-                    if late {
-                        ResponseEgressOutcome::DeadlineExceeded
-                    } else {
-                        ResponseEgressOutcome::SourceError
-                    }
-                );
-                let failure = reports[0]
-                    .source_failure
-                    .as_ref()
-                    .expect("source observation");
-                assert_eq!(reports[0].framing_failures.application(), None);
-                assert_eq!(reports[0].framing_failures.fallback(), None);
-                assert_eq!(failure.category(), "bad_gateway_transport");
-                assert_eq!(
-                    failure.provider_failure_detail(),
-                    with_detail.then_some(&detail)
-                );
-                assert!(!format!("{failure:?}").contains("secret"));
-                assert_eq!(state.borrow().aborts, 1);
+                    .await;
+                    assert!(result.is_err());
+                    let reports = observer.reports();
+                    assert_eq!(reports.len(), 1);
+                    assert_eq!(
+                        reports[0].outcome,
+                        if late {
+                            ResponseEgressOutcome::DeadlineExceeded
+                        } else {
+                            ResponseEgressOutcome::SourceError
+                        }
+                    );
+                    let failure = reports[0]
+                        .source_failure
+                        .as_ref()
+                        .expect("source observation");
+                    assert_eq!(reports[0].framing_failures.application(), None);
+                    assert_eq!(reports[0].framing_failures.fallback(), None);
+                    assert_eq!(failure.category(), "bad_gateway_transport");
+                    assert_eq!(
+                        failure.provider_failure_detail(),
+                        with_detail.then_some(&detail)
+                    );
+                    assert!(!format!("{failure:?}").contains("secret"));
+                    assert_eq!(state.borrow().aborts, 1);
+                }
             }
-        }
+        });
     }
 
     #[test]
@@ -2894,7 +2949,11 @@ mod tests {
         };
         assert!(!response.transmits_body);
         assert!(!polled.get());
-        assert!(state.borrow().writes.is_empty());
+        assert!(
+            state.borrow().writes.is_empty(),
+            "{:?}",
+            state.borrow().writes
+        );
         assert_eq!(observer.reports()[0].bytes_written, 0);
     }
 
@@ -3053,6 +3112,38 @@ mod tests {
             reports[0].fallback_disposition,
             Some(ResponseEgressFallbackDisposition::Completed)
         );
+    }
+
+    #[test]
+    fn rejected_body_pump_registration_fails_before_commit() {
+        let now = MonotonicInstant::now();
+        let deadline = now.checked_add(Duration::from_secs(10)).expect("deadline");
+        let clock = MonotonicClock::new(move || now);
+        let observer = RecordingObserver::default();
+        let (mut committer, state) = MockCommitter::new();
+        committer.reserve_error = Some(DeliveryError::Transport);
+        let StartOutcome::Precommit { attempt, cause } = start_prepared(
+            prepared(&Method::GET, Body::from(Bytes::from_static(b"application"))),
+            policy(deadline),
+            attempt(&observer, now),
+            clock.clone(),
+            EgressKind::Application,
+            &mut committer,
+        ) else {
+            panic!("a body pump the host rejected must not be handed off");
+        };
+        assert_eq!(cause, ResponseEgressOutcome::TransportError);
+        assert_eq!(state.borrow().aborts, 1);
+        assert_eq!(
+            start_fallback(&Method::GET, cause, *attempt, &clock, &mut committer)
+                .expect_err("a transport failure has no fallback response"),
+            DeliveryError::Transport
+        );
+        assert!(state.borrow().writes.is_empty(), "no byte may be written");
+        let reports = observer.reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, ResponseEgressOutcome::TransportError);
+        assert_eq!(reports[0].bytes_written, 0);
     }
 
     #[test]

@@ -68,7 +68,7 @@ use crate::connection::{ConnectionExit, serve_http1_with_shutdown};
 use crate::geo::{self, NativeGeo};
 use crate::ingress_config::AxumIngressConfig;
 use crate::ja4::{Ja4Selection, TrustedJa4Header};
-use crate::key_value_store::{KvOpenFailure, PersistentKvStore};
+use crate::key_value_store::{KvOpenFailure, PersistentKvStore, RecordsUpgradeRequired};
 use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeStoreSource};
 use crate::outbound::AxumOutboundClient;
 use crate::response::EgressConnection;
@@ -473,10 +473,6 @@ impl Signals {
         }
     }
 
-    #[expect(
-        clippy::integer_division_remainder_used,
-        reason = "tokio select branch arithmetic"
-    )]
     async fn next(&mut self) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
@@ -567,6 +563,22 @@ fn stable_store_name_hash(store_name: &str) -> u64 {
     hash
 }
 
+/// Anchor a `.edgezero`-relative store path at the project root (the
+/// ancestor holding `edgezero.toml`), the SAME directory `config push` /
+/// provision write `.edgezero` into, so the runtime and the CLI agree
+/// regardless of launch cwd -- a registry `serve` launches this binary with
+/// cwd = the adapter crate, NOT the project root, so a bare relative
+/// `.edgezero` would land KV state in the crate dir. Falls back to the
+/// cwd-relative path in a deployed binary with no `edgezero.toml` alongside,
+/// matching [`AxumConfigStore::local_path`].
+fn anchor_at_project_root(relative: PathBuf) -> PathBuf {
+    use crate::config_store::find_project_root_dir;
+    match find_project_root_dir() {
+        Some(root) => root.join(relative),
+        None => relative,
+    }
+}
+
 #[cfg(test)]
 fn kv_handle_from_path(kv_path: &Path) -> Result<KvHandle, KvOpenFailure> {
     kv_handle_from_path_with_records(kv_path, None)
@@ -590,10 +602,13 @@ fn kv_handle_from_path_with_records(
     Ok(KvHandle::new(kv_store))
 }
 
-/// Keeps a record-bound open's unavailable storage distinct from its format checks.
+/// Keeps a record-bound open's unavailable storage and pre-redb-5 tables distinct from its
+/// format checks.
 fn record_open_failure(error: KvError) -> KvOpenFailure {
     if matches!(error, KvError::Unavailable) {
         KvOpenFailure::Unavailable
+    } else if matches!(&error, KvError::Internal(source) if source.is::<RecordsUpgradeRequired>()) {
+        KvOpenFailure::UpgradeRequired
     } else {
         KvOpenFailure::Initialize(error)
     }
@@ -615,10 +630,6 @@ async fn serve_with_stores(
 ) -> anyhow::Result<()> {
     struct ShutdownOnDrop(Option<ShutdownSender<()>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for ShutdownOnDrop {
         fn drop(&mut self) {
             if let Some(sender) = self.0.take() {
@@ -795,10 +806,6 @@ where
     }))
 }
 
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio select branch arithmetic"
-)]
 #[expect(
     clippy::too_many_arguments,
     reason = "one lifecycle owner carries the validated ingress policy and stop sources"
@@ -991,10 +998,6 @@ fn announce_ready(
     Ok(())
 }
 
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio select branch arithmetic"
-)]
 async fn drain_tasks(
     tasks: &mut Connections,
     after_response: &AfterResponseTracker,
@@ -1787,7 +1790,7 @@ fn build_kv_registry(
             by_id.insert((*id).to_owned(), handle.clone());
             continue;
         }
-        let kv_path = kv_store_path(&store_name);
+        let kv_path = anchor_at_project_root(kv_store_path(&store_name));
         let layout = requirements.get(*id);
         let handle = match kv_handle_from_path_with_records(&kv_path, layout) {
             Ok(handle) => handle,
@@ -2172,7 +2175,6 @@ mod tests {
     #[test]
     fn transient_accept_errors_are_retryable() {
         use std::io::{Error, ErrorKind};
-
         for kind in [
             ErrorKind::Interrupted,
             ErrorKind::WouldBlock,
@@ -2181,6 +2183,9 @@ mod tests {
             ErrorKind::ConnectionRefused,
             ErrorKind::TimedOut,
             ErrorKind::OutOfMemory,
+            ErrorKind::NetworkDown,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
         ] {
             assert!(
                 super::is_retryable_accept_error(&Error::from(kind)),
@@ -2192,20 +2197,6 @@ mod tests {
             assert!(
                 super::is_retryable_accept_error(&Error::from_raw_os_error(code)),
                 "temporary accept resource exhaustion: {code}"
-            );
-        }
-    }
-
-    #[test]
-    fn network_accept_errors_are_retryable() {
-        for kind in [
-            ErrorKind::NetworkDown,
-            ErrorKind::NetworkUnreachable,
-            ErrorKind::HostUnreachable,
-        ] {
-            assert!(
-                super::is_retryable_accept_error(&io::Error::from(kind)),
-                "transient accept network error: {kind:?}"
             );
         }
     }
@@ -2671,9 +2662,8 @@ mod tests {
         assert_eq!(app.platform(), crate::AXUM_PLATFORM);
     }
 
-    #[test]
-    fn initializer_borrows_inputs_across_await_and_captures_rc() {
-        use futures::executor::block_on;
+    #[tokio::test]
+    async fn initializer_borrows_inputs_across_await_and_captures_rc() {
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -2693,7 +2683,7 @@ mod tests {
         let calls = Rc::new(Cell::new(0_u32));
         let recorded = Rc::clone(&calls);
         let mut owned_app = App::new(RouterService::builder().build());
-        block_on(initialize(
+        initialize(
             &mut owned_app,
             &PreparedStores::default(),
             move |app, stores| {
@@ -2705,7 +2695,8 @@ mod tests {
                     Ok(())
                 })
             },
-        ))
+        )
+        .await
         .expect("initialize");
         assert_eq!(calls.get(), 1);
     }
@@ -2715,33 +2706,7 @@ mod tests {
         let config = AxumDevServerConfig::default();
         assert_eq!(config.addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(config.addr.port(), 8787);
-    }
-
-    #[test]
-    fn default_config_enables_ctrl_c() {
-        let config = AxumDevServerConfig::default();
         assert!(config.enable_ctrl_c);
-    }
-
-    #[test]
-    fn config_can_be_cloned() {
-        let config = AxumDevServerConfig::default();
-        let cloned = config.clone();
-        assert_eq!(cloned.addr, config.addr);
-        assert_eq!(cloned.enable_ctrl_c, config.enable_ctrl_c);
-    }
-
-    #[test]
-    fn config_with_custom_address() {
-        let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
-        let config = AxumDevServerConfig {
-            addr,
-            enable_ctrl_c: false,
-            ingress: AxumIngressConfig::default(),
-        };
-        assert_eq!(config.addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(config.addr.port(), 3000);
-        assert!(!config.enable_ctrl_c);
     }
 
     #[test]
@@ -2859,16 +2824,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dev_server_new_uses_default_config() {
-        use edgezero_core::router::RouterService;
-
-        let router = RouterService::builder().build();
-        let server = AxumDevServer::new(App::new(router));
-        assert_eq!(server.config.addr.port(), 8787);
-        assert!(server.config.enable_ctrl_c);
-    }
-
     async fn router_json_upload(addr: SocketAddr, body: String, status: u16) -> String {
         use std::io::ErrorKind;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2944,16 +2899,22 @@ mod tests {
             let addr = listener.local_addr().expect("address");
             let router = RouterService::builder().post("/json", count_json).build();
             let server = if with_config {
-                AxumDevServer::with_config(
+                let server = AxumDevServer::with_config(
                     App::new(router),
                     AxumDevServerConfig {
                         addr,
                         enable_ctrl_c: false,
                         ..AxumDevServerConfig::default()
                     },
-                )
+                );
+                assert_eq!(server.config.addr, addr);
+                assert!(!server.config.enable_ctrl_c);
+                server
             } else {
-                AxumDevServer::new(App::new(router))
+                let server = AxumDevServer::new(App::new(router));
+                assert_eq!(server.config.addr.port(), 8787);
+                assert!(server.config.enable_ctrl_c);
+                server
             };
             let configured_server = if let Some(limit) = configured_limit {
                 server.with_json_body_limit_bytes(limit).expect("JSON cap")
@@ -2983,21 +2944,6 @@ mod tests {
             serving.abort();
             assert!(serving.await.expect_err("cancel server").is_cancelled());
         }
-    }
-
-    #[test]
-    fn dev_server_with_config_uses_custom_config() {
-        use edgezero_core::router::RouterService;
-
-        let router = RouterService::builder().build();
-        let config = AxumDevServerConfig {
-            addr: SocketAddr::from(([127, 0, 0, 1], 9000)),
-            enable_ctrl_c: false,
-            ingress: AxumIngressConfig::default(),
-        };
-        let server = AxumDevServer::with_config(App::new(router), config);
-        assert_eq!(server.config.addr.port(), 9000);
-        assert!(!server.config.enable_ctrl_c);
     }
 
     #[test]
@@ -3191,42 +3137,64 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn resolve_addr_defaults_without_env_config() {
-        let empty: [(&str, &str); 0] = [];
-        let resolution = resolve_addr(&EnvConfig::from_vars(empty));
-        assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert!(resolution.warnings.is_empty());
+    fn kv_handle_opens_a_symlinked_persistent_volume() {
+        use std::os::unix::fs::symlink;
+        use tempfile::tempdir;
+        // Direct runtime storage supports a symlinked persistent volume;
+        // CLI provisioning enforces its own project containment checks.
+        let temp = tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let dot = temp.path().join(".edgezero");
+        symlink(&outside, &dot).expect("symlink .edgezero");
+        let kv_path = dot.join("kv-sessions-0000000000000000.redb");
+        let _handle =
+            kv_handle_from_path(&kv_path).expect("runtime may use a symlinked persistent volume");
+        assert!(
+            outside.join("kv-sessions-0000000000000000.redb").is_file(),
+            "the database must be created on the persistent volume"
+        );
     }
 
     #[test]
-    fn resolve_addr_reads_env_host_and_port() {
-        let env = EnvConfig::from_vars([
-            ("EDGEZERO__ADAPTER__HOST", "0.0.0.0"),
-            ("EDGEZERO__ADAPTER__PORT", "3000"),
-        ]);
-        let resolution = resolve_addr(&env);
-        assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 3000)));
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn resolve_addr_partial_env_override() {
-        let env = EnvConfig::from_vars([("EDGEZERO__ADAPTER__HOST", "0.0.0.0")]);
-        let resolution = resolve_addr(&env);
-        assert_eq!(resolution.addr, SocketAddr::from(([0, 0, 0, 0], 8787)));
-        assert!(resolution.warnings.is_empty());
-    }
-
-    #[test]
-    fn resolve_addr_invalid_env_falls_back_to_default() {
-        let env = EnvConfig::from_vars([
-            ("EDGEZERO__ADAPTER__HOST", "not-an-ip"),
-            ("EDGEZERO__ADAPTER__PORT", "abc"),
-        ]);
-        let resolution = resolve_addr(&env);
-        assert_eq!(resolution.addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
-        assert_eq!(resolution.warnings.len(), 2);
+    fn resolve_addr_uses_valid_env_overrides() {
+        for (case, vars, expected, warnings) in [
+            ("default", &[][..], "127.0.0.1:8787", 0),
+            (
+                "both overrides",
+                &[
+                    ("EDGEZERO__ADAPTER__HOST", "0.0.0.0"),
+                    ("EDGEZERO__ADAPTER__PORT", "3000"),
+                ][..],
+                "0.0.0.0:3000",
+                0,
+            ),
+            (
+                "host override only",
+                &[("EDGEZERO__ADAPTER__HOST", "0.0.0.0")][..],
+                "0.0.0.0:8787",
+                0,
+            ),
+            (
+                "invalid overrides",
+                &[
+                    ("EDGEZERO__ADAPTER__HOST", "not-an-ip"),
+                    ("EDGEZERO__ADAPTER__PORT", "abc"),
+                ][..],
+                "127.0.0.1:8787",
+                2,
+            ),
+        ] {
+            let resolution = resolve_addr(&EnvConfig::from_vars(vars.iter().copied()));
+            assert_eq!(
+                resolution.addr,
+                expected.parse::<SocketAddr>().expect(case),
+                "{case}: address"
+            );
+            assert_eq!(resolution.warnings.len(), warnings, "{case}: warnings");
+        }
     }
 
     /// `build_config_registry` must pack `default_key` from
@@ -3267,8 +3235,8 @@ mod tests {
         assert_eq!(binding.default_key, "app_config");
     }
 
-    #[test]
-    fn malformed_declared_snapshot_is_not_an_absent_binding() {
+    #[tokio::test]
+    async fn malformed_declared_snapshot_is_not_an_absent_binding() {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("config.json");
         fs::write(&path, "credential=private invalid JSON").expect("fixture");
@@ -3285,7 +3253,11 @@ mod tests {
         .expect("failed binding")
         .expect("registry");
         let binding = registry.named("config").expect("declared binding survives");
-        let error = block_on(binding.handle.get("key")).expect_err("unavailable, not absent");
+        let error = binding
+            .handle
+            .get("key")
+            .await
+            .expect_err("unavailable, not absent");
         assert!(matches!(error, ConfigStoreError::Unavailable { .. }));
         assert!(!error.to_string().contains("credential=private"));
     }
@@ -3362,8 +3334,8 @@ mod tests {
 mod bounded_ingress_tests {
     use std::future::pending;
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use bytes::Bytes;
@@ -3385,6 +3357,7 @@ mod bounded_ingress_tests {
     use tokio::time::{Instant, sleep, timeout};
 
     use super::{AxumDevServer, AxumDevServerConfig};
+    use crate::diagnostics::NativeDiagnosticsHandle;
     use crate::ingress_config::AxumIngressConfig;
 
     struct Server {
@@ -3400,7 +3373,7 @@ mod bounded_ingress_tests {
 
     #[derive(Clone, Default)]
     struct EgressProbes {
-        completions: Arc<AtomicUsize>,
+        completions: Arc<Mutex<Vec<ResponseEgressOutcome>>>,
         hook_reads: Arc<AtomicUsize>,
         polls: Arc<AtomicUsize>,
         resources: Arc<AtomicUsize>,
@@ -3431,20 +3404,12 @@ mod bounded_ingress_tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Server {
         fn drop(&mut self) {
             self.task.abort();
@@ -3479,6 +3444,19 @@ mod bounded_ingress_tests {
             assert_eq!(&body, b"ok");
         };
         timeout(Duration::from_secs(2), read).await.unwrap();
+    }
+
+    // `run_owned` admits by `tasks.len()`, not by this counter. They agree because the connection
+    // guard drops inside the same `FuturesUnordered::poll_next` that has already unlinked the
+    // finished task, so a zero count means the next accept sees the freed slot.
+    async fn wait_for_connection_release(diagnostics: &NativeDiagnosticsHandle) {
+        timeout(Duration::from_secs(2), async {
+            while diagnostics.snapshot().active_connections != 0 {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("server must release the connection slot");
     }
 
     fn stalled_egress_app(
@@ -3540,9 +3518,11 @@ mod bounded_ingress_tests {
                     let callback = Arc::clone(&completions);
                     let resource = DropProbe(Arc::clone(&resources));
                     move |report| {
-                        assert_eq!(report.outcome, expected);
-                        callback.fetch_add(1, Ordering::SeqCst);
                         drop(resource);
+                        callback
+                            .lock()
+                            .expect("completion reports")
+                            .push(report.outcome);
                     }
                 })
             } else {
@@ -3578,6 +3558,8 @@ mod bounded_ingress_tests {
                 ResponseEgressOutcome::DeadlineExceeded
             };
             let app = stalled_egress_app(ready, empty, expected, &probes);
+            let native = super::NativeHosting::default();
+            let diagnostics = native.diagnostics.clone();
             let task = tokio::spawn(super::serve_with_stores(
                 app,
                 listener,
@@ -3591,7 +3573,7 @@ mod bounded_ingress_tests {
                 .expect("ingress"),
                 super::Stores::default(),
                 super::JsonBodyLimit::DEFAULT,
-                super::NativeHosting::default(),
+                native,
                 pending(),
             ));
             if disconnect {
@@ -3609,12 +3591,22 @@ mod bounded_ingress_tests {
                         .await
                         .expect("original input deadline must wake the pending hook")
                         .expect("timeout response");
-                    assert!(wire.starts_with(b"HTTP/1.1 408"));
+                    assert!(
+                        wire.starts_with(b"HTTP/1.1 408"),
+                        "hook response: {:?}",
+                        String::from_utf8_lossy(&wire)
+                    );
                     assert_eq!(probes.hook_reads.load(Ordering::SeqCst), index + 1);
+                    drop(pending_body);
+                    // Reading the response to EOF or dropping a keep-alive client does not
+                    // prove that the server has released the only connection slot.
+                    wait_for_connection_release(&diagnostics).await;
                     let mut recovered = TcpStream::connect(address)
                         .await
                         .expect("capacity after hook timeout");
                     healthy(&mut recovered).await;
+                    drop(recovered);
+                    wait_for_connection_release(&diagnostics).await;
                 }
             }
             let mut client = TcpStream::connect(address).await.expect("client");
@@ -3628,7 +3620,14 @@ mod bounded_ingress_tests {
                 }
             })
             .await
-            .expect("producer is live");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "producer is live: {error:?}; ready={ready} empty={empty} disconnect={disconnect}, polls={}, active_connections={}, completions={:?}",
+                    probes.polls.load(Ordering::SeqCst),
+                    diagnostics.snapshot().active_connections,
+                    *probes.completions.lock().expect("completion reports")
+                )
+            });
             if empty {
                 let mut concurrent = TcpStream::connect(address)
                     .await
@@ -3639,43 +3638,40 @@ mod bounded_ingress_tests {
                 drop(client);
             }
             timeout(Duration::from_secs(2), async {
-                while probes.completions.load(Ordering::SeqCst) != 1 {
+                while probes
+                    .completions
+                    .lock()
+                    .expect("completion reports")
+                    .is_empty()
+                {
                     yield_now().await;
                 }
             })
             .await
             .expect("terminal callback");
+            assert_eq!(
+                *probes.completions.lock().expect("completion reports"),
+                [expected]
+            );
             assert_eq!(probes.resources.load(Ordering::SeqCst), 1);
             assert_eq!(probes.sources.load(Ordering::SeqCst), 1);
             let stopped = probes.polls.load(Ordering::SeqCst);
-            timeout(Duration::from_secs(2), async {
-                loop {
-                    let mut recovered = TcpStream::connect(address)
-                        .await
-                        .expect("recovery connection");
-                    if recovered
-                        .write_all(
-                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        let mut wire = Vec::new();
-                        if recovered.read_to_end(&mut wire).await.is_ok() && wire.ends_with(b"ok") {
-                            break;
-                        }
-                    }
-                    yield_now().await;
-                }
-            })
-            .await
-            .expect("capacity recovery");
+            wait_for_connection_release(&diagnostics).await;
+            let mut recovered = TcpStream::connect(address)
+                .await
+                .expect("capacity recovery");
+            healthy(&mut recovered).await;
+            drop(recovered);
+            wait_for_connection_release(&diagnostics).await;
             assert_eq!(
                 probes.polls.load(Ordering::SeqCst),
                 stopped,
                 "terminated sources must stop"
             );
-            assert_eq!(probes.completions.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *probes.completions.lock().expect("completion reports"),
+                [expected]
+            );
             task.abort();
             let _shutdown = task.await;
         }
@@ -4930,20 +4926,17 @@ mod record_preparation_tests {
         AxumRunOptions::new("127.0.0.1:19001".parse().unwrap()).unwrap()
     }
 
-    #[test]
-    fn local_record_preparation_publishes_the_declared_layout() {
+    #[tokio::test]
+    async fn local_record_preparation_publishes_the_declared_layout() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
         let plan =
             NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
                 .unwrap();
-        let stores = block_on(build_production_stores_with_records(
-            metadata(),
-            &options,
-            plan,
-            &requirements(),
-        ))
-        .unwrap();
+        let stores =
+            build_production_stores_with_records(metadata(), &options, plan, &requirements())
+                .await
+                .unwrap();
         let records = stores.kv().unwrap().named("first").unwrap();
         assert_eq!(
             records
@@ -4961,11 +4954,133 @@ mod record_preparation_tests {
             .unwrap()
             .require_records()
             .unwrap_err();
-        block_on(assert_record_contract(&records, "group/"));
+        assert_record_contract(&records, "group/").await;
     }
 
     #[test]
-    fn unknown_record_id_fails_before_opening_local_files() {
+    fn records_written_before_redb_5_report_an_upgrade_and_keep_the_file() {
+        type LegacyRow<'row> = (
+            &'row [u8],
+            Option<redb::Legacy<&'row str>>,
+            u64,
+            Option<u128>,
+        );
+        const LEGACY_ROWS: redb::TableDefinition<&str, LegacyRow<'static>> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const STATE: redb::TableDefinition<&str, (u64, &str, u32)> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        let root = tempfile::tempdir().unwrap();
+        let options = options().with_data_dir(root.path()).unwrap();
+        let path = root.path().join(kv_store_file_name(
+            &options.env_config().store_name("kv", "first"),
+        ));
+        let legacy = redb::Database::create(&path).unwrap();
+        let write = legacy.begin_write().unwrap();
+        write
+            .open_table(LEGACY_ROWS)
+            .unwrap()
+            .insert("group/key", (b"value".as_slice(), Some("etag"), 1, None))
+            .unwrap();
+        write
+            .open_table(STATE)
+            .unwrap()
+            .insert("state", (1, "groups", 1))
+            .unwrap();
+        write.commit().unwrap();
+        drop(legacy);
+        let plan =
+            NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                .unwrap();
+        let Err(error) = block_on(build_production_stores_with_records(
+            metadata(),
+            &options,
+            plan,
+            &requirements(),
+        )) else {
+            panic!("a records file from before redb 5 must not open");
+        };
+        assert_eq!(
+            error.to_string(),
+            "startup KV: first: file format upgrade required"
+        );
+        let reopened = redb::Database::create(&path).unwrap();
+        let read = redb::ReadableDatabase::begin_read(&reopened).unwrap();
+        let rows = read.open_table(LEGACY_ROWS).unwrap();
+        assert_eq!(
+            redb::ReadableTable::get(&rows, "group/key")
+                .unwrap()
+                .unwrap()
+                .value(),
+            (b"value".as_slice(), Some("etag"), 1, None),
+            "a failed open must not reset existing records"
+        );
+    }
+
+    #[test]
+    fn records_tables_of_another_type_are_unavailable_not_an_upgrade() {
+        type CurrentRow<'row> = (&'row [u8], Option<&'row str>, u64, Option<u128>);
+        const CURRENT_ROWS: redb::TableDefinition<&str, CurrentRow<'static>> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const OTHER_ROWS: redb::TableDefinition<&str, u64> =
+            redb::TableDefinition::new("edgezero-records-v1");
+        const STATE: redb::TableDefinition<&str, (u64, &str, u32)> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        const OTHER_STATE: redb::TableDefinition<&str, u64> =
+            redb::TableDefinition::new("edgezero-records-state-v1");
+        for mismatched in ["rows", "state"] {
+            let root = tempfile::tempdir().unwrap();
+            let options = options().with_data_dir(root.path()).unwrap();
+            let path = root.path().join(kv_store_file_name(
+                &options.env_config().store_name("kv", "first"),
+            ));
+            let db = redb::Database::create(&path).unwrap();
+            let write = db.begin_write().unwrap();
+            if mismatched == "rows" {
+                write
+                    .open_table(OTHER_ROWS)
+                    .unwrap()
+                    .insert("group/key", 1)
+                    .unwrap();
+                write
+                    .open_table(STATE)
+                    .unwrap()
+                    .insert("state", (1, "groups", 1))
+                    .unwrap();
+            } else {
+                write
+                    .open_table(CURRENT_ROWS)
+                    .unwrap()
+                    .insert("group/key", (b"value".as_slice(), Some("etag"), 1, None))
+                    .unwrap();
+                write
+                    .open_table(OTHER_STATE)
+                    .unwrap()
+                    .insert("state", 1)
+                    .unwrap();
+            }
+            write.commit().unwrap();
+            drop(db);
+            let plan =
+                NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
+                    .unwrap();
+            let Err(error) = block_on(build_production_stores_with_records(
+                metadata(),
+                &options,
+                plan,
+                &requirements(),
+            )) else {
+                panic!("a {mismatched} table of another type must not open");
+            };
+            assert_eq!(
+                error.to_string(),
+                "startup KV: first: database unavailable",
+                "a {mismatched} table of another type is not a redb upgrade"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_record_id_fails_before_opening_local_files() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
         let plan =
@@ -4976,19 +5091,15 @@ mod record_preparation_tests {
             RecordLayout::new(Groups(1)).unwrap(),
         )]);
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                plan,
-                &unknown
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, plan, &unknown)
+                .await
+                .is_err()
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
-    #[test]
-    fn shared_local_backing_names_cannot_mix_layouts_or_formats() {
+    #[tokio::test]
+    async fn shared_local_backing_names_cannot_mix_layouts_or_formats() {
         let root = tempfile::tempdir().unwrap();
         let options = AxumRunOptions::from_vars([
             ("EDGEZERO__STORES__KV__FIRST__NAME", "shared"),
@@ -5006,13 +5117,9 @@ mod record_preparation_tests {
                 NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
                     .unwrap();
             assert!(
-                block_on(build_production_stores_with_records(
-                    metadata(),
-                    &options,
-                    plan,
-                    &required
-                ))
-                .is_err()
+                build_production_stores_with_records(metadata(), &options, plan, &required)
+                    .await
+                    .is_err()
             );
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
         }
@@ -5020,13 +5127,9 @@ mod record_preparation_tests {
         let plan =
             NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
                 .unwrap();
-        let stores = block_on(build_production_stores_with_records(
-            metadata(),
-            &options,
-            plan,
-            &required,
-        ))
-        .unwrap();
+        let stores = build_production_stores_with_records(metadata(), &options, plan, &required)
+            .await
+            .unwrap();
         stores
             .kv()
             .unwrap()
@@ -5036,8 +5139,8 @@ mod record_preparation_tests {
             .unwrap();
     }
 
-    #[test]
-    fn ready_mismatch_is_rejected_before_deferred_work_is_polled() {
+    #[tokio::test]
+    async fn ready_mismatch_is_rejected_before_deferred_work_is_polled() {
         let polled = Rc::new(Cell::new(false));
         let observed = Rc::clone(&polled);
         let mut overrides = NativeStoreOverrides::default();
@@ -5053,19 +5156,15 @@ mod record_preparation_tests {
         let options = options();
         let plan = NativeSourcePlan::validate(metadata(), &options, overrides).unwrap();
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                plan,
-                &requirements()
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, plan, &requirements())
+                .await
+                .is_err()
         );
         assert!(!polled.get());
     }
 
-    #[test]
-    fn deferred_handles_must_already_be_record_capable_before_publication() {
+    #[tokio::test]
+    async fn deferred_handles_must_already_be_record_capable_before_publication() {
         let mut overrides = NativeStoreOverrides::default();
         overrides
             .prepare_kv("first", async { Ok(KvHandle::new(Arc::new(NoopKvStore))) })
@@ -5076,18 +5175,14 @@ mod record_preparation_tests {
         let options = options();
         let plan = NativeSourcePlan::validate(metadata(), &options, overrides).unwrap();
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                plan,
-                &requirements()
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, plan, &requirements())
+                .await
+                .is_err()
         );
     }
 
-    #[test]
-    fn raw_builtin_is_not_implicitly_upgraded_and_record_mode_requires_layout() {
+    #[tokio::test]
+    async fn raw_builtin_is_not_implicitly_upgraded_and_record_mode_requires_layout() {
         let root = tempfile::tempdir().unwrap();
         let options = options().with_data_dir(root.path()).unwrap();
         let settings: DynamoDbKvSettings = toml::from_str(
@@ -5102,13 +5197,9 @@ mod record_preparation_tests {
             NativeStoreSource::BuiltIn(NativeKvSource::DynamoDb(settings.clone())),
         );
         assert!(
-            block_on(build_production_stores_with_records(
-                metadata(),
-                &options,
-                raw_plan,
-                &requirements()
-            ))
-            .is_err()
+            build_production_stores_with_records(metadata(), &options, raw_plan, &requirements())
+                .await
+                .is_err()
         );
         let mut record_plan =
             NativeSourcePlan::validate(metadata(), &options, NativeStoreOverrides::default())
@@ -5118,12 +5209,13 @@ mod record_preparation_tests {
             NativeStoreSource::BuiltIn(NativeKvSource::DynamoDbRecords(settings)),
         );
         assert!(
-            block_on(build_production_stores_with_records(
+            build_production_stores_with_records(
                 metadata(),
                 &options,
                 record_plan,
                 &RecordStoreRequirements::new()
-            ))
+            )
+            .await
             .is_err()
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -5145,7 +5237,6 @@ mod native_store_tests {
     use edgezero_core::key_value_store::NoopKvStore;
     use edgezero_core::secret_store::InMemorySecretStore;
     use edgezero_core::{ConfigValue, EdgeError, action};
-    use futures::executor::block_on;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5158,10 +5249,6 @@ mod native_store_tests {
         reads: Arc<AtomicUsize>,
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for ProbeConfig {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);
@@ -5385,8 +5472,8 @@ mod native_store_tests {
         assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn ready_and_deferred_kv_need_no_local_data_root() {
+    #[tokio::test]
+    async fn ready_and_deferred_kv_need_no_local_data_root() {
         let opened = Rc::new(Cell::new(0_usize));
         let tracked = Rc::clone(&opened);
         let mut overrides = NativeStoreOverrides::default();
@@ -5408,7 +5495,9 @@ mod native_store_tests {
         };
         let options = options();
         let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
-        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let stores = build_production_stores(metadata, &options, plan)
+            .await
+            .unwrap();
         assert_eq!(opened.get(), 1);
         assert_eq!(stores.kv().unwrap().default_id(), "second");
         assert!(stores.kv().unwrap().named("first").is_some());
@@ -5652,8 +5741,8 @@ mod native_store_tests {
         }
     }
 
-    #[test]
-    fn local_roots_are_required_only_for_remaining_local_ids() {
+    #[tokio::test]
+    async fn local_roots_are_required_only_for_remaining_local_ids() {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("local-config-second.json"),
@@ -5670,7 +5759,9 @@ mod native_store_tests {
         let metadata = WithLocalKv::stores();
         let options = options().with_config_dir(root.path()).unwrap();
         let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
-        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let stores = build_production_stores(metadata, &options, plan)
+            .await
+            .unwrap();
         let registry = stores.config().unwrap();
         assert_eq!(
             registry.named_ref("first").unwrap().default_key,
@@ -5679,18 +5770,15 @@ mod native_store_tests {
         let local = registry.named_ref("second").unwrap();
         assert_eq!(local.default_key, "second");
         assert_eq!(
-            block_on(local.handle.get("second"))
-                .unwrap()
-                .unwrap()
-                .as_str(),
+            local.handle.get("second").await.unwrap().unwrap().as_str(),
             "local"
         );
         assert!(stores.kv().unwrap().named("state").is_some());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
-    #[test]
-    fn supplied_secret_namespace_is_preserved_and_wrong_namespaces_miss() {
+    #[tokio::test]
+    async fn supplied_secret_namespace_is_preserved_and_wrong_namespaces_miss() {
         let handle =
             SecretHandle::new(Arc::new(InMemorySecretStore::new([("right/key", "value")])));
         let mut overrides = NativeStoreOverrides::default();
@@ -5714,15 +5802,22 @@ mod native_store_tests {
         };
         let options = options();
         let plan = NativeSourcePlan::validate(metadata, &options, overrides).unwrap();
-        let stores = block_on(build_production_stores(metadata, &options, plan)).unwrap();
+        let stores = build_production_stores(metadata, &options, plan)
+            .await
+            .unwrap();
         let registry = stores.secrets().unwrap();
         assert_eq!(registry.default_id(), "second");
         assert_eq!(
-            block_on(registry.named("first").unwrap().get_bytes("key")).unwrap(),
+            registry
+                .named("first")
+                .unwrap()
+                .get_bytes("key")
+                .await
+                .unwrap(),
             Some(Bytes::from("value"))
         );
         assert_eq!(
-            block_on(registry.default().unwrap().get_bytes("key")).unwrap(),
+            registry.default().unwrap().get_bytes("key").await.unwrap(),
             None
         );
     }

@@ -335,6 +335,7 @@ pub struct OutboundRequest {
     #[cfg(feature = "test-utils")]
     native_body_witness: Option<test_support::NativeBodyWitness>,
     proxy_marker: OutboundProxyMarker,
+    require_public_destination: bool,
     response_decoding: ResponseDecoding,
     response_mode: ResponseMode,
     timeout: Option<Duration>,
@@ -369,6 +370,7 @@ pub struct OutboundRequestParts {
     #[cfg(feature = "test-utils")]
     native_body_witness: Option<test_support::NativeBodyWitness>,
     pub proxy_marker: OutboundProxyMarker,
+    pub require_public_destination: bool,
     pub response_decoding: ResponseDecoding,
     pub response_mode: ResponseMode,
     pub timeout: Option<Duration>,
@@ -435,8 +437,10 @@ pub enum OutboundCachePolicy {
     /// Fastly cache metadata, not an outbound `Surrogate-Key` request header.
     ///
     /// The value must contain at least one key. Keys contain only printable ASCII
-    /// bytes 0x21..=0x7e, separated by ASCII spaces. Preflight rejects an invalid list
-    /// before body polling or provider I/O. Image Optimizer rejects this variant.
+    /// bytes 0x21..=0x7e, separated by ASCII spaces. Each key is limited to 1,024
+    /// bytes and the supplied value to 16,384 bytes, including spaces. Preflight
+    /// rejects an invalid list before body polling or provider I/O. Image Optimizer
+    /// rejects this variant.
     PlatformDefaultWithSurrogateKey(HeaderValue),
 }
 
@@ -463,8 +467,8 @@ pub trait OutboundHttpClient: Send + Sync {
     /// Checks provider support without I/O, tasks, timers or body polling.
     ///
     /// # Errors
-    /// Returns an internal error for unsupported options or operation modes, since the handler
-    /// built the request.
+    /// Returns an error for unsupported options or operation modes. The error
+    /// kind depends on the option and provider.
     fn validate_supported_options(
         &self,
         request: &OutboundRequest,
@@ -784,7 +788,6 @@ impl HttpClient {
 
     /// Starts eagerly and collects in original input order.
     /// The observation cutoff can intentionally truncate still-live request budgets.
-    #[must_use]
     #[inline]
     pub fn send_all_until(
         &self,
@@ -1249,6 +1252,7 @@ impl OutboundRequest {
             #[cfg(feature = "test-utils")]
             native_body_witness: parts.native_body_witness,
             proxy_marker: parts.proxy_marker,
+            require_public_destination: parts.require_public_destination,
             response_decoding: parts.response_decoding,
             response_mode: parts.response_mode,
             timeout: parts.timeout,
@@ -1420,6 +1424,7 @@ impl OutboundRequest {
             #[cfg(feature = "test-utils")]
             native_body_witness: self.native_body_witness,
             proxy_marker: self.proxy_marker,
+            require_public_destination: self.require_public_destination,
             response_decoding: self.response_decoding,
             response_mode: self.response_mode,
             timeout: self.timeout,
@@ -1568,6 +1573,24 @@ impl OutboundRequest {
         self.proxy_marker
     }
 
+    /// Refuses destinations covered by [`is_non_public_ip`] on supported transports.
+    ///
+    /// The option is off by default. Prepared redirect replays keep it. Set it
+    /// again on redirect hops you construct yourself.
+    #[must_use]
+    #[inline]
+    pub fn require_public_destination(mut self) -> Self {
+        self.require_public_destination = true;
+        self
+    }
+
+    /// Returns whether the request requires a public destination.
+    #[must_use]
+    #[inline]
+    pub fn requires_public_destination(&self) -> bool {
+        self.require_public_destination
+    }
+
     fn resolved_port(&self) -> u16 {
         self.uri.port_u16().unwrap_or_else(|| {
             if self.uri.scheme_str() == Some("https") {
@@ -1646,12 +1669,45 @@ impl OutboundRequest {
             #[cfg(feature = "test-utils")]
             native_body_witness: None,
             proxy_marker: OutboundProxyMarker::Inherit,
+            require_public_destination: false,
             response_decoding: ResponseDecoding::Decode,
             response_mode: ResponseMode::Buffered {
                 max_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             },
             timeout: None,
             uri,
+        }
+    }
+}
+
+/// Returns whether the outbound public-destination policy refuses this IP.
+///
+/// Covers IPv4 loopback, private, link-local, 0/8, shared address space and
+/// limited broadcast, plus IPv6 loopback, unspecified, unique-local and
+/// unicast link-local addresses. IPv4-mapped IPv6 uses the IPv4 rule.
+///
+/// This is a fixed policy set, not a test for global routability: every other
+/// address passes. Other IPv6 forms that embed an IPv4 address, such as NAT64
+/// (`64:ff9b::/96`), IPv4-compatible and 6to4 addresses, are judged as IPv6.
+/// Behind DNS64/NAT64, a NAT64 address can therefore reach a private IPv4 address.
+#[must_use]
+#[inline]
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(address) => {
+            let [first, second, ..] = address.octets();
+            address.is_loopback()
+                || address.is_private()
+                || address.is_link_local()
+                || address.is_broadcast()
+                || first == 0
+                || (first == 100 && second & 0xc0 == 64)
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback()
+                || address.is_unspecified()
+                || address.is_unique_local()
+                || address.is_unicast_link_local()
         }
     }
 }
@@ -1848,13 +1904,11 @@ fn insert_proxy_header(
     Ok(())
 }
 
-#[must_use]
 #[inline]
 pub fn limit_decoded_stream(stream: BodyStream, max: Option<u64>) -> BodyStream {
     limit_response_stream(stream, max, ResponseLimitReason::DecodedBody)
 }
 
-#[must_use]
 #[inline]
 pub fn limit_encoded_stream(stream: BodyStream, max: Option<u64>) -> BodyStream {
     limit_response_stream(stream, max, ResponseLimitReason::EncodedBody)
@@ -1944,7 +1998,6 @@ fn original_content_type_provenance(headers: &HeaderMap) -> ContentTypeProvenanc
     }
 }
 
-#[must_use]
 #[inline]
 pub fn rechunk_stream(mut source: BodyStream, optional_maximum: Option<NonZeroU64>) -> BodyStream {
     let Some(maximum) = optional_maximum else {
@@ -2092,8 +2145,16 @@ pub fn validate_for_dispatch(
 }
 
 fn validate_surrogate_keys(policy: &OutboundCachePolicy) -> Result<(), EdgeError> {
+    const MAX_KEY_BYTES: usize = 1024;
+    const MAX_FIELD_BYTES: usize = 16 * 1024;
+
     if let OutboundCachePolicy::PlatformDefaultWithSurrogateKey(value) = policy {
         let keys = value.as_bytes();
+        if keys.len() > MAX_FIELD_BYTES {
+            return Err(EdgeError::bad_request(format!(
+                "surrogate key list exceeds {MAX_FIELD_BYTES} bytes",
+            )));
+        }
         if !keys
             .iter()
             .all(|byte| *byte == b' ' || byte.is_ascii_graphic())
@@ -2102,6 +2163,14 @@ fn validate_surrogate_keys(policy: &OutboundCachePolicy) -> Result<(), EdgeError
             return Err(EdgeError::bad_request(
                 "surrogate keys must be a non-empty space-separated list of printable ASCII keys",
             ));
+        }
+        if keys
+            .split(|byte| *byte == b' ')
+            .any(|key| key.len() > MAX_KEY_BYTES)
+        {
+            return Err(EdgeError::bad_request(format!(
+                "surrogate key exceeds {MAX_KEY_BYTES} bytes",
+            )));
         }
     }
     Ok(())

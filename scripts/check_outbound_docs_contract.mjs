@@ -179,6 +179,13 @@ const expectedOutboundRows = [
     'BestEffort',
     'Unsupported',
   ],
+  [
+    'outbound-public-destination',
+    'Native',
+    'Unsupported',
+    'Unsupported',
+    'Unsupported',
+  ],
   ['outbound-redirect-following', 'Native', 'Native', 'Native', 'Native'],
   [
     'outbound-flexible-phase-budget',
@@ -412,8 +419,8 @@ const redirectGuideFragments = [
   '`send`, `begin`, and batches never follow redirects',
   'Every other status is final',
   'The initial target is not passed to the redirect policy',
-  'An open policy also follows private or link-local addresses',
-  'There is no built-in SSRF filter',
+  'By default, an open redirect policy can follow hops to private or link-local addresses',
+  'When `require_public_destination()` is set, the built-in Axum client checks each prepared redirect hop',
   'scheme, host, or effective port',
   'only `Authorization`, `Cookie`, and `host_authority_override`',
   'custom API-key headers and `x-amz-*` signatures remain',
@@ -2431,13 +2438,15 @@ for (const [name, version, checksum] of expectedBrotliDependencies) {
 }
 for (const requiredFragment of [
   '`brotli-decompressor`',
-  '`5.0.1`',
+  '`6.4.2`',
   '`compression-codecs`',
-  '`0.4.38`',
+  '`0.4.49`',
   '`alloc-stdlib`',
-  '`0.2.4`',
-  '3 * 256 * 1080 * 4',
-  '3,442,530',
+  '`0.3.0`',
+  '`BrotliState::new_strict`',
+  '384 * (632 + 1080 + 896) * 4',
+  '`2^23 = 8,388,608`',
+  '13,610,932',
   '16,777,216',
   'Source-audited payload subtotal',
   "The ring buffer's `2^WBITS` bytes are excluded from the fixed term",
@@ -2499,16 +2508,16 @@ for (const currentRow of [
 }
 
 for (const dependency of [
-  'async-compression 0.4.43',
+  'async-compression 0.4.54',
   'adler2 = "=2.0.1"',
-  'brotli 8.0.4',
-  'brotli-decompressor 5.0.1',
-  'compression-codecs 0.4.38',
-  'compression-core 0.4.32',
-  'crc32fast = "=1.5.0"',
-  'flate2 = "=1.1.9"',
-  'miniz_oxide = "=0.8.9"',
-  'simd-adler32 = "=0.3.9"',
+  'brotli 9.1.5',
+  'brotli-decompressor 6.4.2',
+  'compression-codecs 0.4.49',
+  'compression-core 0.4.34',
+  'crc32fast = "=1.5.6"',
+  'flate2 = "=1.1.11"',
+  'miniz_oxide = "=0.9.1"',
+  'simd-adler32 = "=0.3.10"',
 ]) {
   if (!outboundSpecSource.includes(`\`${dependency}\``)) {
     fail(
