@@ -98,13 +98,13 @@ scope_script=$(yq -r '.jobs."cache-smoke-scope".steps[] | select(.id == "paths")
 scope_paths=$(printf '%s\n' "$scope_script" | sed -n '/HEAD -- /,/)/p' | sed 's/.*HEAD -- //; s/[\\)]//g' | tr -s ' ' '\n' | sed '/^$/d')
 [[ -n "$scope_paths" ]] || fail 'cache scope paths not found'
 for event in pull_request push; do
-  mapfile -t triggers < <(EVENT="$event" yq -r '.on[strenv(EVENT)].paths[]' "$workflow")
+  triggers=$(EVENT="$event" yq -r '.on[strenv(EVENT)].paths[]' "$workflow")
   while read -r path; do
     covered=false
-    for trigger in "${triggers[@]}"; do
+    while read -r trigger; do
       # shellcheck disable=SC2053 # Trigger paths are globs.
       [[ "$path" == $trigger ]] && covered=true && break
-    done
+    done <<<"$triggers"
     [[ "$covered" == true ]] || fail "cache scope path $path is missing from the $event trigger"
   done <<<"$scope_paths"
 done

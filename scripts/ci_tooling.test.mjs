@@ -154,14 +154,6 @@ test(yamlContractName, () => {
     step.uses?.startsWith("actions-rust-lang/setup-rust-toolchain@"),
   );
   assert.equal(toolchain.with.cache, "false");
-  assert.equal(
-    tests.concurrency.group,
-    "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
-  );
-  assert.equal(
-    tests.concurrency["cancel-in-progress"],
-    "${{ github.event_name == 'pull_request' }}",
-  );
   const fetch = host.steps.find(
     (step) => step.name === "Fetch dependencies (locked)",
   );
@@ -466,6 +458,21 @@ test("consolidated static checks follow every locked dependency fetch", () => {
   }
 });
 
+test("only pull request runs share a concurrency group and cancel each other", () => {
+  const codeql = workflow(join(root, ".github/workflows/codeql.yml"));
+  for (const [name, { concurrency }] of Object.entries({ tests, format, codeql })) {
+    assert.deepEqual(
+      concurrency,
+      {
+        group:
+          "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+      },
+      name,
+    );
+  }
+});
+
 test("Axum feature sets are linted in the format job, not a separate runner", () => {
   const step = format.jobs.format.steps.find(
     (candidate) => candidate.name === "Run cargo clippy (axum adapter feature sets)",
@@ -492,6 +499,7 @@ test("advisory AWS emulator runs on pushes and on PRs that change its inputs", (
   const scope = tests.jobs["native-aws-emulator-scope"];
   const emulator = tests.jobs["native-aws-emulator"];
   assert.equal(scope.if, "github.event_name == 'pull_request'");
+  assert.equal(scope.outputs.changed, "${{ steps.paths.outputs.changed }}");
   assert.equal(emulator.needs, "native-aws-emulator-scope");
   assert.equal(
     emulator.if,
