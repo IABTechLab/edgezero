@@ -633,8 +633,8 @@ fn nonblocking_observers_activate_scope_without_driving_progress() {
     );
 }
 
-#[test]
-fn captured_runtime_wraps_settlement_and_head_finalization() {
+#[tokio::test]
+async fn captured_runtime_wraps_settlement_and_head_finalization() {
     let callback = OutboundScopeOwner::callback();
     let (client, observed) = client();
     let request = OutboundRequest::get("https://example.com/")
@@ -642,7 +642,7 @@ fn captured_runtime_wraps_settlement_and_head_finalization() {
         .timeout(Duration::from_secs(1))
         .body(crate::Body::from_stream(stream::empty()));
     let future = callback.with(|| client.send(request));
-    let response = block_on(callback.run(future)).expect("send");
+    let response = callback.run(future).await.expect("send");
     assert_eq!(response.body().as_bytes(), Some(b"live".as_slice()));
     assert_eq!(observed.releases.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -662,8 +662,8 @@ fn captured_runtime_wraps_settlement_and_head_finalization() {
     );
 }
 
-#[test]
-fn response_owned_body_is_rejected_before_any_outbound_transport() {
+#[tokio::test]
+async fn response_owned_body_is_rejected_before_any_outbound_transport() {
     for mode in [
         OutboundSendMode::Send,
         OutboundSendMode::Begin,
@@ -679,14 +679,20 @@ fn response_owned_body_is_rejected_before_any_outbound_transport() {
             .expect("request")
             .body(response.into_body());
         let error = match mode {
-            OutboundSendMode::Send => block_on(client.send(request))
+            OutboundSendMode::Send => client
+                .send(request)
+                .await
                 .expect_err("response ownership is not upload ownership"),
-            OutboundSendMode::Begin => block_on(client.begin(request))
+            OutboundSendMode::Begin => client
+                .begin(request)
+                .await
                 .expect_err("response ownership is not upload ownership"),
             OutboundSendMode::Batch => {
                 let batch = client
                     .start_batch_until(vec![request], Deadline::after(Duration::from_secs(1)));
-                let (mut results, _) = block_on(batch.collect())
+                let (mut results, _) = batch
+                    .collect()
+                    .await
                     .expect("preflight receipts")
                     .into_parts();
                 let OutboundCollectedSlot::Resolved(result) = results.pop().expect("slot") else {
@@ -751,19 +757,21 @@ fn outbound_response_normalization_preserves_attached_owner_and_buffered_length(
     }
 }
 
-#[test]
-fn reused_body_scope_releases_retained_outbound_transport_at_egress_terminal() {
+#[tokio::test]
+async fn reused_body_scope_releases_retained_outbound_transport_at_egress_terminal() {
     let callback = OutboundScopeOwner::callback();
     let owner = callback.with(OutboundScopeOwner::response_body);
     let (client, observed) = client();
-    let retained = block_on(owner.with(|| {
-        client.send(
-            OutboundRequest::get("https://example.com/")
-                .expect("request")
-                .stream_response(),
-        )
-    }))
-    .expect("retained origin response");
+    let retained = owner
+        .with(|| {
+            client.send(
+                OutboundRequest::get("https://example.com/")
+                    .expect("request")
+                    .stream_response(),
+            )
+        })
+        .await
+        .expect("retained origin response");
     let response = owner
         .attach(Response::new(Body::empty()))
         .expect("attach precreated owner");
@@ -794,25 +802,27 @@ fn reused_body_scope_releases_retained_outbound_transport_at_egress_terminal() {
         "transport cleanup keeps its closed captured body identity"
     );
     assert!(matches!(
-        block_on(retained.into_bytes_bounded(4)),
+        retained.into_bytes_bounded(4).await,
         Err(EdgeError::Internal { .. })
     ));
     assert_eq!(observed.releases.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn precreated_body_owner_attaches_origin_without_creating_another_owner() {
+#[tokio::test]
+async fn precreated_body_owner_attaches_origin_without_creating_another_owner() {
     let callback = OutboundScopeOwner::callback();
     let owner = callback.with(OutboundScopeOwner::response_body);
     let (client, observed) = client();
-    let origin = block_on(owner.with(|| {
-        client.send(
-            OutboundRequest::get("https://example.com/")
-                .expect("request")
-                .stream_response(),
-        )
-    }))
-    .expect("origin");
+    let origin = owner
+        .with(|| {
+            client.send(
+                OutboundRequest::get("https://example.com/")
+                    .expect("request")
+                    .stream_response(),
+            )
+        })
+        .await
+        .expect("origin");
     let response = owner
         .attach(origin.into_response().expect("origin response"))
         .expect("precreated owner is the sole body owner");
@@ -824,18 +834,20 @@ fn precreated_body_owner_attaches_origin_without_creating_another_owner() {
         .expect("body cleanup does not close callback siblings");
 }
 
-#[test]
-fn standalone_origin_rejects_duplicate_body_owner_attachment() {
+#[tokio::test]
+async fn standalone_origin_rejects_duplicate_body_owner_attachment() {
     let callback = OutboundScopeOwner::callback();
     let (client, observed) = client();
-    let origin = block_on(callback.with(|| {
-        client.send(
-            OutboundRequest::get("https://example.com/")
-                .expect("request")
-                .stream_response(),
-        )
-    }))
-    .expect("origin");
+    let origin = callback
+        .with(|| {
+            client.send(
+                OutboundRequest::get("https://example.com/")
+                    .expect("request")
+                    .stream_response(),
+            )
+        })
+        .await
+        .expect("origin");
     assert!(matches!(
         OutboundScopeOwner::response_body()
             .attach(origin.into_response().expect("origin response")),
@@ -844,18 +856,20 @@ fn standalone_origin_rejects_duplicate_body_owner_attachment() {
     assert_eq!(observed.releases.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn collected_stream_transfers_exact_body_owner_and_eof_does_not_close_it() {
+#[tokio::test]
+async fn collected_stream_transfers_exact_body_owner_and_eof_does_not_close_it() {
     let callback = OutboundScopeOwner::callback();
     let (client, observed) = client();
-    let response = block_on(callback.with(|| {
-        client.send(
-            OutboundRequest::get("https://example.com/")
-                .expect("request")
-                .stream_response(),
-        )
-    }))
-    .expect("stream handoff");
+    let response = callback
+        .with(|| {
+            client.send(
+                OutboundRequest::get("https://example.com/")
+                    .expect("request")
+                    .stream_response(),
+            )
+        })
+        .await
+        .expect("stream handoff");
     let (payload, retained_owner) = response.into_body().into_parts();
     let owner = retained_owner.expect("the accepted stream lifetime must travel in Body metadata");
     let scope = owner.scope();
@@ -863,11 +877,8 @@ fn collected_stream_transfers_exact_body_owner_and_eof_does_not_close_it() {
         panic!("stream remains streamed");
     };
     callback.close();
-    assert_eq!(
-        block_on(source.next()).expect("chunk").expect("bytes"),
-        "live"
-    );
-    assert!(block_on(source.next()).is_none());
+    assert_eq!(source.next().await.expect("chunk").expect("bytes"), "live");
+    assert!(source.next().await.is_none());
     assert_eq!(observed.releases.load(Ordering::SeqCst), 1);
     scope
         .check()
@@ -876,19 +887,22 @@ fn collected_stream_transfers_exact_body_owner_and_eof_does_not_close_it() {
     assert!(scope.check().is_err());
 }
 
-#[test]
-fn collected_stream_uses_captured_runtime_after_callback_exit() {
+#[tokio::test]
+async fn collected_stream_uses_captured_runtime_after_callback_exit() {
     let callback = OutboundScopeOwner::callback();
     let (client, observed) = client();
     let request = OutboundRequest::get("https://example.com/")
         .expect("request")
         .stream_response();
     let future = callback.with(|| client.send(request));
-    let response = block_on(callback.run(future)).expect("head handoff");
+    let response = callback.run(future).await.expect("head handoff");
     callback.close();
     assert_eq!(observed.releases.load(Ordering::SeqCst), 0);
     assert_eq!(
-        block_on(response.into_bytes_bounded(4)).expect("independent body"),
+        response
+            .into_bytes_bounded(4)
+            .await
+            .expect("independent body"),
         Bytes::from_static(b"live")
     );
     assert_eq!(observed.releases.load(Ordering::SeqCst), 1);
@@ -907,21 +921,24 @@ fn collected_stream_uses_captured_runtime_after_callback_exit() {
     );
 }
 
-#[test]
-fn facade_begin_stream_handoff_unregisters_callback_cancellation() {
+#[tokio::test]
+async fn facade_begin_stream_handoff_unregisters_callback_cancellation() {
     let callback = OutboundScopeOwner::callback();
     let (client, observed) = client();
     let request = OutboundRequest::get("https://example.com/")
         .expect("request")
         .stream_response();
     let future = callback.with(|| client.begin(request));
-    let pending = block_on(future).expect("begun stream");
-    let response = block_on(pending.collect()).expect("stream transfer");
+    let pending = future.await.expect("begun stream");
+    let response = pending.collect().await.expect("stream transfer");
     callback.close();
     assert_eq!(observed.aborts.load(Ordering::SeqCst), 0);
     assert_eq!(observed.releases.load(Ordering::SeqCst), 0);
     assert_eq!(
-        block_on(response.into_bytes_bounded(4)).expect("body after callback"),
+        response
+            .into_bytes_bounded(4)
+            .await
+            .expect("body after callback"),
         Bytes::from_static(b"live")
     );
     assert_eq!(observed.aborts.load(Ordering::SeqCst), 0);
@@ -929,21 +946,21 @@ fn facade_begin_stream_handoff_unregisters_callback_cancellation() {
     assert_eq!(observed.provider_allocations.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn facade_begin_uncollected_ready_stream_is_released_at_callback_exit() {
+#[tokio::test]
+async fn facade_begin_uncollected_ready_stream_is_released_at_callback_exit() {
     let callback = OutboundScopeOwner::callback();
     let (client, observed) = client();
     let request = OutboundRequest::get("https://example.com/")
         .expect("request")
         .stream_response();
     let future = callback.with(|| client.begin(request));
-    let mut retained = block_on(future).expect("begun stream");
+    let mut retained = future.await.expect("begun stream");
     assert!(retained.is_ready());
     callback.close();
     assert_eq!(observed.aborts.load(Ordering::SeqCst), 1);
     assert_eq!(observed.releases.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        block_on(retained.collect()),
+        retained.collect().await,
         Err(EdgeError::Internal { .. })
     ));
     assert!(
@@ -956,15 +973,15 @@ fn facade_begin_uncollected_ready_stream_is_released_at_callback_exit() {
     );
 }
 
-#[test]
-fn streamed_body_drop_closes_ownership_before_sdk_cleanup_callbacks() {
+#[tokio::test]
+async fn streamed_body_drop_closes_ownership_before_sdk_cleanup_callbacks() {
     let callback = OutboundScopeOwner::callback();
     let (client, observed) = client();
     let request = OutboundRequest::get("https://example.com/")
         .expect("request")
         .stream_response();
     let future = callback.with(|| client.send(request));
-    let response = block_on(future).expect("stream handoff");
+    let response = future.await.expect("stream handoff");
     drop(response);
     assert_eq!(observed.releases.load(Ordering::SeqCst), 1);
     assert!(

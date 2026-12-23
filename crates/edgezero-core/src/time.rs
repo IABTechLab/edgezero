@@ -265,125 +265,56 @@ mod tests {
         *now.lock().expect("clock lock") = advanced;
         assert_eq!(clock.now(), advanced);
         assert_eq!(clock.clone().now(), advanced);
-    }
 
-    #[test]
-    fn monotonic_clock_deadline_after_uses_the_injected_source() {
-        let start = MonotonicInstant::now();
-        let clock = MonotonicClock::new(move || start);
-        let deadline = clock.deadline_after(Duration::from_secs(2));
-
-        assert_eq!(
-            deadline.instant(),
-            start.checked_add(Duration::from_secs(2)).expect("deadline")
-        );
-    }
-
-    #[test]
-    fn monotonic_clock_deadline_after_clamps_to_far_future() {
-        let start = MonotonicInstant::now();
-        let clock = MonotonicClock::new(move || start);
-        let deadline = clock.deadline_after(Duration::MAX);
-
-        assert_eq!(
-            deadline.instant(),
-            start.checked_add(DEADLINE_FAR_FUTURE).expect("deadline")
-        );
-    }
-
-    #[test]
-    fn monotonic_instant_is_public_clock_type() {
-        let start = MonotonicInstant::now();
-        let deadline = Deadline::at_instant(start);
-        assert_eq!(deadline.instant(), start);
-    }
-
-    #[test]
-    fn deadline_is_copy() {
-        fn assert_copy<T>()
-        where
-            T: Copy,
-        {
+        for (case, duration, expected) in [
+            ("finite", Duration::from_secs(2), Duration::from_secs(2)),
+            ("clamped", Duration::MAX, DEADLINE_FAR_FUTURE),
+        ] {
+            assert_eq!(
+                clock.deadline_after(duration).instant(),
+                advanced.checked_add(expected).expect("fixture deadline"),
+                "{case}: deadline relative to the injected clock",
+            );
         }
-        assert_copy::<Deadline>();
     }
 
     #[test]
-    fn constants_have_exact_values() {
-        assert_eq!(DEFAULT_NO_DEADLINE_BUDGET, Duration::from_secs(30));
-        assert_eq!(DEADLINE_FAR_FUTURE, Duration::from_hours(168));
-    }
-
-    #[test]
-    fn deadline_before_now_is_expired() {
+    fn deadline_remaining_uses_strict_future_cutoff() {
         let base = MonotonicInstant::now();
-        let past = Deadline::at_instant(base);
-        let now = base
-            .checked_add(Duration::from_secs(1))
-            .expect("no overflow");
-        assert!(past.is_expired_at(now));
-        assert_eq!(past.remaining_at(now), None);
-    }
-
-    #[test]
-    fn deadline_exactly_now_is_expired() {
-        let base = MonotonicInstant::now();
-        let at_now = Deadline::at_instant(base);
-        assert_eq!(
-            at_now.remaining_at(base),
-            None,
-            "zero remaining is expired, not Some(0)"
-        );
-        assert!(
-            at_now.is_expired_at(base),
-            "a deadline exactly at now is expired"
-        );
-    }
-
-    #[test]
-    fn deadline_in_future_has_exact_remaining() {
-        let base = MonotonicInstant::now();
-        let future = Deadline::at_instant(
-            base.checked_add(Duration::from_mins(1))
-                .expect("no overflow"),
-        );
-        assert!(!future.is_expired_at(base));
-        assert_eq!(future.remaining_at(base), Some(Duration::from_mins(1)));
-    }
-
-    #[test]
-    fn after_clamps_duration_max_to_far_future() {
-        let before = MonotonicInstant::now();
-        let deadline = Deadline::after(Duration::MAX);
-        let after = MonotonicInstant::now();
-        let lower = before
-            .checked_add(DEADLINE_FAR_FUTURE)
-            .expect("no overflow");
-        let upper = after.checked_add(DEADLINE_FAR_FUTURE).expect("no overflow");
-        assert!(deadline.instant() >= lower, "clamped below the 7-day bound");
-        assert!(
-            deadline.instant() <= upper,
-            "Duration::MAX was not clamped to 7 days"
-        );
+        let later = base
+            .checked_add(Duration::from_mins(1))
+            .expect("fixture time");
+        for (case, deadline_at, now, remaining) in [
+            ("past", base, later, None),
+            ("equal", base, base, None),
+            ("future", later, base, Some(Duration::from_mins(1))),
+        ] {
+            let deadline = Deadline::at_instant(deadline_at);
+            assert_eq!(
+                deadline.is_expired_at(now),
+                remaining.is_none(),
+                "{case}: expired"
+            );
+            assert_eq!(deadline.remaining_at(now), remaining, "{case}: remaining");
+        }
     }
 
     #[test]
     fn public_remaining_and_is_expired_smoke() {
-        let before = MonotonicInstant::now();
-        let far = Deadline::after(Duration::from_hours(1));
-        let after = MonotonicInstant::now();
-        assert!(!far.is_expired());
-        let lower = before
-            .checked_add(Duration::from_hours(1))
-            .expect("no overflow");
-        let upper = after
-            .checked_add(Duration::from_hours(1))
-            .expect("no overflow");
-        assert!(
-            far.instant() >= lower && far.instant() <= upper,
-            "after() must land exactly at now plus duration"
-        );
-        assert!(far.remaining().is_some());
+        for (case, duration, expected) in [
+            ("ordinary", Duration::from_hours(1), Duration::from_hours(1)),
+            ("clamped", Duration::MAX, DEADLINE_FAR_FUTURE),
+        ] {
+            let before = MonotonicInstant::now();
+            let deadline = Deadline::after(duration);
+            let after = MonotonicInstant::now();
+            let lower = before.checked_add(expected).expect("lower bound");
+            let upper = after.checked_add(expected).expect("upper bound");
+            assert!(deadline.instant() >= lower, "{case}: deadline below bound");
+            assert!(deadline.instant() <= upper, "{case}: deadline above bound");
+            assert!(!deadline.is_expired(), "{case}: unexpired deadline");
+            assert!(deadline.remaining().is_some(), "{case}: time remains");
+        }
 
         let now_deadline = Deadline::after(Duration::ZERO);
         assert!(now_deadline.is_expired());

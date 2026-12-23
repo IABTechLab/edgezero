@@ -66,6 +66,7 @@ mod tests {
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
     use fastly::Request as FastlyRequest;
     use fastly::http::Method as FastlyMethod;
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::{executor::block_on, stream};
     use futures_util::future::LocalBoxFuture;
 
@@ -328,6 +329,78 @@ mod tests {
         let body =
             block_on(core_request.into_body().into_bytes_bounded(1024)).expect("request body");
         assert_eq!(body.as_ref(), b"payload");
+    }
+
+    #[test]
+    fn delivery_compression_reaches_the_handler_after_request_preparation() {
+        use edgezero_core::delivery_compression::{
+            DeliveryCompressionIntent, DeliveryCompressionSupport,
+        };
+
+        #[edgezero_core::action]
+        async fn deliver(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let support = DeliveryCompressionSupport::from_extensions(ctx.extensions());
+            assert_eq!(support, DeliveryCompressionSupport::GzipBrotli);
+            let mut response = Response::new(Body::from("identity"));
+            support.mark_identity_response(&mut response)?;
+            Ok(response)
+        }
+
+        let app = App::new(RouterService::builder().get("/delivery", deliver).build());
+        let delivered = run_request_with_registries_and_hooks_for_test(
+            &app,
+            StoresMetadata::default(),
+            fastly_request(FastlyMethod::GET, "/delivery", None),
+            |_raw, extensions| {
+                extensions.insert(DeliveryCompressionSupport::Unavailable);
+            },
+            |response| {
+                assert!(
+                    response
+                        .extensions()
+                        .get::<DeliveryCompressionIntent>()
+                        .is_some()
+                );
+                assert!(!response.headers().contains_key("x-compress-hint"));
+            },
+            |envelope| {
+                let (response, report) = complete_envelope_with_report(envelope);
+                assert_eq!(response.body().as_bytes(), Some(b"identity".as_slice()));
+                response_delivery(FastlyResponseCommitState::Committed, report, Ok(()))
+            },
+        );
+        assert!(matches!(delivered, FastlyRequestDelivery::Routed { .. }));
+    }
+
+    #[test]
+    fn delivery_compression_custom_sender_finalizes_before_parts_without_polling() {
+        use edgezero_adapter_fastly::delivery_compression::finalize_response;
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+        let request =
+            into_core_request(fastly_request(FastlyMethod::GET, "/delivery", None)).unwrap();
+        let support = DeliveryCompressionSupport::from_request(&request);
+        let mut response = Response::new(Body::stream(stream::poll_fn(|_| {
+            panic!("custom sender must own the first poll")
+        })));
+        support.mark_identity_response(&mut response).unwrap();
+        for (name, value) in [
+            ("content-encoding", "gzip"),
+            ("content-length", "9999"),
+            ("cache-control", "private, no-store"),
+            ("etag", "\"late\""),
+        ] {
+            response.headers_mut().insert(name, value.parse().unwrap());
+        }
+        finalize_response(&mut response);
+        let (parts, body) = response.into_parts();
+        assert!(body.is_stream());
+        assert_eq!(parts.headers["x-compress-hint"], "on");
+        assert_eq!(parts.headers["etag"], "W/\"late\"");
+        assert_eq!(parts.headers["cache-control"], "private, no-store");
+        assert_eq!(parts.headers["vary"], "Accept-Encoding");
+        assert!(!parts.headers.contains_key("content-length"));
+        assert!(!parts.headers.contains_key("content-encoding"));
     }
 
     #[test]
@@ -2243,6 +2316,7 @@ mod outbound_contract_tests {
         use edgezero_core::HttpClient;
         use edgezero_core::error::EdgeError;
         use edgezero_core::time::Deadline;
+        // Exercise provider preflight without a Tokio runtime.
         use futures::executor::block_on;
 
         use super::*;

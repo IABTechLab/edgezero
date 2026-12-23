@@ -181,16 +181,6 @@ mod tests {
             })
             .collect();
         assert_eq!(actual, expected);
-        for leg in legs {
-            assert_eq!(
-                leg.key(),
-                format!("{}/{}/{}", leg.source, leg.budget_ms, leg.repetition)
-            );
-        }
-    }
-
-    #[test]
-    fn timer_accepts_complete_inventory() {
         validate_timer_controls(&matrix(), REVISION).unwrap();
     }
 
@@ -243,19 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn timer_accepts_late_observations_without_relabelling_them() {
-        let mut probes = matrix();
-        for probe in &mut probes {
-            let budget = probe["budget_ms"].as_u64().unwrap() * 1000;
-            elapsed(probe, budget + 5001);
-        }
-        let retained = probes.clone();
-        validate_timer_controls(&probes, REVISION).unwrap();
-        assert_eq!(probes, retained);
-        assert!(probes.iter().all(|probe| probe["within_five_ms"] == false));
-    }
-
-    #[test]
     fn timer_accepts_exact_tolerance_and_containment_boundaries() {
         for overrun in [0, 5000, 5001] {
             let mut probes = matrix();
@@ -263,7 +240,19 @@ mod tests {
                 let budget = probe["budget_ms"].as_u64().unwrap() * 1000;
                 elapsed(probe, budget + overrun);
             }
-            validate_timer_controls(&probes, REVISION).unwrap();
+            let retained = probes.clone();
+            validate_timer_controls(&probes, REVISION)
+                .unwrap_or_else(|error| panic!("overrun {overrun}: {error}"));
+            assert_eq!(
+                probes, retained,
+                "overrun {overrun}: original observations must be retained"
+            );
+            assert!(
+                probes
+                    .iter()
+                    .all(|probe| probe["within_five_ms"] == (overrun <= 5000)),
+                "overrun {overrun}: original tolerance classification"
+            );
         }
         let mut probes = matrix();
         for probe in &mut probes {

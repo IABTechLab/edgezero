@@ -109,21 +109,13 @@ mod tests {
     use std::str::FromStr as _;
 
     #[test]
-    fn get_returns_none_when_missing() {
-        let request = request_builder()
-            .uri("https://example.com")
-            .body(Body::empty())
-            .expect("request");
-
-        assert!(SpinRequestContext::get(&request).is_none());
-    }
-
-    #[test]
     fn inserts_and_retrieves_context() {
         let mut request = request_builder()
             .uri("https://example.com")
             .body(Body::empty())
             .expect("request");
+
+        assert!(SpinRequestContext::get(&request).is_none());
 
         let context = SpinRequestContext {
             client_addr: Some(IpAddr::from_str("127.0.0.1").unwrap()),
@@ -143,32 +135,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_client_addr_invalid() {
-        assert!(parse_client_addr("not-an-ip").is_none());
-    }
-
-    #[test]
-    fn parse_client_addr_ipv4_bare() {
-        let ip = parse_client_addr("10.0.0.1").unwrap();
-        assert_eq!(ip, IpAddr::from_str("10.0.0.1").unwrap());
-    }
-
-    #[test]
-    fn parse_client_addr_ipv4_with_port() {
-        let ip = parse_client_addr("192.168.1.1:8080").unwrap();
-        assert_eq!(ip, IpAddr::from_str("192.168.1.1").unwrap());
-    }
-
-    #[test]
-    fn parse_client_addr_ipv6_bare() {
-        let ip = parse_client_addr("::1").unwrap();
-        assert_eq!(ip, IpAddr::from_str("::1").unwrap());
-    }
-
-    #[test]
-    fn parse_client_addr_ipv6_bracket() {
-        let ip = parse_client_addr("[::1]:3000").unwrap();
-        assert_eq!(ip, IpAddr::from_str("::1").unwrap());
+    fn parse_client_addr_accepts_ipv4_and_ipv6_with_or_without_ports() {
+        for (input, expected) in [
+            ("not-an-ip", None),
+            ("10.0.0.1", Some("10.0.0.1")),
+            ("192.168.1.1:8080", Some("192.168.1.1")),
+            ("::1", Some("::1")),
+            ("[::1]:3000", Some("::1")),
+        ] {
+            assert_eq!(
+                parse_client_addr(input),
+                expected.map(|ip| IpAddr::from_str(ip).expect(input)),
+                "{input}"
+            );
+        }
     }
 
     fn headers(fields: &[(&str, &[u8])]) -> HeaderMap {
