@@ -86,8 +86,8 @@ each flag once the date reaches its default; workerd reports it as redundant fro
   GC timing is nondeterministic and does not provide a certified allocation or teardown bound. See
   [Cloudflare's compatibility contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
 - `cache_option_enabled` (default from `2024-11-11`) allows the fetch `cache` option.
-  `OutboundCachePolicy::Bypass` sends `cache: "no-store"`; without the option, a bypass request
-  fails with an internal error.
+  `OutboundCachePolicy::Bypass` and every request that selects a client identity send
+  `cache: "no-store"`; without the option, those requests fail with an internal error.
 
 ### Entrypoint
 
@@ -324,7 +324,9 @@ bindings also expose `fetch`, so the Worker cannot detect a different fetcher bo
 List one exact HTTPS origin per line. Each origin must be permitted by the application's
 `[capabilities.outbound].hosts`. The adapter checks the destination on the initial request
 and on every redirect hop before using the bound fetcher. Identity requests bypass the
-response cache. A missing binding or hosts variable fails the request before fetch.
+response cache, so a Worker with a compatibility date before `2024-11-11` needs the
+`cache_option_enabled` flag to send them. A missing binding or hosts variable fails the request
+before fetch.
 To rotate certificates, upload the replacement and redeploy with its new certificate ID.
 
 Only the request's `HttpClient`, from `RequestContext::http_client()`, holds the Worker bindings.
