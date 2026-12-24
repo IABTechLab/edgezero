@@ -201,24 +201,19 @@ mod tests {
     }
 
     #[test]
-    fn empty_object_and_empty_array_distinct_from_null() {
-        let hash_null = canonical_data_sha256(&json!({ "x": null }));
-        let hash_obj = canonical_data_sha256(&json!({ "x": {} }));
-        let hash_arr = canonical_data_sha256(&json!({ "x": [] }));
-        assert_ne!(hash_null, hash_obj);
-        assert_ne!(hash_null, hash_arr);
-        assert_ne!(hash_obj, hash_arr);
-    }
-
-    #[test]
-    fn integer_and_float_with_same_text_hash_differently() {
-        // 4.2 type-identity rule. 1500 vs 1500.0.
-        let val_int = json!({ "x": 1500_i64 });
-        let val_flt = json!({ "x": 1500.0_f64 });
-        assert_ne!(
-            canonical_data_sha256(&val_int),
-            canonical_data_sha256(&val_flt)
-        );
+    fn canonical_hash_preserves_value_types() {
+        for (case, left, right) in [
+            ("null vs object", json!(null), json!({})),
+            ("null vs array", json!(null), json!([])),
+            ("object vs array", json!({}), json!([])),
+            ("integer vs float", json!(1500_i64), json!(1500.0_f64)),
+        ] {
+            assert_ne!(
+                canonical_data_sha256(&json!({ "x": left })),
+                canonical_data_sha256(&json!({ "x": right })),
+                "{case}",
+            );
+        }
     }
 
     // Note: the loader rejects non-finite floats before they
