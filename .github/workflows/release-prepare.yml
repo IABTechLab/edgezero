@@ -1,9 +1,8 @@
 name: Prepare release
 
-# The App token, not GITHUB_TOKEN, opens the pull request, so its checks start
-# without a maintainer's approval. No environment preflight is needed: the App
-# key lives only in the release environment, so without that environment the
-# token step has no key and fails before any write.
+# The App key lives only in the release environment, which admits only main.
+# GitHub creates a missing environment with no policy and no key, so the token
+# step fails before any write: set the environment up before this runs.
 
 on:
   workflow_dispatch:
@@ -35,7 +34,7 @@ jobs:
     environment: release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -54,7 +53,7 @@ jobs:
         shell: bash
 
       - name: Set up Rust tool chain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache: "false"
           toolchain: ${{ steps.rust-version.outputs.rust-version }}
