@@ -484,6 +484,35 @@ test_manifest_at_sha() {
     "$(vc_in "$FIXTURE/shallow" vc_file_at_ref "$seed" CHANGELOG.md 2>&1 | grep -F 'first entry' || true)"
 }
 
+test_changelog_section_at_ref() {
+  section "changelog_section_at_ref reads a section at a ref"
+  new_fixture
+  local seed
+  seed=$(git -C "$WORK" rev-parse HEAD)
+  push_second_version
+  shallow_clone shallow
+  assert_shallow "$FIXTURE/shallow"
+  assert_equals "changelog_section_at_ref reads a section at a ref" '- Add the first entry.' \
+    "$(vc_in "$FIXTURE/shallow" vc_changelog_section_at_ref "$seed" CHANGELOG.md 0.0.9 2>&1)"
+  assert_fails_with "changelog_section_at_ref fails on a ref it cannot fetch" \
+    "could not fetch refs/tags/v9.9.9 from origin" \
+    vc_in "$FIXTURE/shallow" vc_changelog_section_at_ref refs/tags/v9.9.9 CHANGELOG.md 0.0.9
+}
+
+test_branch_tip_version() {
+  section "branch_tip_version prints a branch's tip and its version"
+  new_fixture
+  push_second_version
+  local tip
+  tip=$(git -C "$WORK" rev-parse HEAD)
+  shallow_clone shallow
+  assert_shallow "$FIXTURE/shallow"
+  assert_equals "branch_tip_version prints a branch's tip and its version" "$tip 0.2.0" \
+    "$(vc_in "$FIXTURE/shallow" vc_branch_tip_version main 2>&1)"
+  assert_fails_with "branch_tip_version fails on an absent branch" "origin has no branch absent" \
+    vc_in "$FIXTURE/shallow" vc_branch_tip_version absent
+}
+
 test_commit_parents() {
   section "commit_parents reads the parent of a depth-1 fetch"
   new_fixture
@@ -707,6 +736,8 @@ test_unreadable_origin
 test_next_candidate_number
 test_manifest_at_tag
 test_manifest_at_sha
+test_changelog_section_at_ref
+test_branch_tip_version
 test_commit_parents
 test_scoped_header
 test_init_credentials_masks

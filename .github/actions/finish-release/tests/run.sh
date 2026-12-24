@@ -79,7 +79,7 @@ finish() {
 # run_action <dir>: runs the action from <dir> as the run of a push to main.
 # The event's before commit is BEFORE, by default the 1.0.2-dev commit.
 # GITHUB_SHA is SHA, by default <dir>'s HEAD. EVENT_NAME, REF, CREATE_RELEASE,
-# BASE_BRANCH and BEFORE_PUSH pass through.
+# BASE_BRANCH, CHANGELOG and BEFORE_PUSH pass through.
 run_action() {
   # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
   jq -n --arg before "${BEFORE-$DEV_SHA}" '{before: $before}' >"$TEST_DIR/event.json"
@@ -90,7 +90,7 @@ run_action() {
     GITHUB_EVENT_PATH="$TEST_DIR/event.json" \
     EDGEZERO__VERSION__CREATE_RELEASE="${CREATE_RELEASE-true}" \
     EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
-    EDGEZERO__VERSION__CHANGELOG=CHANGELOG.md
+    EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}"
 }
 
 # reset_main <commit>: WORK's main and the remote's main move to <commit>.
@@ -260,6 +260,7 @@ test_push_did_not_set() {
   run_action "$FIXTURE/release"
   assert_run_succeeds "re-running the run of the push that set 1.1.0 succeeds"
   assert_equals "it tags the release commit, not main's tip $later" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
+  assert_equals "the bump branch sits on main's tip" "$later" "$(parents "refs/heads/$NEXT_BRANCH")"
 }
 
 test_rebase_merged() {
@@ -297,6 +298,14 @@ test_zero_before() {
   BEFORE="$ZEROS" finish clone
   assert_run_fails "fails when before is all zeros" "the push's before commit is all zeros"
   assert_untagged "a before of all zeros" v1.1.0
+}
+
+test_no_before() {
+  section "fails when the push event has no before commit"
+  new_fixture
+  BEFORE="" finish clone
+  assert_run_fails "fails when the push event has no before commit" "the push event has no before commit SHA"
+  assert_untagged "an event without before" v1.1.0
 }
 
 test_lightweight_tag() {
@@ -419,6 +428,16 @@ test_release_422_absent() {
   finish clone
   assert_run_fails "a 422 on the release request fails when no release exists" "POST releases returned 422"
   assert_equals "no bump PR is opened" "" "$(requests POST "$PULLS")"
+}
+
+test_empty_changelog() {
+  section "an empty changelog input creates the release without notes"
+  new_fixture
+  CHANGELOG="" finish clone
+  assert_run_succeeds "the run succeeds"
+  assert_equals "an empty changelog input creates the release without notes" \
+    "$(release_request v1.1.0 "" false)" "$(requests POST "$RELEASES")"
+  assert_equals "it fetches nothing at the tag" "" "$(grep '^fetch .*refs/tags/v1.1.0 ' "$TEST_DIR/git.log" || true)"
 }
 
 test_create_release_false() {
@@ -550,6 +569,20 @@ test_bump_422() {
     "$(output_value next-version-pr-url)"
 }
 
+test_bump_push_rejected_open() {
+  section "a rejected bump push accepts the PR found on the second lookup"
+  tagged_fixture
+  local other="$FIXTURE/other"
+  git clone -q "file://$FIXTURE/remote.git" "$other"
+  commit_all "$other" "Start the branch in another run"
+  serve_later GET "$(pr_lookup "$NEXT_BRANCH")" 200 "[$(pull_json 8 "$NEXT_BRANCH")]"
+  BEFORE_PUSH="git -C '$other' push -q origin HEAD:refs/heads/$NEXT_BRANCH && $(swap_answers)" finish clone
+  assert_run_succeeds "a rejected bump push accepts the PR found on the second lookup"
+  assert_equals "no PR is opened" "" "$(requests POST "$PULLS")"
+  assert_equals "the next-version-pr-url output is the PR of the second lookup" "$PR_URL/8" \
+    "$(output_value next-version-pr-url)"
+}
+
 test_bump_push_rejected() {
   section "a rejected bump push fails when no PR is open"
   tagged_fixture
@@ -612,6 +645,7 @@ test_push_did_not_set
 test_rebase_merged
 test_merge_commit
 test_zero_before
+test_no_before
 test_lightweight_tag
 test_later_commit
 test_tag_disagrees
@@ -621,6 +655,7 @@ test_notes_from_tag
 test_candidate_release
 test_release_422
 test_release_422_absent
+test_empty_changelog
 test_create_release_false
 test_release_exists
 test_bump_pr
@@ -629,6 +664,7 @@ test_main_moved
 test_bump_pr_open
 test_rerun_after_failed_pr
 test_bump_422
+test_bump_push_rejected_open
 test_bump_push_rejected
 test_token
 test_nested_outputs
