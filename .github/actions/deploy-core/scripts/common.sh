@@ -192,8 +192,12 @@ assert_safe_tarball() {
 #
 # Requests <path> under $EDGEZERO__GITHUB__REPOSITORY. Prints the response body
 # and returns 0 for 2xx, 4 for 404 and 5 for 422, so a caller can branch on an
-# absent or rejected resource; anything else fails. Under `set -e`, capture the
-# status with `body=$(github_api ...) || status=$?`.
+# absent or rejected resource.
+#
+# Under `set -e`, capture the status with `body=$(github_api ...) || status=$?`.
+# In that form a failure only leaves the command substitution: any status other
+# than 0, 4 or 5 means `::error::` is already printed, and the caller must exit
+# with that status.
 github_api() {
   local method="$1" path="$2" body_file="${3:-}"
   local repository="${EDGEZERO__GITHUB__REPOSITORY:-}"

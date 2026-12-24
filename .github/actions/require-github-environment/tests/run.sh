@@ -9,29 +9,17 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$CORE_TESTS/harness.sh"
 
-mkdir -p "$WORK_DIR/bin"
-ln -s "$CORE_TESTS/fake-github-curl.sh" "$WORK_DIR/bin/curl"
-# A fake that PATH lookup skips would let these cases reach a real endpoint.
-[[ -x "$WORK_DIR/bin/curl" ]] || {
-  printf 'the fake curl is not executable\n' >&2
-  exit 1
-}
+link_fake_github_curl "$WORK_DIR/bin"
 
 # Each case is its own response directory, because every case requests one URL.
-readonly KEY='GET_repos_example_application_environments_staging.app%2Fexample.com'
-canned_response() {
-  local name="$1" status="$2" body="$3"
-  mkdir -p "$WORK_DIR/$name"
-  printf '%s' "$status" >"$WORK_DIR/$name/$KEY.status"
-  printf '%s\n' "$body" >"$WORK_DIR/$name/$KEY.json"
-}
-canned_response success 200 '{"name":"staging.app/example.com"}'
-canned_response missing 404 '{"message":"Not Found"}'
-canned_response forbidden 403 '{"message":"Forbidden"}'
-canned_response malformed 200 '[]'
-canned_response mismatch 200 '{"name":"production"}'
+readonly RESOURCE='repos/example/application/environments/staging.app%2Fexample.com'
+fake_github_response "$WORK_DIR/success" GET "$RESOURCE" 200 '{"name":"staging.app/example.com"}'
+fake_github_response "$WORK_DIR/missing" GET "$RESOURCE" 404 '{"message":"Not Found"}'
+fake_github_response "$WORK_DIR/forbidden" GET "$RESOURCE" 403 '{"message":"Forbidden"}'
+fake_github_response "$WORK_DIR/malformed" GET "$RESOURCE" 200 '[]'
+fake_github_response "$WORK_DIR/mismatch" GET "$RESOURCE" 200 '{"name":"production"}'
 mkdir -p "$WORK_DIR/network"
-printf '7' >"$WORK_DIR/network/$KEY.exit"
+printf '7' >"$WORK_DIR/network/$(fake_github_key GET "$RESOURCE").exit"
 
 # CASE_TOKEN overrides the token for a single case.
 run_case() {

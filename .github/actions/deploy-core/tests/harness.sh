@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Sourced assertion harness for the action test runners. A runner sources it,
-# runs its tests and ends with finish_tests.
+# runs its tests and ends with finish_tests. The fake_github_* helpers set up
+# fake-github-curl.sh.
 
 # ---------------------------------------------------------------------------
 # Tiny assertion harness
@@ -72,6 +73,40 @@ assert_equals() {
 }
 
 section() { printf '\n== %s ==\n' "$1"; }
+
+# link_fake_github_curl <bin-dir>: put the fake GitHub curl in <bin-dir>. PATH
+# lookup skips a file that is not executable, which would let requests reach the
+# real curl, so that is a failure.
+link_fake_github_curl() {
+  local bin_dir="$1" fake
+  fake="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/fake-github-curl.sh"
+  mkdir -p "$bin_dir"
+  ln -s "$fake" "$bin_dir/curl"
+  if [[ ! -x "$bin_dir/curl" ]]; then
+    fail "the fake curl is executable"
+    return 1
+  fi
+}
+
+# fake_github_key <METHOD> <url-path-and-query>: the name of a canned response's
+# files, by the rule in fake-github-curl.sh.
+fake_github_key() {
+  local resource="${2#/}"
+  printf '%s_%s' "$1" "${resource//\//_}"
+}
+
+# fake_github_response <dir> <METHOD> <url-path-and-query> <status> [json-file-or-body]
+fake_github_response() {
+  local dir="$1" status="$4" body="${5-}" canned
+  canned="$dir/$(fake_github_key "$2" "$3")"
+  mkdir -p "$dir"
+  printf '%s' "$status" >"$canned.status"
+  if [[ -f "$body" ]]; then
+    cat "$body" >"$canned.json"
+  elif [[ -n "$body" ]]; then
+    printf '%s\n' "$body" >"$canned.json"
+  fi
+}
 
 # Print the totals and return 1 when any test failed.
 finish_tests() {

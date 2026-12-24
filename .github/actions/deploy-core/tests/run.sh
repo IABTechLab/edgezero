@@ -895,14 +895,15 @@ test_standalone_loader_ci_tool_exception() {
 # common.sh github_api and warning
 # ---------------------------------------------------------------------------
 # Calls a common.sh function in a child shell, with the fake curl first on PATH.
-# GH_* variables override the API settings for a single call.
+# GH_* variables override the API settings for a single call. The API URL does
+# not resolve, so a call that somehow reached the real curl would go nowhere.
 github_api_env() {
   # shellcheck disable=SC2016  # "$1" and "$@" expand in the child shell
   env PATH="$GH_DIR/bin:$PATH" \
     RUNNER_TEMP="$GH_DIR" \
     FAKE_GH_DIR="$GH_DIR/canned" \
     FAKE_GH_LOG="$GH_DIR/log" \
-    EDGEZERO__GITHUB__API_URL="${GH_API_URL-}" \
+    EDGEZERO__GITHUB__API_URL="${GH_API_URL-https://api.github.test}" \
     EDGEZERO__GITHUB__REPOSITORY="${GH_REPOSITORY-o/r}" \
     EDGEZERO__GITHUB__TOKEN="${GH_TOKEN_VALUE-test-token}" \
     bash -c 'source "$1"; shift; "$@"' _ "$CORE_SCRIPTS/common.sh" "$@"
@@ -915,32 +916,20 @@ github_api_result() {
   printf '%s %s' "$status" "$body"
 }
 
-canned_response() {
-  local key="$1" status="$2" body="$3"
-  printf '%s' "$status" >"$GH_DIR/canned/$key.status"
-  printf '%s\n' "$body" >"$GH_DIR/canned/$key.json"
-}
-
 test_github_api() {
   section "github_api"
   local GH_DIR
   GH_DIR=$(mktemp -d "$WORK_DIR/github-api.XXXXXX")
-  mkdir -p "$GH_DIR/bin" "$GH_DIR/canned"
-  ln -s "$ACTIONS_DIR/deploy-core/tests/fake-github-curl.sh" "$GH_DIR/bin/curl"
+  link_fake_github_curl "$GH_DIR/bin" || return 0
   : >"$GH_DIR/log"
 
-  # A fake that PATH lookup skips would let these calls reach the real API.
-  if [[ ! -x "$GH_DIR/bin/curl" ]]; then
-    fail "the fake curl is executable"
-    return
-  fi
-
-  canned_response GET_repos_o_r_found 200 '{"name":"found"}'
-  canned_response GET_repos_o_r_gone 404 '{"message":"Not Found"}'
-  canned_response GET_repos_o_r_rejected 422 '{"message":"Unprocessable"}'
-  canned_response GET_repos_o_r_denied 403 '{"message":"Forbidden"}'
-  canned_response POST_repos_o_r_pulls 201 '{"number":1}'
-  printf '7' >"$GH_DIR/canned/GET_repos_o_r_down.exit"
+  local canned="$GH_DIR/canned"
+  fake_github_response "$canned" GET repos/o/r/found 200 '{"name":"found"}'
+  fake_github_response "$canned" GET repos/o/r/gone 404 '{"message":"Not Found"}'
+  fake_github_response "$canned" GET repos/o/r/rejected 422 '{"message":"Unprocessable"}'
+  fake_github_response "$canned" GET repos/o/r/denied 403 '{"message":"Forbidden"}'
+  fake_github_response "$canned" POST repos/o/r/pulls 201 '{"number":1}'
+  printf '7' >"$canned/$(fake_github_key GET repos/o/r/down).exit"
 
   assert_equals "200 prints the body and returns 0" \
     '0 {"name":"found"}' "$(github_api_result GET found)"
@@ -960,7 +949,7 @@ test_github_api() {
   local posted
   posted=$(github_api_result POST pulls "$GH_DIR/body.json")
   assert_equals "POST sends the body file" \
-    $'0 {"number":1}\nPOST https://api.github.com/repos/o/r/pulls {"title":"Release"}' \
+    $'0 {"number":1}\nPOST https://api.github.test/repos/o/r/pulls {"title":"Release"}' \
     "$posted"$'\n'"$(grep '^POST ' "$GH_DIR/log")"
   assert_equals "the token goes only to standard input" \
     "" "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$GH_DIR/log" || true)"
@@ -978,8 +967,24 @@ test_github_api() {
   assert_equals "a line-breaking token, a bad repository or a non-https API URL fails before curl runs" \
     "" "$(cat "$GH_DIR/log")"
 
+  : >"$GH_DIR/log"
+  GH_API_URL='' github_api_result GET found >/dev/null
+  assert_equals "default API URL is https://api.github.com" \
+    'GET https://api.github.com/repos/o/r/found' "$(cat "$GH_DIR/log")"
+
   assert_equals "warning escapes like notice" \
     '::warning::a%0Ab' "$(github_api_env warning $'a\nb' 2>&1 >/dev/null)"
+}
+
+# A step's command may open its list item (`- run:`) or follow another key.
+readonly RUN_LINE_PATTERN='^[[:space:]]*(-[[:space:]]+)?run:'
+
+run_lines_without_script() {
+  grep -nE "$RUN_LINE_PATTERN" "$@" | grep -vF '.sh' || true
+}
+
+run_lines_with_expression() {
+  grep -nE "$RUN_LINE_PATTERN"'.*\$\{\{' "$@" || true
 }
 
 test_no_inline_action_scripts() {
@@ -989,14 +994,20 @@ test_no_inline_action_scripts() {
   # `run:` line without a `.sh`) fails this.
   local p bad
   for p in "$ACTIONS_DIR"/*/action.yml; do
-    bad=$(grep -nE '^[[:space:]]*run:' "$p" | grep -vF '.sh' || true)
+    bad=$(run_lines_without_script "$p")
     assert_equals "$(basename "$(dirname "$p")"): every run: invokes a .sh script" "" "$bad"
   done
 
+  bad=$(run_lines_with_expression "$ACTIONS_DIR"/*/action.yml)
   # shellcheck disable=SC2016  # a literal expression opener, never expanded
-  bad=$(grep -nE '^[[:space:]]*run:.*\$\{\{' "$ACTIONS_DIR"/*/action.yml || true)
-  # shellcheck disable=SC2016
   assert_equals 'no action run: line contains ${{' "" "$bad"
+
+  local sample="$WORK_DIR/dash-run-action.yml"
+  # shellcheck disable=SC2016
+  printf '%s\n' 'runs:' '  steps:' '    - run: echo ${{ inputs.name }}' >"$sample"
+  # shellcheck disable=SC2016
+  assert_equals 'a dash-prefixed run: line with ${{ is caught' \
+    '3:    - run: echo ${{ inputs.name }}' "$(run_lines_with_expression "$sample")"
 
   local embedded_language=py"thon" heredoc_marker=P"Y"
   local embedded_python_pattern="${embedded_language}3 .*<<|${embedded_language} .*<<|<<'?${heredoc_marker}'?"
