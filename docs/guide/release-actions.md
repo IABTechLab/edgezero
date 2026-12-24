@@ -71,8 +71,8 @@ After a tag for `X.Y.Z` or `X.Y.Z-rc.N`, the next development version is `X.Y.(Z
    starts with the choice and the result, such as `minor: v1.4.0 to 1.5.0`, followed by the new
    changelog section. The diff sets the version in `Cargo.toml` and the lockfiles, and moves the
    `[Unreleased]` entries under `## [X.Y.Z] - YYYY-MM-DD`, dated the UTC day the branch was built.
-   GitHub refuses a PR body over 65,536 characters, so a body over 60,000 bytes stops after the
-   last whole line that fits and ends with a link to the full section in the changelog on the
+   GitHub refuses a PR body over about 65,536 characters, so a body over 60,000 bytes stops after
+   the last whole line that fits and ends with a link to the full section in the changelog on the
    branch.
 5. **Squash-merge it.** The merge starts Release, which tags the merge commit `vX.Y.Z`, creates
    the GitHub release with the changelog section as its notes, and opens

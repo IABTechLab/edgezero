@@ -27,8 +27,9 @@ readonly VC_BRANCH_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
 readonly VC_DEFAULT_GIT_USER_NAME='github-actions[bot]'
 # shellcheck disable=SC2034  # the action scripts take them as their defaults
 readonly VC_DEFAULT_GIT_USER_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
-# GitHub refuses a pull request body over 65536 characters and release notes
-# over 125000, so the actions cap both below the smaller limit.
+# Tool reports, not GitHub's documentation, put GitHub's limits at about 65536
+# characters for a pull request body and about 125000 for release notes, so
+# the actions cap both below the smaller one.
 readonly VC_BODY_LIMIT=60000
 readonly VC_UNRELEASED_LINK_PATTERN='^\[Unreleased\]:[[:space:]]*([^[:space:]]+)/compare/([^[:space:]]+)\.\.\.HEAD[[:space:]]*$'
 
