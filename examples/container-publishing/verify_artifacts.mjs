@@ -327,6 +327,7 @@ export function check_advisories(record, inputs, { policy = 'strict' } = {}) {
     require(!warnings.unsound?.length, 'Blocked Rust unsound advisories; see rust-advisories.json');
   }
 }
+const TAGGED_RUNTIMES = new Set(['gcr.io/distroless/cc-debian12:nonroot', 'gcr.io/distroless/cc-debian13:nonroot']);
 export function check_inputs(inputs, revision, runId) {
   require(inputs.revision === revision, 'Input/source revision mismatch');
   require(typeof inputs.dirty === 'boolean', 'Input state missing');
@@ -337,7 +338,6 @@ export function check_inputs(inputs, revision, runId) {
   require(Array.isArray(inputs.base_images) && inputs.base_images.length && inputs.base_images.every(base => typeof base === 'string' &&
     (TAGGED_RUNTIMES.has(base) || /^[^\s@]+@sha256:[0-9a-f]{64}(?![\s\S])/.test(base))), 'Pinned base trace missing');
 }
-const TAGGED_RUNTIMES = new Set(['gcr.io/distroless/cc-debian12:nonroot', 'gcr.io/distroless/cc-debian13:nonroot']);
 export function resolved_base_images(provenance, inputs, info) {
   const metadata = provenance.buildkit;
   require(metadata?.['containerimage.config.digest'] === info.config_digest, 'BuildKit config digest mismatch');

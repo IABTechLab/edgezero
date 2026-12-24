@@ -82,6 +82,15 @@ test('base extraction rejects unpinned bases regardless of instruction spelling 
   }
 });
 
+test('the scaffolded runtime base is accepted without a digest', () => {
+  const template = readFileSync(new URL('crates/edgezero-cli/src/templates/root/Dockerfile.hbs', root), 'utf8');
+  const runtime = baseImages(template).at(-1);
+  assert.match(runtime, /^gcr\.io\/distroless\/[^@]+$/);
+  const inputs = { revision: 'a'.repeat(40), dirty: false, toolchain: 'rust 1.95.0\n', base_images: [runtime],
+    ...Object.fromEntries(['source_sha256', 'context_sha256', 'lock_sha256', 'dockerfile_sha256'].map(key => [key, 'c'.repeat(64)])) };
+  check_inputs(inputs, inputs.revision, '123-1');
+});
+
 test('context hashes and verification include the executable bit', t => {
   const directory = scratch(t);
   const app = join(directory, 'context');

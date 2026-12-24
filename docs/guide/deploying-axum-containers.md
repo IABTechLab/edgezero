@@ -10,8 +10,7 @@ production readiness, persistent recovery or graceful SIGTERM drain. The generat
 `run_generated_app` runs the development `run_app` unless
 `EDGEZERO__STORE_BINDINGS_FILE` selects strict production startup; these examples
 exercise only the development path. `/` is a packaging response, not readiness.
-Production runtime behavior must be accepted through the image before the remaining
-[#400](https://github.com/IABTechLab/edgezero/issues/400) deployment checks.
+Accept production runtime behavior through the image before deploying it.
 
 ## No-store Docker and Compose
 
@@ -140,8 +139,8 @@ and repeat acceptance before publishing that new digest.
 The [Kubernetes guide draft](https://github.com/IABTechLab/edgezero/blob/main/docs/superpowers/specs/2026-10-14-deploying-axum-kubernetes.md) selects kind and
 Envoy Gateway for disposable-cluster verification, with plain manifests and
 separate local stateless, AWS-provider and single-writer redb profiles. The planned
-AWS profile includes AppConfig Agent, Secrets Manager and DynamoDB after accepted
-provider integration. No cluster or AWS execution is claimed by the draft.
+AWS profile uses the [native AWS stores](./native-aws-stores.md): AppConfig Agent,
+Secrets Manager and DynamoDB. No cluster or AWS execution is claimed by the draft.
 
 Use the same accepted digest and runtime contract, matching node architecture,
 restricted execution and actual application probes. Kubernetes acceptance still

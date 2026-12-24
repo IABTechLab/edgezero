@@ -779,7 +779,9 @@ The Rust builder has a reviewed digest pin; the runtime deliberately follows
 `gcr.io/distroless/cc-debian13:nonroot`.
 That floating tag and builder package installation require network access and do
 not provide a byte-reproducible build. Release and rollback use the exact tested
-image digest, not a rebuild from the runtime tag.
+image digest, not a rebuild from the runtime tag. If you deploy without that
+digest-based release flow, pin the runtime image by digest in the `Dockerfile`
+and refresh it yourself.
 
 ### Prepare the application
 
@@ -818,6 +820,10 @@ files are rejected. Update the declarations, Docker Rust version and reviewed
 builder digest together when upgrading. The image uses the installed compiler
 without downloading toolchain-file targets/components. It selects the native
 host target explicitly rather than inheriting a consumer's WASM build target.
+
+The image compiles the features listed in `[adapters.axum.build].features` in
+`edgezero.toml`, as `edgezero build` does. Keep that table, and write the list as an
+array of double-quoted names; the Docker build stops if it cannot read them.
 
 ### Build and run
 

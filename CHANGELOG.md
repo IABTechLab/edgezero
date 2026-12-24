@@ -281,6 +281,15 @@ settings, and request records.
   explicit file to guard local `config push` against AWS-bound config IDs. Push never
   publishes to AWS. See the [native AWS stores guide](docs/guide/native-aws-stores.md).
 
+### Axum container build
+
+- `edgezero new` writes a root `Dockerfile` and `.dockerignore` for projects with the Axum adapter.
+  The image compiles `[adapters.axum.build].features` in release mode and runs as a non-root user
+  on a distroless base. Prepare portable dependencies and a committed `Cargo.lock` first; see the
+  [Axum guide](docs/guide/adapters/axum.md#container-packaging). Existing projects are unchanged.
+- `examples/container-publishing/` holds an application-owned recipe for testing, verifying and
+  publishing multi-architecture images by digest.
+
 ### Native Geo providers
 
 - Add `RequestContext::geo()`, which returns the request's immutable `GeoOutcome`. It is

@@ -942,6 +942,8 @@ mod tests {
     use edgezero_core::manifest::ManifestLoader;
     use edgezero_core::test_env::{PathPrepend as PathOverride, env_lock};
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::process::Output;
     use tempfile::TempDir;
 
     // `super::*` re-exports `env` and `fs` from outer `use` lines, so they're
@@ -1624,28 +1626,17 @@ git = "https://example.invalid/spin-sdk-test"
         assert!(!template.contains("target=/build/target"));
     }
 
-    /// Runs the real build heredoc with stub tools. A stale executable sits in
-    /// `target/`, and `CARGO_TARGET_DIR` points elsewhere, as in the two
-    /// review probes; only the executable this build produced may ship.
+    /// Runs the real build heredoc under `root` with stub tools and `manifest`
+    /// as `edgezero.toml`. The stub `cargo` records its arguments in `cargo-args`.
     #[cfg(unix)]
-    #[test]
-    fn container_build_ships_the_executable_it_just_built() {
+    fn run_container_build(root: &Path, manifest: &str) -> Output {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let temp = TempDir::new().expect("temporary directory");
-        let (bin, work, out, scratch, conflict) = (
-            temp.path().join("bin"),
-            temp.path().join("work"),
-            temp.path().join("out"),
-            temp.path().join("tmp"),
-            temp.path().join("configured-target"),
-        );
-        for directory in [&bin, &scratch] {
+        let (bin, work, scratch) = (root.join("bin"), root.join("work"), root.join("tmp"));
+        for directory in [&bin, &work, &scratch] {
             fs::create_dir_all(directory).expect("directory");
         }
-        let stale = work.join("target/x86_64-test-linux/release/demo-adapter-axum");
-        fs::create_dir_all(stale.parent().expect("stale parent")).expect("stale directory");
-        fs::write(&stale, "stale\n").expect("stale executable");
+        fs::write(work.join("edgezero.toml"), manifest).expect("manifest");
         for (name, body) in [
             ("rustc", "printf 'host: x86_64-test-linux\\n'\n"),
             ("strip", "test \"$1\" = --strip-debug && test -f \"$2\"\n"),
@@ -1671,33 +1662,57 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
             fs::write(&tool, format!("#!/bin/sh\nset -eu\n{body}")).expect("stub tool");
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("executable stub");
         }
-        let template = include_str!("templates/root/Dockerfile.hbs");
-        let build = template
+        let heredoc = include_str!("templates/root/Dockerfile.hbs")
             .split("target=/usr/local/cargo/git <<'SH'\n")
             .nth(1)
             .expect("build heredoc")
             .split("\nSH")
             .next()
-            .expect("build heredoc end")
+            .expect("build heredoc end");
+        let (make_out, shipped) = ("mkdir /out\n", "/out/app");
+        assert!(
+            !heredoc
+                .replace(make_out, "")
+                .replace(shipped, "")
+                .contains("/out"),
+            "unexpected /out path: {heredoc}"
+        );
+        let out = root.join("out");
+        let build = heredoc
             .replace("{{proj_axum}}", "demo-adapter-axum")
-            .replace("/out", &out.to_string_lossy());
+            .replace(make_out, &format!("mkdir {}\n", out.display()))
+            .replace(shipped, &out.join("app").to_string_lossy());
         let path = format!("{}:{}", bin.display(), env::var("PATH").expect("PATH"));
-        let output = Command::new("sh")
+        Command::new("sh")
             .args(["-c", &build])
             .current_dir(&work)
             .env("PATH", &path)
             .env("TMPDIR", &scratch)
-            .env("CARGO_TARGET_DIR", &conflict)
-            .env("CARGO_ARGS", temp.path().join("cargo-args"))
+            .env("CARGO_TARGET_DIR", root.join("configured-target"))
+            .env("CARGO_ARGS", root.join("cargo-args"))
             .output()
-            .expect("run container build");
+            .expect("run container build")
+    }
+
+    /// A stale executable sits in `target/`, and `CARGO_TARGET_DIR` points
+    /// elsewhere; only the executable this build produced may ship.
+    #[cfg(unix)]
+    #[test]
+    fn container_build_ships_the_executable_it_just_built() {
+        let temp = TempDir::new().expect("temporary directory");
+        let stale = temp
+            .path()
+            .join("work/target/x86_64-test-linux/release/demo-adapter-axum");
+        fs::create_dir_all(stale.parent().expect("stale parent")).expect("stale directory");
+        fs::write(&stale, "stale\n").expect("stale executable");
+        let output = run_container_build(temp.path(), "[adapters.axum.build]\n");
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            fs::read_to_string(out.join("app")).expect("shipped executable"),
+            fs::read_to_string(temp.path().join("out/app")).expect("shipped executable"),
             "fresh\n"
         );
         let args = fs::read_to_string(temp.path().join("cargo-args")).expect("cargo args");
@@ -1709,12 +1724,100 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
         ] {
             assert!(args.contains(flag), "{flag}: {args}");
         }
-        assert!(!conflict.exists(), "configured target directory was used");
+        assert!(
+            !temp.path().join("configured-target").exists(),
+            "configured target directory was used"
+        );
         assert_eq!(
-            fs::read_dir(&scratch).expect("scratch").count(),
+            fs::read_dir(temp.path().join("tmp"))
+                .expect("scratch")
+                .count(),
             0,
             "temporary target directory was not removed"
         );
+    }
+
+    /// The image must compile the features `edgezero build` would, or stop.
+    #[cfg(unix)]
+    #[test]
+    fn container_build_passes_the_manifest_axum_features() {
+        for (name, manifest, expected) in [
+            (
+                "no list",
+                "[adapters.axum.build]\ntarget = \"native\"\n",
+                Some(""),
+            ),
+            (
+                "empty list",
+                "[adapters.axum.build]\nfeatures = []\n",
+                Some(""),
+            ),
+            (
+                "inline list",
+                "[adapters.axum.build]\nfeatures = [\"aws-stores\", \"aws-dynamodb\"]\n",
+                Some("aws-stores,aws-dynamodb"),
+            ),
+            (
+                "multi-line list with comments",
+                "[adapters.axum.build] # native\nfeatures = [\n  \"a\", # one\n  # \"skipped\",\n  \"b\",\n]\nprofile = \"dev\"\n",
+                Some("a,b"),
+            ),
+            (
+                "CRLF line endings",
+                "[adapters.axum.build]\r\nfeatures = [\r\n  \"a\",\r\n  \"b\"\r\n]\r\n",
+                Some("a,b"),
+            ),
+            (
+                "other adapters' lists",
+                "[adapters.fastly.build]\nfeatures = [\"fastly\"]\n[adapters.axum.build]\nprofile = \"dev\"\n[adapters.spin.build]\nfeatures = [\"spin\"]\n",
+                Some(""),
+            ),
+            (
+                "missing table",
+                "[adapters.axum]\nbuild = { features = [\"a\"] }\n",
+                None,
+            ),
+            (
+                "not a list",
+                "[adapters.axum.build]\nfeatures = \"a\"\n",
+                None,
+            ),
+            (
+                "missing comma",
+                "[adapters.axum.build]\nfeatures = [\"a\" \"b\"]\n",
+                None,
+            ),
+            (
+                "unterminated list",
+                "[adapters.axum.build]\nfeatures = [\"a\",\n",
+                None,
+            ),
+        ] {
+            let temp = TempDir::new().expect("temporary directory");
+            let output = run_container_build(temp.path(), manifest);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{name}: {stderr}"
+            );
+            let recorded = temp.path().join("cargo-args");
+            if let Some(features) = expected {
+                let args = fs::read_to_string(&recorded).expect("cargo args");
+                let passed = args
+                    .split_whitespace()
+                    .skip_while(|arg| *arg != "--features")
+                    .nth(1)
+                    .unwrap_or_default();
+                assert_eq!(passed, features, "{name}: {args}");
+            } else {
+                assert!(
+                    stderr.contains("[adapters.axum.build].features"),
+                    "{name}: {stderr}"
+                );
+                assert!(!recorded.exists(), "{name}: cargo ran");
+            }
+        }
     }
 
     #[test]
