@@ -2313,13 +2313,14 @@ EOF
     cat <<'EOF'
 in base-branch false main
 in changelog false CHANGELOG.md
-in create-release false "true"
 in git-user-email false 41898282+github-actions[bot]@users.noreply.github.com
 in git-user-name false github-actions[bot]
 in github-token true none
-out next-version-pr-url
+in release-date false ""
+in tag true none
+out commit
+out next-version
 out tag
-out tag-created
 out version
 EOF
   )" "$(parse_action_surface "$ACTIONS_DIR/finish-release/action.yml")"

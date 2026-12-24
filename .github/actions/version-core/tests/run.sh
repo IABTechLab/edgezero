@@ -307,30 +307,12 @@ test_refresh_lockfiles() {
 # Changelog
 # ---------------------------------------------------------------------------
 
-test_preflight_other_version() {
-  section "preflight fails on an existing heading at another version"
-  new_fixture
-  replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' '## [1.2.0] - 2025-01-01\n\n## [0.0.9] - 2026-01-01'
-  assert_fails_with "preflight fails on an existing heading at another version" "already has ## [1.2.0]" \
-    vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.2.0 0.1.0
-}
-
-test_preflight_rerun() {
-  section "preflight passes on an existing heading when the workspace already says it"
-  new_fixture
-  replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' '## [1.2.0] - 2025-01-01\n\n## [0.0.9] - 2026-01-01'
-  cp "$WORK/CHANGELOG.md" "$TEST_DIR/CHANGELOG.md.before"
-  assert_succeeds "preflight passes on an existing heading when the workspace already says it" \
-    vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.2.0 1.2.0
-  assert_succeeds "preflight writes nothing" cmp -s "$TEST_DIR/CHANGELOG.md.before" "$WORK/CHANGELOG.md"
-}
-
 test_preflight_without_unreleased() {
   section "preflight fails without an Unreleased heading"
   new_fixture
   replace_line "$WORK/CHANGELOG.md" '## [Unreleased]' ''
   assert_fails_with "preflight fails without an Unreleased heading" "no ## [Unreleased] heading" \
-    vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.1.0 0.1.0
+    vc_in "$WORK" vc_preflight_changelog CHANGELOG.md
 }
 
 test_preflight_link() {
@@ -339,7 +321,7 @@ test_preflight_link() {
   replace_line "$WORK/CHANGELOG.md" '[Unreleased]: https://example.invalid/compare/v0.0.9...HEAD' \
     '[Unreleased]: https://example.invalid/releases/tag/v0.0.9'
   assert_fails_with "preflight fails on an [Unreleased] definition that is not a compare link" \
-    "/compare/<ref>...HEAD" vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.1.0 0.1.0
+    "/compare/<ref>...HEAD" vc_in "$WORK" vc_preflight_changelog CHANGELOG.md
 }
 
 test_cut_entries() {
@@ -1015,8 +997,6 @@ test_check_inheritance_spellings
 test_lockfile_discovery
 test_lockfile_unreadable
 test_refresh_lockfiles
-test_preflight_other_version
-test_preflight_rerun
 test_preflight_without_unreleased
 test_preflight_link
 test_cut_entries

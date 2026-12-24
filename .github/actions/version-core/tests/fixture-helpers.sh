@@ -77,12 +77,13 @@ set -euo pipefail
 #                               status, and $TEST_DIR/run.log has the output
 #   run_action_script <dir> [NAME=value...]
 #                               run_script with SCRIPT
-#   run_finish_release <dir> <before> [NAME=value...]
-#                               run_script with finish-release.sh as the run of
-#                               a push to main whose event has the before commit
-#                               <before>. GITHUB_SHA is SHA, by default <dir>'s
-#                               HEAD. EVENT_NAME, REF, CREATE_RELEASE,
-#                               BASE_BRANCH and CHANGELOG pass through
+#   run_finish_release <dir> <tag> [NAME=value...]
+#                               run_script with finish-release.sh for <tag> as
+#                               a run on main: GITHUB_REF is REF, by default
+#                               refs/heads/main, GITHUB_SHA is SHA, by default
+#                               <dir>'s HEAD, and the release date is
+#                               RELEASE_DATE. BASE_BRANCH and CHANGELOG pass
+#                               through
 #   show_run_log                prints run.log indented on standard error
 #   assert_run_succeeds <description>
 #   assert_run_fails <description> <needle>...
@@ -148,8 +149,7 @@ set -euo pipefail
 #
 # Shared assertions
 #   assert_nothing_written <description>
-#                               the last run pushed, posted and patched nothing,
-#                               and the remote has no release/ branch
+#                               the last run pushed, posted and patched nothing
 #   assert_no_remote_access [description]
 #                               the last run reached neither origin nor the
 #                               GitHub API
@@ -383,17 +383,15 @@ run_action_script() {
 }
 
 run_finish_release() {
-  local dir="$1" before="$2"
+  local dir="$1" tag="$2"
   shift 2
-  jq -n --arg before "$before" '{before: $before}' >"$TEST_DIR/event.json"
   run_script "$ACTIONS_ROOT/finish-release/scripts/finish-release.sh" "$dir" \
-    GITHUB_EVENT_NAME="${EVENT_NAME-push}" \
     GITHUB_REF="${REF-refs/heads/main}" \
     GITHUB_SHA="${SHA-$(git -C "$dir" rev-parse HEAD)}" \
-    GITHUB_EVENT_PATH="$TEST_DIR/event.json" \
-    EDGEZERO__VERSION__CREATE_RELEASE="${CREATE_RELEASE-true}" \
+    EDGEZERO__VERSION__TAG="$tag" \
     EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
     EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
+    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
     "$@"
 }
 
@@ -560,7 +558,6 @@ count_lines() {
 assert_nothing_written() {
   assert_equals "$1: nothing is pushed" "" "$(pushes)"
   assert_equals "$1: nothing is posted or patched" "" "$(requests POST)$(requests PATCH)"
-  assert_equals "$1: no release branch exists" "" "$(remote for-each-ref refs/heads/release)"
 }
 
 assert_no_remote_access() {

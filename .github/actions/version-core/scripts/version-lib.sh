@@ -312,12 +312,11 @@ vc_changelog_has_heading() {
   awk -v heading="## [$2]" 'index($0, heading) == 1 { found = 1 } END { exit (found ? 0 : 1) }' "$1"
 }
 
+# vc_preflight_changelog <file>: fails unless <file> has a ## [Unreleased]
+# heading and each [Unreleased] link definition has the form the cut rewrites.
 vc_preflight_changelog() {
-  local file="$1" version="$2" current_version="$3" links link
+  local file="$1" links link
   vc_changelog_has_heading "$file" Unreleased || fail "$file has no ## [Unreleased] heading"
-  if vc_changelog_has_heading "$file" "$version" && [[ "$current_version" != "$version" ]]; then
-    fail "$file already has ## [$version], but the workspace version is $current_version"
-  fi
   links=$(awk '/^\[Unreleased\]:/' "$file") || fail "could not read $file"
   while IFS= read -r link; do
     [[ -z "$link" || "$link" =~ $VC_UNRELEASED_LINK_PATTERN ]] ||
@@ -327,7 +326,7 @@ vc_preflight_changelog() {
 
 vc_cut_changelog() {
   local file="$1" version="$2" date="$3" link base="" previous=""
-  # The heading exists only on a re-run, which the preflight has accepted.
+  # A file that already has the version's heading is left as it is.
   if vc_changelog_has_heading "$file" "$version"; then
     return 0
   fi

@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Tests for the finish-release action. They need git, cargo and jq, and use no
 # network or credentials: each test copies the version-core fixture, whose
-# remote is a local bare repository, and runs the action in a shallow clone of
-# it without tags, with the fake GitHub curl and a logging git first on PATH.
+# remote is a local bare repository with main at 1.0.2-dev and the tag v1.0.1,
+# and runs the action in a shallow clone of it without tags, with the fake
+# GitHub curl and a logging git first on PATH.
 
 TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
@@ -17,625 +18,344 @@ source "$ACTION_DIR/../deploy-core/tests/harness.sh"
 # shellcheck source=../../version-core/tests/fixture-helpers.sh
 source "$CORE_DIR/tests/fixture-helpers.sh"
 
-readonly NEXT_BRANCH='release/start-1.1.1-dev'
-readonly ZEROS='0000000000000000000000000000000000000000'
-readonly EDITED_ENTRY='- Add the example entry, edited after the tag.'
+readonly LATER_ENTRY='- Add an entry after the tag.'
+readonly BOT='github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>'
 
 setup_runner finish-release
 link_git_shim "$BIN"
 build_dev_template
-# The release commit follows the 1.0.2-dev commit: main says 1.1.0, and the
-# changelog's entry has moved into [1.1.0].
+# Every push of every run, for test_no_force.
 # shellcheck disable=SC2153  # setup_runner sets WORK_DIR
-if ! { commit_version "$WORK_DIR/template/work" 1.1.0 "Release v1.1.0" &&
-  git -C "$WORK_DIR/template/work" push -q origin main; } >"$WORK_DIR/template.log" 2>&1; then
-  cat "$WORK_DIR/template.log" >&2
-  fail "the fixture's main moves to 1.1.0"
-  exit 1
-fi
-DEV_SHA=$(git -C "$WORK_DIR/template/work" rev-parse HEAD~1)
-RELEASE_SHA=$(git -C "$WORK_DIR/template/work" rev-parse HEAD)
-readonly DEV_SHA RELEASE_SHA
+readonly ALL_PUSHES="$WORK_DIR/all-pushes.log"
+: >"$ALL_PUSHES"
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-# new_fixture: copy_fixture with empty logs. The fake GitHub has no release for
-# v1.1.0 and creates one, and has no PR from release/start-1.1.1-dev and opens
-# one as PR 9.
-new_fixture() {
-  copy_fixture
-  reset_logs
-  serve_release v1.1.0
-  serve_new_pr_from "$NEXT_BRANCH"
-}
-
-# finish <clone> [NAME=value...]: makes $FIXTURE/<clone> a shallow clone of the
-# fixture's remote, checks that it is shallow, and runs the action there.
+# finish <clone> <tag> [NAME=value...]: makes $FIXTURE/<clone> a shallow clone
+# of the fixture's remote, empties the logs and runs the action there for
+# <tag>. Its pushes are kept for test_no_force.
 finish() {
   local clone="$1"
   shift
   new_clone "$clone"
-  run_action "$FIXTURE/$clone" "$@"
+  reset_logs
+  run_finish_release "$FIXTURE/$clone" "$@"
+  pushes >>"$ALL_PUSHES"
 }
 
-# run_action <dir> [NAME=value...]: run_finish_release from <dir>, with the
-# before commit BEFORE, by default the 1.0.2-dev commit.
-run_action() {
-  local dir="$1"
-  shift
-  run_finish_release "$dir" "${BEFORE-$DEV_SHA}" "$@"
+# sync_work: WORK's main moves to the remote's main.
+sync_work() {
+  git -C "$WORK" fetch -q origin main
+  git -C "$WORK" checkout -q main
+  git -C "$WORK" reset -q --hard FETCH_HEAD
 }
 
-# reset_main <commit>: WORK's main and the remote's main move to <commit>.
-reset_main() {
-  git -C "$WORK" reset -q --hard "$1"
-  git -C "$WORK" push -q --force origin main
-}
-
-# push_tag <tag> <commit>: the remote gets the lightweight tag <tag> at <commit>.
-push_tag() {
-  git -C "$WORK" push -q origin "$2:refs/tags/$1"
-}
-
-# Pushes a commit to main that changes Cargo.toml but keeps the version.
-edit_manifest() {
-  replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' 'version = "0.2.0"'
-  commit_all "$WORK" "Edit the example metadata"
+# add_entry: pushes a commit to main that adds LATER_ENTRY to [Unreleased].
+add_entry() {
+  sync_work
+  replace_line "$WORK/CHANGELOG.md" "$FIRST_ENTRY" "$LATER_ENTRY\n$FIRST_ENTRY"
+  commit_all "$WORK" "Add a later entry"
   git -C "$WORK" push -q origin main
 }
 
-# Pushes a commit to main that rewords the entry in [1.1.0].
-edit_entry() {
-  replace_line "$WORK/CHANGELOG.md" "$FIRST_ENTRY" "$EDITED_ENTRY"
-  commit_all "$WORK" "Reword the entry"
-  git -C "$WORK" push -q origin main
+# finish_candidate: the run for v1.1.0-rc.1, tagged on main's tip, succeeds.
+finish_candidate() {
+  publish v1.1.0-rc.1
+  finish candidate v1.1.0-rc.1
+  assert_run_succeeds "the run for v1.1.0-rc.1 succeeds"
 }
 
-# assert_untagged <description> <tag>: assert_nothing_written, and the remote
-# has no tag <tag>.
-assert_untagged() {
-  assert_nothing_written "$1"
-  assert_equals "$1: the remote has no $2" "" "$(remote_sha "refs/tags/$2")"
+# outputs <version> <tag> <next version> <commit>: the step outputs, in order.
+outputs() {
+  printf 'version=%s\ntag=%s\nnext-version=%s\ncommit=%s' "$@"
 }
 
-release_request() {
-  printf 'POST %s/%s %s' "$API_URL" "$RELEASES" "$(jq -nc --arg tag "$1" --arg body "$2" --argjson prerelease "$3" \
-    '{tag_name: $tag, name: $tag, body: $body, prerelease: $prerelease}')"
+# changelog_at <ref>: the changelog at <ref> on the remote.
+changelog_at() {
+  remote show "$1:CHANGELOG.md"
 }
 
 # ---------------------------------------------------------------------------
-# Versions and the trigger
+# Finishing a tag
 # ---------------------------------------------------------------------------
 
-test_dev_version() {
-  section "does nothing on a -dev version when the base is -dev"
-  new_fixture
-  reset_main "$DEV_SHA"
-  finish clone
-  assert_run_succeeds "does nothing on a -dev version when the base is -dev"
+test_release() {
+  section "a release moves main to the next development version and cuts the changelog"
+  copy_fixture
+  local tip
+  tip=$(remote_sha refs/heads/main)
+  publish v1.1.0
+  finish clone v1.1.0
+  assert_run_succeeds "the run for v1.1.0 succeeds"
+  assert_equals "it pushes once" 1 "$(pushes | count_lines)"
+  assert_equals "main's tip is Finish v1.1.0" "Finish v1.1.0" "$(remote log -1 --format=%s main)"
+  assert_equals "its only parent is the old tip" "$tip" "$(parents main)"
+  assert_equals "its author and committer are github-actions[bot]" "$BOT|$BOT" \
+    "$(remote log -1 --format='%an <%ae>|%cn <%ce>' main)"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "it changes the manifest, both workspace lockfiles and the changelog" \
+    $'CHANGELOG.md\nCargo.lock\nCargo.toml\nexamples/nested/Cargo.lock' "$(remote diff --name-only main~1 main)"
+  assert_equals "the root lockfile says 1.1.1-dev for both members" 2 \
+    "$(remote show main:Cargo.lock | grep -cxF 'version = "1.1.1-dev"')"
+  assert_equals "the changelog has ## [1.1.0] - $RELEASE_DATE" 1 \
+    "$(changelog_at main | grep -cxF "## [1.1.0] - $RELEASE_DATE")"
+  assert_equals "[1.1.0] holds the entry" "$FIRST_ENTRY" "$(remote_section main 1.1.0)"
+  assert_equals "[Unreleased] is empty" "" "$(remote_section main Unreleased)"
   # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
-  assert_equals "the curl log is empty" "" "$(cat "$TEST_DIR/gh.log")"
-  assert_equals "no tag is pushed" "" "$(pushes)"
-  assert_equals "the outputs name the version and no tag" \
-    $'version=1.0.2-dev\ntag=\ntag-created=false\nnext-version-pr-url=' "$(cat "$TEST_DIR/output")"
+  assert_equals "the outputs name the tag, the next version and the pushed commit" \
+    "$(outputs 1.1.0 v1.1.0 1.1.1-dev "$(remote_sha refs/heads/main)")" "$(cat "$TEST_DIR/output")"
 }
 
-# dev_run_with_base <version>: a run whose tree says 1.0.2-dev while the
-# remote's main has moved on to <version>, which has no tag.
-dev_run_with_base() {
-  new_fixture
-  reset_main "$DEV_SHA"
-  new_clone clone
-  if [[ "$1" == 1.1.0 ]]; then
-    reset_main "$RELEASE_SHA"
-  else
-    set_main_version "$1"
-  fi
-  run_action "$FIXTURE/clone"
+test_patch_release() {
+  section "a patch release moves main to the next patch's development version"
+  copy_fixture
+  publish v1.0.2
+  finish clone v1.0.2
+  assert_run_succeeds "the run for v1.0.2 succeeds"
+  assert_equals "main says 1.0.3-dev" 1.0.3-dev "$(remote_version main)"
+  assert_equals "[1.0.2] holds the entry" "$FIRST_ENTRY" "$(remote_section main 1.0.2)"
+  assert_equals "the next-version output is 1.0.3-dev" 1.0.3-dev "$(output_value next-version)"
 }
 
-test_dev_untagged_release() {
-  section "fails on a -dev version when the base says an untagged release"
-  dev_run_with_base 1.1.0
-  assert_run_fails "fails on a -dev version when the base says an untagged release" "main says 1.1.0,"
-  assert_untagged "an untagged 1.1.0 on main" v1.1.0
+test_candidate() {
+  section "a candidate moves main to the next development version and leaves the changelog"
+  copy_fixture
+  local tip
+  tip=$(remote_sha refs/heads/main)
+  finish_candidate
+  assert_equals "it pushes once" 1 "$(pushes | count_lines)"
+  assert_equals "main's tip is Finish v1.1.0-rc.1 on the old tip" "Finish v1.1.0-rc.1 $tip" \
+    "$(remote log -1 --format=%s main) $(parents main)"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "the changelog is unchanged" "$(changelog_at "$tip")" "$(changelog_at main)"
+  assert_equals "the outputs name the candidate" \
+    "$(outputs 1.1.0-rc.1 v1.1.0-rc.1 1.1.1-dev "$(remote_sha refs/heads/main)")" "$(cat "$TEST_DIR/output")"
 }
 
-test_dev_untagged_candidate() {
-  section "fails on a -dev version when the base says an untagged candidate"
-  dev_run_with_base 1.1.0-rc.1
-  assert_run_fails "fails on a -dev version when the base says an untagged candidate" "main says 1.1.0-rc.1,"
-  assert_untagged "an untagged 1.1.0-rc.1 on main" v1.1.0-rc.1
-}
-
-test_older_retry() {
-  section "an older stable run's retry fails while a newer release is untagged"
-  new_fixture
-  push_tag v1.1.0 "$RELEASE_SHA"
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
-  new_clone clone
-  set_main_version 1.2.0
-  run_action "$FIXTURE/clone"
-  assert_run_fails "an older stable run's retry fails while a newer release is untagged" "main says 1.2.0,"
-  assert_untagged "a retry of the 1.1.0 run" v1.2.0
-}
-
-test_base_tagged() {
-  section "passes once the newer release on main has its tag on the remote"
-  new_fixture
-  push_tag v1.1.0 "$RELEASE_SHA"
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
-  new_clone clone
-  set_main_version 1.2.0
-  push_tag v1.2.0 "$(git -C "$WORK" rev-parse HEAD)"
-  assert_equals "the clone has no tags" "" "$(git -C "$FIXTURE/clone" tag --list)"
-  run_action "$FIXTURE/clone"
-  assert_run_succeeds "passes once the newer release on main has its tag on the remote"
-  assert_succeeds "it goes on to check the tag v1.1.0" \
-    grep -q '^ls-remote origin refs/tags/v1.1.0 ' "$TEST_DIR/git.log"
-  assert_equals "it goes on to look up the release" 1 "$(requests GET "$RELEASES/tags/v1.1.0" | count_lines)"
-  assert_equals "nothing is pushed or posted" "" "$(pushes)$(requests POST)"
-  assert_equals "the outputs name the existing tag and no bump PR, since main moved on" \
-    $'version=1.1.0\ntag=v1.1.0\ntag-created=false\nnext-version-pr-url=' "$(cat "$TEST_DIR/output")"
-}
-
-test_not_push() {
-  section "fails when the event is not push"
-  new_fixture
-  EVENT_NAME=workflow_dispatch finish clone
-  assert_run_fails "fails when the event is not push" "runs on push events, not workflow_dispatch"
-  assert_no_remote_access "a workflow_dispatch event"
-  assert_equals "the remote has no v1.1.0" "" "$(remote_sha refs/tags/v1.1.0)"
-}
-
-test_not_base_ref() {
-  section "fails when GITHUB_REF is not refs/heads/main"
-  new_fixture
-  REF=refs/heads/feature finish clone
-  assert_run_fails "fails when GITHUB_REF is not refs/heads/main" "GITHUB_REF is refs/heads/feature, not refs/heads/main"
-  assert_no_remote_access "a push to feature"
-  assert_equals "the remote has no v1.1.0" "" "$(remote_sha refs/tags/v1.1.0)"
-}
-
-test_sha_not_head() {
-  section "fails when GITHUB_SHA is not HEAD"
-  new_fixture
-  SHA="$DEV_SHA" finish clone
-  assert_run_fails "fails when GITHUB_SHA is not HEAD" "is not GITHUB_SHA $DEV_SHA"
-  assert_no_remote_access "another GITHUB_SHA"
-  assert_equals "the remote has no v1.1.0" "" "$(remote_sha refs/tags/v1.1.0)"
-}
-
-test_rejects_base_branch_pattern() {
-  section "rejects a base-branch outside the branch-name pattern"
-  new_fixture
-  BASE_BRANCH='main&per_page=1' finish clone
-  assert_run_fails "rejects a base-branch outside the branch-name pattern" "input 'base-branch' must match"
-  assert_no_remote_access "a base-branch of main&per_page=1"
-}
-
-test_rejects_create_release() {
-  section "rejects a create-release other than true or false"
-  new_fixture
-  CREATE_RELEASE=yes finish clone
-  assert_run_fails "rejects a create-release other than true or false" "input 'create-release' must match"
-  assert_no_remote_access "a create-release of yes"
-}
-
-# ---------------------------------------------------------------------------
-# Tagging
-# ---------------------------------------------------------------------------
-
-test_candidate_of_released() {
-  section "fails on a candidate of a released version"
-  new_fixture
-  reset_main "$DEV_SHA"
-  set_main_version 1.0.1-rc.1
-  finish clone
-  assert_run_fails "fails on a candidate of a released version" \
-    "1.0.1 is not above the newest release tag v1.0.1"
-  assert_untagged "a candidate of 1.0.1" v1.0.1-rc.1
-}
-
-test_push_did_not_set() {
-  section "fails without tagging when GITHUB_SHA did not set the version"
-  new_fixture
-  new_clone release
-  edit_manifest
-  local later
-  later=$(git -C "$WORK" rev-parse HEAD)
-  new_clone later
-  BEFORE="$RELEASE_SHA" run_action "$FIXTURE/later"
-  assert_run_fails "fails without tagging when GITHUB_SHA did not set the version" \
-    "this push did not set 1.1.0" "Re-run the run of the push that set 1.1.0"
-  assert_untagged "the later push" v1.1.0
-  reset_logs
-  run_action "$FIXTURE/release"
-  assert_run_succeeds "re-running the run of the push that set 1.1.0 succeeds"
-  assert_equals "it tags the release commit, not main's tip $later" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
-  assert_equals "the bump branch sits on main's tip" "$later" "$(parents "refs/heads/$NEXT_BRANCH")"
-}
-
-test_rebase_merged() {
-  section "tags the tip of a rebase-merged release with two commits"
-  new_fixture
-  edit_entry
-  local edit
-  edit=$(git -C "$WORK" rev-parse HEAD)
-  finish clone
-  assert_run_succeeds "tags the tip of a rebase-merged release with two commits"
-  assert_equals "the tag points at the changelog edit" "$edit" "$(remote_sha refs/tags/v1.1.0)"
-}
-
-test_merge_commit() {
-  section "tags the merge commit of a release merged with a merge commit"
-  new_fixture
-  reset_main "$DEV_SHA"
-  printf '%s\n' 'A change merged while the release waited.' >"$WORK/notes.txt"
-  commit_all "$WORK" "Add notes"
-  local before merge
-  before=$(git -C "$WORK" rev-parse HEAD)
-  merge_all "$WORK" "$RELEASE_SHA"
-  git -C "$WORK" push -q --force origin main
-  merge=$(git -C "$WORK" rev-parse HEAD)
-  assert_equals "main's tip merges the release commit into the other change" \
-    "$before $RELEASE_SHA" "$(parents main)"
-  BEFORE="$before" finish clone
-  assert_run_succeeds "tags the merge commit of a release merged with a merge commit"
-  assert_equals "the tag points at the merge commit" "$merge" "$(remote_sha refs/tags/v1.1.0)"
-}
-
-test_zero_before() {
-  section "fails when before is all zeros"
-  new_fixture
-  BEFORE="$ZEROS" finish clone
-  assert_run_fails "fails when before is all zeros" "the push's before commit is all zeros"
-  assert_untagged "a before of all zeros" v1.1.0
-}
-
-test_no_before() {
-  section "fails when the push event has no before commit"
-  new_fixture
-  BEFORE="" finish clone
-  assert_run_fails "fails when the push event has no before commit" "the push event has no before commit SHA"
-  assert_untagged "an event without before" v1.1.0
-}
-
-test_lightweight_tag() {
-  section "creates a lightweight tag at GITHUB_SHA"
-  new_fixture
-  finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_equals "creates a lightweight tag at GITHUB_SHA: git cat-file -t v1.1.0 prints commit" commit \
-    "$(remote cat-file -t v1.1.0)"
-  assert_equals "the tag resolves to GITHUB_SHA" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
-  assert_equals "the tag output is v1.1.0" v1.1.0 "$(output_value tag)"
-  assert_equals "the tag-created output is true" true "$(output_value tag-created)"
-}
-
-test_later_commit() {
-  section "a later commit's run after tagging does nothing new"
-  new_fixture
-  finish first
-  assert_run_succeeds "the run of the release commit succeeds"
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
-  serve_open_pr_from "$NEXT_BRANCH" 9
-  edit_manifest
-  reset_logs
-  BEFORE="$RELEASE_SHA" finish later
-  assert_run_succeeds "a later commit's run after tagging does nothing new"
-  assert_equals "nothing is pushed" "" "$(pushes)"
-  assert_equals "nothing is posted" "" "$(requests POST)"
-  assert_equals "the tag still points at the release commit" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
-  assert_equals "the tag-created output is false" false "$(output_value tag-created)"
-}
-
-test_tag_disagrees() {
-  section "fails when an existing tag's manifest disagrees"
-  new_fixture
-  push_tag v1.1.0 "$DEV_SHA"
-  finish clone
-  assert_run_fails "fails when an existing tag's manifest disagrees" \
-    "the tag v1.1.0 exists, but its Cargo.toml says 1.0.2-dev, not 1.1.0"
-  assert_equals "nothing is pushed" "" "$(pushes)"
-  assert_equals "nothing is posted" "" "$(requests POST)"
-  assert_equals "the tag is unchanged" "$DEV_SHA" "$(remote_sha refs/tags/v1.1.0)"
+test_release_after_candidate() {
+  section "the release after its candidate only cuts the changelog"
+  copy_fixture
+  finish_candidate
+  publish v1.1.0
+  finish release v1.1.0
+  assert_run_succeeds "the run for v1.1.0 succeeds"
+  assert_equals "it pushes once" 1 "$(pushes | count_lines)"
+  assert_equals "Finish v1.1.0 changes only the changelog" "Finish v1.1.0 CHANGELOG.md" \
+    "$(remote log -1 --format=%s main) $(remote diff --name-only main~1 main)"
+  assert_equals "main still says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "[1.1.0] holds the entry" "$FIRST_ENTRY" "$(remote_section main 1.1.0)"
+  assert_equals "the next-version output is 1.1.1-dev" 1.1.1-dev "$(output_value next-version)"
 }
 
 test_rerun() {
-  section "re-run after success changes nothing"
-  new_fixture
-  finish first
+  section "a second run of the same tag pushes nothing"
+  copy_fixture
+  publish v1.1.0
+  finish first v1.1.0
   assert_run_succeeds "the first run succeeds"
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
-  serve_open_pr_from "$NEXT_BRANCH" 9
-  local branch
-  branch=$(remote_sha "refs/heads/$NEXT_BRANCH")
-  reset_logs
-  finish second
-  assert_run_succeeds "re-run after success changes nothing"
-  assert_equals "there is no new POST" "" "$(requests POST)"
-  assert_equals "nothing is pushed" "" "$(pushes)"
-  assert_equals "the tag is unchanged" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
-  assert_equals "the bump branch is unchanged" "$branch" "$(remote_sha "refs/heads/$NEXT_BRANCH")"
-  assert_equals "the outputs are the first run's, without creating the tag" \
-    $'version=1.1.0\ntag=v1.1.0\ntag-created=false\nnext-version-pr-url='"$PR_URL/9" "$(cat "$TEST_DIR/output")"
+  local finished
+  finished=$(remote_sha refs/heads/main)
+  serve_compare v1.1.0 ahead
+  finish second v1.1.0
+  assert_run_succeeds "a second run of the same tag succeeds"
+  assert_equals "it pushes nothing" "" "$(pushes)"
+  assert_equals "main is unchanged" "$finished" "$(remote_sha refs/heads/main)"
+  assert_equals "the commit output is empty" "$(outputs 1.1.0 v1.1.0 1.1.1-dev "")" "$(cat "$TEST_DIR/output")"
 }
 
-# ---------------------------------------------------------------------------
-# The GitHub release
-# ---------------------------------------------------------------------------
-
-test_release_from_section() {
-  section "creates the release from the changelog section"
-  new_fixture
-  finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_equals "creates the release from the changelog section" \
-    "$(release_request v1.1.0 "$FIRST_ENTRY" false)" "$(requests POST "$RELEASES")"
+test_base_moved_once() {
+  section "main moving before the push builds the commit again on the new tip"
+  copy_fixture
+  publish v1.1.0
+  local other="$FIXTURE/other" moved
+  git clone -q "file://$FIXTURE/remote.git" "$other"
+  printf '%s\n' 'A change merged while the run read main.' >"$other/notes.txt"
+  commit_all "$other" "Add notes"
+  moved=$(git -C "$other" rev-parse HEAD)
+  # The second push of the same commit changes nothing, so main moves once.
+  BEFORE_PUSH="git -C '$other' push -q origin HEAD:refs/heads/main" finish clone v1.1.0
+  assert_run_succeeds "the run succeeds after main moved once"
+  assert_equals "it pushes twice" 2 "$(pushes | count_lines)"
+  assert_equals "Finish v1.1.0's only parent is the moved tip" "$moved" "$(parents main)"
+  assert_equals "the moved commit's change is kept" 'A change merged while the run read main.' \
+    "$(remote show main:notes.txt)"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "[1.1.0] holds the entry" "$FIRST_ENTRY" "$(remote_section main 1.1.0)"
+  assert_equals "the commit output is main's tip" "$(remote_sha refs/heads/main)" "$(output_value commit)"
 }
 
-test_notes_from_tag() {
-  section "release notes come from the tagged commit"
-  new_fixture
-  push_tag v1.1.0 "$RELEASE_SHA"
-  edit_entry
-  BEFORE="$RELEASE_SHA" finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_equals "release notes come from the tagged commit" \
-    "$(release_request v1.1.0 "$FIRST_ENTRY" false)" "$(requests POST "$RELEASES")"
+test_base_keeps_moving() {
+  section "main moving before every push fails after three attempts"
+  copy_fixture
+  publish v1.1.0
+  local other="$FIXTURE/other"
+  git clone -q "file://$FIXTURE/remote.git" "$other"
+  BEFORE_PUSH="git -C '$other' -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m 'Move main' &&
+    git -C '$other' push -q origin HEAD:refs/heads/main" finish clone v1.1.0
+  assert_run_fails "the run fails when main keeps moving" "main moved during three attempts; re-run this run"
+  assert_equals "it pushes exactly three times" 3 "$(pushes | count_lines)"
+  assert_equals "main's tip is the last move" "$(git -C "$other" rev-parse HEAD)" "$(remote_sha refs/heads/main)"
+  assert_equals "no output is written" "" "$(cat "$TEST_DIR/output")"
 }
 
-test_candidate_release() {
-  section "a candidate gets a prerelease with the Unreleased notes"
-  new_fixture
-  reset_main "$DEV_SHA"
-  set_main_version 1.1.0-rc.1
-  serve GET "$RELEASES/tags/v1.1.0-rc.1" 404 '{"message":"Not Found"}'
-  finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_equals "the tag v1.1.0-rc.1 is the candidate commit" "$(remote_sha main)" \
-    "$(remote_sha refs/tags/v1.1.0-rc.1)"
-  assert_equals "a candidate gets a prerelease with the Unreleased notes" \
-    "$(release_request v1.1.0-rc.1 "$FIRST_ENTRY" true)" "$(requests POST "$RELEASES")"
-  assert_equals "the bump PR is Start 1.1.1-dev development" "Start 1.1.1-dev development" \
-    "$(request_json POST "$PULLS" | jq -r '.title')"
+test_push_declined() {
+  section "a push the remote declines fails without another attempt"
+  copy_fixture
+  publish v1.1.0
+  local tip hook="$FIXTURE/remote.git/hooks/pre-receive"
+  tip=$(remote_sha refs/heads/main)
+  mkdir -p "$(dirname -- "$hook")"
+  printf '#!/bin/sh\necho "the ruleset declines this push" >&2\nexit 1\n' >"$hook"
+  chmod +x "$hook"
+  finish clone v1.1.0
+  assert_run_fails "a declined push fails with the hook's message" "the ruleset declines this push"
+  assert_equals "it pushes once" 1 "$(pushes | count_lines)"
+  assert_equals "main is unchanged" "$tip" "$(remote_sha refs/heads/main)"
 }
 
-test_release_422() {
-  section "a 422 on the release request succeeds when the release now exists"
-  new_fixture
-  serve_once GET "$RELEASES/tags/v1.1.0" 404 '{"message":"Not Found"}'
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":2}'
-  serve POST "$RELEASES" 422 '{"message":"Validation Failed"}'
-  finish clone
-  assert_run_succeeds "a 422 on the release request succeeds when the release now exists"
-  assert_equals "it asks to create the release once" 1 "$(requests POST "$RELEASES" | count_lines)"
-  assert_equals "it looks the release up again" 2 "$(requests GET "$RELEASES/tags/v1.1.0" | count_lines)"
+test_unreleased_changed() {
+  section "a changed [Unreleased] moves the version, cuts nothing and fails"
+  copy_fixture
+  publish v1.1.0
+  add_entry
+  serve_compare v1.1.0 ahead
+  local edited
+  edited=$(remote_sha refs/heads/main)
+  finish clone v1.1.0
+  assert_run_fails "the run fails when [Unreleased] changed after the tag" \
+    "[Unreleased] at v1.1.0 differs from main, so the run cut no changelog section." \
+    "Move the entries v1.1.0 shipped under ## [1.1.0] - $RELEASE_DATE in a pull request, then re-run this run."
+  assert_equals "it pushes once" 1 "$(pushes | count_lines)"
+  assert_equals "Finish v1.1.0's only parent is the edited tip" "$edited" "$(parents main)"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "the changelog is unchanged, with no ## [1.1.0]" "$(changelog_at "$edited")" "$(changelog_at main)"
+  assert_equals "the outputs are written" \
+    "$(outputs 1.1.0 v1.1.0 1.1.1-dev "$(remote_sha refs/heads/main)")" "$(cat "$TEST_DIR/output")"
 }
 
-test_release_422_absent() {
-  section "a 422 on the release request fails when no release exists"
-  new_fixture
-  serve POST "$RELEASES" 422 '{"message":"Validation Failed"}'
-  finish clone
-  assert_run_fails "a 422 on the release request fails when no release exists" "POST releases returned 422"
-  assert_equals "no bump PR is opened" "" "$(requests POST "$PULLS")"
+test_unreleased_changed_after_candidate() {
+  section "a changed [Unreleased] after the candidate pushes nothing and fails"
+  copy_fixture
+  finish_candidate
+  publish v1.1.0
+  add_entry
+  serve_compare v1.1.0 ahead
+  local edited
+  edited=$(remote_sha refs/heads/main)
+  finish release v1.1.0
+  assert_run_fails "the run fails when [Unreleased] changed after the tag" \
+    "[Unreleased] at v1.1.0 differs from main"
+  assert_nothing_written "a changed [Unreleased] after the candidate"
+  assert_equals "main is unchanged" "$edited" "$(remote_sha refs/heads/main)"
+  assert_equals "the outputs are written, with an empty commit" \
+    "$(outputs 1.1.0 v1.1.0 1.1.1-dev "")" "$(cat "$TEST_DIR/output")"
 }
 
-test_empty_changelog() {
-  section "an empty changelog input creates the release without notes"
-  new_fixture
-  CHANGELOG="" finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_equals "an empty changelog input creates the release without notes" \
-    "$(release_request v1.1.0 "" false)" "$(requests POST "$RELEASES")"
+test_heading_present() {
+  section "a release heading already on main is not cut again"
+  copy_fixture
+  publish v1.1.0
+  sync_work
+  replace_line "$WORK/CHANGELOG.md" '## [Unreleased]' '## [Unreleased]\n\n## [1.1.0] - 2030-01-01'
+  commit_all "$WORK" "Move the entries under 1.1.0"
+  git -C "$WORK" push -q origin main
+  serve_compare v1.1.0 ahead
+  local edited
+  edited=$(remote_sha refs/heads/main)
+  finish clone v1.1.0
+  assert_run_succeeds "the run succeeds when ## [1.1.0] is on main"
+  assert_equals "it pushes once" 1 "$(pushes | count_lines)"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "the changelog is unchanged" "$(changelog_at "$edited")" "$(changelog_at main)"
+}
+
+test_no_changelog() {
+  section "an empty changelog input moves the version and touches no changelog"
+  copy_fixture
+  publish v1.1.0
+  CHANGELOG="" finish clone v1.1.0
+  assert_run_succeeds "the run without a changelog succeeds"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "it changes the manifest and the lockfiles only" \
+    $'Cargo.lock\nCargo.toml\nexamples/nested/Cargo.lock' "$(remote diff --name-only main~1 main)"
   assert_equals "it fetches nothing at the tag" "" "$(grep '^fetch .*refs/tags/v1.1.0 ' "$TEST_DIR/git.log" || true)"
 }
 
-test_create_release_false() {
-  section "create-release false makes no release request"
-  new_fixture
-  CREATE_RELEASE=false finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_equals "create-release false makes no release request" "" "$(requests GET "$RELEASES")$(requests POST "$RELEASES")"
-  assert_equals "it still tags the release commit" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
-}
-
-test_release_exists() {
-  section "skips the release when one exists"
-  new_fixture
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
-  finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_equals "skips the release when one exists" "" "$(requests POST "$RELEASES")"
-}
-
-test_release_422_errors() {
-  section "a 422 on the release request names GitHub's messages"
-  new_fixture
-  serve POST "$RELEASES" 422 \
-    '{"message":"Validation Failed","errors":[{"resource":"Release","code":"custom","field":"body","message":"body is too long (maximum is 125000 characters)"}]}'
-  finish clone
-  assert_run_fails "a 422 on the release request names GitHub's messages" \
-    "GitHub API POST releases returned 422 (Validation Failed: body is too long (maximum is 125000 characters)), and no release exists for v1.1.0"
-}
-
-# release_with_entries <bytes>: main moves back to the 1.0.2-dev commit, gains
-# [Unreleased] entries that come to <bytes> bytes, then a release commit that
-# cuts them into [1.1.0]. ENTRIES_SHA is the commit with the entries.
-ENTRIES_SHA=""
-release_with_entries() {
-  reset_main "$DEV_SHA"
-  push_entries "$1"
-  ENTRIES_SHA=$(git -C "$WORK" rev-parse HEAD)
-  set_main_version 1.1.0
-}
-
-test_notes_at_cap() {
-  section "release notes of exactly 60000 bytes are the whole section"
-  new_fixture
-  release_with_entries 60000
-  BEFORE="$ENTRIES_SHA" finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_sent_at_cap POST "$RELEASES" "$(remote_section refs/tags/v1.1.0 1.1.0)"
-}
-
-test_notes_over_cap() {
-  section "release notes over 60000 bytes end with a link to the changelog at the tag"
-  new_fixture
-  release_with_entries 170000
-  BEFORE="$ENTRIES_SHA" finish clone
-  assert_run_succeeds "the run succeeds"
-  assert_sent_capped POST "$RELEASES" "$(remote_section refs/tags/v1.1.0 1.1.0)" v1.1.0
-  assert_equals "the bump PR still opens" "Start 1.1.1-dev development" \
-    "$(request_json POST "$PULLS" | jq -r '.title')"
+test_default_release_date() {
+  section "an empty release-date dates the heading today in UTC"
+  copy_fixture
+  publish v1.1.0
+  local before after heading
+  before=$(date -u +%Y-%m-%d)
+  RELEASE_DATE="" finish clone v1.1.0
+  after=$(date -u +%Y-%m-%d)
+  assert_run_succeeds "the run without a release date succeeds"
+  heading=$(changelog_at main | grep -F '## [1.1.0]' || true)
+  if [[ "$heading" == "## [1.1.0] - $before" || "$heading" == "## [1.1.0] - $after" ]]; then
+    pass "the heading is dated today in UTC"
+  else
+    fail "the heading is dated today in UTC ($heading)"
+  fi
 }
 
 # ---------------------------------------------------------------------------
-# The next development version
+# Refusals
 # ---------------------------------------------------------------------------
 
-test_bump_pr() {
-  section "opens Start 1.1.1-dev development from release/start-1.1.1-dev"
-  new_fixture
-  finish clone
-  assert_run_succeeds "the run succeeds"
-  local branch="refs/heads/$NEXT_BRANCH"
-  assert_equals "opens Start 1.1.1-dev development from release/start-1.1.1-dev" \
-    'POST '"$API_URL/$PULLS"' {"title":"Start 1.1.1-dev development","head":"release/start-1.1.1-dev","base":"main","body":"Moves main to 1.1.1-dev after v1.1.0."}' \
-    "$(requests POST "$PULLS")"
-  assert_equals "the branch has one commit titled Start 1.1.1-dev development" "Start 1.1.1-dev development" \
-    "$(remote log -1 --format=%s "$branch")"
-  assert_equals "its only parent is main's tip" "$(remote_sha main)" "$(parents "$branch")"
-  assert_equals "its author is github-actions[bot]" \
-    'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>' \
-    "$(remote log -1 --format='%an <%ae>' "$branch")"
-  assert_equals "the branch's Cargo.toml says 1.1.1-dev" 1.1.1-dev "$(remote_version "$branch")"
-  assert_equals "its changelog is unchanged" "$(remote show main:CHANGELOG.md)" "$(remote show "$branch:CHANGELOG.md")"
-  assert_equals "the next-version-pr-url output is the new PR" "$PR_URL/9" "$(output_value next-version-pr-url)"
-  assert_succeeds "a notice names the version, the tag and the bump PR" \
-    grep -qxF "::notice::1.1.0 is tagged v1.1.0, and $PR_URL/9 moves main to the next development version" \
-    "$TEST_DIR/run.log"
+test_other_ref() {
+  section "a run for another ref or commit fails before any remote access"
+  copy_fixture
+  publish v1.1.0
+  REF=refs/heads/other finish clone v1.1.0
+  assert_run_fails "a run on another branch fails" "GITHUB_REF is refs/heads/other, not refs/heads/main"
+  assert_no_remote_access "a run on another branch"
+  local seed
+  seed=$(remote_sha refs/tags/v1.0.1)
+  SHA="$seed" finish other v1.1.0
+  assert_run_fails "a run for another commit fails" "is not GITHUB_SHA $seed"
+  assert_no_remote_access "a run for another commit"
 }
 
-test_after_candidate() {
-  section "the release after a candidate replaces the merged bump branch"
-  new_fixture
-  reset_main "$DEV_SHA"
-  set_main_version 1.1.0-rc.1
-  push_tag v1.1.0-rc.1 HEAD
-  set_main_version 1.1.1-dev
-  git -C "$WORK" push -q origin "HEAD:refs/heads/$NEXT_BRANCH"
-  local merged bump
-  merged=$(git -C "$WORK" rev-parse HEAD)
+test_bad_inputs() {
+  section "a missing tag or a bad base-branch fails before any remote access"
+  copy_fixture
+  publish v1.1.0
+  finish clone ""
+  assert_run_fails "a missing tag fails" "missing required input 'tag'"
+  assert_no_remote_access "a missing tag"
+  BASE_BRANCH='main&per_page=1' finish other v1.1.0
+  assert_run_fails "a base-branch outside the branch-name pattern fails" "input 'base-branch' must match"
+  assert_no_remote_access "a base-branch of main&per_page=1"
+}
+
+test_bad_tag() {
+  section "a tag that fails the tag check writes nothing"
+  copy_fixture
+  publish v1.2.0
+  finish clone v1.2.0
+  assert_run_fails "a tag that skips a version fails the tag check" "v1.2.0 does not follow v1.0.1"
+  assert_nothing_written "a tag that skips a version"
+}
+
+test_base_not_dev() {
+  section "a base branch that says no development version fails and writes nothing"
+  copy_fixture
   set_main_version 1.1.0
-  BEFORE="$merged" finish clone
-  assert_run_succeeds "the release after a candidate replaces the merged bump branch"
-  assert_succeeds "it pushes with the lease on that branch's SHA" \
-    grep -qF -- "--force-with-lease=refs/heads/$NEXT_BRANCH:$merged " "$TEST_DIR/git.log"
-  assert_equals "it opens one PR" 1 "$(requests POST "$PULLS" | count_lines)"
-  bump=$(remote_sha "refs/heads/$NEXT_BRANCH")
-  assert_equals "the new branch's only parent is main's tip" "$(remote_sha main)" "$(parents "$bump")"
-  assert_equals "the tag v1.1.0 is main's tip" "$(remote_sha main)" "$(remote_sha refs/tags/v1.1.0)"
+  publish v1.1.0
+  finish clone v1.1.0
+  assert_run_fails "a base branch that says 1.1.0 fails, naming it" "main says 1.1.0"
+  assert_nothing_written "a base branch that says 1.1.0"
 }
 
-test_main_moved() {
-  section "skips the bump PR when main already moved"
-  new_fixture
-  new_clone clone
-  set_main_version 1.1.1-dev
-  run_action "$FIXTURE/clone"
-  assert_run_succeeds "skips the bump PR when main already moved"
-  assert_equals "no PR is opened" "" "$(requests POST "$PULLS")"
-  assert_equals "no bump branch is pushed" "" "$(remote_sha "refs/heads/$NEXT_BRANCH")"
-  assert_equals "the release commit is still tagged" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
-  assert_equals "the next-version-pr-url output is empty" "" "$(output_value next-version-pr-url)"
-  assert_succeeds "a notice names the version and the tag alone" \
-    grep -qxF "::notice::1.1.0 is tagged v1.1.0" "$TEST_DIR/run.log"
-}
-
-test_bump_pr_open() {
-  section "skips the bump PR when one is open"
-  new_fixture
-  serve_open_pr_from "$NEXT_BRANCH" 7
-  finish clone
-  assert_run_succeeds "skips the bump PR when one is open"
-  assert_equals "no PR is opened" "" "$(requests POST "$PULLS")"
-  assert_equals "only the tag is pushed" 1 "$(pushes | count_lines)"
-  assert_equals "no bump branch is pushed" "" "$(remote_sha "refs/heads/$NEXT_BRANCH")"
-  assert_equals "the next-version-pr-url output is the open PR" "$PR_URL/7" "$(output_value next-version-pr-url)"
-}
-
-test_rerun_after_failed_pr() {
-  section "re-run after a failed bump PR request replaces the branch and opens the PR"
-  new_fixture
-  serve POST "$PULLS" 500 '{"message":"Server Error"}'
-  finish first
-  assert_run_fails "the first run pushes and then fails to open the PR" "POST pulls failed with HTTP 500"
-  local existing
-  existing=$(remote_sha "refs/heads/$NEXT_BRANCH")
-  assert_succeeds "the first run left the bump branch" test -n "$existing"
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
-  serve_new_pr_from "$NEXT_BRANCH"
-  reset_logs
-  finish second
-  assert_run_succeeds "re-run after a failed bump PR request replaces the branch and opens the PR"
-  assert_succeeds "it pushes with the lease on the existing SHA" \
-    grep -qF -- "--force-with-lease=refs/heads/$NEXT_BRANCH:$existing " "$TEST_DIR/git.log"
-  assert_equals "it opens one PR" 1 "$(requests POST "$PULLS" | count_lines)"
-  assert_equals "it creates no second release" "" "$(requests POST "$RELEASES")"
-  assert_equals "the next-version-pr-url output is the new PR" "$PR_URL/9" "$(output_value next-version-pr-url)"
-}
-
-# tagged_fixture: new_fixture where an earlier run tagged v1.1.0 and created
-# its release, so the run's only push is the bump branch's.
-tagged_fixture() {
-  new_fixture
-  push_tag v1.1.0 "$RELEASE_SHA"
-  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
-}
-
-test_bump_422() {
-  section "a 422 on the bump PR request accepts the PR found on the second lookup"
-  tagged_fixture
-  serve POST "$PULLS" 422 '{"message":"Validation Failed"}'
-  serve_later GET "$(pr_lookup "$NEXT_BRANCH")" 200 "[$(pull_json 8 "$NEXT_BRANCH")]"
-  BEFORE_PUSH="$(swap_answers)" finish clone
-  assert_run_succeeds "a 422 on the bump PR request accepts the PR found on the second lookup"
-  assert_equals "it asks to open the PR once" 1 "$(requests POST "$PULLS" | count_lines)"
-  assert_equals "the next-version-pr-url output is the PR of the second lookup" "$PR_URL/8" \
-    "$(output_value next-version-pr-url)"
-}
-
-test_bump_push_rejected_open() {
-  section "a rejected bump push accepts the PR found on the second lookup"
-  tagged_fixture
-  local other="$FIXTURE/other"
-  git clone -q "file://$FIXTURE/remote.git" "$other"
-  commit_all "$other" "Start the branch in another run"
-  serve_later GET "$(pr_lookup "$NEXT_BRANCH")" 200 "[$(pull_json 8 "$NEXT_BRANCH")]"
-  BEFORE_PUSH="git -C '$other' push -q origin HEAD:refs/heads/$NEXT_BRANCH && $(swap_answers)" finish clone
-  assert_run_succeeds "a rejected bump push accepts the PR found on the second lookup"
-  assert_equals "no PR is opened" "" "$(requests POST "$PULLS")"
-  assert_equals "the next-version-pr-url output is the PR of the second lookup" "$PR_URL/8" \
-    "$(output_value next-version-pr-url)"
-}
-
-test_bump_push_rejected() {
-  section "a rejected bump push fails when no PR is open"
-  tagged_fixture
-  local other="$FIXTURE/other" moved
-  git clone -q "file://$FIXTURE/remote.git" "$other"
-  commit_all "$other" "Start the branch by hand"
-  moved=$(git -C "$other" rev-parse HEAD)
-  BEFORE_PUSH="git -C '$other' push -q origin HEAD:refs/heads/$NEXT_BRANCH" finish clone
-  assert_run_fails "a rejected bump push fails when no PR is open" \
-    "the push to $NEXT_BRANCH was rejected" "no PR from $NEXT_BRANCH is open"
-  assert_equals "the remote keeps that commit" "$moved" "$(remote_sha "refs/heads/$NEXT_BRANCH")"
-  assert_equals "no PR is opened" "" "$(requests POST "$PULLS")"
+test_bad_release_date() {
+  section "a malformed release-date fails before any remote access"
+  copy_fixture
+  publish v1.1.0
+  RELEASE_DATE=2026-1-2 finish clone v1.1.0
+  assert_run_fails "a release-date of 2026-1-2 fails" "input 'release-date' must match"
+  assert_no_remote_access "a release-date of 2026-1-2"
 }
 
 # ---------------------------------------------------------------------------
@@ -644,30 +364,33 @@ test_bump_push_rejected() {
 
 test_token() {
   section "the token stays out of arguments and .git/config"
-  new_fixture
-  finish clone
+  copy_fixture
+  publish v1.1.0
+  finish clone v1.1.0
   assert_run_succeeds "the run succeeds"
   assert_token_hygiene "$FIXTURE/clone"
 }
 
 test_git_user() {
-  section "git-user-name and git-user-email set the Start commit's author"
-  new_fixture
-  finish clone EDGEZERO__VERSION__GIT_USER_NAME='Release Bot' \
+  section "git-user-name and git-user-email set the Finish commit's author"
+  copy_fixture
+  publish v1.1.0
+  finish clone v1.1.0 EDGEZERO__VERSION__GIT_USER_NAME='Release Bot' \
     EDGEZERO__VERSION__GIT_USER_EMAIL='release-bot@example.com'
   assert_run_succeeds "the run succeeds"
-  assert_equals "git-user-name and git-user-email set the Start commit's author and committer" \
+  assert_equals "git-user-name and git-user-email set the Finish commit's author and committer" \
     'Release Bot <release-bot@example.com>|Release Bot <release-bot@example.com>' \
-    "$(remote log -1 --format='%an <%ae>|%cn <%ce>' "refs/heads/$NEXT_BRANCH")"
+    "$(remote log -1 --format='%an <%ae>|%cn <%ce>' main)"
 }
 
 test_nested_outputs() {
-  section "the nested bump leaves the step outputs alone"
-  new_fixture
-  finish clone
-  assert_run_succeeds "the run opens Start 1.1.1-dev development"
-  assert_equals "the nested bump leaves the step outputs alone" \
-    $'version=1.1.0\ntag=v1.1.0\ntag-created=true\nnext-version-pr-url='"$PR_URL/9" "$(cat "$TEST_DIR/output")"
+  section "the nested version change leaves the step outputs alone"
+  copy_fixture
+  publish v1.1.0
+  finish clone v1.1.0
+  assert_run_succeeds "the run moves main to 1.1.1-dev"
+  assert_equals "the version output is the tag's version, not the one set-workspace-version wrote" \
+    "$(outputs 1.1.0 v1.1.0 1.1.1-dev "$(remote_sha refs/heads/main)")" "$(cat "$TEST_DIR/output")"
 }
 
 test_action_wiring() {
@@ -675,56 +398,47 @@ test_action_wiring() {
   local file="$ACTION_DIR/action.yml"
   # shellcheck disable=SC2016  # GitHub expressions, never expanded
   assert_version_wiring "$file" "$SCRIPT" \
-    'EDGEZERO__VERSION__CREATE_RELEASE ${{ inputs.create-release }}
+    'EDGEZERO__VERSION__TAG ${{ inputs.tag }}
 EDGEZERO__VERSION__BASE_BRANCH ${{ inputs.base-branch }}
 EDGEZERO__VERSION__CHANGELOG ${{ inputs.changelog }}
+EDGEZERO__VERSION__RELEASE_DATE ${{ inputs.release-date }}
 EDGEZERO__VERSION__GIT_USER_NAME ${{ inputs.git-user-name }}
 EDGEZERO__VERSION__GIT_USER_EMAIL ${{ inputs.git-user-email }}'
   assert_github_wiring "$file"
 }
 
-test_dev_version
-test_dev_untagged_release
-test_dev_untagged_candidate
-test_older_retry
-test_base_tagged
-test_not_push
-test_not_base_ref
-test_sha_not_head
-test_rejects_base_branch_pattern
-test_rejects_create_release
-test_candidate_of_released
-test_push_did_not_set
-test_rebase_merged
-test_merge_commit
-test_zero_before
-test_no_before
-test_lightweight_tag
-test_later_commit
-test_tag_disagrees
+# Runs last, so it sees the pushes of every run above.
+test_no_force() {
+  section "no push forces"
+  assert_succeeds "the runs above pushed" test -s "$ALL_PUSHES"
+  assert_equals "every push is a plain HEAD:refs/heads/main" "" \
+    "$(grep -v '^push --porcelain origin HEAD:refs/heads/main ' "$ALL_PUSHES" || true)"
+  assert_equals "no push has --force, --force-with-lease or a + refspec" "" \
+    "$(grep -E -- ' (-f|--force|--force-with-lease)( |=|$)| \+' "$ALL_PUSHES" || true)"
+}
+
+test_release
+test_patch_release
+test_candidate
+test_release_after_candidate
 test_rerun
-test_release_from_section
-test_notes_from_tag
-test_candidate_release
-test_release_422
-test_release_422_absent
-test_empty_changelog
-test_create_release_false
-test_release_exists
-test_release_422_errors
-test_notes_at_cap
-test_notes_over_cap
-test_bump_pr
-test_after_candidate
-test_main_moved
-test_bump_pr_open
-test_rerun_after_failed_pr
-test_bump_422
-test_bump_push_rejected_open
-test_bump_push_rejected
+test_base_moved_once
+test_base_keeps_moving
+test_push_declined
+test_unreleased_changed
+test_unreleased_changed_after_candidate
+test_heading_present
+test_no_changelog
+test_default_release_date
+test_other_ref
+test_bad_inputs
+test_bad_tag
+test_base_not_dev
+test_bad_release_date
 test_token
 test_git_user
 test_nested_outputs
 test_action_wiring
+test_no_force
 
 finish_tests
