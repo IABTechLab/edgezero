@@ -709,12 +709,9 @@ vc_update_pr_body() {
 
 # ── Setting the version ───────────────────────────────────────────────────────
 
-# vc_check_release_run <base> <changelog>: the checks open-release-pr and
-# finish-release make after their own inputs and before any git command. It
-# exports EDGEZERO__VERSION__CHANGELOG as <changelog>, because
-# set-workspace-version reads that variable with the same default.
+# vc_check_release_run <base>: the checks finish-release makes after its own
+# inputs and before any git command.
 vc_check_release_run() {
-  export EDGEZERO__VERSION__CHANGELOG="$2"
   require_input_matching base-branch "$1" "$VC_BRANCH_PATTERN"
   require_cmd git
   require_cmd curl

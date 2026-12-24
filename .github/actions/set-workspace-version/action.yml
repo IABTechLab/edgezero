@@ -1,14 +1,10 @@
 name: EdgeZero set workspace version
-description: Set the Cargo workspace version, refresh lockfiles and, for a release, start the changelog section.
+description: Set the Cargo workspace version, and refresh lockfiles.
 
 inputs:
   version:
     description: Release (X.Y.Z), development (X.Y.Z-dev) or candidate (X.Y.Z-rc.N) version to set.
     required: true
-  changelog:
-    description: Changelog to cut for a release version, or empty to skip it.
-    required: false
-    default: CHANGELOG.md
 outputs:
   version:
     description: The version that was set.
@@ -22,7 +18,6 @@ runs:
       shell: bash
       env:
         EDGEZERO__VERSION__VERSION: ${{ inputs.version }}
-        EDGEZERO__VERSION__CHANGELOG: ${{ inputs.changelog }}
         BASH_ENV: ""
         ENV: ""
         FASTLY_API_TOKEN: ""

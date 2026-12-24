@@ -44,8 +44,8 @@ set -euo pipefail
 #                               GitHub; MERGED_FROM is main's tip before it
 #   commit_version <repo> <version> <message>
 #                               sets the workspace version in <repo> with
-#                               SET_VERSION, cutting the changelog on
-#                               RELEASE_DATE for a release, and commit_all
+#                               SET_VERSION, cuts the changelog on RELEASE_DATE
+#                               for a release version, and commit_all
 #   set_main_version <version>  pushes a commit from WORK that sets main's
 #                               workspace version; counts a failure
 #   replace_line <file> <old> <new>
@@ -273,7 +273,9 @@ squash_merge() {
 }
 
 commit_version() {
-  (cd -- "$1" && EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" "$SET_VERSION" "$2") &&
+  (cd -- "$1" && "$SET_VERSION" "$2" &&
+    bash -c 'source "$1"; ! vc_is_release_version "$2" || vc_cut_changelog CHANGELOG.md "$2" "$3"' \
+      _ "$LIB" "$2" "$RELEASE_DATE") &&
     commit_all "$1" "$3"
 }
 

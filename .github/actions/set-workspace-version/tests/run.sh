@@ -24,12 +24,10 @@ new_fixture() {
   : >"$TEST_DIR/output"
 }
 
-# set_version [args...]: runs the script from the fixture's root. RELEASE_DATE
-# overrides the injected date for a single call.
+# set_version [args...]: runs the script from the fixture's root.
 set_version() {
   (cd -- "$WORK" && env PATH="$BIN:$PATH" \
     GITHUB_OUTPUT="$TEST_DIR/output" \
-    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
     "$SCRIPT" "$@")
 }
 
@@ -62,12 +60,13 @@ test_dev_version() {
 test_release_version() {
   section "release version"
   new_fixture
-  assert_succeeds "sets 1.1.0 and cuts the changelog with the injected date" set_version 1.1.0
+  cp "$WORK/CHANGELOG.md" "$TEST_DIR/CHANGELOG.md.before"
+  assert_succeeds "sets 1.1.0 without touching the changelog" set_version 1.1.0
   assert_equals "the workspace version is 1.1.0" 1.1.0 "$(workspace_version)"
-  assert_equals "the changelog, manifest and lockfiles change" \
-    $'CHANGELOG.md\n'"$VERSION_FILES" "$(changed_files)"
-  assert_succeeds "the section carries the injected date" \
-    grep -qxF '## [1.1.0] - 2030-02-03' "$WORK/CHANGELOG.md"
+  assert_equals "only the manifest and the workspace lockfiles change for a release" \
+    "$VERSION_FILES" "$(changed_files)"
+  assert_succeeds "a release version leaves the changelog byte for byte unchanged" \
+    cmp -s "$TEST_DIR/CHANGELOG.md.before" "$WORK/CHANGELOG.md"
 
   commit_all "$WORK" edit
   assert_succeeds "a second run with the same release version succeeds" set_version 1.1.0
@@ -84,10 +83,6 @@ test_candidate_version() {
 
 rejects_unsupported_forms() {
   ! set_version 1.1 && ! set_version 1.1.0-rc-axum.1 && [[ -z "$(tree_status "$WORK")" ]]
-}
-
-fails_twice_on_collision() {
-  ! set_version 1.2.0 && ! set_version 1.2.0 && [[ -z "$(tree_status "$WORK")" ]]
 }
 
 test_rejected_versions() {
@@ -108,21 +103,6 @@ test_rejected_versions() {
   assert_fails_with "fails outside a repository root" "no Cargo.toml" set_version 1.1.0
 }
 
-test_heading_collision() {
-  section "changelog heading collision"
-  new_fixture
-  replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' '## [1.2.0] - 2026-01-01'
-  commit_all "$WORK" edit
-  assert_succeeds "a heading collision fails twice and leaves the tree unchanged" \
-    fails_twice_on_collision
-  local run
-  for run in first second; do
-    assert_fails_with "a heading collision fails on the $run run" "already has ## [1.2.0]" \
-      set_version 1.2.0
-    assert_tree_unchanged "the $run run of a heading collision"
-  done
-}
-
 test_non_inheriting_member() {
   section "members that do not inherit the version"
   local literal description
@@ -139,20 +119,6 @@ test_non_inheriting_member() {
   done
 }
 
-test_changelog_skipped() {
-  section "no changelog"
-  new_fixture
-  EDGEZERO__VERSION__CHANGELOG="" assert_succeeds "changelog '' skips the cut" set_version 1.1.0
-  assert_equals "the changelog is not among the changes" "$VERSION_FILES" "$(changed_files)"
-
-  new_fixture
-  rm -- "$WORK/CHANGELOG.md"
-  commit_all "$WORK" edit
-  assert_fails_with "a release without its changelog file fails" "CHANGELOG.md does not exist" \
-    set_version 1.1.0
-  assert_tree_unchanged "a missing changelog"
-}
-
 test_outside_a_work_tree() {
   section "outside a git work tree"
   new_fixture
@@ -164,23 +130,17 @@ test_outside_a_work_tree() {
     cmp -s "$TEST_DIR/Cargo.toml.before" "$WORK/Cargo.toml"
 }
 
-test_release_date() {
-  section "injected release date"
-  new_fixture
-  RELEASE_DATE=3.2.2030 assert_fails_with "a malformed release date fails" \
-    "EDGEZERO__VERSION__RELEASE_DATE must be YYYY-MM-DD" set_version 1.1.0
-  assert_tree_unchanged "a malformed release date"
-}
-
 test_action_wiring() {
   section "action environment wiring"
   # shellcheck disable=SC2016  # GitHub expressions, never expanded
   assert_version_wiring "$ACTION_DIR/action.yml" "$SCRIPT" \
-    $'EDGEZERO__VERSION__VERSION ${{ inputs.version }}\nEDGEZERO__VERSION__CHANGELOG ${{ inputs.changelog }}'
+    'EDGEZERO__VERSION__VERSION ${{ inputs.version }}'
 }
 
 test_action_environment() {
   section "as the action runs it"
+  assert_equals "the action passes no changelog settings" "" \
+    "$(grep -E 'EDGEZERO__VERSION__(CHANGELOG|RELEASE_DATE)' "$ACTION_DIR/action.yml" || true)"
   new_fixture
   EDGEZERO__VERSION__VERSION=1.0.2-dev assert_succeeds \
     "runs from a checkout with GITHUB_ACTION_PATH unset" set_version
@@ -215,12 +175,9 @@ test_dev_version
 test_release_version
 test_candidate_version
 test_rejected_versions
-test_heading_collision
 test_non_inheriting_member
-test_changelog_skipped
 test_action_environment
 test_outside_a_work_tree
-test_release_date
 test_action_wiring
 test_nested_call
 

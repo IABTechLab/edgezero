@@ -2304,7 +2304,6 @@ EOF
 
   assert_equals "set-workspace-version public surface" "$(
     cat <<'EOF'
-in changelog false CHANGELOG.md
 in version true none
 out version
 EOF
