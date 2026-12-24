@@ -188,13 +188,18 @@ A re-run can't help when:
 - the action failed before the tag. A re-run uses the action code at the release commit, so a fix
   merged later never reaches it.
 
-Revert the release instead:
+When no tag `vX.Y.Z` exists, revert the release instead:
 
 1. Revert the release commit in a PR and merge it. `main` says the development version again, so
    the revert's Release run stops without tagging.
 2. Run Prepare release again with the same choice. It rebuilds `release/vX.Y.Z` on the new tip of
    `main`, replacing the merged branch.
 3. Merge the new release PR. Its Release run tags the new release commit.
+
+When `vX.Y.Z` exists, don't revert. The tag is permanent, and Prepare release counts the next
+version from it, so it would build a different release. Create the GitHub release by hand if it is
+missing. Then merge the `Start` PR, or, when none is open, set `X.Y.(Z+1)-dev` in an ordinary PR as
+described under [Tags and versions](#tags-and-versions).
 
 ### When the `Start` PR was closed
 

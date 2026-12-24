@@ -129,7 +129,7 @@ The release actions need a GitHub REST call, test assertions and a fake GitHub `
 - Create: `.github/actions/version-core/tests/run.sh`
 
 **Interfaces:**
-- Produces. Every function is in `version-lib.sh`. A function reports a fatal error with `fail`. The codes a caller acts on, 3 from `vc_push_lease` and 5 from `vc_open_pr`, are returned without a message.
+- Produces. Every function is in `version-lib.sh`. A function reports a fatal error with `fail`. The codes a caller acts on are 3 from `vc_push_lease`, returned without a message, and 5 from `vc_open_pr`, returned after it prints GitHub's error text.
   - `vc_is_release_version <v>`, `vc_is_dev_version <v>` and `vc_is_candidate_version <v>` each return 0 when `v` matches that pattern. `vc_release_core <v>` prints the `X.Y.Z` part of any of them.
   - `vc_version_gt <a> <b>` returns 0 when release version `a` is greater than `b`.
   - `vc_semver_gt <a> <b>` returns 0 when release-or-candidate version `a` sorts above `b` in semver order.
@@ -153,7 +153,7 @@ The release actions need a GitHub REST call, test assertions and a fake GitHub `
   - `vc_manifest_at_ref <ref-or-sha>` runs `vc_git fetch --depth 1 origin <ref-or-sha>` and prints `Cargo.toml` from `FETCH_HEAD`. `vc_file_at_ref <ref-or-sha> <path>` does the same for any path.
   - `vc_commit_parents <commit>` prints the SHAs on the `parent` lines of `git cat-file commit <commit>`, one per line.
   - `vc_push_lease <local-ref> <remote-ref> <expected-sha>` pushes with `--force-with-lease=<remote-ref>:<expected-sha>`. An empty SHA means the ref must be absent. It returns 3 when the lease rejects the push.
-  - `vc_find_open_pr <branch>` requests `pulls?state=open&head=<owner>:<branch>` and prints `<number> <url>` of the returned PR whose `head.ref` is `<branch>` and whose `head.repo.full_name` is the repository, or nothing.
+  - `vc_find_open_pr <branch> <base>` requests `pulls?state=open&head=<owner>:<branch>` and prints `<number> <url>` of the returned PR whose `head.ref` is `<branch>`, whose `head.repo.full_name` is the repository and whose `base.ref` is `<base>`, or nothing.
   - `vc_list_release_prs <base>` requests `pulls?state=open&base=<base>&per_page=100&page=<n>` from page 1 until a page has fewer than 100 entries, and prints `<number> <head.ref> <url>` for each PR whose `head.repo.full_name` is the repository and whose `head.ref` starts with `release/v`.
   - `vc_open_pr <branch> <base> <title> <body>` prints the new PR's `<number> <url>`. It returns 5 on 422. `vc_update_pr_body <number> <body>` sends `PATCH pulls/<number>`.
   - These four PR functions call `github_api` from Task 0 and make no `curl` call of their own.
