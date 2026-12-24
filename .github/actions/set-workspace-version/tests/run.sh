@@ -38,7 +38,7 @@ new_fixture() {
 set_version() {
   (cd -- "$WORK" && env PATH="$BIN:$PATH" \
     GITHUB_OUTPUT="$TEST_DIR/output" \
-    EDGEZERO__VERSION__RELEASE_DATE="${RELEASE_DATE-2030-02-03}" \
+    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
     "$SCRIPT" "$@")
 }
 

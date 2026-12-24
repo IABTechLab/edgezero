@@ -16,8 +16,8 @@ prerelease="${EDGEZERO__VERSION__PRERELEASE:-false}"
 base="${EDGEZERO__VERSION__BASE_BRANCH:-main}"
 # Empty means no changelog, so only an unset variable takes the default.
 changelog="${EDGEZERO__VERSION__CHANGELOG-CHANGELOG.md}"
-user_name="${EDGEZERO__VERSION__GIT_USER_NAME:-github-actions[bot]}"
-user_email="${EDGEZERO__VERSION__GIT_USER_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}"
+user_name="${EDGEZERO__VERSION__GIT_USER_NAME:-$VC_DEFAULT_GIT_USER_NAME}"
+user_email="${EDGEZERO__VERSION__GIT_USER_EMAIL:-$VC_DEFAULT_GIT_USER_EMAIL}"
 # set-workspace-version reads the same variable, with the same default.
 export EDGEZERO__VERSION__CHANGELOG="$changelog"
 

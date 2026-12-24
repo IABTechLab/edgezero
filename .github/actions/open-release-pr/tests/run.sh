@@ -425,7 +425,7 @@ test_rerun_after_failed_pr() {
   assert_run_succeeds "re-run after a failed PR request replaces the branch and opens the PR"
   assert_succeeds "it pushes with the lease on the existing SHA" \
     grep -qF -- "--force-with-lease=refs/heads/release/v1.1.0:$existing " "$TEST_DIR/git.log"
-  assert_equals "it opens one PR" 1 "$(requests POST | wc -l | tr -d ' ')"
+  assert_equals "it opens one PR" 1 "$(requests POST | count_lines)"
   assert_equals "the pr-url output is the new PR" "$PR_URL/9" "$(output_value pr-url)"
 }
 
@@ -485,7 +485,7 @@ test_422_second_lookup() {
   BEFORE_PUSH="$(swap_answers)" release clone minor
   assert_run_succeeds "a 422 on the PR request returns the PR found on the second lookup"
   assert_equals "the pr-url output is the PR of the second lookup" "$PR_URL/8" "$(output_value pr-url)"
-  assert_equals "it asks to open the PR once" 1 "$(requests POST | wc -l | tr -d ' ')"
+  assert_equals "it asks to open the PR once" 1 "$(requests POST | count_lines)"
   assert_equals "it writes that PR's body" $'minor: v1.0.1 to 1.1.0\n\n'"$FIRST_ENTRY" \
     "$(request_bodies PATCH "$PULLS/8")"
 }

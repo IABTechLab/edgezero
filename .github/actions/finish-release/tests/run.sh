@@ -186,6 +186,25 @@ test_older_retry() {
   assert_untagged "a retry of the 1.1.0 run" v1.2.0
 }
 
+test_base_tagged() {
+  section "passes once the newer release on main has its tag on the remote"
+  new_fixture
+  push_tag v1.1.0 "$RELEASE_SHA"
+  serve GET "$RELEASES/tags/v1.1.0" 200 '{"id":1}'
+  new_clone clone
+  set_main_version 1.2.0
+  push_tag v1.2.0 "$(git -C "$WORK" rev-parse HEAD)"
+  assert_equals "the clone has no tags" "" "$(git -C "$FIXTURE/clone" tag --list)"
+  run_action "$FIXTURE/clone"
+  assert_run_succeeds "passes once the newer release on main has its tag on the remote"
+  assert_succeeds "it goes on to check the tag v1.1.0" \
+    grep -q '^ls-remote origin refs/tags/v1.1.0 ' "$TEST_DIR/git.log"
+  assert_equals "it goes on to look up the release" 1 "$(requests GET "$RELEASES/tags/v1.1.0" | count_lines)"
+  assert_equals "nothing is pushed or posted" "" "$(pushes)$(requests POST)"
+  assert_equals "the outputs name the existing tag and no bump PR, since main moved on" \
+    $'version=1.1.0\ntag=v1.1.0\ntag-created=false\nnext-version-pr-url=' "$(cat "$TEST_DIR/output")"
+}
+
 test_not_push() {
   section "fails when the event is not push"
   new_fixture
@@ -417,8 +436,8 @@ test_release_422() {
   serve POST "$RELEASES" 422 '{"message":"Validation Failed"}'
   finish clone
   assert_run_succeeds "a 422 on the release request succeeds when the release now exists"
-  assert_equals "it asks to create the release once" 1 "$(requests POST "$RELEASES" | wc -l | tr -d ' ')"
-  assert_equals "it looks the release up again" 2 "$(requests GET "$RELEASES/tags/v1.1.0" | wc -l | tr -d ' ')"
+  assert_equals "it asks to create the release once" 1 "$(requests POST "$RELEASES" | count_lines)"
+  assert_equals "it looks the release up again" 2 "$(requests GET "$RELEASES/tags/v1.1.0" | count_lines)"
 }
 
 test_release_422_absent() {
@@ -497,7 +516,7 @@ test_after_candidate() {
   assert_run_succeeds "the release after a candidate replaces the merged bump branch"
   assert_succeeds "it pushes with the lease on that branch's SHA" \
     grep -qF -- "--force-with-lease=refs/heads/$NEXT_BRANCH:$merged " "$TEST_DIR/git.log"
-  assert_equals "it opens one PR" 1 "$(requests POST "$PULLS" | wc -l | tr -d ' ')"
+  assert_equals "it opens one PR" 1 "$(requests POST "$PULLS" | count_lines)"
   bump=$(remote_sha "refs/heads/$NEXT_BRANCH")
   assert_equals "the new branch's only parent is main's tip" "$(remote_sha main)" "$(parents "$bump")"
   assert_equals "the tag v1.1.0 is main's tip" "$(remote_sha main)" "$(remote_sha refs/tags/v1.1.0)"
@@ -523,7 +542,7 @@ test_bump_pr_open() {
   finish clone
   assert_run_succeeds "skips the bump PR when one is open"
   assert_equals "no PR is opened" "" "$(requests POST "$PULLS")"
-  assert_equals "only the tag is pushed" 1 "$(pushes | wc -l | tr -d ' ')"
+  assert_equals "only the tag is pushed" 1 "$(pushes | count_lines)"
   assert_equals "no bump branch is pushed" "" "$(remote_sha "refs/heads/$NEXT_BRANCH")"
   assert_equals "the next-version-pr-url output is the open PR" "$PR_URL/7" "$(output_value next-version-pr-url)"
 }
@@ -544,7 +563,7 @@ test_rerun_after_failed_pr() {
   assert_run_succeeds "re-run after a failed bump PR request replaces the branch and opens the PR"
   assert_succeeds "it pushes with the lease on the existing SHA" \
     grep -qF -- "--force-with-lease=refs/heads/$NEXT_BRANCH:$existing " "$TEST_DIR/git.log"
-  assert_equals "it opens one PR" 1 "$(requests POST "$PULLS" | wc -l | tr -d ' ')"
+  assert_equals "it opens one PR" 1 "$(requests POST "$PULLS" | count_lines)"
   assert_equals "it creates no second release" "" "$(requests POST "$RELEASES")"
   assert_equals "the next-version-pr-url output is the new PR" "$PR_URL/9" "$(output_value next-version-pr-url)"
 }
@@ -564,7 +583,7 @@ test_bump_422() {
   serve_later GET "$(pr_lookup "$NEXT_BRANCH")" 200 "[$(pull_json 8 "$NEXT_BRANCH")]"
   BEFORE_PUSH="$(swap_answers)" finish clone
   assert_run_succeeds "a 422 on the bump PR request accepts the PR found on the second lookup"
-  assert_equals "it asks to open the PR once" 1 "$(requests POST "$PULLS" | wc -l | tr -d ' ')"
+  assert_equals "it asks to open the PR once" 1 "$(requests POST "$PULLS" | count_lines)"
   assert_equals "the next-version-pr-url output is the PR of the second lookup" "$PR_URL/8" \
     "$(output_value next-version-pr-url)"
 }
@@ -635,6 +654,7 @@ test_dev_version
 test_dev_untagged_release
 test_dev_untagged_candidate
 test_older_retry
+test_base_tagged
 test_not_push
 test_not_base_ref
 test_sha_not_head

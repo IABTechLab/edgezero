@@ -102,6 +102,7 @@ set -euo pipefail
 #   remote_section <ref> <heading>
 #                               that changelog section at <ref>
 #   pushes                      the push lines of the git shim's log
+#   count_lines                 the number of lines on standard input
 #
 # Shared assertions
 #   assert_nothing_written <description>
@@ -382,6 +383,10 @@ remote_section() {
 
 pushes() {
   grep '^push ' "$TEST_DIR/git.log" || true
+}
+
+count_lines() {
+  wc -l | tr -d ' '
 }
 
 # ---------------------------------------------------------------------------

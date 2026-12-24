@@ -17,8 +17,8 @@ create_release="${EDGEZERO__VERSION__CREATE_RELEASE:-true}"
 base="${EDGEZERO__VERSION__BASE_BRANCH:-main}"
 # Empty means no changelog, so only an unset variable takes the default.
 changelog="${EDGEZERO__VERSION__CHANGELOG-CHANGELOG.md}"
-user_name="${EDGEZERO__VERSION__GIT_USER_NAME:-github-actions[bot]}"
-user_email="${EDGEZERO__VERSION__GIT_USER_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}"
+user_name="${EDGEZERO__VERSION__GIT_USER_NAME:-$VC_DEFAULT_GIT_USER_NAME}"
+user_email="${EDGEZERO__VERSION__GIT_USER_EMAIL:-$VC_DEFAULT_GIT_USER_EMAIL}"
 # set-workspace-version reads the same variable, with the same default.
 export EDGEZERO__VERSION__CHANGELOG="$changelog"
 
@@ -58,7 +58,7 @@ accept_open_pr() {
 # changelog section the tagged commit has for the version, or [Unreleased] for
 # a candidate, which is marked as a prerelease.
 create_github_release() {
-  local heading=$version prerelease=false notes="" request status=0
+  local heading=$version prerelease=false notes="" status=0
   if vc_is_candidate_version "$version"; then
     # A candidate ships the entries under [Unreleased] and leaves them there.
     heading=Unreleased
@@ -68,18 +68,10 @@ create_github_release() {
     # The tagged text, so a later run still publishes what the tag shipped.
     notes=$(vc_changelog_section_at_ref "refs/tags/$tag" "$changelog" "$heading") || exit
   fi
-  request=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-release.XXXXXX") ||
-    fail "could not create a file for the release"
-  # The notes reach jq on standard input, so a long section is never a single
-  # oversized argument.
-  if ! printf '%s' "$notes" | jq -Rsc --arg tag "$tag" --argjson prerelease "$prerelease" \
-    '{tag_name: $tag, name: $tag, body: ., prerelease: $prerelease}' >"$request"; then
-    rm -f -- "$request"
-    fail "could not build the release"
-  fi
-  # A subshell, so github_api's own failure still reaches the cleanup below.
-  (github_api POST releases "$request" >/dev/null) || status=$?
-  rm -f -- "$request"
+  # shellcheck disable=SC2016  # a jq filter; jq expands $tag and $prerelease
+  printf '%s' "$notes" | vc_api_json_request "the release" POST releases \
+    '{tag_name: $tag, name: $tag, body: ., prerelease: $prerelease}' \
+    --arg tag "$tag" --argjson prerelease "$prerelease" >/dev/null || status=$?
   if ((status != 5)); then
     vc_require_api_success "$status" "POST releases"
     return 0

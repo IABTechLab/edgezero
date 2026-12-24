@@ -497,6 +497,13 @@ test_changelog_section_at_ref() {
   assert_fails_with "changelog_section_at_ref fails on a ref it cannot fetch" \
     "could not fetch refs/tags/v9.9.9 from origin" \
     vc_in "$FIXTURE/shallow" vc_changelog_section_at_ref refs/tags/v9.9.9 CHANGELOG.md 0.0.9
+  # Only the section read uses awk, so an awk that fails reaches that one step.
+  mkdir -p "$TEST_DIR/failing-awk"
+  printf '#!/bin/sh\nexit 2\n' >"$TEST_DIR/failing-awk/awk"
+  chmod +x "$TEST_DIR/failing-awk/awk"
+  PATH="$TEST_DIR/failing-awk:$PATH" assert_fails_with "changelog_section_at_ref names a section it cannot read" \
+    "could not read ## [0.0.9] from CHANGELOG.md" \
+    vc_in "$FIXTURE/shallow" vc_changelog_section_at_ref "$seed" CHANGELOG.md 0.0.9
 }
 
 test_branch_tip_version() {

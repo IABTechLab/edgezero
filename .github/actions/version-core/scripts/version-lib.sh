@@ -22,6 +22,11 @@ readonly VC_CANDIDATE_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*
 # A base branch name also goes into a GitHub API query.
 # shellcheck disable=SC2034  # the action scripts validate their input with it
 readonly VC_BRANCH_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+# The default author of the commits the actions make: GitHub's Actions bot.
+# shellcheck disable=SC2034  # the action scripts take them as their defaults
+readonly VC_DEFAULT_GIT_USER_NAME='github-actions[bot]'
+# shellcheck disable=SC2034  # the action scripts take them as their defaults
+readonly VC_DEFAULT_GIT_USER_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 readonly VC_UNRELEASED_LINK_PATTERN='^\[Unreleased\]:[[:space:]]*([^[:space:]]+)/compare/([^[:space:]]+)\.\.\.HEAD[[:space:]]*$'
 
 # ── Versions ──────────────────────────────────────────────────────────────────
@@ -486,7 +491,9 @@ vc_manifest_at_ref() {
 # vc_changelog_section_at_ref <ref> <changelog> <heading>: vc_changelog_section
 # of <changelog> as <ref> has it on origin.
 vc_changelog_section_at_ref() {
-  vc_file_at_ref "$1" "$2" | vc_changelog_section - "$3"
+  local text
+  text=$(vc_file_at_ref "$1" "$2") || exit
+  vc_changelog_section - "$3" <<<"$text" || fail "could not read ## [$3] from $2"
 }
 
 # vc_branch_tip_version <branch>: prints the SHA of <branch>'s tip on origin and
@@ -572,20 +579,37 @@ vc_list_release_prs() {
   done
 }
 
-# The body reaches jq on standard input, so a long changelog section is never a
-# single oversized argument.
-vc_open_pr() {
-  local branch="$1" base="$2" title="$3" body="$4" request response status=0
+# vc_api_json_request <what> <method> <path> <jq filter> [jq arguments...]:
+# github_api <method> <path> with the JSON that <jq filter> builds from the text
+# on standard input, which the filter reads as `.`. The text reaches jq on
+# standard input, so a long changelog section is never a single oversized
+# argument. <what> names the request in its own failures. It prints the
+# response and returns github_api's status: 0, 4 for 404 or 5 for 422. Any
+# other status means an ::error:: is already printed and the caller must stop
+# with that status, as vc_require_api_success does.
+vc_api_json_request() {
+  local what="$1" method="$2" path="$3" filter="$4" request status=0
+  shift 4
   require_cmd jq
-  request=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-pull-request.XXXXXX") ||
-    fail "could not create a file for the pull request"
-  if ! printf '%s' "$body" | jq -Rsc --arg title "$title" --arg head "$branch" --arg base "$base" \
-    '{title: $title, head: $head, base: $base, body: .}' >"$request"; then
+  request=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-github-request.XXXXXX") ||
+    fail "could not create a file for $what"
+  if ! jq -Rsc "$@" "$filter" >"$request"; then
     rm -f -- "$request"
-    fail "could not build the pull request"
+    fail "could not build $what"
   fi
-  response=$(github_api POST pulls "$request") || status=$?
+  # A subshell, so github_api's own failure still reaches the cleanup below.
+  (github_api "$method" "$path" "$request") || status=$?
   rm -f -- "$request"
+  return "$status"
+}
+
+vc_open_pr() {
+  local branch="$1" base="$2" title="$3" body="$4" response status=0
+  require_cmd jq
+  # shellcheck disable=SC2016  # a jq filter; jq expands $title, $head and $base
+  response=$(printf '%s' "$body" | vc_api_json_request "the pull request" POST pulls \
+    '{title: $title, head: $head, base: $base, body: .}' \
+    --arg title "$title" --arg head "$branch" --arg base "$base") || status=$?
   if ((status == 5)); then
     return 5
   fi
@@ -595,18 +619,10 @@ vc_open_pr() {
 }
 
 vc_update_pr_body() {
-  local number="$1" body="$2" request status=0
+  local number="$1" body="$2" status=0
   [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail "'$number' is not a pull request number"
-  require_cmd jq
-  request=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-pull-request.XXXXXX") ||
-    fail "could not create a file for the pull request"
-  if ! printf '%s' "$body" | jq -Rsc '{body: .}' >"$request"; then
-    rm -f -- "$request"
-    fail "could not build the pull request"
-  fi
-  # A subshell, so github_api's own failure still reaches the cleanup below.
-  (github_api PATCH "pulls/$number" "$request" >/dev/null) || status=$?
-  rm -f -- "$request"
+  printf '%s' "$body" | vc_api_json_request "the pull request" PATCH "pulls/$number" '{body: .}' >/dev/null ||
+    status=$?
   vc_require_api_success "$status" "PATCH pulls/$number"
 }
 
