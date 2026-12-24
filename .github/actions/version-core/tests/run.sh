@@ -355,6 +355,21 @@ test_cut_without_links() {
     "$(grep -E '^\[[^]]+\]: ' "$WORK/CHANGELOG.md" || true)"
 }
 
+test_cut_link_backslashes() {
+  section "cut keeps backslashes in the link definitions"
+  new_fixture
+  # replace_line passes <new> through awk -v, which turns \\ into one backslash.
+  replace_line "$WORK/CHANGELOG.md" '[Unreleased]: https://example.invalid/compare/v0.0.9...HEAD' \
+    '[Unreleased]: https://example.invalid/a\\tb/compare/v0.0.9\\n...HEAD'
+  assert_succeeds "the definition has two backslashes" \
+    grep -qxF '[Unreleased]: https://example.invalid/a\tb/compare/v0.0.9\n...HEAD' "$WORK/CHANGELOG.md"
+  vc_in "$WORK" vc_cut_changelog CHANGELOG.md 1.1.0 2026-12-10 || true
+  assert_equals "cut keeps backslashes in the link definitions" \
+    '[Unreleased]: https://example.invalid/a\tb/compare/v1.1.0...HEAD
+[1.1.0]: https://example.invalid/a\tb/compare/v0.0.9\n...v1.1.0' \
+    "$(grep -A1 '^\[Unreleased\]:' "$WORK/CHANGELOG.md" || true)"
+}
+
 test_changelog_section() {
   section "changelog_section prints only that section's body"
   new_fixture
@@ -639,25 +654,43 @@ test_push_lease_replaces() {
   assert_equals "the remote ref is the new commit" "$ours" "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
 }
 
+test_clean_root_unresolved() {
+  section "require_clean_root fails when a path does not resolve"
+  new_fixture
+  local fake="$TEST_DIR/fake-realpath"
+  mkdir -p "$fake"
+  assert_succeeds "a clean checkout's root passes" vc_in "$WORK" vc_require_clean_root
+  printf '#!/bin/sh\nexit 0\n' >"$fake/realpath"
+  chmod +x "$fake/realpath"
+  PATH="$fake:$PATH" assert_fails_with "two paths that resolve to nothing fail" \
+    "and the current directory to compare them" vc_in "$WORK" vc_require_clean_root
+  printf '#!/bin/sh\nexit 1\n' >"$fake/realpath"
+  PATH="$fake:$PATH" assert_fails_with "a realpath that fails fails the check" \
+    "could not resolve path '" vc_in "$WORK" vc_require_clean_root
+}
+
 # ---------------------------------------------------------------------------
 # Pull requests
 # ---------------------------------------------------------------------------
 
 test_find_open_pr() {
-  section "find_open_pr filters by owner and checks the head repository"
+  section "find_open_pr filters by owner and checks the head repository and the base"
   new_fixture
   local query="$PULLS?state=open&head=example:release/v1.1.0"
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 \
-    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 6 release/v1.1.0-extra "$REPOSITORY"),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
-  assert_equals "find_open_pr prints the repository's PR" "7 $PR_URL/7" \
-    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
+    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 6 release/v1.1.0-extra "$REPOSITORY"),$(pull_json 4 release/v1.1.0 "$REPOSITORY" develop),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
+  assert_equals "find_open_pr prints the repository's PR into main" "7 $PR_URL/7" \
+    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
   assert_succeeds "the logged URL contains head=example:release/v1.1.0" \
     grep -qF "GET https://api.github.test/$query" "$TEST_DIR/gh.log"
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 5 release/v1.1.0 fork/application)]"
-  assert_equals "a fork's PR prints nothing" "" "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
+  assert_equals "a fork's PR prints nothing" "" "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 6 release/v1.1.0-extra "$REPOSITORY")]"
   assert_equals "the repository's PR from another branch prints nothing" "" \
-    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
+    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
+  fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 4 release/v1.1.0 "$REPOSITORY" develop)]"
+  assert_equals "the repository's PR into another base prints nothing" "" \
+    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
   assert_equals "the token goes only to standard input" "" \
     "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$TEST_DIR/gh.log" || true)"
 }
@@ -777,6 +810,7 @@ test_preflight_link
 test_cut_entries
 test_cut_links
 test_cut_without_links
+test_cut_link_backslashes
 test_changelog_section
 test_changelog_section_last
 test_changelog_section_first_release
@@ -797,6 +831,7 @@ test_remote_ref_sha_full_name
 test_push_lease_moved
 test_push_lease_empty_sha
 test_push_lease_replaces
+test_clean_root_unresolved
 test_find_open_pr
 test_list_release_prs
 test_open_pr

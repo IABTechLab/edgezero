@@ -46,6 +46,7 @@ release_body() {
 }
 
 finish() {
+  notice "Release v$version is open at $1"
   append_output version "$version"
   append_output pr-url "$1"
   exit 0
@@ -71,7 +72,7 @@ recover() {
   local branch_sha base_tip open number url
   branch_sha=$(vc_remote_ref_sha "refs/heads/$branch") || exit
   base_tip=$(vc_remote_ref_sha "refs/heads/$base") || exit
-  open=$(vc_find_open_pr "$branch") || exit
+  open=$(vc_find_open_pr "$branch" "$base") || exit
   [[ -n "$open" ]] ||
     fail "$1, and no PR from $branch is open. $branch is ${branch_sha:-absent} and was left as it is; run the workflow again to rebuild it and open its PR"
   if is_current "$branch_sha" "$base_tip"; then
@@ -117,7 +118,7 @@ others=$(awk -v branch="$branch" 'NF && $2 != branch { printf "%s%s from %s", se
 # Empty means absent, and the lease then requires it to stay absent.
 recorded=$(vc_remote_ref_sha "refs/heads/$branch") || exit
 
-pr=$(vc_find_open_pr "$branch") || exit
+pr=$(vc_find_open_pr "$branch" "$base") || exit
 pr_number=""
 pr_url=""
 if [[ -n "$pr" ]]; then

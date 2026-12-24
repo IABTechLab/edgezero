@@ -337,8 +337,14 @@ vc_cut_changelog() {
     base=${BASH_REMATCH[1]}
     previous=${BASH_REMATCH[2]}
   fi
+  # The link parts reach awk through ENVIRON, because awk -v would turn their
+  # backslashes into escapes.
   # shellcheck disable=SC2016  # an awk program; awk expands $0
-  vc_rewrite_file "$file" -v version="$version" -v date="$date" -v base="$base" -v previous="$previous" '
+  VC_LINK_BASE="$base" VC_LINK_PREVIOUS="$previous" vc_rewrite_file "$file" -v version="$version" -v date="$date" '
+    BEGIN {
+      base = ENVIRON["VC_LINK_BASE"]
+      previous = ENVIRON["VC_LINK_PREVIOUS"]
+    }
     !cut && index($0, "## [Unreleased]") == 1 {
       print
       print ""
@@ -566,14 +572,16 @@ vc_require_api_success() {
   esac
 }
 
+# vc_find_open_pr <branch> <base>: prints "<number> <url>" of the open PR from
+# <branch> of this repository into <base>, or nothing.
 vc_find_open_pr() {
-  local branch="$1" repository="${EDGEZERO__GITHUB__REPOSITORY:-}" response status=0
+  local branch="$1" base="$2" repository="${EDGEZERO__GITHUB__REPOSITORY:-}" response status=0
   require_cmd jq
   # GitHub ignores a head filter without the owner and returns every open PR.
   response=$(github_api GET "pulls?state=open&head=${repository%%/*}:$branch") || status=$?
   vc_require_api_success "$status" "GET pulls" "$response"
-  jq -r --arg ref "$branch" --arg repository "$repository" '
-    map(select(.head.ref == $ref and .head.repo.full_name == $repository))
+  jq -r --arg ref "$branch" --arg repository "$repository" --arg base "$base" '
+    map(select(.head.ref == $ref and .head.repo.full_name == $repository and .base.ref == $base))
     | .[0] // empty
     | "\(.number) \(.html_url)"' <<<"$response" ||
     fail "GitHub API GET pulls returned a malformed response"
@@ -721,12 +729,15 @@ vc_check_release_run() {
 # change to a tracked file. Only status 1 from git diff means changes; any
 # other failure exits with git's status.
 vc_require_clean_root() {
-  local top status=0
+  local top root here status=0
   require_cmd git
   top=$(git rev-parse --show-toplevel 2>/dev/null) ||
     fail "not inside a git work tree; run from the repository root of a checkout"
-  [[ "$(canonical_path "$top")" == "$(canonical_path .)" ]] ||
-    fail "run from the repository root of the checkout, $top"
+  root=$(canonical_path "$top") || exit
+  here=$(canonical_path .) || exit
+  # Two paths that both failed to resolve would otherwise compare equal.
+  [[ -n "$root" && -n "$here" ]] || fail "could not resolve $top and the current directory to compare them"
+  [[ "$root" == "$here" ]] || fail "run from the repository root of the checkout, $top"
   git diff --quiet HEAD -- || status=$?
   case "$status" in
     0) ;;

@@ -106,9 +106,10 @@ set -euo pipefail
 #   request_body_bytes <METHOD> <url-path-and-query>
 #                               the size in bytes of the .body sent with the
 #                               one request to exactly that URL
-#   pull_json <number> <head ref> [head repository]
+#   pull_json <number> <head ref> [head repository] [base]
 #                               a pull request in the shape GitHub returns, at
-#                               $PR_URL/<number>, from REPOSITORY by default
+#                               $PR_URL/<number>, from REPOSITORY into main by
+#                               default
 #
 # The copy's remote
 #   remote <git arguments...>   git in the copy's bare remote
@@ -410,8 +411,9 @@ request_body_bytes() {
 }
 
 pull_json() {
-  jq -nc --argjson number "$1" --arg ref "$2" --arg repository "${3:-$REPOSITORY}" --arg url "$PR_URL/$1" \
-    '{number: $number, html_url: $url, head: {ref: $ref, repo: {full_name: $repository}}}'
+  jq -nc --argjson number "$1" --arg ref "$2" --arg repository "${3:-$REPOSITORY}" --arg base "${4:-main}" \
+    --arg url "$PR_URL/$1" \
+    '{number: $number, html_url: $url, head: {ref: $ref, repo: {full_name: $repository}}, base: {ref: $base}}'
 }
 
 # ---------------------------------------------------------------------------

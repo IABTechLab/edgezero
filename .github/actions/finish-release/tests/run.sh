@@ -538,6 +538,9 @@ test_bump_pr() {
   assert_equals "the branch's Cargo.toml says 1.1.1-dev" 1.1.1-dev "$(remote_version "$branch")"
   assert_equals "its changelog is unchanged" "$(remote show main:CHANGELOG.md)" "$(remote show "$branch:CHANGELOG.md")"
   assert_equals "the next-version-pr-url output is the new PR" "$PR_URL/9" "$(output_value next-version-pr-url)"
+  assert_succeeds "a notice names the version, the tag and the bump PR" \
+    grep -qxF "::notice::1.1.0 is tagged v1.1.0, and $PR_URL/9 moves main to the next development version" \
+    "$TEST_DIR/run.log"
 }
 
 test_after_candidate() {
@@ -572,6 +575,8 @@ test_main_moved() {
   assert_equals "no bump branch is pushed" "" "$(remote_sha "refs/heads/$NEXT_BRANCH")"
   assert_equals "the release commit is still tagged" "$RELEASE_SHA" "$(remote_sha refs/tags/v1.1.0)"
   assert_equals "the next-version-pr-url output is empty" "" "$(output_value next-version-pr-url)"
+  assert_succeeds "a notice names the version and the tag alone" \
+    grep -qxF "::notice::1.1.0 is tagged v1.1.0" "$TEST_DIR/run.log"
 }
 
 test_bump_pr_open() {

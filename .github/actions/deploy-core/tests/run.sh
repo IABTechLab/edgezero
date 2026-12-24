@@ -2417,15 +2417,31 @@ test_release_producer_and_environment_preflight() {
     bash "$ACTIONS_DIR/package-application-release-fastly/tests/run.sh"
 }
 
+# run_version_runners <actions dir>: the release version runners under <actions
+# dir> pass. A runner that is missing fails like one that fails.
+run_version_runners() {
+  local dir="$1" action
+  assert_succeeds "the version-core library tests pass" bash "$dir/version-core/tests/run.sh"
+  for action in set-workspace-version open-release-pr finish-release verify-release-tag; do
+    assert_succeeds "the $action action tests pass" bash "$dir/$action/tests/run.sh"
+  done
+}
+
 test_version_release_actions() {
   section "release version actions"
-  assert_succeeds "the version-core library tests pass" \
-    bash "$ACTIONS_DIR/version-core/tests/run.sh"
-  local action
-  for action in set-workspace-version open-release-pr finish-release verify-release-tag; do
-    [[ -f "$ACTIONS_DIR/$action/tests/run.sh" ]] || continue
-    assert_succeeds "the $action action tests pass" bash "$ACTIONS_DIR/$action/tests/run.sh"
+  run_version_runners "$ACTIONS_DIR"
+  local stub action failed
+  stub=$(mktemp -d "$WORK_DIR/version-runners.XXXXXX")
+  for action in version-core set-workspace-version open-release-pr finish-release; do
+    mkdir -p "$stub/$action/tests"
+    printf 'exit 0\n' >"$stub/$action/tests/run.sh"
   done
+  failed=$(
+    tests_failed=0
+    run_version_runners "$stub" >/dev/null 2>&1
+    printf '%s' "$tests_failed"
+  )
+  assert_equals "a missing release version runner counts as a failure" 1 "$failed"
 }
 
 test_fastly_smoke_release_contract() {

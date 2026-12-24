@@ -29,6 +29,9 @@ tag_created=false
 pr_url=""
 
 finish() {
+  if [[ -n "$tag" ]]; then
+    notice "$version is tagged $tag${pr_url:+, and $pr_url moves $base to the next development version}"
+  fi
   append_output version "$version"
   append_output tag "$tag"
   append_output tag-created "$tag_created"
@@ -40,7 +43,7 @@ finish() {
 # shellcheck disable=SC2317  # vc_push_or_recover and vc_open_pr_or_recover call it
 accept_open_pr() {
   local open
-  open=$(vc_find_open_pr "$branch") || exit
+  open=$(vc_find_open_pr "$branch" "$base") || exit
   [[ -n "$open" ]] || fail "$1, and no PR from $branch is open; re-run this run to open it"
   read -r _ pr_url <<<"$open"
   finish
@@ -156,7 +159,7 @@ if [[ "$base_version" != "$version" ]]; then
   notice "$base says $base_version, not $version, so $title is not needed"
   finish
 fi
-open=$(vc_find_open_pr "$branch") || exit
+open=$(vc_find_open_pr "$branch" "$base") || exit
 if [[ -n "$open" ]]; then
   read -r _ pr_url <<<"$open"
   finish

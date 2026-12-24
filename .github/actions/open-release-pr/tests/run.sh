@@ -144,6 +144,8 @@ test_minor() {
     "$(requests POST)"
   assert_equals "the version output is 1.1.0" 1.1.0 "$(output_value version)"
   assert_equals "the pr-url output is the new PR" "$PR_URL/9" "$(output_value pr-url)"
+  assert_succeeds "a notice names the release and its PR" \
+    grep -qxF "::notice::Release v1.1.0 is open at $PR_URL/9" "$TEST_DIR/run.log"
 }
 
 test_patch_and_major() {
