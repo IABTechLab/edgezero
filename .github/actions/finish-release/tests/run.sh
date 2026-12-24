@@ -17,7 +17,6 @@ source "$ACTION_DIR/../deploy-core/tests/harness.sh"
 # shellcheck source=../../version-core/tests/fixture-helpers.sh
 source "$CORE_DIR/tests/fixture-helpers.sh"
 
-readonly RELEASES='repos/example/application/releases'
 readonly NEXT_BRANCH='release/start-1.1.1-dev'
 readonly ZEROS='0000000000000000000000000000000000000000'
 readonly EDITED_ENTRY='- Add the example entry, edited after the tag.'
@@ -53,28 +52,21 @@ new_fixture() {
   serve_new_pr_from "$NEXT_BRANCH"
 }
 
-# finish <clone>: makes $FIXTURE/<clone> a shallow clone of the fixture's
-# remote, checks that it is shallow, and runs the action there.
+# finish <clone> [NAME=value...]: makes $FIXTURE/<clone> a shallow clone of the
+# fixture's remote, checks that it is shallow, and runs the action there.
 finish() {
-  new_clone "$1"
-  run_action "$FIXTURE/$1"
+  local clone="$1"
+  shift
+  new_clone "$clone"
+  run_action "$FIXTURE/$clone" "$@"
 }
 
-# run_action <dir>: runs the action from <dir> as the run of a push to main.
-# The event's before commit is BEFORE, by default the 1.0.2-dev commit.
-# GITHUB_SHA is SHA, by default <dir>'s HEAD. EVENT_NAME, REF, CREATE_RELEASE,
-# BASE_BRANCH, CHANGELOG and BEFORE_PUSH pass through.
+# run_action <dir> [NAME=value...]: run_finish_release from <dir>, with the
+# before commit BEFORE, by default the 1.0.2-dev commit.
 run_action() {
-  # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
-  jq -n --arg before "${BEFORE-$DEV_SHA}" '{before: $before}' >"$TEST_DIR/event.json"
-  run_action_script "$1" \
-    GITHUB_EVENT_NAME="${EVENT_NAME-push}" \
-    GITHUB_REF="${REF-refs/heads/main}" \
-    GITHUB_SHA="${SHA-$(git -C "$1" rev-parse HEAD)}" \
-    GITHUB_EVENT_PATH="$TEST_DIR/event.json" \
-    EDGEZERO__VERSION__CREATE_RELEASE="${CREATE_RELEASE-true}" \
-    EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
-    EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}"
+  local dir="$1"
+  shift
+  run_finish_release "$dir" "${BEFORE-$DEV_SHA}" "$@"
 }
 
 # reset_main <commit>: WORK's main and the remote's main move to <commit>.
@@ -124,6 +116,7 @@ test_dev_version() {
   reset_main "$DEV_SHA"
   finish clone
   assert_run_succeeds "does nothing on a -dev version when the base is -dev"
+  # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
   assert_equals "the curl log is empty" "" "$(cat "$TEST_DIR/gh.log")"
   assert_equals "no tag is pushed" "" "$(pushes)"
   assert_equals "the outputs name the version and no tag" \
@@ -672,6 +665,17 @@ test_token() {
   assert_token_hygiene "$FIXTURE/clone"
 }
 
+test_git_user() {
+  section "git-user-name and git-user-email set the Start commit's author"
+  new_fixture
+  finish clone EDGEZERO__VERSION__GIT_USER_NAME='Release Bot' \
+    EDGEZERO__VERSION__GIT_USER_EMAIL='release-bot@example.com'
+  assert_run_succeeds "the run succeeds"
+  assert_equals "git-user-name and git-user-email set the Start commit's author and committer" \
+    'Release Bot <release-bot@example.com>|Release Bot <release-bot@example.com>' \
+    "$(remote log -1 --format='%an <%ae>|%cn <%ce>' "refs/heads/$NEXT_BRANCH")"
+}
+
 test_nested_outputs() {
   section "the nested bump leaves the step outputs alone"
   new_fixture
@@ -734,6 +738,7 @@ test_bump_422
 test_bump_push_rejected_open
 test_bump_push_rejected
 test_token
+test_git_user
 test_nested_outputs
 test_action_wiring
 

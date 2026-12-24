@@ -7,8 +7,8 @@ set -euo pipefail
 # SCRIPT, the action script under test.
 #
 # Constants: TOKEN and ENCODED_TOKEN, the base64 header value git sends for it;
-# REPOSITORY, SERVER_URL, API_URL, PULLS and PR_URL, the GitHub the fakes
-# stand for; RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the
+# REPOSITORY, SERVER_URL, API_URL, PULLS, RELEASES and PR_URL, the GitHub the
+# fakes stand for; RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the
 # fixture changelog's one [Unreleased] entry; REAL_GIT, the git the shim runs.
 #
 # The runner
@@ -37,6 +37,11 @@ set -euo pipefail
 #                               fixture's identity and a fixed date
 #   merge_all <repo> <commit>   merges <commit> into <repo>'s HEAD in a merge
 #                               commit, with commit_all's identity a second later
+#   squash_merge <branch> <message>
+#                               WORK's main moves to the remote's main, takes
+#                               <branch> from the remote as one commit titled
+#                               <message> and is pushed, as a squash merge on
+#                               GitHub; MERGED_FROM is main's tip before it
 #   commit_version <repo> <version> <message>
 #                               sets the workspace version in <repo> with
 #                               SET_VERSION, cutting the changelog on
@@ -61,8 +66,8 @@ set -euo pipefail
 #                               executable
 #
 # Running an action
-#   run_action_script <dir> [NAME=value...]
-#                               runs SCRIPT from <dir> with BIN first on PATH,
+#   run_script <script> <dir> [NAME=value...]
+#                               runs <script> from <dir> with BIN first on PATH,
 #                               the fakes' logs and canned answers under
 #                               TEST_DIR, empty step output and summary files at
 #                               $TEST_DIR/output and $TEST_DIR/summary, the
@@ -70,6 +75,18 @@ set -euo pipefail
 #                               BEFORE_PUSH becomes the shim's
 #                               FAKE_GIT_BEFORE_PUSH. RUN_STATUS is the exit
 #                               status, and $TEST_DIR/run.log has the output
+#   run_action_script <dir> [NAME=value...]
+#                               run_script with SCRIPT
+#   run_open_release_pr <dir> <bump> [NAME=value...]
+#                               run_script with open-release-pr.sh and <bump>,
+#                               cutting on RELEASE_DATE. PRERELEASE,
+#                               BASE_BRANCH and CHANGELOG pass through
+#   run_finish_release <dir> <before> [NAME=value...]
+#                               run_script with finish-release.sh as the run of
+#                               a push to main whose event has the before commit
+#                               <before>. GITHUB_SHA is SHA, by default <dir>'s
+#                               HEAD. EVENT_NAME, REF, CREATE_RELEASE,
+#                               BASE_BRANCH and CHANGELOG pass through
 #   show_run_log                prints run.log indented on standard error
 #   assert_run_succeeds <description>
 #   assert_run_fails <description> <needle>...
@@ -135,8 +152,10 @@ set -euo pipefail
 #   assert_token_hygiene <clone>
 #                               after a run from <clone>, neither log has the
 #                               token in an argument, its .git/config has no
-#                               header or token, and ls-remote, fetch and push
-#                               each carried the scoped header
+#                               header or token, ls-remote, fetch and push each
+#                               carried the scoped header, and run.log has the
+#                               token and the header value only on their
+#                               ::add-mask:: lines
 #   assert_version_wiring <action.yml> <script> <expected>
 #                               the action's EDGEZERO__VERSION__ variables and
 #                               their values, one "NAME value" per line, equal
@@ -156,6 +175,8 @@ readonly REPOSITORY='example/application'
 readonly SERVER_URL='https://github.example'
 readonly API_URL='https://api.github.test'
 readonly PULLS='repos/example/application/pulls'
+# shellcheck disable=SC2034  # for the runners
+readonly RELEASES='repos/example/application/releases'
 readonly PR_URL='https://github.example/example/application/pull'
 # shellcheck disable=SC2034  # for the runners
 readonly FIRST_ENTRY='- Add the example entry.'
@@ -165,6 +186,7 @@ TEST_DIR=""
 FIXTURE=""
 WORK=""
 RUN_STATUS=0
+MERGED_FROM=""
 
 # ---------------------------------------------------------------------------
 # The runner
@@ -228,6 +250,18 @@ merge_all() {
   GIT_AUTHOR_DATE=2000-01-01T00:00:02Z GIT_COMMITTER_DATE=2000-01-01T00:00:02Z \
     git -C "$1" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
     -c commit.gpgsign=false merge -q --no-ff --no-edit "$2" >/dev/null
+}
+
+squash_merge() {
+  git -C "$WORK" fetch -q origin main
+  git -C "$WORK" checkout -q main
+  git -C "$WORK" reset -q --hard FETCH_HEAD
+  # shellcheck disable=SC2034  # for the runners
+  MERGED_FROM=$(git -C "$WORK" rev-parse HEAD)
+  git -C "$WORK" fetch -q origin "refs/heads/$1"
+  git -C "$WORK" merge -q --squash FETCH_HEAD >/dev/null
+  commit_all "$WORK" "$2"
+  git -C "$WORK" push -q origin main
 }
 
 commit_version() {
@@ -297,9 +331,9 @@ link_git_shim() {
 # Running an action
 # ---------------------------------------------------------------------------
 
-run_action_script() {
-  local dir="$1"
-  shift
+run_script() {
+  local script="$1" dir="$2"
+  shift 2
   : >"$TEST_DIR/output"
   : >"$TEST_DIR/summary"
   RUN_STATUS=0
@@ -317,7 +351,39 @@ run_action_script() {
     EDGEZERO__GITHUB__REPOSITORY="$REPOSITORY" \
     EDGEZERO__GITHUB__TOKEN="$TOKEN" \
     "$@" \
-    "$SCRIPT") >"$TEST_DIR/run.log" 2>&1 || RUN_STATUS=$?
+    "$script") >"$TEST_DIR/run.log" 2>&1 || RUN_STATUS=$?
+}
+
+run_action_script() {
+  # shellcheck disable=SC2153  # the runner sets SCRIPT
+  run_script "$SCRIPT" "$@"
+}
+
+run_open_release_pr() {
+  local dir="$1" bump="$2"
+  shift 2
+  run_script "$ACTIONS_ROOT/open-release-pr/scripts/open-release-pr.sh" "$dir" \
+    EDGEZERO__VERSION__BUMP="$bump" \
+    EDGEZERO__VERSION__PRERELEASE="${PRERELEASE-false}" \
+    EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
+    EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
+    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
+    "$@"
+}
+
+run_finish_release() {
+  local dir="$1" before="$2"
+  shift 2
+  jq -n --arg before "$before" '{before: $before}' >"$TEST_DIR/event.json"
+  run_script "$ACTIONS_ROOT/finish-release/scripts/finish-release.sh" "$dir" \
+    GITHUB_EVENT_NAME="${EVENT_NAME-push}" \
+    GITHUB_REF="${REF-refs/heads/main}" \
+    GITHUB_SHA="${SHA-$(git -C "$dir" rev-parse HEAD)}" \
+    GITHUB_EVENT_PATH="$TEST_DIR/event.json" \
+    EDGEZERO__VERSION__CREATE_RELEASE="${CREATE_RELEASE-true}" \
+    EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
+    EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
+    "$@"
 }
 
 show_run_log() {
@@ -487,6 +553,9 @@ assert_token_hygiene() {
     assert_succeeds "$command carries http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0" \
       logged_with_scoped_key "$command"
   done
+  assert_equals "run.log has the token and its header value only on their ::add-mask:: lines" \
+    "::add-mask::$TOKEN"$'\n'"::add-mask::$ENCODED_TOKEN" \
+    "$(grep -F -e "$TOKEN" -e "$ENCODED_TOKEN" "$TEST_DIR/run.log" || true)"
 }
 
 assert_version_wiring() {

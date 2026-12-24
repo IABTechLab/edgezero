@@ -48,23 +48,14 @@ serve_open_pr() {
   serve_open_pr_from "release/v$1" "$2"
 }
 
-# release <clone> <bump>: makes $FIXTURE/<clone> a shallow clone of the
-# fixture's remote, checks that it is shallow, and runs the action there.
+# release <clone> <bump> [NAME=value...]: makes $FIXTURE/<clone> a shallow
+# clone of the fixture's remote, checks that it is shallow, and runs the action
+# there with run_open_release_pr.
 release() {
-  new_clone "$1"
-  run_action "$FIXTURE/$1" "$2"
-}
-
-# run_action <dir> <bump>: runs the action from <dir>. PRERELEASE, CHANGELOG,
-# BASE_BRANCH and BEFORE_PUSH pass through. RUN_STATUS is its exit status,
-# and $TEST_DIR/run.log has its output.
-run_action() {
-  run_action_script "$1" \
-    EDGEZERO__VERSION__BUMP="$2" \
-    EDGEZERO__VERSION__PRERELEASE="${PRERELEASE-false}" \
-    EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
-    EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
-    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE"
+  local clone="$1"
+  shift
+  new_clone "$clone"
+  run_open_release_pr "$FIXTURE/$clone" "$@"
 }
 
 # A candidate v1.1.0-rc.1 is tagged, and main moves on to 1.1.1-dev.
@@ -281,7 +272,7 @@ test_outside_repository_root() {
   new_fixture
   serve_new_pr 1.1.0
   new_clone clone
-  run_action "$FIXTURE/clone/crates" minor
+  run_open_release_pr "$FIXTURE/clone/crates" minor
   assert_run_fails "fails outside the repository root" "run from the repository root of the checkout"
   assert_nothing_written "a run from crates"
 }
@@ -292,7 +283,7 @@ test_changed_tracked_files() {
   serve_new_pr 1.1.0
   new_clone clone
   printf '%s\n' '- Add an uncommitted entry.' >>"$FIXTURE/clone/CHANGELOG.md"
-  run_action "$FIXTURE/clone" minor
+  run_open_release_pr "$FIXTURE/clone" minor
   assert_run_fails "fails on changes to tracked files" "the checkout has changes to tracked files"
   assert_nothing_written "a changed CHANGELOG.md"
 }
@@ -307,7 +298,7 @@ test_unreadable_index() {
   serve_new_pr 1.1.0
   new_clone clone
   chmod 000 "$FIXTURE/clone/.git/index"
-  run_action "$FIXTURE/clone" minor
+  run_open_release_pr "$FIXTURE/clone" minor
   chmod 644 "$FIXTURE/clone/.git/index"
   assert_run_fails "reports a failed comparison with HEAD as git's error" \
     "could not compare the checkout with HEAD (git exited 128)"
@@ -562,6 +553,126 @@ test_422_errors() {
 }
 
 # ---------------------------------------------------------------------------
+# From open-release-pr to finish-release
+# ---------------------------------------------------------------------------
+
+# finish_merge <clone>: runs finish-release in a new shallow clone <clone> as
+# the run of the push the last squash_merge made.
+finish_merge() {
+  new_clone "$1"
+  run_finish_release "$FIXTURE/$1" "$MERGED_FROM"
+}
+
+# serve_release <tag>: no GitHub release exists for <tag>, and creating one
+# succeeds.
+serve_release() {
+  serve GET "$RELEASES/tags/$1" 404 '{"message":"Not Found"}'
+  serve POST "$RELEASES" 201 '{"id":1}'
+}
+
+# The tag, prerelease flag and notes of the last release request.
+release_sent() {
+  request_json POST "$RELEASES" | jq -r '"\(.tag_name) \(.prerelease) \(.body)"'
+}
+
+test_candidate_then_release() {
+  section "a candidate and then its release go from open-release-pr to finish-release"
+  new_fixture
+  serve_new_pr 1.1.0-rc.1
+  PRERELEASE=true release candidate minor
+  assert_run_succeeds "open-release-pr opens Release v1.1.0-rc.1"
+  squash_merge release/v1.1.0-rc.1 "Release v1.1.0-rc.1 (#9)"
+  serve_release v1.1.0-rc.1
+  serve_new_pr_from release/start-1.1.1-dev
+  reset_logs
+  finish_merge tag-candidate
+  assert_run_succeeds "finish-release tags the merged candidate"
+  assert_equals "v1.1.0-rc.1 is the squash commit on main" "$(remote_sha main)" \
+    "$(remote_sha refs/tags/v1.1.0-rc.1)"
+  assert_equals "its GitHub release is a prerelease with the [Unreleased] entry as notes" \
+    "v1.1.0-rc.1 true $FIRST_ENTRY" "$(release_sent)"
+  assert_equals "release/start-1.1.1-dev says 1.1.1-dev" 1.1.1-dev \
+    "$(remote_version refs/heads/release/start-1.1.1-dev)"
+  local bump
+  bump=$(remote_sha refs/heads/release/start-1.1.1-dev)
+  squash_merge release/start-1.1.1-dev "Start 1.1.1-dev development (#10)"
+  reset_logs
+  finish_merge bump-merged
+  assert_run_succeeds "finish-release passes on the merged bump"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "the bump's run pushes nothing" "" "$(pushes)"
+  serve_new_pr 1.1.0
+  reset_logs
+  release final patch
+  assert_run_succeeds "patch after the candidate opens Release v1.1.0"
+  assert_equals "its [1.1.0] section has the entry the candidate shipped" "$FIRST_ENTRY" \
+    "$(remote_section refs/heads/release/v1.1.0 1.1.0)"
+  squash_merge release/v1.1.0 "Release v1.1.0 (#11)"
+  serve_release v1.1.0
+  serve_new_pr_from release/start-1.1.1-dev
+  reset_logs
+  finish_merge tag-release
+  assert_run_succeeds "finish-release tags the merged release"
+  assert_equals "v1.1.0 is the squash commit on main" "$(remote_sha main)" "$(remote_sha refs/tags/v1.1.0)"
+  assert_equals "its GitHub release has the [1.1.0] section as notes" "v1.1.0 false $FIRST_ENTRY" \
+    "$(release_sent)"
+  assert_succeeds "the new bump branch replaces the merged one under the lease" \
+    grep -qF -- "--force-with-lease=refs/heads/release/start-1.1.1-dev:$bump " "$TEST_DIR/git.log"
+  assert_equals "the new bump branch sits on main's tip" "$(remote_sha main)" \
+    "$(parents refs/heads/release/start-1.1.1-dev)"
+  assert_equals "the outputs name the release, its tag and the bump PR" \
+    $'version=1.1.0\ntag=v1.1.0\ntag-created=true\nnext-version-pr-url='"$PR_URL/9" "$(cat "$TEST_DIR/output")"
+}
+
+test_revert_recovers_release() {
+  section "a revert recovers a release whose tagging run cannot pass"
+  new_fixture
+  serve_new_pr 1.1.0
+  release first minor
+  assert_run_succeeds "open-release-pr opens Release v1.1.0"
+  local merged_branch release_commit reverted_from
+  merged_branch=$(remote_sha refs/heads/release/v1.1.0)
+  squash_merge release/v1.1.0 "Release v1.1.0 (#9)"
+  release_commit=$(remote_sha main)
+  # The run of that merge never tags it, and a later push can't.
+  replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' 'version = "0.2.0"'
+  commit_all "$WORK" "Edit the example metadata"
+  git -C "$WORK" push -q origin main
+  reset_logs
+  new_clone later
+  run_finish_release "$FIXTURE/later" "$release_commit"
+  assert_run_fails "a later push that changed Cargo.toml can't tag 1.1.0" "this push did not set 1.1.0"
+  assert_equals "v1.1.0 does not exist" "" "$(remote_sha refs/tags/v1.1.0)"
+  reverted_from=$(remote_sha main)
+  git -C "$WORK" revert --no-commit "$release_commit" >/dev/null
+  commit_all "$WORK" "Revert Release v1.1.0 (#10)"
+  git -C "$WORK" push -q origin main
+  reset_logs
+  new_clone reverted
+  run_finish_release "$FIXTURE/reverted" "$reverted_from"
+  assert_run_succeeds "the revert's run passes on the development version"
+  assert_equals "main says 1.0.2-dev again" 1.0.2-dev "$(remote_version main)"
+  assert_equals "the revert's run pushes nothing" "" "$(pushes)"
+  serve_new_pr 1.1.0
+  reset_logs
+  release second minor
+  assert_run_succeeds "Prepare release opens Release v1.1.0 again"
+  assert_succeeds "the rebuilt branch replaces the merged one under the lease" \
+    grep -qF -- "--force-with-lease=refs/heads/release/v1.1.0:$merged_branch " "$TEST_DIR/git.log"
+  assert_equals "its [1.1.0] section has the entry again" "$FIRST_ENTRY" \
+    "$(remote_section refs/heads/release/v1.1.0 1.1.0)"
+  squash_merge release/v1.1.0 "Release v1.1.0 (#11)"
+  serve_release v1.1.0
+  serve_new_pr_from release/start-1.1.1-dev
+  reset_logs
+  finish_merge tag-release
+  assert_run_succeeds "the new merge's run tags it"
+  assert_equals "v1.1.0 is the new squash commit on main" "$(remote_sha main)" "$(remote_sha refs/tags/v1.1.0)"
+  assert_equals "the tag's Cargo.toml says 1.1.0" 1.1.0 "$(remote_version refs/tags/v1.1.0)"
+  assert_equals "the bump PR opens" "$PR_URL/9" "$(output_value next-version-pr-url)"
+}
+
+# ---------------------------------------------------------------------------
 # Credentials and outputs
 # ---------------------------------------------------------------------------
 
@@ -572,6 +683,18 @@ test_token() {
   release clone minor
   assert_run_succeeds "the run succeeds"
   assert_token_hygiene "$FIXTURE/clone"
+}
+
+test_git_user() {
+  section "git-user-name and git-user-email set the release commit's author"
+  new_fixture
+  serve_new_pr 1.1.0
+  release clone minor EDGEZERO__VERSION__GIT_USER_NAME='Release Bot' \
+    EDGEZERO__VERSION__GIT_USER_EMAIL='release-bot@example.com'
+  assert_run_succeeds "the run succeeds"
+  assert_equals "git-user-name and git-user-email set the release commit's author and committer" \
+    'Release Bot <release-bot@example.com>|Release Bot <release-bot@example.com>' \
+    "$(remote log -1 --format='%an <%ae>|%cn <%ce>' refs/heads/release/v1.1.0)"
 }
 
 test_nested_outputs() {
@@ -624,7 +747,10 @@ test_empty_changelog
 test_body_at_cap
 test_body_over_cap
 test_422_errors
+test_candidate_then_release
+test_revert_recovers_release
 test_token
+test_git_user
 test_nested_outputs
 test_action_wiring
 
