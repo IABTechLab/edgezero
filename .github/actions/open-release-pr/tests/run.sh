@@ -105,12 +105,6 @@ head_lookup() {
   printf '%s?state=open&head=example:release/v%s' "$PULLS" "$1"
 }
 
-# A pull request in the shape GitHub returns: <number> <head ref>.
-pull_json() {
-  jq -nc --argjson number "$1" --arg ref "$2" --arg repository "$REPOSITORY" --arg url "$PR_URL/$1" \
-    '{number: $number, html_url: $url, head: {ref: $ref, repo: {full_name: $repository}}}'
-}
-
 # serve_new_pr <version>: no PR is open from release/v<version>, and opening one gives PR 9.
 serve_new_pr() {
   serve GET "$(head_lookup "$1")" 200 '[]'
@@ -123,19 +117,27 @@ serve_open_pr() {
   serve PATCH "$PULLS/$2" 200 "$(pull_json "$2" "release/v$1")"
 }
 
-# release <clone> <bump>: clones the fixture's remote into $FIXTURE/<clone>
-# with --depth 1 and --no-tags, checks that the clone is shallow, and runs the
-# action there. PRERELEASE, CHANGELOG and BEFORE_PUSH pass through. RUN_STATUS
-# is its exit status, and $TEST_DIR/run.log has its output.
-RUN_STATUS=0
+# release <clone> <bump>: makes $FIXTURE/<clone> a shallow clone of the
+# fixture's remote, checks that it is shallow, and runs the action there.
 release() {
-  local clone="$FIXTURE/$1"
-  git clone -q --depth 1 --no-tags "file://$FIXTURE/remote.git" "$clone"
-  assert_equals "the $1 clone is shallow" true "$(git -C "$clone" rev-parse --is-shallow-repository)"
+  new_clone "$1"
+  run_action "$FIXTURE/$1" "$2"
+}
+
+new_clone() {
+  shallow_clone "$1"
+  assert_shallow "$FIXTURE/$1" "the $1 clone is shallow"
+}
+
+# run_action <dir> <bump>: runs the action from <dir>. PRERELEASE, CHANGELOG,
+# BASE_BRANCH and BEFORE_PUSH pass through. RUN_STATUS is its exit status,
+# and $TEST_DIR/run.log has its output.
+RUN_STATUS=0
+run_action() {
   : >"$TEST_DIR/output"
   : >"$TEST_DIR/summary"
   RUN_STATUS=0
-  (cd -- "$clone" && env PATH="$BIN:$PATH" \
+  (cd -- "$1" && env PATH="$BIN:$PATH" \
     FAKE_GIT_REAL="$REAL_GIT" \
     FAKE_GIT_LOG="$TEST_DIR/git.log" \
     FAKE_GIT_BEFORE_PUSH="${BEFORE_PUSH-}" \
@@ -150,6 +152,7 @@ release() {
     EDGEZERO__GITHUB__TOKEN="$TOKEN" \
     EDGEZERO__VERSION__BUMP="$2" \
     EDGEZERO__VERSION__PRERELEASE="${PRERELEASE-false}" \
+    EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
     EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
     EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
     "$SCRIPT") >"$TEST_DIR/run.log" 2>&1 || RUN_STATUS=$?
@@ -452,6 +455,66 @@ test_other_release_pr_open() {
   assert_nothing_written "another release PR"
 }
 
+test_rejects_base_branch_pattern() {
+  section "rejects a base-branch outside the branch-name pattern"
+  new_fixture
+  serve_new_pr 1.1.0
+  BASE_BRANCH='main&per_page=1' release clone minor
+  assert_run_fails "rejects a base-branch outside the branch-name pattern" "input 'base-branch' must match"
+  assert_nothing_written "a base-branch of main&per_page=1"
+}
+
+test_outside_repository_root() {
+  section "fails outside the repository root"
+  new_fixture
+  serve_new_pr 1.1.0
+  new_clone clone
+  run_action "$FIXTURE/clone/crates" minor
+  assert_run_fails "fails outside the repository root" "run from the repository root of the checkout"
+  assert_nothing_written "a run from crates"
+}
+
+test_changed_tracked_files() {
+  section "fails on changes to tracked files"
+  new_fixture
+  serve_new_pr 1.1.0
+  new_clone clone
+  printf '%s\n' '- Add an uncommitted entry.' >>"$FIXTURE/clone/CHANGELOG.md"
+  run_action "$FIXTURE/clone" minor
+  assert_run_fails "fails on changes to tracked files" "the checkout has changes to tracked files"
+  assert_nothing_written "a changed CHANGELOG.md"
+}
+
+test_unreadable_index() {
+  section "reports a failed comparison with HEAD as git's error"
+  if (($(id -u) == 0)); then
+    skip "reports a failed comparison with HEAD as git's error (root can read a mode 000 index)"
+    return 0
+  fi
+  new_fixture
+  serve_new_pr 1.1.0
+  new_clone clone
+  chmod 000 "$FIXTURE/clone/.git/index"
+  run_action "$FIXTURE/clone" minor
+  chmod 644 "$FIXTURE/clone/.git/index"
+  assert_run_fails "reports a failed comparison with HEAD as git's error" \
+    "could not compare the checkout with HEAD (git exited 128)"
+  assert_equals "the run exits with git's status" 128 "$RUN_STATUS"
+  assert_nothing_written "an unreadable index"
+}
+
+test_no_tags() {
+  section "fails without a release or candidate tag"
+  new_fixture
+  serve_new_pr 1.1.0
+  remote tag -d v1.0.1 >/dev/null
+  assert_equals "the remote has no tags" "" "$(remote tag --list)"
+  release clone minor
+  assert_run_fails "fails without a release or candidate tag" \
+    "origin has no release or candidate tag to count from"
+  assert_nothing_written "a remote without tags"
+}
+
 # ---------------------------------------------------------------------------
 # An existing branch or PR
 # ---------------------------------------------------------------------------
@@ -627,14 +690,6 @@ test_empty_changelog() {
 # Credentials and outputs
 # ---------------------------------------------------------------------------
 
-# Succeeds when the git log has a <command> call and each one carries the
-# scoped header key.
-logged_with_scoped_key() {
-  local lines
-  lines=$(grep "^$1 " "$TEST_DIR/git.log") || return 1
-  ! grep -qvF -- " GIT_CONFIG_KEY_0=http.$SERVER_URL/.extraheader" <<<"$lines"
-}
-
 test_token() {
   section "the token stays out of arguments and .git/config"
   new_fixture
@@ -699,6 +754,11 @@ test_irregular_tags
 test_rejects_bump
 test_rejects_base
 test_other_release_pr_open
+test_rejects_base_branch_pattern
+test_outside_repository_root
+test_changed_tracked_files
+test_unreadable_index
+test_no_tags
 test_current_pr_reused
 test_refresh_main_moved
 test_failed_body_update

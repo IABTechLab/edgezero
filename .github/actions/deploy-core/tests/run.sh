@@ -2164,7 +2164,7 @@ parse_action_surface() {
     }
     sec == "out" && /^  [a-z][a-z0-9-]*:/ { m = $1; sub(/:$/, "", m); print "out " m }
     END { flush() }
-  ' "$1" | sort
+  ' "$1" | LC_ALL=C sort
 }
 
 test_action_public_surface() {

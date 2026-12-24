@@ -35,8 +35,15 @@ top=$(git rev-parse --show-toplevel 2>/dev/null) ||
   fail "not inside a git work tree; run from the repository root of a checkout"
 [[ "$(canonical_path "$top")" == "$(canonical_path .)" ]] ||
   fail "run from the repository root of the checkout, $top"
-# The release commit takes every change to a tracked file.
-git diff --quiet HEAD -- || fail "the checkout has changes to tracked files; run from a clean checkout"
+# The release commit takes every change to a tracked file. Only status 1 means
+# git found changes.
+status=0
+git diff --quiet HEAD -- || status=$?
+case "$status" in
+  0) ;;
+  1) fail "the checkout has changes to tracked files; run from a clean checkout" ;;
+  *) fail_with "$status" "could not compare the checkout with HEAD (git exited $status)" ;;
+esac
 
 # is_current <branch SHA> <base SHA>: the branch is one commit whose only parent
 # is the base tip.

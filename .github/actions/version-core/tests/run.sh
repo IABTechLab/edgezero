@@ -78,15 +78,6 @@ vc_in() {
     bash -c 'source "$1"; shift; "$@"' _ "$LIB" "$@")
 }
 
-# A --depth 1 clone of the fixture's remote with no tags, at $FIXTURE/<name>.
-shallow_clone() {
-  git clone -q --depth 1 --no-tags "file://$FIXTURE/remote.git" "$FIXTURE/$1"
-}
-
-assert_shallow() {
-  assert_equals "the clone is shallow" true "$(git -C "$1" rev-parse --is-shallow-repository)"
-}
-
 # The lines of a diff that a change removed or added.
 changed_lines() {
   grep -E '^[-+]' | grep -vE '^(---|\+\+\+) ' || true
@@ -98,20 +89,6 @@ push_second_version() {
   replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' 'version = "0.2.0"'
   commit_all "$WORK" "Set version 0.2.0"
   git -C "$WORK" push -q origin main
-}
-
-# Succeeds when the git log has a <command> call and each one carries the
-# scoped header key.
-logged_with_scoped_key() {
-  local lines
-  lines=$(grep "^$1 " "$TEST_DIR/git.log") || return 1
-  ! grep -qvF -- " GIT_CONFIG_KEY_0=http.$SERVER_URL/.extraheader" <<<"$lines"
-}
-
-# A pull request in the shape GitHub returns: <number> <head ref> <head repository>.
-pull_json() {
-  jq -nc --argjson number "$1" --arg ref "$2" --arg repository "$3" --arg url "$PR_URL/$1" \
-    '{number: $number, html_url: $url, head: {ref: $ref, repo: {full_name: $repository}}}'
 }
 
 # ---------------------------------------------------------------------------
