@@ -750,7 +750,7 @@ test_workspace_step_scrub() {
   local a p missing
   for a in build-app-cli deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
     package-application-release-fastly require-github-environment set-workspace-version \
-    open-release-pr finish-release verify-release-tag; do
+    finish-release verify-release-tag; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_env_scrub "$p")
     assert_equals "$a: every run: step blanks BASH_ENV and ENV" "" "$missing"
@@ -762,7 +762,7 @@ test_workspace_step_scrub() {
   # needs them; ambient service IDs, endpoints, profiles, and tokens stay inert.
   for a in deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
     package-application-release-fastly require-github-environment set-workspace-version \
-    open-release-pr finish-release verify-release-tag; do
+    finish-release verify-release-tag; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_fastly_env_boundary "$p")
     assert_equals "$a: every run: step replaces all Fastly environment aliases" "" "$missing"
@@ -2310,20 +2310,6 @@ out version
 EOF
   )" "$(parse_action_surface "$ACTIONS_DIR/set-workspace-version/action.yml")"
 
-  assert_equals "open-release-pr public surface" "$(
-    cat <<'EOF'
-in base-branch false main
-in bump true none
-in changelog false CHANGELOG.md
-in git-user-email false 41898282+github-actions[bot]@users.noreply.github.com
-in git-user-name false github-actions[bot]
-in github-token true none
-in prerelease false "false"
-out pr-url
-out version
-EOF
-  )" "$(parse_action_surface "$ACTIONS_DIR/open-release-pr/action.yml")"
-
   assert_equals "finish-release public surface" "$(
     cat <<'EOF'
 in base-branch false main
@@ -2422,7 +2408,7 @@ test_release_producer_and_environment_preflight() {
 run_version_runners() {
   local dir="$1" action
   assert_succeeds "the version-core library tests pass" bash "$dir/version-core/tests/run.sh"
-  for action in set-workspace-version open-release-pr finish-release verify-release-tag; do
+  for action in set-workspace-version finish-release verify-release-tag; do
     assert_succeeds "the $action action tests pass" bash "$dir/$action/tests/run.sh"
   done
 }
@@ -2432,7 +2418,7 @@ test_version_release_actions() {
   run_version_runners "$ACTIONS_DIR"
   local stub action failed
   stub=$(mktemp -d "$WORK_DIR/version-runners.XXXXXX")
-  for action in version-core set-workspace-version open-release-pr finish-release; do
+  for action in version-core set-workspace-version finish-release; do
     mkdir -p "$stub/$action/tests"
     printf 'exit 0\n' >"$stub/$action/tests/run.sh"
   done

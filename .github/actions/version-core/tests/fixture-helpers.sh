@@ -77,10 +77,6 @@ set -euo pipefail
 #                               status, and $TEST_DIR/run.log has the output
 #   run_action_script <dir> [NAME=value...]
 #                               run_script with SCRIPT
-#   run_open_release_pr <dir> <bump> [NAME=value...]
-#                               run_script with open-release-pr.sh and <bump>,
-#                               cutting on RELEASE_DATE. PRERELEASE,
-#                               BASE_BRANCH and CHANGELOG pass through
 #   run_finish_release <dir> <before> [NAME=value...]
 #                               run_script with finish-release.sh as the run of
 #                               a push to main whose event has the before commit
@@ -372,18 +368,6 @@ run_script() {
 run_action_script() {
   # shellcheck disable=SC2153  # the runner sets SCRIPT
   run_script "$SCRIPT" "$@"
-}
-
-run_open_release_pr() {
-  local dir="$1" bump="$2"
-  shift 2
-  run_script "$ACTIONS_ROOT/open-release-pr/scripts/open-release-pr.sh" "$dir" \
-    EDGEZERO__VERSION__BUMP="$bump" \
-    EDGEZERO__VERSION__PRERELEASE="${PRERELEASE-false}" \
-    EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
-    EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
-    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
-    "$@"
 }
 
 run_finish_release() {
