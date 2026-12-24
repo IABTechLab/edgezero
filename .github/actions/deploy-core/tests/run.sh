@@ -750,7 +750,7 @@ test_workspace_step_scrub() {
   local a p missing
   for a in build-app-cli deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
     package-application-release-fastly require-github-environment set-workspace-version \
-    open-release-pr; do
+    open-release-pr finish-release; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_env_scrub "$p")
     assert_equals "$a: every run: step blanks BASH_ENV and ENV" "" "$missing"
@@ -762,7 +762,7 @@ test_workspace_step_scrub() {
   # needs them; ambient service IDs, endpoints, profiles, and tokens stay inert.
   for a in deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
     package-application-release-fastly require-github-environment set-workspace-version \
-    open-release-pr; do
+    open-release-pr finish-release; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_fastly_env_boundary "$p")
     assert_equals "$a: every run: step replaces all Fastly environment aliases" "" "$missing"
@@ -2310,6 +2310,21 @@ out pr-url
 out version
 EOF
   )" "$(parse_action_surface "$ACTIONS_DIR/open-release-pr/action.yml")"
+
+  assert_equals "finish-release public surface" "$(
+    cat <<'EOF'
+in base-branch false main
+in changelog false CHANGELOG.md
+in create-release false "true"
+in git-user-email false 41898282+github-actions[bot]@users.noreply.github.com
+in git-user-name false github-actions[bot]
+in github-token true none
+out next-version-pr-url
+out tag
+out tag-created
+out version
+EOF
+  )" "$(parse_action_surface "$ACTIONS_DIR/finish-release/action.yml")"
 }
 
 test_fastly_release_action_wiring() {

@@ -26,6 +26,8 @@ set -euo pipefail
 #                               the copy's remote
 #   commit_all <repo> <message> commits every change, even none, with the
 #                               fixture's identity and a fixed date
+#   merge_all <repo> <commit>   merges <commit> into <repo>'s HEAD in a merge
+#                               commit, with commit_all's identity a second later
 #   commit_version <repo> <version> <message>
 #                               sets the workspace version in <repo> with
 #                               SET_VERSION, cutting the changelog on
@@ -66,6 +68,8 @@ set -euo pipefail
 # The fake GitHub, after copy_fixture
 #   serve <METHOD> <url-path-and-query> <status> [body]
 #                               the fake curl's answer
+#   serve_once <METHOD> <url-path-and-query> <status> [body]
+#                               like serve, but for the next such request only
 #   serve_later <METHOD> <url-path-and-query> <status> [body]
 #                               like serve, but the answer only takes effect when
 #                               the command swap_answers prints runs, for
@@ -100,6 +104,12 @@ set -euo pipefail
 #   pushes                      the push lines of the git shim's log
 #
 # Shared assertions
+#   assert_nothing_written <description>
+#                               the last run pushed, posted and patched nothing,
+#                               and the remote has no release/ branch
+#   assert_no_remote_access [description]
+#                               the last run reached neither origin nor the
+#                               GitHub API
 #   logged_with_scoped_key <command>
 #                               succeeds when $TEST_DIR/git.log, the git shim's
 #                               log, has a <command> call and each one carries
@@ -171,6 +181,12 @@ commit_all() {
   GIT_AUTHOR_DATE=2000-01-01T00:00:01Z GIT_COMMITTER_DATE=2000-01-01T00:00:01Z \
     git -C "$1" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
     -c commit.gpgsign=false commit -q --allow-empty -m "$2"
+}
+
+merge_all() {
+  GIT_AUTHOR_DATE=2000-01-01T00:00:02Z GIT_COMMITTER_DATE=2000-01-01T00:00:02Z \
+    git -C "$1" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
+    -c commit.gpgsign=false merge -q --no-ff --no-edit "$2" >/dev/null
 }
 
 commit_version() {
@@ -293,6 +309,10 @@ serve() {
   fake_github_response "$TEST_DIR/canned" "$@"
 }
 
+serve_once() {
+  fake_github_response "$TEST_DIR/canned/once" "$@"
+}
+
 serve_later() {
   fake_github_response "$TEST_DIR/later" "$@"
 }
@@ -367,6 +387,18 @@ pushes() {
 # ---------------------------------------------------------------------------
 # Shared assertions
 # ---------------------------------------------------------------------------
+
+assert_nothing_written() {
+  assert_equals "$1: nothing is pushed" "" "$(pushes)"
+  assert_equals "$1: nothing is posted or patched" "" "$(requests POST)$(requests PATCH)"
+  assert_equals "$1: no release branch exists" "" "$(remote for-each-ref refs/heads/release)"
+}
+
+assert_no_remote_access() {
+  local prefix="${1:+$1: }"
+  assert_equals "${prefix}no remote command runs" "" "$(grep -E '^(ls-remote|fetch|push) ' "$TEST_DIR/git.log" || true)"
+  assert_equals "${prefix}no GitHub request is made" "" "$(cat "$TEST_DIR/gh.log")"
+}
 
 logged_with_scoped_key() {
   local lines

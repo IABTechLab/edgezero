@@ -244,13 +244,6 @@ test_irregular_tags() {
 # Checks before anything is written
 # ---------------------------------------------------------------------------
 
-# Nothing was pushed, posted or patched.
-assert_nothing_written() {
-  assert_equals "$1: nothing is pushed" "" "$(pushes)"
-  assert_equals "$1: nothing is posted or patched" "" "$(requests POST)$(requests PATCH)"
-  assert_equals "$1: no release branch exists" "" "$(remote for-each-ref refs/heads/release)"
-}
-
 test_rejects_bump() {
   section "rejects a bump outside patch, minor and major"
   new_fixture
@@ -258,8 +251,7 @@ test_rejects_bump() {
   release clone 1.1.0
   assert_run_fails "rejects a bump outside patch, minor and major" "input 'bump' must match"
   assert_nothing_written "a bump of 1.1.0"
-  assert_equals "no remote command runs" "" "$(grep -E '^(ls-remote|fetch|push) ' "$TEST_DIR/git.log" || true)"
-  assert_equals "no GitHub request is made" "" "$(cat "$TEST_DIR/gh.log")"
+  assert_no_remote_access
 }
 
 test_rejects_base() {
@@ -407,9 +399,7 @@ test_update_branch() {
   local merged
   git -C "$WORK" fetch -q origin release/v1.1.0
   git -C "$WORK" checkout -q -b update FETCH_HEAD
-  GIT_AUTHOR_DATE=2000-01-01T00:00:02Z GIT_COMMITTER_DATE=2000-01-01T00:00:02Z \
-    git -C "$WORK" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
-    -c commit.gpgsign=false merge -q --no-ff --no-edit main >/dev/null
+  merge_all "$WORK" main
   git -C "$WORK" push -q origin HEAD:refs/heads/release/v1.1.0
   merged=$(git -C "$WORK" rev-parse HEAD)
   git -C "$WORK" checkout -q main

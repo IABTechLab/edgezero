@@ -8,6 +8,9 @@ set -euo pipefail
 # leading "/" plus any query, with every "/" as "_": GET
 # https://host/repos/o/r/pulls?head=o:release/v1 is GET_repos_o_r_pulls?head=o:release_v1.
 #
+# A <key>.status, with its <key>.json, under $FAKE_GH_DIR/once answers the next
+# request for that key only and is then removed.
+#
 # Each request appends "METHOD URL BODY" (no trailing space without a body) to
 # $FAKE_GH_LOG.
 
@@ -60,6 +63,10 @@ resource="${url#*://}"
 resource="${resource#*/}"
 key="${method}_${resource//\//_}"
 canned="${FAKE_GH_DIR:?}/$key"
+once="$FAKE_GH_DIR/once/$key"
+if [[ -f "$once.status" ]]; then
+  canned=$once
+fi
 
 if [[ -f "$canned.exit" ]]; then
   exit "$(cat "$canned.exit")"
@@ -70,5 +77,8 @@ if [[ -f "$canned.status" ]]; then
 fi
 if [[ -n "$output" && -f "$canned.json" ]]; then
   cat "$canned.json" >"$output"
+fi
+if [[ "$canned" == "$once" ]]; then
+  rm -f -- "$once.status" "$once.json"
 fi
 printf '%s' "$status"

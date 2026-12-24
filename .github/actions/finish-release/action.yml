@@ -1,0 +1,84 @@
+name: EdgeZero finish release
+description: On a push to the base branch that set a release or candidate version, tag it, create its GitHub release and open the pull request for the next development version.
+
+inputs:
+  github-token:
+    description: Token that can write contents and pull requests.
+    required: true
+  create-release:
+    description: Create the GitHub release for the tag when none exists.
+    required: false
+    default: "true"
+  base-branch:
+    description: Branch every release and candidate comes from.
+    required: false
+    default: main
+  changelog:
+    description: Changelog the release notes come from, or empty to skip it.
+    required: false
+    default: CHANGELOG.md
+  git-user-name:
+    description: Author name of the next development version commit.
+    required: false
+    default: github-actions[bot]
+  git-user-email:
+    description: Author email of the next development version commit.
+    required: false
+    default: 41898282+github-actions[bot]@users.noreply.github.com
+outputs:
+  version:
+    description: The workspace version of the pushed commit.
+    value: ${{ steps.finish.outputs.version }}
+  tag:
+    description: The release or candidate tag, empty for a development version.
+    value: ${{ steps.finish.outputs.tag }}
+  tag-created:
+    description: Whether this run created the tag, true or false.
+    value: ${{ steps.finish.outputs.tag-created }}
+  next-version-pr-url:
+    description: The URL of the Start development pull request, empty when none is needed.
+    value: ${{ steps.finish.outputs.next-version-pr-url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Finish release
+      id: finish
+      shell: bash
+      env:
+        EDGEZERO__VERSION__CREATE_RELEASE: ${{ inputs.create-release }}
+        EDGEZERO__VERSION__BASE_BRANCH: ${{ inputs.base-branch }}
+        EDGEZERO__VERSION__CHANGELOG: ${{ inputs.changelog }}
+        EDGEZERO__VERSION__GIT_USER_NAME: ${{ inputs.git-user-name }}
+        EDGEZERO__VERSION__GIT_USER_EMAIL: ${{ inputs.git-user-email }}
+        EDGEZERO__GITHUB__API_URL: ${{ github.api_url }}
+        EDGEZERO__GITHUB__REPOSITORY: ${{ github.repository }}
+        EDGEZERO__GITHUB__TOKEN: ${{ inputs.github-token }}
+        BASH_ENV: ""
+        ENV: ""
+        FASTLY_API_TOKEN: ""
+        FASTLY_SERVICE_ID: ""
+        FASTLY_TOKEN: ""
+        FASTLY_KEY: ""
+        FASTLY_API_KEY: ""
+        FASTLY_AUTH_TOKEN: ""
+        FASTLY_API_ENDPOINT: ""
+        FASTLY_ENDPOINT: ""
+        FASTLY_API_URL: ""
+        FASTLY_PROFILE: ""
+        FASTLY_SERVICE_NAME: ""
+        FASTLY_DEBUG: ""
+        FASTLY_DEBUG_MODE: ""
+        FASTLY_CONFIG_FILE: ""
+        FASTLY_CARGO_PROFILE: ""
+        FASTLY_HOME: ""
+        CLOUDFLARE_API_TOKEN: ""
+        CLOUDFLARE_API_KEY: ""
+        CLOUDFLARE_ACCOUNT_ID: ""
+        CLOUDFLARE_EMAIL: ""
+        CF_API_TOKEN: ""
+        CF_API_KEY: ""
+        CF_ACCOUNT_ID: ""
+        SPIN_AUTH_TOKEN: ""
+        FERMYON_TOKEN: ""
+      run: exec "$GITHUB_ACTION_PATH/scripts/finish-release.sh"
