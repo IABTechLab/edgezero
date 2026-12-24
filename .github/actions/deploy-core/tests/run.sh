@@ -13,74 +13,8 @@ readonly ACTIONS_DIR="$REPO_ROOT/.github/actions"
 readonly CORE_SCRIPTS="$ACTIONS_DIR/deploy-core/scripts"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# ---------------------------------------------------------------------------
-# Tiny assertion harness
-# ---------------------------------------------------------------------------
-tests_passed=0
-tests_failed=0
-tests_skipped=0
-
-pass() {
-  tests_passed=$((tests_passed + 1))
-  printf '  \033[32mok\033[0m   %s\n' "$1"
-}
-
-# A test that could NOT run (non-Linux runner, missing yq, a failed `git init`).
-# Counted and reported SEPARATELY from passes, so a green run that silently skipped
-# whole suites is visible rather than masquerading as full coverage.
-skip() {
-  tests_skipped=$((tests_skipped + 1))
-  printf '  \033[33mskip\033[0m %s\n' "$1"
-}
-
-fail() {
-  tests_failed=$((tests_failed + 1))
-  printf '  \033[31mFAIL\033[0m %s\n' "$1" >&2
-}
-
-# assert_succeeds "<description>" <command...>
-assert_succeeds() {
-  local description="$1"
-  shift
-  if "$@" >/dev/null 2>&1; then pass "$description"; else fail "$description"; fi
-}
-
-# assert_fails "<description>" <command...>
-assert_fails() {
-  local description="$1"
-  shift
-  if "$@" >/dev/null 2>&1; then fail "$description (expected non-zero exit)"; else pass "$description"; fi
-}
-
-# assert_fails_with "<description>" "<expected-stderr-substring>" <command...>
-# Asserts the command fails AND fails for the expected REASON. A bare exit-code
-# check can pass by accident when the command would have failed later anyway
-# (e.g. a missing required variable AFTER the scrub check we meant to exercise).
-assert_fails_with() {
-  local description="$1" needle="$2"
-  shift 2
-  local out
-  if out=$("$@" 2>&1); then
-    fail "$description (expected non-zero exit)"
-  elif [[ "$out" == *"$needle"* ]]; then
-    pass "$description"
-  else
-    fail "$description (failed, but not with: $needle)"
-  fi
-}
-
-# assert_equals "<description>" "<expected>" "<actual>"
-assert_equals() {
-  local description="$1" expected="$2" actual="$3"
-  if [[ "$expected" == "$actual" ]]; then
-    pass "$description"
-  else
-    fail "$description"
-    diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
-  fi
-}
-
-section() { printf '\n== %s ==\n' "$1"; }
+# shellcheck source=harness.sh
+source "$ACTIONS_DIR/deploy-core/tests/harness.sh"
 
 # ---------------------------------------------------------------------------
 # validate-inputs.sh — provider-neutral input validation
@@ -957,6 +891,97 @@ test_standalone_loader_ci_tool_exception() {
   assert_equals "action scripts cannot use the exception" "$fixture/action.sh:1:    $approved_command" "$actual"
 }
 
+# ---------------------------------------------------------------------------
+# common.sh github_api and warning
+# ---------------------------------------------------------------------------
+# Calls a common.sh function in a child shell, with the fake curl first on PATH.
+# GH_* variables override the API settings for a single call.
+github_api_env() {
+  # shellcheck disable=SC2016  # "$1" and "$@" expand in the child shell
+  env PATH="$GH_DIR/bin:$PATH" \
+    RUNNER_TEMP="$GH_DIR" \
+    FAKE_GH_DIR="$GH_DIR/canned" \
+    FAKE_GH_LOG="$GH_DIR/log" \
+    EDGEZERO__GITHUB__API_URL="${GH_API_URL-}" \
+    EDGEZERO__GITHUB__REPOSITORY="${GH_REPOSITORY-o/r}" \
+    EDGEZERO__GITHUB__TOKEN="${GH_TOKEN_VALUE-test-token}" \
+    bash -c 'source "$1"; shift; "$@"' _ "$CORE_SCRIPTS/common.sh" "$@"
+}
+
+# Prints the exit status of a github_api call, then what it wrote to stdout.
+github_api_result() {
+  local status=0 body
+  body=$(github_api_env github_api "$@" 2>/dev/null) || status=$?
+  printf '%s %s' "$status" "$body"
+}
+
+canned_response() {
+  local key="$1" status="$2" body="$3"
+  printf '%s' "$status" >"$GH_DIR/canned/$key.status"
+  printf '%s\n' "$body" >"$GH_DIR/canned/$key.json"
+}
+
+test_github_api() {
+  section "github_api"
+  local GH_DIR
+  GH_DIR=$(mktemp -d "$WORK_DIR/github-api.XXXXXX")
+  mkdir -p "$GH_DIR/bin" "$GH_DIR/canned"
+  ln -s "$ACTIONS_DIR/deploy-core/tests/fake-github-curl.sh" "$GH_DIR/bin/curl"
+  : >"$GH_DIR/log"
+
+  # A fake that PATH lookup skips would let these calls reach the real API.
+  if [[ ! -x "$GH_DIR/bin/curl" ]]; then
+    fail "the fake curl is executable"
+    return
+  fi
+
+  canned_response GET_repos_o_r_found 200 '{"name":"found"}'
+  canned_response GET_repos_o_r_gone 404 '{"message":"Not Found"}'
+  canned_response GET_repos_o_r_rejected 422 '{"message":"Unprocessable"}'
+  canned_response GET_repos_o_r_denied 403 '{"message":"Forbidden"}'
+  canned_response POST_repos_o_r_pulls 201 '{"number":1}'
+  printf '7' >"$GH_DIR/canned/GET_repos_o_r_down.exit"
+
+  assert_equals "200 prints the body and returns 0" \
+    '0 {"name":"found"}' "$(github_api_result GET found)"
+  assert_equals "404 returns 4" \
+    '4 {"message":"Not Found"}' "$(github_api_result GET gone)"
+  assert_equals "422 returns 5" \
+    '5 {"message":"Unprocessable"}' "$(github_api_result GET rejected)"
+  assert_fails_with "403 fails naming the status" \
+    "::error::GitHub API GET denied failed with HTTP 403" \
+    github_api_env github_api GET denied
+  assert_fails_with "a curl exit of 7 fails" \
+    "::error::GitHub API GET down failed: curl exited 7" \
+    github_api_env github_api GET down
+
+  : >"$GH_DIR/log"
+  printf '{"title":"Release"}' >"$GH_DIR/body.json"
+  local posted
+  posted=$(github_api_result POST pulls "$GH_DIR/body.json")
+  assert_equals "POST sends the body file" \
+    $'0 {"number":1}\nPOST https://api.github.com/repos/o/r/pulls {"title":"Release"}' \
+    "$posted"$'\n'"$(grep '^POST ' "$GH_DIR/log")"
+  assert_equals "the token goes only to standard input" \
+    "" "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$GH_DIR/log" || true)"
+
+  : >"$GH_DIR/log"
+  GH_TOKEN_VALUE=$'bad\nInjected: header' assert_fails_with \
+    "a line-breaking token fails" "github-token must be non-empty and contain no line breaks" \
+    github_api_env github_api GET found
+  GH_REPOSITORY='o/r/extra' assert_fails_with \
+    "a bad repository fails" "repository must use owner/name form" \
+    github_api_env github_api GET found
+  GH_API_URL='http://api.github.test' assert_fails_with \
+    "a non-https API URL fails" "api-url must be an https URL" \
+    github_api_env github_api GET found
+  assert_equals "a line-breaking token, a bad repository or a non-https API URL fails before curl runs" \
+    "" "$(cat "$GH_DIR/log")"
+
+  assert_equals "warning escapes like notice" \
+    '::warning::a%0Ab' "$(github_api_env warning $'a\nb' 2>&1 >/dev/null)"
+}
+
 test_no_inline_action_scripts() {
   section "actions use script files, never inline run:"
   # Every composite `run:` must invoke a `.sh` file — no inline shell in YAML, which
@@ -967,6 +992,11 @@ test_no_inline_action_scripts() {
     bad=$(grep -nE '^[[:space:]]*run:' "$p" | grep -vF '.sh' || true)
     assert_equals "$(basename "$(dirname "$p")"): every run: invokes a .sh script" "" "$bad"
   done
+
+  # shellcheck disable=SC2016  # a literal expression opener, never expanded
+  bad=$(grep -nE '^[[:space:]]*run:.*\$\{\{' "$ACTIONS_DIR"/*/action.yml || true)
+  # shellcheck disable=SC2016
+  assert_equals 'no action run: line contains ${{' "" "$bad"
 
   local embedded_language=py"thon" heredoc_marker=P"Y"
   local embedded_python_pattern="${embedded_language}3 .*<<|${embedded_language} .*<<|<<'?${heredoc_marker}'?"
@@ -3861,6 +3891,7 @@ main() {
   test_standalone_loader_ci_tool_exception
   test_deploy_args_prepend
   test_lifecycle_helpers
+  test_github_api
   test_capture_previous
   test_versions_json_pins_official_release
   test_install_fastly_checksum
@@ -3889,8 +3920,7 @@ main() {
   test_workflow_duplicate_env_keys
   test_action_pin_gate
 
-  printf '\nPassed: %d  Failed: %d  Skipped: %d\n' "$tests_passed" "$tests_failed" "$tests_skipped"
-  [[ "$tests_failed" -eq 0 ]]
+  finish_tests
 }
 
 main "$@"
