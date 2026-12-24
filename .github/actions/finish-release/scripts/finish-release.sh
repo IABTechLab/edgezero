@@ -40,7 +40,7 @@ finish() {
 }
 
 # accept_open_pr <what happened>: another run may have opened the bump PR first.
-# shellcheck disable=SC2317  # vc_push_or_recover and vc_open_pr_or_recover call it
+# shellcheck disable=SC2317,SC2329  # vc_push_or_recover and vc_open_pr_or_recover call it
 accept_open_pr() {
   local open
   open=$(vc_find_open_pr "$branch" "$base") || exit

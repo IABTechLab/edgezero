@@ -67,7 +67,7 @@ finish_current() {
 # recover <what happened>: reads the branch, the base tip and the PR again, and
 # accepts a PR that is now current. Anything else stays as it is for the next
 # run to rebuild.
-# shellcheck disable=SC2317  # vc_push_or_recover and vc_open_pr_or_recover call it
+# shellcheck disable=SC2317,SC2329  # vc_push_or_recover and vc_open_pr_or_recover call it
 recover() {
   local branch_sha base_tip open number url
   branch_sha=$(vc_remote_ref_sha "refs/heads/$branch") || exit
