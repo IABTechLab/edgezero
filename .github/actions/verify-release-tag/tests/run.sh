@@ -85,6 +85,9 @@ test_rejected_tags() {
   rejects_tag v1.1.0-rc-axum.1
   rejects_tag ts-axum-rc-20261111
   rejects_tag 1.1.0
+  new_tree 1.1.0
+  verify ""
+  assert_run_fails "fails an empty tag" "missing required input 'tag'"
 }
 
 test_unreadable_manifest() {
