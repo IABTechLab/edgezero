@@ -44,8 +44,9 @@ set_version() {
 
 commit_fixture() {
   git -C "$WORK" add -A
-  git -C "$WORK" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
-    -c commit.gpgsign=false commit -qm edit
+  GIT_AUTHOR_DATE=2000-01-01T00:00:01Z GIT_COMMITTER_DATE=2000-01-01T00:00:01Z \
+    git -C "$WORK" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
+    -c commit.gpgsign=false commit -q --allow-empty -m edit
 }
 
 # replace_line <file> <old> <new>: replaces the first line equal to <old>.
@@ -109,9 +110,18 @@ test_candidate_version() {
   assert_equals "a candidate leaves the changelog alone" "$VERSION_FILES" "$(changed_files)"
 }
 
+rejects_unsupported_forms() {
+  ! set_version 1.1 && ! set_version 1.1.0-rc-axum.1 && [[ -z "$(tree_status)" ]]
+}
+
+fails_twice_on_collision() {
+  ! set_version 1.2.0 && ! set_version 1.2.0 && [[ -z "$(tree_status)" ]]
+}
+
 test_rejected_versions() {
   section "rejected versions"
   new_fixture
+  assert_succeeds "rejects 1.1 and 1.1.0-rc-axum.1" rejects_unsupported_forms
   local version
   for version in 1.1 1.1.0-rc-axum.1; do
     assert_fails_with "rejects $version" "is not a release, development or candidate version" \
@@ -131,6 +141,8 @@ test_heading_collision() {
   new_fixture
   replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' '## [1.2.0] - 2026-01-01'
   commit_fixture
+  assert_succeeds "a heading collision fails twice and leaves the tree unchanged" \
+    fails_twice_on_collision
   local run
   for run in first second; do
     assert_fails_with "a heading collision fails on the $run run" "already has ## [1.2.0]" \
