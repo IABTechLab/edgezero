@@ -19,6 +19,9 @@ source "$VERSION_CORE_DIR/../../deploy-core/scripts/common.sh"
 readonly VC_RELEASE_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 readonly VC_DEV_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev$'
 readonly VC_CANDIDATE_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.([1-9][0-9]*)$'
+# A base branch name also goes into a GitHub API query.
+# shellcheck disable=SC2034  # the action scripts validate their input with it
+readonly VC_BRANCH_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
 readonly VC_UNRELEASED_LINK_PATTERN='^\[Unreleased\]:[[:space:]]*([^[:space:]]+)/compare/([^[:space:]]+)\.\.\.HEAD[[:space:]]*$'
 
 # ── Versions ──────────────────────────────────────────────────────────────────
@@ -480,6 +483,25 @@ vc_manifest_at_ref() {
   vc_file_at_ref "$1" Cargo.toml
 }
 
+# vc_changelog_section_at_ref <ref> <changelog> <heading>: vc_changelog_section
+# of <changelog> as <ref> has it on origin.
+vc_changelog_section_at_ref() {
+  vc_file_at_ref "$1" "$2" | vc_changelog_section - "$3"
+}
+
+# vc_branch_tip_version <branch>: prints the SHA of <branch>'s tip on origin and
+# the workspace version in Cargo.toml there, separated by a space. A caller that
+# builds on the tip uses that SHA, so it builds on the version it checked.
+vc_branch_tip_version() {
+  local branch="$1" sha manifest version
+  sha=$(vc_remote_ref_sha "refs/heads/$branch") || exit
+  [[ -n "$sha" ]] || fail "origin has no branch $branch"
+  manifest=$(vc_manifest_at_ref "$sha") || exit
+  version=$(vc_read_workspace_version <<<"$manifest") ||
+    fail "Cargo.toml on $branch has no version under [workspace.package]"
+  printf '%s %s\n' "$sha" "$version"
+}
+
 # `git rev-list --parents` shows no parent for a commit fetched with --depth 1,
 # but the commit object still names them.
 vc_commit_parents() {
@@ -590,6 +612,25 @@ vc_update_pr_body() {
 
 # ── Setting the version ───────────────────────────────────────────────────────
 
+# Fails unless the current directory is the root of a work tree whose tracked
+# files match HEAD, because a commit made there with `commit -a` takes every
+# change to a tracked file. Only status 1 from git diff means changes; any
+# other failure exits with git's status.
+vc_require_clean_root() {
+  local top status=0
+  require_cmd git
+  top=$(git rev-parse --show-toplevel 2>/dev/null) ||
+    fail "not inside a git work tree; run from the repository root of a checkout"
+  [[ "$(canonical_path "$top")" == "$(canonical_path .)" ]] ||
+    fail "run from the repository root of the checkout, $top"
+  git diff --quiet HEAD -- || status=$?
+  case "$status" in
+    0) ;;
+    1) fail "the checkout has changes to tracked files; run from a clean checkout" ;;
+    *) fail_with "$status" "could not compare the checkout with HEAD (git exited $status)" ;;
+  esac
+}
+
 # Runs set-workspace-version as a child without the token or the caller's
 # GitHub file commands, so its `version` output cannot replace the caller's. Its
 # standard output goes to standard error, so none of it reaches a caller that
@@ -599,4 +640,15 @@ vc_run_set_workspace_version() {
     -u EDGEZERO__GITHUB__TOKEN \
     "$VERSION_CORE_DIR/../../set-workspace-version/scripts/set-workspace-version.sh" "$1" >&2 ||
     fail "could not set the workspace version to $1"
+}
+
+# vc_commit_version <base> <SHA> <version> <message> <author name> <author email>:
+# checks out <SHA>, the tip of <base>, detached, sets the workspace version to
+# <version> and commits every change as <message>. The caller pushes HEAD.
+vc_commit_version() {
+  local base="$1" sha="$2" version="$3" message="$4" name="$5" email="$6"
+  git checkout -q --detach "$sha" || fail "could not check out $base at $sha"
+  vc_run_set_workspace_version "$version"
+  git -c user.name="$name" -c user.email="$email" commit -q -a -m "$message" ||
+    fail "could not commit $message"
 }

@@ -9,8 +9,7 @@ set -euo pipefail
 TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-version-core-test.XXXXXX")
-REAL_GIT=$(command -v git)
-readonly TESTS_DIR ACTION_DIR WORK_DIR REAL_GIT
+readonly TESTS_DIR ACTION_DIR WORK_DIR
 readonly LIB="$ACTION_DIR/scripts/version-lib.sh"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
@@ -21,21 +20,10 @@ source "$ACTION_DIR/../deploy-core/tests/harness.sh"
 # shellcheck source=fixture-helpers.sh
 source "$TESTS_DIR/fixture-helpers.sh"
 
-readonly TOKEN='test-token-9f2c'
-# base64 of x-access-token:test-token-9f2c
-readonly ENCODED_TOKEN='eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbi05ZjJj'
-readonly REPOSITORY='example/application'
-readonly SERVER_URL='https://github.example'
-readonly PULLS='repos/example/application/pulls'
-readonly PR_URL='https://github.example/example/application/pull'
 readonly BIN="$WORK_DIR/bin"
 
 link_fake_github_curl "$BIN"
-ln -s "$TESTS_DIR/git-shim.sh" "$BIN/git"
-if [[ ! -x "$BIN/git" ]]; then
-  fail "the git shim is executable"
-  exit 1
-fi
+link_git_shim "$BIN"
 
 build_fixture_template
 

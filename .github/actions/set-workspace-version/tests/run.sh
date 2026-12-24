@@ -183,14 +183,9 @@ test_release_date() {
 
 test_action_wiring() {
   section "action environment wiring"
-  local file="$ACTION_DIR/action.yml" wiring name
-  wiring=$(sed -n 's/^ *\(EDGEZERO__VERSION__[A-Z_]*\): *\(.*\)$/\1 \2/p' "$file")
-  assert_equals "each input maps to its variable" \
-    $'EDGEZERO__VERSION__VERSION ${{ inputs.version }}\nEDGEZERO__VERSION__CHANGELOG ${{ inputs.changelog }}' \
-    "$wiring"
-  while read -r name _; do
-    assert_succeeds "the script reads $name" grep -qE "[$][{]${name}[^A-Z0-9_]" "$SCRIPT"
-  done <<<"$wiring"
+  # shellcheck disable=SC2016  # GitHub expressions, never expanded
+  assert_version_wiring "$ACTION_DIR/action.yml" "$SCRIPT" \
+    $'EDGEZERO__VERSION__VERSION ${{ inputs.version }}\nEDGEZERO__VERSION__CHANGELOG ${{ inputs.changelog }}'
 }
 
 test_action_environment() {

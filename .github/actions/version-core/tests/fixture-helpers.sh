@@ -3,10 +3,22 @@ set -euo pipefail
 
 # Sourced helpers for runners that test against the release version fixture.
 # The runner sources deploy-core's harness.sh first and sets WORK_DIR, its
-# scratch directory, before calling them. The pull request and git log helpers
-# also read the runner's REPOSITORY, PR_URL and SERVER_URL.
+# scratch directory, before calling them. Some helpers also read the runner's
+# BIN, the directory with the fake curl and the git shim, SCRIPT, the action
+# script under test, LIB, version-lib.sh, and SET_VERSION,
+# set-workspace-version.sh.
 #
+# Constants: TOKEN and ENCODED_TOKEN, the base64 header value git sends for it;
+# REPOSITORY, SERVER_URL, API_URL, PULLS and PR_URL, the GitHub the fakes
+# stand for; RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the
+# fixture changelog's one [Unreleased] entry; REAL_GIT, the git the shim runs.
+#
+# The fixture
 #   build_fixture_template      builds the fixture once, at $WORK_DIR/template
+#   build_dev_template          build_fixture_template, then the template's
+#                               main moves to 1.0.2-dev in a commit on top of
+#                               the seed commit, which gets the tag v1.0.1;
+#                               returns 1 after counting a failure
 #   copy_fixture [name]         copies the template to $TEST_DIR/<name> (default
 #                               "fixture") and sets TEST_DIR, a new directory
 #                               under WORK_DIR for the test's logs, FIXTURE, the
@@ -14,6 +26,12 @@ set -euo pipefail
 #                               the copy's remote
 #   commit_all <repo> <message> commits every change, even none, with the
 #                               fixture's identity and a fixed date
+#   commit_version <repo> <version> <message>
+#                               sets the workspace version in <repo> with
+#                               SET_VERSION, cutting the changelog on
+#                               RELEASE_DATE for a release, and commit_all
+#   set_main_version <version>  pushes a commit from WORK that sets main's
+#                               workspace version; counts a failure
 #   replace_line <file> <old> <new>
 #                               replaces the first line equal to <old>; a \n in
 #                               <new> starts another line; fails on no match
@@ -22,22 +40,121 @@ set -euo pipefail
 #                               with --depth 1 and no tags
 #   assert_shallow <dir> [description]
 #                               asserts that <dir> is a shallow clone
+#   new_clone <name>            shallow_clone, then assert_shallow
+#   link_git_shim <bin>         links git-shim.sh into <bin> as git; returns 1
+#                               after counting a failure when it is not
+#                               executable
+#
+# Running an action
+#   run_action_script <dir> [NAME=value...]
+#                               runs SCRIPT from <dir> with BIN first on PATH,
+#                               the fakes' logs and canned answers under
+#                               TEST_DIR, empty step output and summary files at
+#                               $TEST_DIR/output and $TEST_DIR/summary, the
+#                               GitHub settings above, and each NAME=value.
+#                               BEFORE_PUSH becomes the shim's
+#                               FAKE_GIT_BEFORE_PUSH. RUN_STATUS is the exit
+#                               status, and $TEST_DIR/run.log has the output
+#   show_run_log                prints run.log indented on standard error
+#   assert_run_succeeds <description>
+#   assert_run_fails <description> <needle>...
+#                               the last run failed, and its output contains
+#                               every needle
+#   output_value <name>         the value the last run wrote for output <name>
+#   reset_logs                  empties the git shim's and the fake curl's logs
+#
+# The fake GitHub, after copy_fixture
+#   serve <METHOD> <url-path-and-query> <status> [body]
+#                               the fake curl's answer
+#   serve_later <METHOD> <url-path-and-query> <status> [body]
+#                               like serve, but the answer only takes effect when
+#                               the command swap_answers prints runs, for
+#                               example as BEFORE_PUSH
+#   swap_answers                prints that command
+#   pr_lookup <branch>          the pulls query that finds an open PR from
+#                               <branch>
+#   serve_new_pr_from <branch>  no PR is open from <branch>, and opening one
+#                               gives PR 9
+#   serve_open_pr_from <branch> <number>
+#                               PR <number> is open from <branch>, and its body
+#                               can be written
+#   requests <METHOD> [url-path]
+#                               the logged requests whose URL starts with
+#                               <url-path>
+#   request_json <METHOD> <url-path-and-query>
+#                               the JSON sent with each request to exactly that
+#                               URL
+#   request_bodies <METHOD> <url-path-and-query>
+#                               the .body of each of those
 #   pull_json <number> <head ref> [head repository]
 #                               a pull request in the shape GitHub returns, at
 #                               $PR_URL/<number>, from REPOSITORY by default
+#
+# The copy's remote
+#   remote <git arguments...>   git in the copy's bare remote
+#   remote_sha <ref>            the SHA of <ref>, or nothing when it is absent
+#   parents <ref>               the parents of <ref>, space-separated
+#   remote_version <ref>        the workspace version in Cargo.toml at <ref>
+#   remote_section <ref> <heading>
+#                               that changelog section at <ref>
+#   pushes                      the push lines of the git shim's log
+#
+# Shared assertions
 #   logged_with_scoped_key <command>
 #                               succeeds when $TEST_DIR/git.log, the git shim's
 #                               log, has a <command> call and each one carries
 #                               http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0
+#   assert_token_hygiene <clone>
+#                               after a run from <clone>, neither log has the
+#                               token in an argument, its .git/config has no
+#                               header or token, and ls-remote, fetch and push
+#                               each carried the scoped header
+#   assert_version_wiring <action.yml> <script> <expected>
+#                               the action's EDGEZERO__VERSION__ variables and
+#                               their values, one "NAME value" per line, equal
+#                               <expected>, and <script> reads each variable
+#   assert_github_wiring <action.yml>
+#                               the action's EDGEZERO__GITHUB__ variables come
+#                               from the run and the github-token input
 
 FIXTURE_HELPERS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-readonly FIXTURE_HELPERS_DIR
+REAL_GIT=$(command -v git)
+readonly FIXTURE_HELPERS_DIR REAL_GIT
+readonly TOKEN='test-token-9f2c'
+# base64 of x-access-token:test-token-9f2c
+readonly ENCODED_TOKEN='eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbi05ZjJj'
+readonly REPOSITORY='example/application'
+readonly SERVER_URL='https://github.example'
+readonly API_URL='https://api.github.test'
+readonly PULLS='repos/example/application/pulls'
+readonly PR_URL='https://github.example/example/application/pull'
+# shellcheck disable=SC2034  # for the runners
+readonly FIRST_ENTRY='- Add the example entry.'
+# Not readonly: a runner can override it for one call.
+RELEASE_DATE='2030-02-03'
 TEST_DIR=""
 FIXTURE=""
 WORK=""
+RUN_STATUS=0
+
+# ---------------------------------------------------------------------------
+# The fixture
+# ---------------------------------------------------------------------------
 
 build_fixture_template() {
   "$FIXTURE_HELPERS_DIR/make-fixture.sh" "$WORK_DIR/template"
+}
+
+build_dev_template() {
+  local work="$WORK_DIR/template/work"
+  build_fixture_template
+  if ! { commit_version "$work" 1.0.2-dev "Start 1.0.2 development" &&
+    git -C "$work" tag v1.0.1 HEAD~1 &&
+    git -C "$work" push -q origin main v1.0.1; } >"$WORK_DIR/template.log" 2>&1; then
+    cat "$WORK_DIR/template.log" >&2
+    fail "the fixture's main moves to 1.0.2-dev"
+    return 1
+  fi
 }
 
 copy_fixture() {
@@ -54,6 +171,19 @@ commit_all() {
   GIT_AUTHOR_DATE=2000-01-01T00:00:01Z GIT_COMMITTER_DATE=2000-01-01T00:00:01Z \
     git -C "$1" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
     -c commit.gpgsign=false commit -q --allow-empty -m "$2"
+}
+
+commit_version() {
+  (cd -- "$1" && EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" "$SET_VERSION" "$2") &&
+    commit_all "$1" "$3"
+}
+
+set_main_version() {
+  if ! { commit_version "$WORK" "$1" "Set version $1" && git -C "$WORK" push -q origin main; } \
+    >"$TEST_DIR/set-version.log" 2>&1; then
+    cat "$TEST_DIR/set-version.log" >&2
+    fail "main moves to $1"
+  fi
 }
 
 replace_line() {
@@ -76,13 +206,204 @@ assert_shallow() {
   assert_equals "${2:-the clone is shallow}" true "$(git -C "$1" rev-parse --is-shallow-repository)"
 }
 
+new_clone() {
+  shallow_clone "$1"
+  assert_shallow "$FIXTURE/$1" "the $1 clone is shallow"
+}
+
+link_git_shim() {
+  ln -s "$FIXTURE_HELPERS_DIR/git-shim.sh" "$1/git"
+  if [[ ! -x "$1/git" ]]; then
+    fail "the git shim is executable"
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Running an action
+# ---------------------------------------------------------------------------
+
+run_action_script() {
+  local dir="$1"
+  shift
+  : >"$TEST_DIR/output"
+  : >"$TEST_DIR/summary"
+  RUN_STATUS=0
+  (cd -- "$dir" && env PATH="$BIN:$PATH" \
+    FAKE_GIT_REAL="$REAL_GIT" \
+    FAKE_GIT_LOG="$TEST_DIR/git.log" \
+    FAKE_GIT_BEFORE_PUSH="${BEFORE_PUSH-}" \
+    FAKE_GH_DIR="$TEST_DIR/canned" \
+    FAKE_GH_LOG="$TEST_DIR/gh.log" \
+    RUNNER_TEMP="$TEST_DIR" \
+    GITHUB_SERVER_URL="$SERVER_URL" \
+    GITHUB_OUTPUT="$TEST_DIR/output" \
+    GITHUB_STEP_SUMMARY="$TEST_DIR/summary" \
+    EDGEZERO__GITHUB__API_URL="$API_URL" \
+    EDGEZERO__GITHUB__REPOSITORY="$REPOSITORY" \
+    EDGEZERO__GITHUB__TOKEN="$TOKEN" \
+    "$@" \
+    "$SCRIPT") >"$TEST_DIR/run.log" 2>&1 || RUN_STATUS=$?
+}
+
+show_run_log() {
+  sed 's/^/      /' "$TEST_DIR/run.log" >&2
+}
+
+assert_run_succeeds() {
+  if ((RUN_STATUS == 0)); then
+    pass "$1"
+  else
+    fail "$1 (exit $RUN_STATUS)"
+    show_run_log
+  fi
+}
+
+assert_run_fails() {
+  local description="$1" needle
+  shift
+  if ((RUN_STATUS == 0)); then
+    fail "$description (expected non-zero exit)"
+    return
+  fi
+  for needle in "$@"; do
+    if ! grep -qF -- "$needle" "$TEST_DIR/run.log"; then
+      fail "$description (failed, but not with: $needle)"
+      show_run_log
+      return
+    fi
+  done
+  pass "$description"
+}
+
+output_value() {
+  awk -v name="$1" 'index($0, name "=") == 1 { print substr($0, length(name) + 2) }' "$TEST_DIR/output"
+}
+
+reset_logs() {
+  : >"$TEST_DIR/git.log"
+  : >"$TEST_DIR/gh.log"
+}
+
+# ---------------------------------------------------------------------------
+# The fake GitHub
+# ---------------------------------------------------------------------------
+
+serve() {
+  fake_github_response "$TEST_DIR/canned" "$@"
+}
+
+serve_later() {
+  fake_github_response "$TEST_DIR/later" "$@"
+}
+
+swap_answers() {
+  printf "cp -R '%s/later/.' '%s/canned/'" "$TEST_DIR" "$TEST_DIR"
+}
+
+pr_lookup() {
+  printf '%s?state=open&head=%s:%s' "$PULLS" "${REPOSITORY%%/*}" "$1"
+}
+
+serve_new_pr_from() {
+  serve GET "$(pr_lookup "$1")" 200 '[]'
+  serve POST "$PULLS" 201 "$(pull_json 9 "$1")"
+}
+
+serve_open_pr_from() {
+  serve GET "$(pr_lookup "$1")" 200 "[$(pull_json "$2" "$1")]"
+  serve PATCH "$PULLS/$2" 200 "$(pull_json "$2" "$1")"
+}
+
+requests() {
+  awk -v prefix="$1 $API_URL/${2-}" 'index($0, prefix) == 1' "$TEST_DIR/gh.log"
+}
+
+request_json() {
+  awk -v prefix="$1 $API_URL/$2 " 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1) }' \
+    "$TEST_DIR/gh.log"
+}
+
+request_bodies() {
+  request_json "$@" | jq -r '.body'
+}
+
 pull_json() {
   jq -nc --argjson number "$1" --arg ref "$2" --arg repository "${3:-$REPOSITORY}" --arg url "$PR_URL/$1" \
     '{number: $number, html_url: $url, head: {ref: $ref, repo: {full_name: $repository}}}'
 }
 
+# ---------------------------------------------------------------------------
+# The copy's remote
+# ---------------------------------------------------------------------------
+
+remote() {
+  git -C "$FIXTURE/remote.git" "$@"
+}
+
+remote_sha() {
+  remote rev-parse -q --verify "$1" || true
+}
+
+parents() {
+  remote rev-list --parents -n 1 "$1" -- 2>/dev/null | cut -s -d' ' -f2-
+}
+
+remote_version() {
+  # shellcheck disable=SC2016  # "$1" expands in the child shell
+  remote show "$1:Cargo.toml" | bash -c 'source "$1"; vc_read_workspace_version' _ "$LIB"
+}
+
+remote_section() {
+  remote show "$1:CHANGELOG.md" >"$TEST_DIR/changelog.at-ref"
+  # shellcheck disable=SC2016  # "$1" and "$@" expand in the child shell
+  bash -c 'source "$1"; vc_changelog_section "$2" "$3"' _ "$LIB" "$TEST_DIR/changelog.at-ref" "$2"
+}
+
+pushes() {
+  grep '^push ' "$TEST_DIR/git.log" || true
+}
+
+# ---------------------------------------------------------------------------
+# Shared assertions
+# ---------------------------------------------------------------------------
+
 logged_with_scoped_key() {
   local lines
   lines=$(grep "^$1 " "$TEST_DIR/git.log") || return 1
   ! grep -qvF -- " GIT_CONFIG_KEY_0=http.$SERVER_URL/.extraheader" <<<"$lines"
+}
+
+assert_token_hygiene() {
+  local clone="$1" command
+  assert_equals "the token stays out of arguments and .git/config: no ARGV-LEAK in the git log" "" \
+    "$(grep -x ARGV-LEAK "$TEST_DIR/git.log" || true)"
+  assert_equals "the fake curl log has no ARGV-LEAK or NO-AUTH" "" \
+    "$(grep -xE 'ARGV-LEAK|NO-AUTH' "$TEST_DIR/gh.log" || true)"
+  assert_equals "git config --get-regexp extraheader prints nothing" "" \
+    "$(git -C "$clone" config --get-regexp extraheader || true)"
+  assert_fails "the token is not in .git/config" \
+    grep -qF -e "$TOKEN" -e "$ENCODED_TOKEN" "$clone/.git/config"
+  for command in ls-remote fetch push; do
+    assert_succeeds "$command carries http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0" \
+      logged_with_scoped_key "$command"
+  done
+}
+
+assert_version_wiring() {
+  local wiring name
+  wiring=$(sed -n 's/^ *\(EDGEZERO__VERSION__[A-Z_]*\): *\(.*\)$/\1 \2/p' "$1")
+  assert_equals "each input maps to its variable" "$3" "$wiring"
+  while read -r name _; do
+    assert_succeeds "the script reads $name" grep -qE "[$][{]${name}[^A-Z0-9_]" "$2"
+  done <<<"$wiring"
+}
+
+assert_github_wiring() {
+  # shellcheck disable=SC2016  # GitHub expressions, never expanded
+  assert_equals "the GitHub settings come from the run and the token input" \
+    'EDGEZERO__GITHUB__API_URL ${{ github.api_url }}
+EDGEZERO__GITHUB__REPOSITORY ${{ github.repository }}
+EDGEZERO__GITHUB__TOKEN ${{ inputs.github-token }}' \
+    "$(sed -n 's/^ *\(EDGEZERO__GITHUB__[A-Z_]*\): *\(.*\)$/\1 \2/p' "$1")"
 }

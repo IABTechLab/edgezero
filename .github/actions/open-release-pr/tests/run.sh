@@ -11,10 +11,10 @@ ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
 CORE_DIR=$(cd -- "$ACTION_DIR/../version-core" && pwd)
 SET_VERSION_DIR=$(cd -- "$ACTION_DIR/../set-workspace-version" && pwd)
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-open-release-pr-test.XXXXXX")
-REAL_GIT=$(command -v git)
-readonly TESTS_DIR ACTION_DIR CORE_DIR SET_VERSION_DIR WORK_DIR REAL_GIT
+readonly TESTS_DIR ACTION_DIR CORE_DIR SET_VERSION_DIR WORK_DIR
 readonly SCRIPT="$ACTION_DIR/scripts/open-release-pr.sh"
 readonly SET_VERSION="$SET_VERSION_DIR/scripts/set-workspace-version.sh"
+# shellcheck disable=SC2034  # fixture-helpers.sh reads it
 readonly LIB="$CORE_DIR/scripts/version-lib.sh"
 readonly BIN="$WORK_DIR/bin"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
@@ -32,42 +32,11 @@ source "$ACTION_DIR/../deploy-core/tests/harness.sh"
 # shellcheck source=../../version-core/tests/fixture-helpers.sh
 source "$CORE_DIR/tests/fixture-helpers.sh"
 
-readonly TOKEN='test-token-9f2c'
-# base64 of x-access-token:test-token-9f2c
-readonly ENCODED_TOKEN='eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbi05ZjJj'
-readonly REPOSITORY='example/application'
-readonly SERVER_URL='https://github.example'
-readonly API_URL='https://api.github.test'
-readonly PULLS='repos/example/application/pulls'
-readonly PR_URL='https://github.example/example/application/pull'
-readonly RELEASE_DATE='2030-02-03'
-readonly FIRST_ENTRY='- Add the example entry.'
 readonly SECOND_ENTRY='- Add the second entry.'
 
 link_fake_github_curl "$BIN"
-ln -s "$CORE_DIR/tests/git-shim.sh" "$BIN/git"
-if [[ ! -x "$BIN/git" ]]; then
-  fail "the git shim is executable"
-  exit 1
-fi
-
-# The fixture's main moves to 1.0.2-dev in a commit on top of the seed commit,
-# which gets the tag v1.0.1. The changelog keeps the fixture's one entry under
-# [Unreleased].
-prepare_template() {
-  local work="$WORK_DIR/template/work"
-  (cd -- "$work" && EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" "$SET_VERSION" 1.0.2-dev) &&
-    commit_all "$work" "Start 1.0.2 development" &&
-    git -C "$work" tag v1.0.1 HEAD~1 &&
-    git -C "$work" push -q origin main v1.0.1
-}
-
-build_fixture_template
-if ! prepare_template >"$WORK_DIR/template.log" 2>&1; then
-  cat "$WORK_DIR/template.log" >&2
-  fail "the fixture's main moves to 1.0.2-dev"
-  exit 1
-fi
+link_git_shim "$BIN"
+build_dev_template
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -80,41 +49,18 @@ new_fixture() {
   serve GET "$PULLS?state=open&base=main&per_page=100&page=1" 200 '[]'
 }
 
-reset_logs() {
-  # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
-  : >"$TEST_DIR/git.log"
-  : >"$TEST_DIR/gh.log"
-}
-
-# serve <METHOD> <url-path-and-query> <status> [body]: the fake curl's answer.
-serve() {
-  fake_github_response "$TEST_DIR/canned" "$@"
-}
-
-# serve_later: like serve, but the answer only takes effect when BEFORE_PUSH
-# runs $SWAP_ANSWERS, so the action's lookups before and after its push differ.
-serve_later() {
-  fake_github_response "$TEST_DIR/later" "$@"
-}
-
-swap_answers() {
-  printf "cp -R '%s/later/.' '%s/canned/'" "$TEST_DIR" "$TEST_DIR"
-}
-
 head_lookup() {
-  printf '%s?state=open&head=example:release/v%s' "$PULLS" "$1"
+  pr_lookup "release/v$1"
 }
 
 # serve_new_pr <version>: no PR is open from release/v<version>, and opening one gives PR 9.
 serve_new_pr() {
-  serve GET "$(head_lookup "$1")" 200 '[]'
-  serve POST "$PULLS" 201 "$(pull_json 9 "release/v$1")"
+  serve_new_pr_from "release/v$1"
 }
 
 # serve_open_pr <version> <number>: PR <number> is open from release/v<version>.
 serve_open_pr() {
-  serve GET "$(head_lookup "$1")" 200 "[$(pull_json "$2" "release/v$1")]"
-  serve PATCH "$PULLS/$2" 200 "$(pull_json "$2" "release/v$1")"
+  serve_open_pr_from "release/v$1" "$2"
 }
 
 # release <clone> <bump>: makes $FIXTURE/<clone> a shallow clone of the
@@ -124,130 +70,16 @@ release() {
   run_action "$FIXTURE/$1" "$2"
 }
 
-new_clone() {
-  shallow_clone "$1"
-  assert_shallow "$FIXTURE/$1" "the $1 clone is shallow"
-}
-
 # run_action <dir> <bump>: runs the action from <dir>. PRERELEASE, CHANGELOG,
 # BASE_BRANCH and BEFORE_PUSH pass through. RUN_STATUS is its exit status,
 # and $TEST_DIR/run.log has its output.
-RUN_STATUS=0
 run_action() {
-  : >"$TEST_DIR/output"
-  : >"$TEST_DIR/summary"
-  RUN_STATUS=0
-  (cd -- "$1" && env PATH="$BIN:$PATH" \
-    FAKE_GIT_REAL="$REAL_GIT" \
-    FAKE_GIT_LOG="$TEST_DIR/git.log" \
-    FAKE_GIT_BEFORE_PUSH="${BEFORE_PUSH-}" \
-    FAKE_GH_DIR="$TEST_DIR/canned" \
-    FAKE_GH_LOG="$TEST_DIR/gh.log" \
-    RUNNER_TEMP="$TEST_DIR" \
-    GITHUB_SERVER_URL="$SERVER_URL" \
-    GITHUB_OUTPUT="$TEST_DIR/output" \
-    GITHUB_STEP_SUMMARY="$TEST_DIR/summary" \
-    EDGEZERO__GITHUB__API_URL="$API_URL" \
-    EDGEZERO__GITHUB__REPOSITORY="$REPOSITORY" \
-    EDGEZERO__GITHUB__TOKEN="$TOKEN" \
+  run_action_script "$1" \
     EDGEZERO__VERSION__BUMP="$2" \
     EDGEZERO__VERSION__PRERELEASE="${PRERELEASE-false}" \
     EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
     EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
-    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
-    "$SCRIPT") >"$TEST_DIR/run.log" 2>&1 || RUN_STATUS=$?
-}
-
-show_run_log() {
-  sed 's/^/      /' "$TEST_DIR/run.log" >&2
-}
-
-assert_run_succeeds() {
-  if ((RUN_STATUS == 0)); then
-    pass "$1"
-  else
-    fail "$1 (exit $RUN_STATUS)"
-    show_run_log
-  fi
-}
-
-# assert_run_fails <description> <needle>...: the last run failed, and its
-# output contains every needle.
-assert_run_fails() {
-  local description="$1" needle
-  shift
-  if ((RUN_STATUS == 0)); then
-    fail "$description (expected non-zero exit)"
-    return
-  fi
-  for needle in "$@"; do
-    if ! grep -qF -- "$needle" "$TEST_DIR/run.log"; then
-      fail "$description (failed, but not with: $needle)"
-      show_run_log
-      return
-    fi
-  done
-  pass "$description"
-}
-
-output_value() {
-  awk -v name="$1" 'index($0, name "=") == 1 { print substr($0, length(name) + 2) }' "$TEST_DIR/output"
-}
-
-# requests <METHOD> [url-path]: the logged requests whose URL starts with <url-path>.
-requests() {
-  awk -v prefix="$1 $API_URL/${2-}" 'index($0, prefix) == 1' "$TEST_DIR/gh.log"
-}
-
-# request_json <METHOD> <url-path-and-query>: the JSON sent with each request
-# to exactly that URL.
-request_json() {
-  awk -v prefix="$1 $API_URL/$2 " 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1) }' \
-    "$TEST_DIR/gh.log"
-}
-
-request_bodies() {
-  request_json "$@" | jq -r '.body'
-}
-
-pushes() {
-  grep '^push ' "$TEST_DIR/git.log" || true
-}
-
-remote() {
-  git -C "$FIXTURE/remote.git" "$@"
-}
-
-# The SHA of <ref> on the remote, or nothing when it is absent.
-remote_sha() {
-  remote rev-parse -q --verify "$1" || true
-}
-
-# The parents of <ref> on the remote, space-separated.
-parents() {
-  remote rev-list --parents -n 1 "$1" -- 2>/dev/null | cut -s -d' ' -f2-
-}
-
-remote_version() {
-  # shellcheck disable=SC2016  # "$1" expands in the child shell
-  remote show "$1:Cargo.toml" | bash -c 'source "$1"; vc_read_workspace_version' _ "$LIB"
-}
-
-# remote_section <ref> <heading>: that changelog section at <ref> on the remote.
-remote_section() {
-  remote show "$1:CHANGELOG.md" >"$TEST_DIR/changelog.at-ref"
-  # shellcheck disable=SC2016  # "$1" and "$@" expand in the child shell
-  bash -c 'source "$1"; vc_changelog_section "$2" "$3"' _ "$LIB" "$TEST_DIR/changelog.at-ref" "$2"
-}
-
-# set_main_version <version>: pushes a commit that sets main's workspace version.
-set_main_version() {
-  # shellcheck disable=SC2153  # copy_fixture sets WORK
-  if ! { (cd -- "$WORK" && "$SET_VERSION" "$1") >"$TEST_DIR/set-version.log" 2>&1 &&
-    commit_all "$WORK" "Set version $1" && git -C "$WORK" push -q origin main; }; then
-    cat "$TEST_DIR/set-version.log" >&2
-    fail "main moves to $1"
-  fi
+    EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE"
 }
 
 # A candidate v1.1.0-rc.1 is tagged, and main moves on to 1.1.1-dev.
@@ -286,6 +118,7 @@ readonly BODY_WITH_BOTH=$'minor: v1.0.1 to 1.1.0\n\n'"$BOTH_ENTRIES"
 # assert_rebuilt <old branch SHA>: the last run rebuilt release/v1.1.0 on main's
 # tip over <old branch SHA> and refreshed PR 9.
 assert_rebuilt() {
+  # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
   assert_succeeds "it pushes with the lease on the old branch SHA" \
     grep -qF -- "--force-with-lease=refs/heads/release/v1.1.0:$1 " "$TEST_DIR/git.log"
   assert_equals "the new branch's only parent is main's new tip" \
@@ -696,19 +529,7 @@ test_token() {
   serve_new_pr 1.1.0
   release clone minor
   assert_run_succeeds "the run succeeds"
-  assert_equals "the token stays out of arguments and .git/config: no ARGV-LEAK in the git log" "" \
-    "$(grep -x ARGV-LEAK "$TEST_DIR/git.log" || true)"
-  assert_equals "the fake curl log has no ARGV-LEAK or NO-AUTH" "" \
-    "$(grep -xE 'ARGV-LEAK|NO-AUTH' "$TEST_DIR/gh.log" || true)"
-  assert_equals "git config --get-regexp extraheader prints nothing" "" \
-    "$(git -C "$FIXTURE/clone" config --get-regexp extraheader || true)"
-  assert_fails "the token is not in .git/config" \
-    grep -qF -e "$TOKEN" -e "$ENCODED_TOKEN" "$FIXTURE/clone/.git/config"
-  local command
-  for command in ls-remote fetch push; do
-    assert_succeeds "$command carries http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0" \
-      logged_with_scoped_key "$command"
-  done
+  assert_token_hygiene "$FIXTURE/clone"
 }
 
 test_nested_outputs() {
@@ -723,26 +544,16 @@ test_nested_outputs() {
 
 test_action_wiring() {
   section "action environment wiring"
-  local file="$ACTION_DIR/action.yml" wiring name
-  wiring=$(sed -n 's/^ *\(EDGEZERO__VERSION__[A-Z_]*\): *\(.*\)$/\1 \2/p' "$file")
+  local file="$ACTION_DIR/action.yml"
   # shellcheck disable=SC2016  # GitHub expressions, never expanded
-  assert_equals "each input maps to its variable" \
+  assert_version_wiring "$file" "$SCRIPT" \
     'EDGEZERO__VERSION__BUMP ${{ inputs.bump }}
 EDGEZERO__VERSION__PRERELEASE ${{ inputs.prerelease }}
 EDGEZERO__VERSION__BASE_BRANCH ${{ inputs.base-branch }}
 EDGEZERO__VERSION__CHANGELOG ${{ inputs.changelog }}
 EDGEZERO__VERSION__GIT_USER_NAME ${{ inputs.git-user-name }}
-EDGEZERO__VERSION__GIT_USER_EMAIL ${{ inputs.git-user-email }}' \
-    "$wiring"
-  while read -r name _; do
-    assert_succeeds "the script reads $name" grep -qE "[$][{]${name}[^A-Z0-9_]" "$SCRIPT"
-  done <<<"$wiring"
-  # shellcheck disable=SC2016  # GitHub expressions, never expanded
-  assert_equals "the GitHub settings come from the run and the token input" \
-    'EDGEZERO__GITHUB__API_URL ${{ github.api_url }}
-EDGEZERO__GITHUB__REPOSITORY ${{ github.repository }}
-EDGEZERO__GITHUB__TOKEN ${{ inputs.github-token }}' \
-    "$(sed -n 's/^ *\(EDGEZERO__GITHUB__[A-Z_]*\): *\(.*\)$/\1 \2/p' "$file")"
+EDGEZERO__VERSION__GIT_USER_EMAIL ${{ inputs.git-user-email }}'
+  assert_github_wiring "$file"
 }
 
 test_minor

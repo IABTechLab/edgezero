@@ -23,27 +23,14 @@ export EDGEZERO__VERSION__CHANGELOG="$changelog"
 
 require_input_matching bump "$bump" '^(patch|minor|major)$'
 require_input_matching prerelease "$prerelease" '^(true|false)$'
-# The branch name also goes into a GitHub API query.
-require_input_matching base-branch "$base" '^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+require_input_matching base-branch "$base" "$VC_BRANCH_PATTERN"
 require_cmd git
 require_cmd curl
 require_cmd jq
 require_cmd cargo
 # Before any git command, so git's own messages print neither credential.
 vc_init_credentials
-top=$(git rev-parse --show-toplevel 2>/dev/null) ||
-  fail "not inside a git work tree; run from the repository root of a checkout"
-[[ "$(canonical_path "$top")" == "$(canonical_path .)" ]] ||
-  fail "run from the repository root of the checkout, $top"
-# The release commit takes every change to a tracked file. Only status 1 means
-# git found changes.
-status=0
-git diff --quiet HEAD -- || status=$?
-case "$status" in
-  0) ;;
-  1) fail "the checkout has changes to tracked files; run from a clean checkout" ;;
-  *) fail_with "$status" "could not compare the checkout with HEAD (git exited $status)" ;;
-esac
+vc_require_clean_root
 
 # is_current <branch SHA> <base SHA>: the branch is one commit whose only parent
 # is the base tip.
@@ -55,16 +42,12 @@ is_current() {
   [[ "$parents" == "$2" ]]
 }
 
-# release_body <changelog file, or empty for none>: the PR body, the choice and
-# the result on the first line, then the changelog section the version ships.
+# release_body <changelog section>: the PR body, the choice and the result on
+# the first line, then the changelog section the version ships.
 release_body() {
-  local section=""
-  if [[ -n "$1" ]]; then
-    section=$(vc_changelog_section "$1" "$heading") || fail "could not read ## [$heading] from $changelog"
-  fi
   printf '%s\n' "$first_line"
-  if [[ -n "$section" ]]; then
-    printf '\n%s\n' "$section"
+  if [[ -n "$1" ]]; then
+    printf '\n%s\n' "$1"
   fi
 }
 
@@ -77,18 +60,11 @@ finish() {
 # finish_current <number> <url> <branch SHA>: writes the PR's body again from
 # the changelog at the branch tip, so a body update that failed is repaired.
 finish_current() {
-  local copy="" body status=0
+  local section=""
   if [[ -n "$changelog" ]]; then
-    copy=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-changelog.XXXXXX") ||
-      fail "could not create a file for the changelog"
-    # A subshell, so a failed fetch still reaches the cleanup below.
-    (vc_file_at_ref "$3" "$changelog" >"$copy") && body=$(release_body "$copy") || status=$?
-    rm -f -- "$copy"
-    ((status == 0)) || exit "$status"
-  else
-    body=$(release_body "") || exit
+    section=$(vc_changelog_section_at_ref "$3" "$changelog" "$heading") || exit
   fi
-  vc_update_pr_body "$1" "$body"
+  vc_update_pr_body "$1" "$(release_body "$section")"
   finish "$2"
 }
 
@@ -109,11 +85,8 @@ recover() {
 
 # Every later use of the base, the currency check and the build included, is
 # this one tip, whose version was checked.
-base_sha=$(vc_remote_ref_sha "refs/heads/$base") || exit
-[[ -n "$base_sha" ]] || fail "origin has no branch $base"
-base_manifest=$(vc_manifest_at_ref "$base_sha") || exit
-base_version=$(vc_read_workspace_version <<<"$base_manifest") ||
-  fail "Cargo.toml on $base has no version under [workspace.package]"
+tip=$(vc_branch_tip_version "$base") || exit
+read -r base_sha base_version <<<"$tip"
 vc_is_dev_version "$base_version" ||
   fail "$base says $base_version, not a development version: the tag for it, or the Start development PR after that tag, is still pending"
 
@@ -156,11 +129,12 @@ if [[ -n "$pr" ]]; then
   fi
 fi
 
-git checkout -q --detach "$base_sha" || fail "could not check out $base at $base_sha"
-vc_run_set_workspace_version "$version"
-git -c user.name="$user_name" -c user.email="$user_email" commit -q -a -m "Release v$version" ||
-  fail "could not commit Release v$version"
-body=$(release_body "$changelog") || exit
+vc_commit_version "$base" "$base_sha" "$version" "Release v$version" "$user_name" "$user_email"
+section=""
+if [[ -n "$changelog" ]]; then
+  section=$(vc_changelog_section "$changelog" "$heading") || fail "could not read ## [$heading] from $changelog"
+fi
+body=$(release_body "$section")
 
 status=0
 vc_push_lease HEAD "refs/heads/$branch" "$recorded" || status=$?
