@@ -12,14 +12,14 @@
 
 **Decisions:** The owner settled the spec's decisions on 2026-12-11, revised them on 2026-12-17 and 2026-12-18, and approved the spec at `eb823ec3` on 2026-12-18. This plan follows them: composite actions with a `-dev` bump; `main` at `X.Y.(Z+1)-dev` after the newest hand-made release, which is `1.1.1-dev` after `v1.1.0`; `X.Y.(Z+1)-dev` after every release or candidate tag; a `patch`, `minor` or `major` choice from which the version is computed; candidates `X.Y.Z-rc.N` through release PRs on `main`, approved by PR review; no tags on integration branches; a re-run that refreshes a stale release PR; one maintainer may release alone; a release App whose key lives in a `main`-only `release` environment; two tag rulesets without immutable releases, once the seven irregular tags are gone, which they were by 2026-12-23; lightweight, unsigned tags; a raised toolchain minimum is at least `minor`; only the newest release gets fixes; Keep a Changelog headings with today's text split into `[1.0.0]`, `[1.0.1]`, `[1.1.0]` and `[Unreleased]`; and the documentation the spec lists.
 
-**Delivery:**
+**Delivery:** The owner chose on 2026-12-23 to land the whole implementation in #585, the PR that carries this plan and the spec.
 
-- Tasks 0 to 3 form the first implementation PR.
-- Task 7 is the repository settings, done by an org admin before the second PR merges.
-- Tasks 4 to 6, 8 and 9 form the second implementation PR. It merges after the fork trial in Task 10.
+- Tasks 0 to 6, 8 and 9 are #585's code.
+- Task 7 is the repository settings, done by an org admin before #585 merges.
+- #585 merges after the fork trial in Task 10.
 - Task 11 is the first release through the process, after which #584 closes.
 
-Both PRs say "Part of #584". Neither uses a closing keyword.
+#585 says "Part of #584" and uses no closing keyword.
 
 ## Global Constraints
 
@@ -34,7 +34,7 @@ Both PRs say "Part of #584". Neither uses a closing keyword.
 - A candidate is that version plus `-rc.N`, with `N` one higher than the greatest `N` among remote tags `v<X.Y.Z>-rc.<N>`, or 1.
 - After a tag for `X.Y.Z` or `X.Y.Z-rc.N`, the next development version is `X.Y.(Z+1)-dev`.
 - Rollout baseline: the real rollout values in Tasks 3, 10 and 11 assume `v1.1.0` is EdgeZero's newest release tag, as it was on 2026-12-23. Each of those tasks starts by checking it with `git ls-remote --tags --refs --sort=-v:refname origin | sed 's#.*refs/tags/##' | grep -Ex 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' | head -1`. If that prints a newer tag `vX.Y.Z`, recompute the task's values from it with the rules above: the aligned version is `X.Y.(Z+1)-dev`, the changelog gets a `## [X.Y.Z]` section for each newer release, and each trial or first-release version moves up the same way. The tests in Tasks 1, 2 and 4 to 6 keep their own versions, such as the seeded `v1.0.1`, because they build their own fixture repositories.
-- Realignment: hand-made releases end when Task 7 step 3 puts on the creation ruleset. If one lands after Task 3 merged, `main`'s `-dev` version is below it and its entries are still under `[Unreleased]`, so the first release would ship them twice. Task 7 step 3, Task 10 step 1 and Task 11 step 1 check for it. When one finds a tag newer than the one `main` was aligned to, stop and open a PR first that runs Task 3 step 4 with that tag's `X.Y.(Z+1)-dev` and moves the entries first present at that tag from `[Unreleased]` into `## [X.Y.Z] - <its UTC publication date>`, checked as in Task 3 step 5. Continue after it merges.
+- Realignment: hand-made releases end when Task 7 step 3 puts on the creation ruleset, before #585 merges. If one lands before then, #585's `-dev` version is below it and its entries are still under `[Unreleased]`, so the first release would ship them twice. Task 7 step 3 and Task 10 step 1 check for it. When one finds a tag newer than the one #585 was aligned to, stop and revise #585 first: run Task 3 step 4 with that tag's `X.Y.(Z+1)-dev` and move the entries first present at that tag from `[Unreleased]` into `## [X.Y.Z] - <its UTC publication date>`, checked as in Task 3 step 5. Continue after that revision is reviewed. Task 11 step 1 checks once more, after #585 merged. There a newer tag means one got past the creation ruleset, and a PR realigns `main` the same way before the release.
 - Version parts are compared as numbers with `$((10#$a))`, so a stray leading zero can never be read as octal.
 - Changelog headings are `## [Unreleased]` and `## [X.Y.Z] - YYYY-MM-DD`.
 - Branch and PR names:
@@ -302,9 +302,9 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
 - [ ] **Step 4: Run the script.**
   Run: `.github/actions/set-workspace-version/scripts/set-workspace-version.sh 1.1.1-dev`
   Then run `git diff --stat`. Expected: `Cargo.toml` plus exactly the six lockfiles named in the spec.
-- [ ] **Step 5: Split the changelog by tag.** Put each entry under the first tag whose `CHANGELOG.md` contains it: `git show v1.0.0:CHANGELOG.md` text under `[1.0.0]`, text first present in `git show v1.0.1:CHANGELOG.md` under `[1.0.1]`, text first present in `git show v1.1.0:CHANGELOG.md` under `[1.1.0]`, and everything later under `[Unreleased]`, keeping each entry under its `###` heading. `v1.1.0` added a bullet to `v1.0.1`'s `### Toolchain and dependency upgrades` list, so that heading appears under both `[1.0.1]` and `[1.1.0]`.
-  Check that only headings were added and nothing else changed: `diff <(git show HEAD:CHANGELOG.md | grep -v -e '^#' -e '^$' | LC_ALL=C sort) <(grep -v -e '^#' -e '^$' CHANGELOG.md | LC_ALL=C sort)`
-  Expected: no output. Then `git diff v1.1.0 -- CHANGELOG.md` shows only headings, moved lines and any entries merged after `v1.1.0`. On 2026-12-23 there are none.
+- [ ] **Step 5: Split the changelog by tag.** Put each entry under the first tag whose `CHANGELOG.md` contains it: `git show v1.0.0:CHANGELOG.md` text under `[1.0.0]`, text first present in `git show v1.0.1:CHANGELOG.md` under `[1.0.1]`, text first present in `git show v1.1.0:CHANGELOG.md` under `[1.1.0]`, and everything later under `[Unreleased]`, keeping each entry under its `###` heading. `v1.1.0` added a bullet to `v1.0.1`'s `### Toolchain and dependency upgrades` list, so that heading appears under both `[1.0.1]` and `[1.1.0]`. A released section keeps the text its tag shipped. #571 (`d8312547`) reworded two bullets under `### Outbound client identities (mTLS)` that `v1.0.0` shipped, so `[1.0.0]` gets their `v1.0.0` wording back, and #571's change becomes new entries under the same `###` heading in `[Unreleased]`, worded from its diff.
+  Check that each released heading, together with everything below it, holds exactly the text of its tag apart from headings: `for t in 1.0.0 1.0.1 1.1.0; do diff <(git show "v$t:CHANGELOG.md" | grep -v -e '^#' -e '^$' | LC_ALL=C sort) <(awk -v h="## [$t]" 'index($0, h) == 1 {f = 1} f' CHANGELOG.md | grep -v -e '^#' -e '^$' | LC_ALL=C sort) || echo "mismatch at v$t"; done`
+  Expected: no output. Then read `[Unreleased]` against `git diff v1.1.0 d8312547 -- CHANGELOG.md`: it describes every change made after `v1.1.0` and nothing else.
 - [ ] **Step 6: Edit the overview link text and the two contract-script messages.**
 - [ ] **Step 7: Write `docs/guide/versioning.md`** with the eight topics the spec's Documentation section lists for it:
   - the semver policy, the public API it covers, and the toolchain-minimum rule (at least `minor`, with a changelog entry).
@@ -322,7 +322,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
   - add a `Versioning` entry to the guide sidebar in `docs/.vitepress/config.mts`, next to `CLI Reference`.
 - [ ] **Step 8: Run the formatting, lint, script and docs gates.**
   Run: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings`
-  Then run the standalone ShellCheck command from Task 2 step 4 again, because this is the first PR's last change.
+  Then run the standalone ShellCheck command from Task 2 step 4 again.
   Then run: `cd docs && npm ci && npm run lint && npm run format && npm run build`
   Expected: every command exits 0.
 - [ ] **Step 9: Run the full prescribed suite.** This is the first development version to go through every gate.
@@ -458,7 +458,7 @@ This task is done by an org admin, before Task 8's workflows merge. It produces 
 - [ ] **Step 3: Add the two tag rulesets.**
   - "Release tag creation": target `tag`, include `refs/tags/v*`, rule `creation`, bypass actor the App with mode `always`.
   - "Release tags are permanent": target `tag`, include `refs/tags/v*`, rules `update` and `deletion`, no bypass actors.
-  - Then run the newest-release-tag command from Global Constraints. Expected: the tag `main` was aligned to, `v1.1.0` unless a realignment PR moved it. If it prints a newer one, realign as Global Constraints says before Task 8's workflows merge.
+  - Then run the newest-release-tag command from Global Constraints. Expected: the tag #585 was aligned to, `v1.1.0` unless #585 was realigned. If it prints a newer one, realign #585 as Global Constraints says before it merges.
 - [ ] **Step 4: Verify.**
   Run: `gh api repos/IABTechLab/edgezero/rulesets --jq '.[] | {name, target}'`
   Expected: the two branch rulesets plus the two tag rulesets.
@@ -524,10 +524,10 @@ The two token-minting jobs:
 
 ### Task 10: Trial on a fork
 
-This task is manual and produces no code. It needs an account or organization where the person running it can create a GitHub App, an environment and tag rulesets, usually the owner or an org admin. Record each result in the second PR's description.
+This task is manual and produces no code. It needs an account or organization where the person running it can create a GitHub App, an environment and tag rulesets, usually the owner or an org admin. Record each result in #585's description.
 
 - [ ] **Step 1: Prepare the fork.**
-  - Fork `IABTechLab/edgezero`, push the second PR's branch to the fork's `main`, and make sure the fork has EdgeZero's release tags. Run the newest-release-tag command from Global Constraints in a clone of the fork. Expected: `v1.1.0`, or the tag a realignment PR aligned `main` to. If it prints a tag newer than that, stop and realign first (Global Constraints), then update the second PR's branch. Every version below moves up the same way as the baseline.
+  - Fork `IABTechLab/edgezero`, push #585's branch to the fork's `main`, and make sure the fork has EdgeZero's release tags. Run the newest-release-tag command from Global Constraints in a clone of the fork. Expected: `v1.1.0`, or the tag #585 was realigned to. If it prints a tag newer than that, stop and realign #585 first (Global Constraints), then push its branch to the fork again. Every version below moves up the same way as the baseline.
   - Create a test App with the Task 7 permissions, and install it on the fork.
   - Repeat Task 7 steps 2 and 3 on the fork.
   - Turn on **Automatically delete head branches**, as `IABTechLab/edgezero` and `IABTechLab/trusted-server` have it. A fork doesn't copy that setting.
@@ -536,7 +536,7 @@ This task is manual and produces no code. It needs an account or organization wh
   Expected:
   - `release-prepare.yml` refreshes the lockfiles on a fresh runner with an empty Cargo cache, and the PR's `--locked` checks pass.
   - The required checks on the PR start without an approval.
-  - Record how many approvals the App-opened `Release v1.2.0-rc.1` and `Start 1.2.1-dev development` PRs need before they can merge. GitHub documents `require_extra_approval_for_unattributed_changes` only for PRs Copilot opens without a person, so expect one. If either needs two, untick the setting in the fork's ruleset and check that the next App PR then merges with one approval. Record that in the second PR's description, so Task 7 step 5 makes the same change on EdgeZero and the release guide states it.
+  - Record how many approvals the App-opened `Release v1.2.0-rc.1` and `Start 1.2.1-dev development` PRs need before they can merge. GitHub documents `require_extra_approval_for_unattributed_changes` only for PRs Copilot opens without a person, so expect one. If either needs two, untick the setting in the fork's ruleset and check that the next App PR then merges with one approval. Record that in #585's description, so Task 7 step 5 makes the same change on EdgeZero and the release guide states it.
   - `release.yml` creates the lightweight tag `v1.2.0-rc.1` on the squash commit and a GitHub prerelease, and opens `Start 1.2.1-dev development`, whose checks also start on their own.
   - `release-tag-guard.yml` passes.
   - Merge the bump PR, then cut a second candidate the same way. Expected: `Release v1.2.0-rc.2`, tagged after it merges, followed by `Start 1.2.1-dev development` again. Merge that bump PR too.
@@ -554,9 +554,9 @@ This task is manual and produces no code. It needs an account or organization wh
 - [ ] **Step 6: Refresh across a workflow change.** Spec decision 5 leaves open whether GitHub accepts the App's force-push of a release branch onto a `main` that changed a file under `.github/workflows/`. It runs before step 7, whose `v9.9.9` tag can't be deleted and would become the newest release tag. First merge step 5's `Start 1.2.2-dev development` PR, if it is still open.
   - Dispatch `release-prepare.yml` with `patch`. It opens `Release v1.2.2`.
   - Merge a PR that changes only a comment in a file under `.github/workflows/`, so the release PR falls behind `main`.
-  - Dispatch `release-prepare.yml` with `patch` again, and record the outcome in the second PR's description. There are two:
+  - Dispatch `release-prepare.yml` with `patch` again, and record the outcome in #585's description. There are two:
     - **Accepted:** the same PR is rebuilt on the new tip. The question is closed, and nothing changes. Squash-merge it, and record whether `release.yml` then pushes `release/start-1.2.3-dev` and opens its PR. The fork deletes merged branches (step 1), so that push creates a new branch rather than replacing one.
-    - **Refused:** the run fails, and git's output contains `refusing to allow a GitHub App to create or update workflow` and names the missing `workflows` permission. A lease rejection reads differently: `stale info`. Record the message. The second PR does not merge, and the spec goes back to review to choose a fix, as decision 5 says. Close the release PR.
+    - **Refused:** the run fails, and git's output contains `refusing to allow a GitHub App to create or update workflow` and names the missing `workflows` permission. A lease rejection reads differently: `stale info`. Record the message. #585 does not merge, and the spec goes back to review to choose a fix, as decision 5 says. Close the release PR.
 - [ ] **Step 7: Check the protections.**
   - Push `v9.9.9` by hand. Expected: the creation ruleset rejects it.
   - Try to move or delete `v1.2.0`. Expected: rejected.
@@ -566,9 +566,9 @@ This task is manual and produces no code. It needs an account or organization wh
 
 ### Task 11: The first release through the process
 
-This task runs on `IABTechLab/edgezero` after the second PR merges and produces no code.
+This task runs on `IABTechLab/edgezero` after #585 merges and produces no code.
 
-- [ ] **Step 1: Choose the size.** Run the newest-release-tag command from Global Constraints. Expected: the tag `main` was aligned to, `v1.1.0` unless a realignment PR moved it. If it prints a newer one, stop and realign first (Global Constraints). Read `[Unreleased]`. The actions and `edgezero --version` make it at least `minor`, which gives `v1.2.0` from `v1.1.0`. Any breaking entry makes it `major`, `v2.0.0`.
+- [ ] **Step 1: Choose the size.** Run the newest-release-tag command from Global Constraints. Expected: the tag #585 aligned `main` to, `v1.1.0` unless #585 was realigned. If it prints a newer one, stop and realign first (Global Constraints). Read `[Unreleased]`. The actions and `edgezero --version` make it at least `minor`, which gives `v1.2.0` from `v1.1.0`. Any breaking entry makes it `major`, `v2.0.0`.
 - [ ] **Step 2: Release.** Dispatch `release-prepare.yml` with that choice, check the version and section in the PR it opens, and squash-merge it. If `main` moves first, dispatch again with the same choice.
 - [ ] **Step 3: Confirm.**
   Run: `git ls-remote --tags origin v<V>` and `gh release view v<V> --repo IABTechLab/edgezero --json tagName,isPrerelease`
