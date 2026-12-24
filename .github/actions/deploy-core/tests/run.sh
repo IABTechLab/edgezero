@@ -749,7 +749,7 @@ test_workspace_step_scrub() {
   # could otherwise run code with a provider token in scope.
   local a p missing
   for a in build-app-cli deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
-    package-application-release-fastly require-github-environment; do
+    package-application-release-fastly require-github-environment set-workspace-version; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_env_scrub "$p")
     assert_equals "$a: every run: step blanks BASH_ENV and ENV" "" "$missing"
@@ -760,7 +760,7 @@ test_workspace_step_scrub() {
   # in every shell step. Typed credentials are installed only in the step that
   # needs them; ambient service IDs, endpoints, profiles, and tokens stay inert.
   for a in deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
-    package-application-release-fastly require-github-environment; do
+    package-application-release-fastly require-github-environment set-workspace-version; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_fastly_env_boundary "$p")
     assert_equals "$a: every run: step replaces all Fastly environment aliases" "" "$missing"
@@ -2286,6 +2286,14 @@ in repository true none
 out environment-name
 EOF
   )" "$(parse_action_surface "$ACTIONS_DIR/require-github-environment/action.yml")"
+
+  assert_equals "set-workspace-version public surface" "$(
+    cat <<'EOF'
+in changelog false CHANGELOG.md
+in version true none
+out version
+EOF
+  )" "$(parse_action_surface "$ACTIONS_DIR/set-workspace-version/action.yml")"
 }
 
 test_fastly_release_action_wiring() {
@@ -2357,6 +2365,17 @@ test_release_producer_and_environment_preflight() {
     bash "$ACTIONS_DIR/release-core/tests/run.sh"
   assert_succeeds "Fastly application release packager verifies its lifecycle protocol" \
     bash "$ACTIONS_DIR/package-application-release-fastly/tests/run.sh"
+}
+
+test_version_release_actions() {
+  section "release version actions"
+  assert_succeeds "the version-core library tests pass" \
+    bash "$ACTIONS_DIR/version-core/tests/run.sh"
+  local action
+  for action in set-workspace-version open-release-pr finish-release verify-release-tag; do
+    [[ -f "$ACTIONS_DIR/$action/tests/run.sh" ]] || continue
+    assert_succeeds "the $action action tests pass" bash "$ACTIONS_DIR/$action/tests/run.sh"
+  done
 }
 
 test_fastly_smoke_release_contract() {
@@ -3926,6 +3945,7 @@ main() {
   test_action_public_surface
   test_fastly_release_action_wiring
   test_release_producer_and_environment_preflight
+  test_version_release_actions
   test_fastly_smoke_release_contract
   test_fastly_logical_link_documentation
   test_workflow_duplicate_env_keys

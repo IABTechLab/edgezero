@@ -587,3 +587,16 @@ vc_update_pr_body() {
   rm -f -- "$request"
   vc_require_api_success "$status" "PATCH pulls/$number"
 }
+
+# ── Setting the version ───────────────────────────────────────────────────────
+
+# Runs set-workspace-version as a child without the token or the caller's
+# GitHub file commands, so its `version` output cannot replace the caller's. Its
+# standard output goes to standard error, so none of it reaches a caller that
+# captures output.
+vc_run_set_workspace_version() {
+  env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
+    -u EDGEZERO__GITHUB__TOKEN \
+    "$VERSION_CORE_DIR/../../set-workspace-version/scripts/set-workspace-version.sh" "$1" >&2 ||
+    fail "could not set the workspace version to $1"
+}
