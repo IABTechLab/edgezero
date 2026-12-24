@@ -122,13 +122,13 @@ flowchart TD
     G --> I[ECS Fargate no-store deployment]
 ```
 
-Run these checks in the actual candidate image after the accepted runtime stack
-is integrated. Include timeout boundaries and failure status, not just successful
-startup. Test readiness through the real service/probe endpoint, missing required
-configuration, a persisted value after restart, an in-flight request during
-SIGTERM, a request exceeding the drain budget and final process exit behavior.
-The orchestrator termination budget must be longer than the configured runtime
-drain budget. Preserve logs, configs and artifact identities without secrets.
+Run these checks in the actual candidate image. Include timeout boundaries and
+failure status, not just successful startup. Test readiness through the real
+service/probe endpoint, missing required configuration, a persisted value after
+restart, an in-flight request during SIGTERM, a request exceeding the drain
+budget and final process exit behavior. The orchestrator termination budget must
+be longer than the configured runtime drain budget. Preserve logs, configs and
+artifact identities without secrets.
 
 The production runner is not yet exercised through a candidate image, so these
 checks remain outstanding. Changes to runtime behavior require a fresh candidate
