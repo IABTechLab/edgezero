@@ -27,6 +27,9 @@ require_cmd cargo
 require_cmd git
 require_cmd jq
 require_cmd realpath
+# The lockfiles to refresh come from git, which is first asked after the write.
+[[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" == true ]] ||
+  fail "not inside a git work tree; run from the repository root of a checkout"
 if [[ -z "$date" ]]; then
   date=$(date -u +%Y-%m-%d)
 fi
@@ -36,6 +39,8 @@ current=$(vc_read_workspace_version <Cargo.toml) ||
 vc_check_inheritance .
 vc_check_members . "$current"
 if [[ -n "$changelog" ]]; then
+  [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
+    fail "EDGEZERO__VERSION__RELEASE_DATE must be YYYY-MM-DD, not '$date'"
   [[ -f "$changelog" ]] || fail "$changelog does not exist"
   vc_preflight_changelog "$changelog" "$version" "$current"
 fi

@@ -21,49 +21,29 @@ unset GITHUB_ACTION_PATH EDGEZERO__VERSION__VERSION EDGEZERO__VERSION__CHANGELOG
 
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$ACTION_DIR/../deploy-core/tests/harness.sh"
+# shellcheck source=../../version-core/tests/fixture-helpers.sh
+source "$CORE_DIR/tests/fixture-helpers.sh"
 
 link_fake_github_curl "$BIN"
-"$CORE_DIR/tests/make-fixture.sh" "$WORK_DIR/template"
+build_fixture_template
 
-TEST_DIR=""
-WORK=""
 new_fixture() {
-  TEST_DIR=$(mktemp -d "$WORK_DIR/test.XXXXXX")
-  cp -R "$WORK_DIR/template/." "$TEST_DIR/"
-  WORK="$TEST_DIR/work"
+  copy_fixture
+  # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
   : >"$TEST_DIR/output"
 }
 
-# set_version [args...]: runs the script from the fixture's root.
+# set_version [args...]: runs the script from the fixture's root. RELEASE_DATE
+# overrides the injected date for a single call.
 set_version() {
   (cd -- "$WORK" && env PATH="$BIN:$PATH" \
     GITHUB_OUTPUT="$TEST_DIR/output" \
-    EDGEZERO__VERSION__RELEASE_DATE=2030-02-03 \
+    EDGEZERO__VERSION__RELEASE_DATE="${RELEASE_DATE-2030-02-03}" \
     "$SCRIPT" "$@")
 }
 
-commit_fixture() {
-  git -C "$WORK" add -A
-  GIT_AUTHOR_DATE=2000-01-01T00:00:01Z GIT_COMMITTER_DATE=2000-01-01T00:00:01Z \
-    git -C "$WORK" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
-    -c commit.gpgsign=false commit -q --allow-empty -m edit
-}
-
-# replace_line <file> <old> <new>: replaces the first line equal to <old>.
-replace_line() {
-  awk -v old="$2" -v new="$3" '
-    !done && $0 == old { $0 = new; done = 1 }
-    { print }
-    END { exit (done ? 0 : 1) }' "$1" >"$1.edited"
-  mv -- "$1.edited" "$1"
-}
-
-tree_status() {
-  git -C "$WORK" status --porcelain --untracked-files=all
-}
-
 assert_tree_unchanged() {
-  assert_equals "$1 leaves the tree unchanged" "" "$(tree_status)"
+  assert_equals "$1 leaves the tree unchanged" "" "$(tree_status "$WORK")"
 }
 
 workspace_version() {
@@ -71,8 +51,9 @@ workspace_version() {
   bash -c 'source "$1"; vc_read_workspace_version' _ "$LIB" <"$WORK/Cargo.toml"
 }
 
+# Every path the run changed or left behind.
 changed_files() {
-  git -C "$WORK" diff --name-only
+  tree_status "$WORK" | cut -c4-
 }
 
 readonly VERSION_FILES=$'Cargo.lock\nCargo.toml\nexamples/nested/Cargo.lock'
@@ -97,9 +78,9 @@ test_release_version() {
   assert_succeeds "the section carries the injected date" \
     grep -qxF '## [1.1.0] - 2030-02-03' "$WORK/CHANGELOG.md"
 
-  commit_fixture
+  commit_all "$WORK" edit
   assert_succeeds "a second run with the same release version succeeds" set_version 1.1.0
-  assert_equals "second run with the same release version changes nothing" "" "$(tree_status)"
+  assert_equals "second run with the same release version changes nothing" "" "$(tree_status "$WORK")"
 }
 
 test_candidate_version() {
@@ -111,11 +92,11 @@ test_candidate_version() {
 }
 
 rejects_unsupported_forms() {
-  ! set_version 1.1 && ! set_version 1.1.0-rc-axum.1 && [[ -z "$(tree_status)" ]]
+  ! set_version 1.1 && ! set_version 1.1.0-rc-axum.1 && [[ -z "$(tree_status "$WORK")" ]]
 }
 
 fails_twice_on_collision() {
-  ! set_version 1.2.0 && ! set_version 1.2.0 && [[ -z "$(tree_status)" ]]
+  ! set_version 1.2.0 && ! set_version 1.2.0 && [[ -z "$(tree_status "$WORK")" ]]
 }
 
 test_rejected_versions() {
@@ -140,7 +121,7 @@ test_heading_collision() {
   section "changelog heading collision"
   new_fixture
   replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' '## [1.2.0] - 2026-01-01'
-  commit_fixture
+  commit_all "$WORK" edit
   assert_succeeds "a heading collision fails twice and leaves the tree unchanged" \
     fails_twice_on_collision
   local run
@@ -161,7 +142,7 @@ test_non_inheriting_member() {
     fi
     new_fixture
     replace_line "$WORK/crates/alpha/Cargo.toml" 'version.workspace = true' "version = \"$literal\""
-    commit_fixture
+    commit_all "$WORK" edit
     assert_fails_with "$description" "do not inherit the workspace version" set_version 1.0.2-dev
     assert_tree_unchanged "a member at $literal"
   done
@@ -175,10 +156,41 @@ test_changelog_skipped() {
 
   new_fixture
   rm -- "$WORK/CHANGELOG.md"
-  commit_fixture
+  commit_all "$WORK" edit
   assert_fails_with "a release without its changelog file fails" "CHANGELOG.md does not exist" \
     set_version 1.1.0
   assert_tree_unchanged "a missing changelog"
+}
+
+test_outside_a_work_tree() {
+  section "outside a git work tree"
+  new_fixture
+  rm -rf -- "$WORK/.git"
+  cp "$WORK/Cargo.toml" "$TEST_DIR/Cargo.toml.before"
+  assert_fails_with "a run outside a git work tree fails" "not inside a git work tree" \
+    set_version 1.0.2-dev
+  assert_succeeds "a run outside a git work tree leaves Cargo.toml unchanged" \
+    cmp -s "$TEST_DIR/Cargo.toml.before" "$WORK/Cargo.toml"
+}
+
+test_release_date() {
+  section "injected release date"
+  new_fixture
+  RELEASE_DATE=3.2.2030 assert_fails_with "a malformed release date fails" \
+    "EDGEZERO__VERSION__RELEASE_DATE must be YYYY-MM-DD" set_version 1.1.0
+  assert_tree_unchanged "a malformed release date"
+}
+
+test_action_wiring() {
+  section "action environment wiring"
+  local file="$ACTION_DIR/action.yml" wiring name
+  wiring=$(sed -n 's/^ *\(EDGEZERO__VERSION__[A-Z_]*\): *\(.*\)$/\1 \2/p' "$file")
+  assert_equals "each input maps to its variable" \
+    $'EDGEZERO__VERSION__VERSION ${{ inputs.version }}\nEDGEZERO__VERSION__CHANGELOG ${{ inputs.changelog }}' \
+    "$wiring"
+  while read -r name _; do
+    assert_succeeds "the script reads $name" grep -qE "[$][{]${name}[^A-Z0-9_]" "$SCRIPT"
+  done <<<"$wiring"
 }
 
 test_action_environment() {
@@ -221,6 +233,9 @@ test_heading_collision
 test_non_inheriting_member
 test_changelog_skipped
 test_action_environment
+test_outside_a_work_tree
+test_release_date
+test_action_wiring
 test_nested_call
 
 finish_tests

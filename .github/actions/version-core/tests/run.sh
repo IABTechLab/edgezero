@@ -18,6 +18,8 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$ACTION_DIR/../deploy-core/tests/harness.sh"
+# shellcheck source=fixture-helpers.sh
+source "$TESTS_DIR/fixture-helpers.sh"
 
 readonly TOKEN='test-token-9f2c'
 # base64 of x-access-token:test-token-9f2c
@@ -35,25 +37,16 @@ if [[ ! -x "$BIN/git" ]]; then
   exit 1
 fi
 
-"$TESTS_DIR/make-fixture.sh" "$WORK_DIR/template"
+build_fixture_template
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-# new_fixture [name]: a fresh copy of the fixture at $TEST_DIR/<name>, with its
-# clone's origin pointing at the copy's own remote. Sets TEST_DIR, which also
-# holds the logs and canned responses, FIXTURE and WORK, the clone.
-TEST_DIR=""
-FIXTURE=""
-WORK=""
+# new_fixture [name]: copy_fixture with empty logs for the fake curl and git.
 new_fixture() {
-  TEST_DIR=$(mktemp -d "$WORK_DIR/test.XXXXXX")
-  FIXTURE="$TEST_DIR/${1:-fixture}"
-  WORK="$FIXTURE/work"
-  mkdir -p "$FIXTURE"
-  cp -R "$WORK_DIR/template/." "$FIXTURE/"
-  git -C "$WORK" remote set-url origin "file://$FIXTURE/remote.git"
+  copy_fixture "$@"
+  # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
   : >"$TEST_DIR/git.log"
   : >"$TEST_DIR/gh.log"
 }
@@ -83,24 +76,6 @@ vc_in() {
     EDGEZERO__GITHUB__REPOSITORY="$REPOSITORY" \
     EDGEZERO__GITHUB__TOKEN="$TOKEN" \
     bash -c 'source "$1"; shift; "$@"' _ "$LIB" "$@")
-}
-
-# Commits every change in <repo> with the fixture's identity and a fixed date.
-commit_all() {
-  git -C "$1" add -A
-  GIT_AUTHOR_DATE=2000-01-01T00:00:01Z GIT_COMMITTER_DATE=2000-01-01T00:00:01Z \
-    git -C "$1" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
-    -c commit.gpgsign=false commit -q --allow-empty -m "$2"
-}
-
-# replace_line <file> <old> <new>: replaces the first line equal to <old>. A \n
-# in <new> starts another line. Fails when no line matches.
-replace_line() {
-  awk -v old="$2" -v new="$3" '
-    !done && $0 == old { $0 = new; done = 1 }
-    { print }
-    END { exit (done ? 0 : 1) }' "$1" >"$1.edited"
-  mv -- "$1.edited" "$1"
 }
 
 # A --depth 1 clone of the fixture's remote with no tags, at $FIXTURE/<name>.
