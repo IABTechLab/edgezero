@@ -137,7 +137,10 @@ vc_rewrite_file() {
     rm -f -- "$temporary"
     return "$status"
   fi
-  mv -- "$temporary" "$file" || fail "could not replace $file"
+  if ! mv -- "$temporary" "$file"; then
+    rm -f -- "$temporary"
+    fail "could not replace $file"
+  fi
 }
 
 # Reads a manifest on stdin. It reads to the end rather than exiting at the
@@ -239,17 +242,27 @@ vc_lockfile_has_member_entry() {
 # Lockfiles without a member's path entry never change with the version, so
 # they are left out without a warning.
 vc_lockfile_workspaces() {
-  local root="$1" metadata members lockfiles lockfile dir dir_metadata workspace_root expected
+  local root="$1" metadata members lockfiles lockfile status dir dir_metadata workspace_root expected
   metadata=$(vc_workspace_metadata "$root") || exit
   require_cmd jq
   members=$(jq -r '[.packages[].name] | join(" ")' <<<"$metadata") ||
     fail "could not read the members from cargo metadata in $root"
   require_cmd git
-  lockfiles=$(git -C "$root" ls-files -- ':(glob)**/Cargo.lock') ||
+  # Without core.quotePath=false, git prints a non-ASCII path quoted and escaped.
+  lockfiles=$(git -C "$root" -c core.quotePath=false ls-files -- ':(glob)**/Cargo.lock') ||
     fail "could not list the lockfiles tracked under $root"
   while IFS= read -r lockfile; do
     [[ -n "$lockfile" ]] || continue
-    vc_lockfile_has_member_entry "$root/$lockfile" "$members" || continue
+    # A tracked lockfile that cannot be read might be one the version changes.
+    [[ -f "$root/$lockfile" && -r "$root/$lockfile" ]] ||
+      fail "cannot read the tracked lockfile $lockfile"
+    status=0
+    vc_lockfile_has_member_entry "$root/$lockfile" "$members" || status=$?
+    case "$status" in
+      0) ;;
+      1) continue ;;
+      *) fail "could not read the tracked lockfile $lockfile" ;;
+    esac
     dir=$(dirname -- "$lockfile")
     dir_metadata=$(vc_workspace_metadata "$root/$dir") || exit
     workspace_root=$(jq -r '.workspace_root' <<<"$dir_metadata") ||
@@ -332,8 +345,9 @@ vc_cut_changelog() {
     END { exit (cut ? 0 : 1) }' || fail "$file has no ## [Unreleased] heading"
 }
 
-# Prints the body under `## [<heading>]` up to the next `## [`, without leading
-# or trailing blank lines.
+# Prints the body under `## [<heading>]` up to the next `## [` or the first link
+# definition, without leading or trailing blank lines. The definitions at the end
+# of the file are not part of the last section.
 vc_changelog_section() {
   awk -v heading="## [$2]" '
     index($0, "## [") == 1 {
@@ -342,6 +356,10 @@ vc_changelog_section() {
       next
     }
     !inside { next }
+    /^\[[^]]+\]: / {
+      inside = 0
+      next
+    }
     /^[ \t]*$/ {
       if (started) blanks = blanks "\n"
       next
@@ -366,15 +384,18 @@ vc_encoded_credential() {
 }
 
 vc_init_credentials() {
-  local encoded
+  local encoded status=0
   encoded=$(vc_encoded_credential) || exit
   printf '::add-mask::%s\n' "$EDGEZERO__GITHUB__TOKEN" "$encoded"
   require_cmd git
   # A header left by a checkout that persisted credentials would be sent
-  # alongside this one.
-  if git config --get-regexp '^http\..*extraheader$' >/dev/null; then
-    fail "git already has an http extraheader configured; check out with persist-credentials: false"
-  fi
+  # alongside this one. Only status 1 means git found none.
+  git config --get-regexp '^http\..*extraheader$' >/dev/null || status=$?
+  case "$status" in
+    1) ;;
+    0) fail "git already has an http extraheader configured; check out with persist-credentials: false" ;;
+    *) fail "could not read the git configuration to check for an http extraheader (git exited $status)" ;;
+  esac
 }
 
 # The header reaches git only through the environment of this one command, and
@@ -438,8 +459,12 @@ vc_next_candidate_number() {
   printf '%s\n' "$((highest + 1))"
 }
 
+# vc_remote_ref_sha <ref> takes a full ref name such as refs/heads/main. A short
+# name would match nothing below and read as an absent ref, which a lease treats
+# as "must not exist".
 vc_remote_ref_sha() {
   local ref="$1" refs
+  [[ "$ref" == refs/* ]] || fail "remote_ref_sha needs a full ref name such as refs/heads/main, not '$ref'"
   refs=$(vc_git ls-remote origin "$ref") || fail "could not read $ref on origin"
   # ls-remote matches a pattern against the end of each ref, so keep only <ref>.
   awk -v ref="$ref" '$2 == ref { print $1 }' <<<"$refs"

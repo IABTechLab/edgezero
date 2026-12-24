@@ -302,15 +302,28 @@ test_lockfile_discovery() {
   mkdir -p "$root/examples/registry" "$root/examples/untracked"
   printf '%s\n' 'version = 4' '' '[[package]]' 'name = "alpha"' 'version = "0.0.1"' \
     'source = "registry+https://github.com/rust-lang/crates.io-index"' >"$root/examples/registry/Cargo.lock"
-  commit_all "$root" "Add a registry lockfile"
+  # git quotes a non-ASCII path unless core.quotePath is off.
+  mkdir -p "$root/examples/π"
+  cp "$root/Cargo.lock" "$root/examples/π/Cargo.lock"
+  commit_all "$root" "Add a registry lockfile and a non-ASCII path"
   cp "$root/Cargo.lock" "$root/examples/untracked/Cargo.lock"
   output=$(vc_in "$root" vc_lockfile_workspaces "$root" 2>"$TEST_DIR/stderr") || status=$?
   assert_equals "lockfile discovery picks root and nested, skips member-internal" \
     $'0\n.\nexamples/nested' "$status"$'\n'"$output"
   assert_succeeds "the member-internal lockfile is skipped with a warning" \
     grep -qF '::warning::skipping crates/beta/Cargo.lock: not a workspace root' "$TEST_DIR/stderr"
+  assert_succeeds "a non-ASCII path is read and named as it is" \
+    grep -qF '::warning::skipping examples/π/Cargo.lock: not a workspace root' "$TEST_DIR/stderr"
   assert_equals "lockfiles without a member path entry, and untracked ones, get no warning" "" \
     "$(grep -E 'examples/(registry|untracked)' "$TEST_DIR/stderr" || true)"
+}
+
+test_lockfile_unreadable() {
+  section "lockfile discovery fails on a tracked lockfile it cannot read"
+  new_fixture
+  rm -- "$WORK/examples/nested/Cargo.lock"
+  assert_fails_with "lockfile discovery fails on a tracked lockfile it cannot read" \
+    "examples/nested/Cargo.lock" vc_in "$WORK" vc_lockfile_workspaces "$WORK"
 }
 
 test_refresh_lockfiles() {
@@ -388,7 +401,10 @@ test_cut_links() {
   section "cut maintains link definitions"
   new_fixture
   vc_in "$WORK" vc_cut_changelog CHANGELOG.md 1.1.0 2026-12-10 || true
-  assert_equals "cut maintains link definitions" \
+  assert_equals "cut maintains link definitions, the new one directly below [Unreleased]" \
+    $'[Unreleased]: https://example.invalid/compare/v1.1.0...HEAD\n[1.1.0]: https://example.invalid/compare/v0.0.9...v1.1.0' \
+    "$(grep -A1 '^\[Unreleased\]:' "$WORK/CHANGELOG.md" || true)"
+  assert_equals "the older definitions stay" \
     $'[Unreleased]: https://example.invalid/compare/v1.1.0...HEAD\n[1.1.0]: https://example.invalid/compare/v0.0.9...v1.1.0\n[0.0.9]: https://example.invalid/releases/tag/v0.0.9' \
     "$(grep -E '^\[[^]]+\]: ' "$WORK/CHANGELOG.md" || true)"
 }
@@ -416,6 +432,28 @@ test_changelog_section() {
   assert_equals "changelog_section prints only that section's body for a version" \
     $'- Add the middle entry.\n\n- Add the second middle entry.' \
     "$(vc_in "$WORK" vc_changelog_section CHANGELOG.md 0.5.0 2>&1)"
+}
+
+test_changelog_section_last() {
+  section "changelog_section ends the last section at the link definitions"
+  new_fixture
+  assert_equals "changelog_section ends the last section at the link definitions" \
+    '- Add the first entry.' "$(vc_in "$WORK" vc_changelog_section CHANGELOG.md 0.0.9 2>&1)"
+}
+
+test_changelog_section_first_release() {
+  section "changelog_section reads a first release's section"
+  new_fixture
+  replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' ''
+  replace_line "$WORK/CHANGELOG.md" '- Add the first entry.' ''
+  replace_line "$WORK/CHANGELOG.md" '[0.0.9]: https://example.invalid/releases/tag/v0.0.9' ''
+  vc_in "$WORK" vc_cut_changelog CHANGELOG.md 0.1.0 2026-12-10 || true
+  assert_succeeds "the cut makes the new section the last one, above the definitions" \
+    grep -qxF '[0.1.0]: https://example.invalid/compare/v0.0.9...v0.1.0' "$WORK/CHANGELOG.md"
+  assert_equals "changelog_section reads a first release's section" \
+    '- Add the example entry.' "$(vc_in "$WORK" vc_changelog_section CHANGELOG.md 0.1.0 2>&1)"
+  assert_equals "the emptied Unreleased section prints nothing" \
+    '' "$(vc_in "$WORK" vc_changelog_section CHANGELOG.md Unreleased 2>&1)"
 }
 
 # ---------------------------------------------------------------------------
@@ -563,6 +601,23 @@ test_init_credentials_extraheader() {
     vc_in "$WORK" vc_init_credentials
 }
 
+test_init_credentials_unreadable_config() {
+  section "init_credentials fails when git config cannot be read"
+  new_fixture
+  printf '[broken\n' >>"$WORK/.git/config"
+  assert_fails_with "init_credentials fails when git config cannot be read" \
+    "could not read the git configuration" vc_in "$WORK" vc_init_credentials
+}
+
+test_remote_ref_sha_full_name() {
+  section "remote_ref_sha requires a full ref name"
+  new_fixture
+  assert_fails_with "remote_ref_sha requires a full ref name" "full ref name" \
+    vc_in "$WORK" vc_remote_ref_sha main
+  assert_equals "a full ref name reads main" "$(git -C "$WORK" rev-parse HEAD)" \
+    "$(vc_in "$WORK" vc_remote_ref_sha refs/heads/main 2>&1)"
+}
+
 test_push_lease_moved() {
   section "push_lease refuses when the remote ref moved"
   new_fixture
@@ -586,6 +641,35 @@ test_push_lease_moved() {
     "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
 }
 
+test_push_lease_empty_sha() {
+  section "push_lease with an empty SHA refuses an existing ref"
+  new_fixture
+  local release=refs/heads/release/v1.1.0 first status=0
+  commit_all "$WORK" "Release v1.1.0"
+  first=$(git -C "$WORK" rev-parse HEAD)
+  git -C "$WORK" push -q origin "HEAD:$release"
+  commit_all "$WORK" "Rebuilt release v1.1.0"
+  vc_in "$WORK" vc_push_lease HEAD "$release" '' >"$TEST_DIR/stdout" 2>&1 || status=$?
+  assert_equals "push_lease with an empty SHA refuses an existing ref, returning 3" 3 "$status"
+  assert_equals "the refusal prints nothing" "" "$(cat "$TEST_DIR/stdout")"
+  assert_equals "the remote ref is unchanged" "$first" "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
+}
+
+test_push_lease_replaces() {
+  section "push_lease replaces a ref that still has the expected SHA"
+  new_fixture
+  local release=refs/heads/release/v1.1.0 first ours status=0
+  commit_all "$WORK" "Release v1.1.0"
+  first=$(git -C "$WORK" rev-parse HEAD)
+  git -C "$WORK" push -q origin "HEAD:$release"
+  git -C "$WORK" reset -q --hard HEAD~1
+  commit_all "$WORK" "Rebuilt release v1.1.0"
+  ours=$(git -C "$WORK" rev-parse HEAD)
+  vc_in "$WORK" vc_push_lease HEAD "$release" "$first" >/dev/null 2>&1 || status=$?
+  assert_equals "push_lease replaces a divergent ref that still has the expected SHA" 0 "$status"
+  assert_equals "the remote ref is the new commit" "$ours" "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
+}
+
 # ---------------------------------------------------------------------------
 # Pull requests
 # ---------------------------------------------------------------------------
@@ -595,13 +679,16 @@ test_find_open_pr() {
   new_fixture
   local query="$PULLS?state=open&head=example:release/v1.1.0"
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 \
-    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
+    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 6 release/v1.1.0-extra "$REPOSITORY"),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
   assert_equals "find_open_pr prints the repository's PR" "7 $PR_URL/7" \
     "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
   assert_succeeds "the logged URL contains head=example:release/v1.1.0" \
     grep -qF "GET https://api.github.test/$query" "$TEST_DIR/gh.log"
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 5 release/v1.1.0 fork/application)]"
   assert_equals "a fork's PR prints nothing" "" "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
+  fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 6 release/v1.1.0-extra "$REPOSITORY")]"
+  assert_equals "the repository's PR from another branch prints nothing" "" \
+    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
   assert_equals "the token goes only to standard input" "" \
     "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$TEST_DIR/gh.log" || true)"
 }
@@ -662,6 +749,7 @@ test_check_members
 test_check_inheritance_literal
 test_check_inheritance_spellings
 test_lockfile_discovery
+test_lockfile_unreadable
 test_refresh_lockfiles
 test_preflight_other_version
 test_preflight_rerun
@@ -671,6 +759,8 @@ test_cut_entries
 test_cut_links
 test_cut_without_links
 test_changelog_section
+test_changelog_section_last
+test_changelog_section_first_release
 test_newest_tags
 test_no_tags
 test_unreadable_origin
@@ -681,7 +771,11 @@ test_commit_parents
 test_scoped_header
 test_init_credentials_masks
 test_init_credentials_extraheader
+test_init_credentials_unreadable_config
+test_remote_ref_sha_full_name
 test_push_lease_moved
+test_push_lease_empty_sha
+test_push_lease_replaces
 test_find_open_pr
 test_list_release_prs
 test_open_pr
