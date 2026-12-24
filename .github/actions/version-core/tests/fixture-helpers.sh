@@ -46,6 +46,10 @@ set -euo pipefail
 #   replace_line <file> <old> <new>
 #                               replaces the first line equal to <old>; a \n in
 #                               <new> starts another line; fails on no match
+#   fill_unreleased <repo> <bytes>
+#                               replaces FIRST_ENTRY in <repo>'s changelog with
+#                               ASCII entries that come to <bytes> bytes, at
+#                               least 3, joined by newlines
 #   tree_status <repo>          the porcelain status, untracked files included
 #   shallow_clone <name>        clones the copy's remote into $FIXTURE/<name>
 #                               with --depth 1 and no tags
@@ -99,6 +103,9 @@ set -euo pipefail
 #                               URL
 #   request_bodies <METHOD> <url-path-and-query>
 #                               the .body of each of those
+#   request_body_bytes <METHOD> <url-path-and-query>
+#                               the size in bytes of the .body sent with the
+#                               one request to exactly that URL
 #   pull_json <number> <head ref> [head repository]
 #                               a pull request in the shape GitHub returns, at
 #                               $PR_URL/<number>, from REPOSITORY by default
@@ -243,6 +250,23 @@ replace_line() {
   mv -- "$1.edited" "$1"
 }
 
+# Each entry but the last is 99 bytes, and the last takes the rest, 3 to 102.
+fill_unreleased() {
+  awk -v total="$2" -v entry="$FIRST_ENTRY" '
+    !done && $0 == entry {
+      pad = "x"
+      while (length(pad) < 128) pad = pad pad
+      lines = int((total - 3) / 100)
+      for (i = 1; i <= lines; i++) print substr(sprintf("- Entry %06d %s", i, pad), 1, 99)
+      print substr(sprintf("- Entry %06d %s", lines + 1, pad), 1, total - 100 * lines)
+      done = 1
+      next
+    }
+    { print }
+    END { exit (done ? 0 : 1) }' "$1/CHANGELOG.md" >"$1/CHANGELOG.md.filled"
+  mv -- "$1/CHANGELOG.md.filled" "$1/CHANGELOG.md"
+}
+
 tree_status() {
   git -C "$1" status --porcelain --untracked-files=all
 }
@@ -379,6 +403,10 @@ request_json() {
 
 request_bodies() {
   request_json "$@" | jq -r '.body'
+}
+
+request_body_bytes() {
+  request_json "$@" | jq -j '.body' | LC_ALL=C wc -c | tr -d ' '
 }
 
 pull_json() {

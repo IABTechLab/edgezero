@@ -34,12 +34,15 @@ is_current() {
 }
 
 # release_body <changelog section>: the PR body, the choice and the result on
-# the first line, then the changelog section the version ships.
+# the first line, then the changelog section the version ships. A body over the
+# cap ends with a link to the changelog on the branch.
 release_body() {
-  printf '%s\n' "$first_line"
-  if [[ -n "$1" ]]; then
-    printf '\n%s\n' "$1"
-  fi
+  {
+    printf '%s' "$first_line"
+    if [[ -n "$1" ]]; then
+      printf '\n\n%s' "$1"
+    fi
+  } | vc_cap_body "$branch" "$changelog"
 }
 
 finish() {
@@ -51,11 +54,12 @@ finish() {
 # finish_current <number> <url> <branch SHA>: writes the PR's body again from
 # the changelog at the branch tip, so a body update that failed is repaired.
 finish_current() {
-  local section=""
+  local section="" body
   if [[ -n "$changelog" ]]; then
     section=$(vc_changelog_section_at_ref "$3" "$changelog" "$heading") || exit
   fi
-  vc_update_pr_body "$1" "$(release_body "$section")"
+  body=$(release_body "$section") || exit
+  vc_update_pr_body "$1" "$body"
   finish "$2"
 }
 
@@ -68,11 +72,13 @@ recover() {
   branch_sha=$(vc_remote_ref_sha "refs/heads/$branch") || exit
   base_tip=$(vc_remote_ref_sha "refs/heads/$base") || exit
   open=$(vc_find_open_pr "$branch") || exit
-  if [[ -n "$open" ]] && is_current "$branch_sha" "$base_tip"; then
+  [[ -n "$open" ]] ||
+    fail "$1, and no PR from $branch is open. $branch is ${branch_sha:-absent} and was left as it is; run the workflow again to rebuild it and open its PR"
+  if is_current "$branch_sha" "$base_tip"; then
     read -r number url <<<"$open"
     finish_current "$number" "$url" "$branch_sha"
   fi
-  fail "$1, and $branch is ${branch_sha:-absent}, which is not one commit on the tip of $base with an open PR. It was left as it is; run the workflow again to rebuild it"
+  fail "$1, and $branch is ${branch_sha:-absent}, which is not one commit on the tip of $base. It was left as it is; run the workflow again to rebuild it"
 }
 
 # Every later use of the base, the currency check and the build included, is
@@ -126,7 +132,7 @@ section=""
 if [[ -n "$changelog" ]]; then
   section=$(vc_changelog_section "$changelog" "$heading") || fail "could not read ## [$heading] from $changelog"
 fi
-body=$(release_body "$section")
+body=$(release_body "$section") || exit
 
 vc_push_or_recover "$branch" "$recorded" recover
 if [[ -n "$pr_number" ]]; then

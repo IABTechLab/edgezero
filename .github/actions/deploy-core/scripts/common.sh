@@ -197,7 +197,7 @@ assert_safe_tarball() {
 # Under `set -e`, capture the status with `body=$(github_api ...) || status=$?`.
 # In that form a failure only leaves the command substitution: any status other
 # than 0, 4 or 5 means `::error::` is already printed, and the caller must exit
-# with that status.
+# with that status. That error names GitHub's message when the response is JSON.
 github_api() {
   local method="$1" path="$2" body_file="${3:-}"
   local repository="${EDGEZERO__GITHUB__REPOSITORY:-}"
@@ -234,7 +234,7 @@ github_api() {
     "${body_args[@]+"${body_args[@]}"}" \
     "$api_url/repos/$repository/$path") || curl_status=$?
 
-  local result=0 failure=""
+  local result=0 failure="" detail=""
   if ((curl_status != 0)); then
     failure="failed: curl exited $curl_status"
   else
@@ -246,13 +246,31 @@ github_api() {
     esac
   fi
   if [[ -n "$failure" ]]; then
+    if ((curl_status == 0)); then
+      detail=$(github_error_text <"$response_file")
+    fi
     rm -f -- "$response_file"
-    fail "GitHub API $method $path $failure"
+    fail "GitHub API $method $path $failure${detail:+: $detail}"
   fi
 
   cat "$response_file"
   rm -f -- "$response_file"
   return "$result"
+}
+
+# github_error_text: prints, on one line, the message of the GitHub API error
+# response on standard input and the messages in its errors array. It prints
+# nothing for a response that is not a JSON object, such as an HTML error page,
+# or when jq is missing.
+github_error_text() {
+  command -v jq >/dev/null 2>&1 || return 0
+  jq -r '
+    select(type == "object")
+    | [.message | strings | select(. != "")] as $message
+    | [(.errors | arrays)[] | (strings, (objects | .message | strings)) | select(. != "")] as $errors
+    | $message + (if $errors == [] then [] else [$errors | join("; ")] end)
+    | join(": ")
+    | gsub("[\r\n]+"; " ")' 2>/dev/null || true
 }
 
 # ── Lifecycle helpers (deploy / healthcheck / rollback wrappers) ──────────────

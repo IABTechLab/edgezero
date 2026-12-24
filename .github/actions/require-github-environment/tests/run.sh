@@ -16,6 +16,8 @@ readonly RESOURCE='repos/example/application/environments/staging.app%2Fexample.
 fake_github_response "$WORK_DIR/success" GET "$RESOURCE" 200 '{"name":"staging.app/example.com"}'
 fake_github_response "$WORK_DIR/missing" GET "$RESOURCE" 404 '{"message":"Not Found"}'
 fake_github_response "$WORK_DIR/forbidden" GET "$RESOURCE" 403 '{"message":"Forbidden"}'
+fake_github_response "$WORK_DIR/rejected" GET "$RESOURCE" 422 \
+  '{"message":"Validation Failed","errors":[{"message":"name is invalid"}]}'
 fake_github_response "$WORK_DIR/malformed" GET "$RESOURCE" 200 '[]'
 fake_github_response "$WORK_DIR/mismatch" GET "$RESOURCE" 200 '{"name":"production"}'
 mkdir -p "$WORK_DIR/network"
@@ -49,7 +51,9 @@ assert_equals "the URL encodes the name and the token goes only to standard inpu
 
 assert_fails_with "a missing environment fails" \
   "does not exist in 'example/application'" run_case missing
-assert_fails_with "a forbidden lookup fails" "failed with HTTP 403" run_case forbidden
+assert_fails_with "a forbidden lookup fails" "failed with HTTP 403: Forbidden" run_case forbidden
+assert_fails_with "a rejected lookup names GitHub's messages" \
+  "GitHub Environment lookup failed with HTTP 422: Validation Failed: name is invalid" run_case rejected
 assert_fails_with "a malformed response fails" "malformed or mismatched" run_case malformed
 assert_fails_with "a mismatched name fails" "malformed or mismatched" run_case mismatch
 assert_fails_with "a network failure fails" "curl exited 7" run_case network

@@ -930,6 +930,7 @@ test_github_api() {
   fake_github_response "$canned" GET repos/o/r/gone 404 '{"message":"Not Found"}'
   fake_github_response "$canned" GET repos/o/r/rejected 422 '{"message":"Unprocessable"}'
   fake_github_response "$canned" GET repos/o/r/denied 403 '{"message":"Forbidden"}'
+  fake_github_response "$canned" GET repos/o/r/bad-gateway 502 '<html><body>502 Bad Gateway</body></html>'
   fake_github_response "$canned" POST repos/o/r/pulls 201 '{"number":1}'
   printf '7' >"$canned/$(fake_github_key GET repos/o/r/down).exit"
 
@@ -945,6 +946,18 @@ test_github_api() {
   assert_fails_with "a curl exit of 7 fails" \
     "::error::GitHub API GET down failed: curl exited 7" \
     github_api_env github_api GET down
+  assert_equals "a failure names GitHub's message after the status" \
+    "::error::GitHub API GET denied failed with HTTP 403: Forbidden" \
+    "$(github_api_env github_api GET denied 2>&1 >/dev/null)"
+  assert_equals "a failure with an HTML body names only the status" \
+    "::error::GitHub API GET bad-gateway failed with HTTP 502" \
+    "$(github_api_env github_api GET bad-gateway 2>&1 >/dev/null)"
+  assert_equals "github_error_text joins the message and the errors' messages on one line" \
+    'Validation Failed: body is too long; second line' \
+    "$(github_api_env github_error_text \
+      <<<'{"message":"Validation Failed","errors":[{"message":"body is too long"},"second\nline",{"code":"missing"}]}')"
+  assert_equals "github_error_text prints nothing for a body that is not a JSON object" "" \
+    "$(github_api_env github_error_text <<<'[{"message":"in an array"}]')$(github_api_env github_error_text <<<'Bad Gateway')"
 
   : >"$GH_DIR/log"
   printf '{"title":"Release"}' >"$GH_DIR/body.json"

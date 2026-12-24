@@ -461,6 +461,61 @@ test_release_exists() {
   assert_equals "skips the release when one exists" "" "$(requests POST "$RELEASES")"
 }
 
+test_release_422_errors() {
+  section "a 422 on the release request names GitHub's messages"
+  new_fixture
+  serve POST "$RELEASES" 422 \
+    '{"message":"Validation Failed","errors":[{"resource":"Release","code":"custom","field":"body","message":"body is too long (maximum is 125000 characters)"}]}'
+  finish clone
+  assert_run_fails "a 422 on the release request names GitHub's messages" \
+    "GitHub API POST releases returned 422 (Validation Failed: body is too long (maximum is 125000 characters)), and no release exists for v1.1.0"
+}
+
+# release_with_entries <bytes>: main moves back to the 1.0.2-dev commit, gains
+# [Unreleased] entries that come to <bytes> bytes, then a release commit that
+# cuts them into [1.1.0]. ENTRIES_SHA is the commit with the entries.
+ENTRIES_SHA=""
+release_with_entries() {
+  reset_main "$DEV_SHA"
+  fill_unreleased "$WORK" "$1"
+  commit_all "$WORK" "Add many entries"
+  git -C "$WORK" push -q origin main
+  ENTRIES_SHA=$(git -C "$WORK" rev-parse HEAD)
+  set_main_version 1.1.0
+}
+
+test_notes_at_cap() {
+  section "release notes of exactly 60000 bytes are the whole section"
+  new_fixture
+  release_with_entries 60000
+  BEFORE="$ENTRIES_SHA" finish clone
+  assert_run_succeeds "the run succeeds"
+  assert_equals "the notes sent are 60000 bytes" 60000 "$(request_body_bytes POST "$RELEASES")"
+  assert_equals "release notes of exactly 60000 bytes are the whole section" \
+    "$(remote_section refs/tags/v1.1.0 1.1.0)" "$(request_bodies POST "$RELEASES")"
+}
+
+test_notes_over_cap() {
+  section "release notes over 60000 bytes end with a link to the changelog at the tag"
+  new_fixture
+  release_with_entries 170000
+  BEFORE="$ENTRIES_SHA" finish clone
+  assert_run_succeeds "the run succeeds"
+  local size sent kept full
+  local pointer="The section continues in the changelog: $SERVER_URL/$REPOSITORY/blob/v1.1.0/CHANGELOG.md"
+  size=$(request_body_bytes POST "$RELEASES")
+  assert_succeeds "the notes sent are at most 60000 bytes ($size)" test "$size" -le 60000
+  assert_succeeds "the notes sent are more than 59000 bytes ($size)" test "$size" -gt 59000
+  sent=$(request_bodies POST "$RELEASES")
+  kept=${sent%$'\n\n'"$pointer"}
+  assert_equals "they end with a blank line and the link" "$sent" "$kept"$'\n\n'"$pointer"
+  full=$(remote_section refs/tags/v1.1.0 1.1.0)
+  assert_succeeds "the rest is the start of the section, cut at the end of a line" \
+    test "${full:0:$((${#kept} + 1))}" == "$kept"$'\n'
+  assert_equals "the bump PR still opens" "Start 1.1.1-dev development" \
+    "$(request_json POST "$PULLS" | jq -r '.title')"
+}
+
 # ---------------------------------------------------------------------------
 # The next development version
 # ---------------------------------------------------------------------------
@@ -662,6 +717,9 @@ test_release_422_absent
 test_empty_changelog
 test_create_release_false
 test_release_exists
+test_release_422_errors
+test_notes_at_cap
+test_notes_over_cap
 test_bump_pr
 test_after_candidate
 test_main_moved

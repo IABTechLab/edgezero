@@ -494,6 +494,71 @@ test_empty_changelog() {
   assert_equals "the second run pushes nothing" "" "$(pushes)"
 }
 
+# fill_main <bytes>: pushes a commit to main whose [Unreleased] entries come to
+# <bytes> bytes.
+fill_main() {
+  fill_unreleased "$WORK" "$1"
+  commit_all "$WORK" "Add many entries"
+  git -C "$WORK" push -q origin main
+}
+
+test_body_at_cap() {
+  section "a body of exactly 60000 bytes is sent unchanged"
+  new_fixture
+  # The first line and the blank line after it take 24 bytes.
+  fill_main $((60000 - 24))
+  serve_new_pr 1.1.0
+  release clone minor
+  assert_run_succeeds "a body of exactly 60000 bytes opens Release v1.1.0"
+  assert_equals "the body sent is 60000 bytes" 60000 "$(request_body_bytes POST "$PULLS")"
+  assert_equals "a body of exactly 60000 bytes is sent unchanged" \
+    $'minor: v1.0.1 to 1.1.0\n\n'"$(remote_section refs/heads/release/v1.1.0 1.1.0)" \
+    "$(request_bodies POST "$PULLS")"
+}
+
+test_body_over_cap() {
+  section "a body over 60000 bytes ends with a link to the changelog on the branch"
+  new_fixture
+  fill_main 170000
+  serve_new_pr 1.1.0
+  release first minor
+  assert_run_succeeds "a body over 60000 bytes opens Release v1.1.0"
+  local size sent kept full
+  local pointer="The section continues in the changelog: $SERVER_URL/$REPOSITORY/blob/release/v1.1.0/CHANGELOG.md"
+  size=$(request_body_bytes POST "$PULLS")
+  assert_succeeds "the body sent is at most 60000 bytes ($size)" test "$size" -le 60000
+  assert_succeeds "the body sent is more than 59000 bytes ($size)" test "$size" -gt 59000
+  sent=$(request_bodies POST "$PULLS")
+  kept=${sent%$'\n\n'"$pointer"}
+  assert_equals "it ends with a blank line and the link" "$sent" "$kept"$'\n\n'"$pointer"
+  full=$'minor: v1.0.1 to 1.1.0\n\n'"$(remote_section refs/heads/release/v1.1.0 1.1.0)"
+  assert_succeeds "the rest is the start of the full body, cut at the end of a line" \
+    test "${full:0:$((${#kept} + 1))}" == "$kept"$'\n'
+  serve_open_pr 1.1.0 9
+  reset_logs
+  release second minor
+  assert_run_succeeds "a re-run returns the current PR"
+  assert_equals "the re-run writes the same body" "$sent" "$(request_bodies PATCH "$PULLS/9")"
+}
+
+test_422_errors() {
+  section "a 422 with no PR open names GitHub's messages and the branch"
+  new_fixture
+  serve GET "$(head_lookup 1.1.0)" 200 '[]'
+  serve POST "$PULLS" 422 \
+    '{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","field":"body","message":"body is too long (maximum is 65536 characters)"}]}'
+  release clone minor
+  local branch
+  branch=$(remote_sha refs/heads/release/v1.1.0)
+  assert_run_fails "a 422 with no PR open names GitHub's messages and the branch" \
+    "GitHub answered 422 to opening the PR from release/v1.1.0 (Validation Failed: body is too long (maximum is 65536 characters))" \
+    "no PR from release/v1.1.0 is open. release/v1.1.0 is $branch" "run the workflow again"
+  assert_equals "the branch is current: its only parent is main's tip" "$(remote_sha main)" \
+    "$(parents refs/heads/release/v1.1.0)"
+  assert_fails "the failure does not call the current branch off the tip of main" \
+    grep -qF 'not one commit on the tip' "$TEST_DIR/run.log"
+}
+
 # ---------------------------------------------------------------------------
 # Credentials and outputs
 # ---------------------------------------------------------------------------
@@ -554,6 +619,9 @@ test_competing_current_branch
 test_moved_without_rebuild
 test_422_second_lookup
 test_empty_changelog
+test_body_at_cap
+test_body_over_cap
+test_422_errors
 test_token
 test_nested_outputs
 test_action_wiring

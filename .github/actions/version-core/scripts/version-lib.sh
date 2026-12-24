@@ -27,6 +27,9 @@ readonly VC_BRANCH_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
 readonly VC_DEFAULT_GIT_USER_NAME='github-actions[bot]'
 # shellcheck disable=SC2034  # the action scripts take them as their defaults
 readonly VC_DEFAULT_GIT_USER_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+# GitHub refuses a pull request body over 65536 characters and release notes
+# over 125000, so the actions cap both below the smaller limit.
+readonly VC_BODY_LIMIT=60000
 readonly VC_UNRELEASED_LINK_PATTERN='^\[Unreleased\]:[[:space:]]*([^[:space:]]+)/compare/([^[:space:]]+)\.\.\.HEAD[[:space:]]*$'
 
 # ── Versions ──────────────────────────────────────────────────────────────────
@@ -547,14 +550,18 @@ vc_push_or_recover() {
 
 # ── Pull requests ─────────────────────────────────────────────────────────────
 
-# Stops unless a github_api status is 0. github_api has already reported every
-# status except 4 and 5.
+# vc_require_api_success <status> <request> [response]: stops unless a
+# github_api status is 0. github_api has already reported every status except 4
+# and 5. A 422 names GitHub's messages from <response>.
 vc_require_api_success() {
-  local status="$1" request="$2"
+  local status="$1" request="$2" detail
   case "$status" in
     0) ;;
     4) fail "GitHub API $request returned 404" ;;
-    5) fail "GitHub API $request returned 422" ;;
+    5)
+      detail=$(github_error_text <<<"${3-}")
+      fail "GitHub API $request returned 422${detail:+: $detail}"
+      ;;
     *) exit "$status" ;;
   esac
 }
@@ -564,7 +571,7 @@ vc_find_open_pr() {
   require_cmd jq
   # GitHub ignores a head filter without the owner and returns every open PR.
   response=$(github_api GET "pulls?state=open&head=${repository%%/*}:$branch") || status=$?
-  vc_require_api_success "$status" "GET pulls"
+  vc_require_api_success "$status" "GET pulls" "$response"
   jq -r --arg ref "$branch" --arg repository "$repository" '
     map(select(.head.ref == $ref and .head.repo.full_name == $repository))
     | .[0] // empty
@@ -578,7 +585,7 @@ vc_list_release_prs() {
   while :; do
     status=0
     response=$(github_api GET "pulls?state=open&base=$base&per_page=100&page=$page") || status=$?
-    vc_require_api_success "$status" "GET pulls"
+    vc_require_api_success "$status" "GET pulls" "$response"
     jq -r --arg repository "$repository" '
       .[]
       | select(.head.repo.full_name == $repository and (.head.ref | startswith("release/v")))
@@ -616,6 +623,41 @@ vc_api_json_request() {
   return "$status"
 }
 
+# vc_cap_body <ref> <changelog>: prints the text on standard input unchanged
+# when it is at most VC_BODY_LIMIT bytes. A longer text is cut after the last
+# whole line that leaves room for a blank line and a line that links
+# <changelog> at <ref> on GitHub for the rest, so the result never exceeds the
+# limit and is the same for the same text. Bytes are counted with wc -c under
+# LC_ALL=C, because ${#x} and awk's length count characters in some bash and awk
+# versions and locales and bytes in others. The text goes through a file, never
+# an argument, because a changelog section can be longer than one argument may
+# be.
+vc_cap_body() {
+  local ref="$1" changelog="$2" file size server pointer budget status=0
+  file=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-body.XXXXXX") || fail "could not create a file for the text"
+  # A subshell, so a failure still reaches the cleanup below.
+  (
+    cat >"$file" || fail "could not read the text to cap"
+    size=$(LC_ALL=C wc -c <"$file" | tr -d ' ') || fail "could not measure the text to cap"
+    if ((size <= VC_BODY_LIMIT)); then
+      cat -- "$file" || fail "could not print the text to cap"
+      exit 0
+    fi
+    server="${GITHUB_SERVER_URL:-https://github.com}"
+    pointer="The section continues in the changelog: ${server%/}/${EDGEZERO__GITHUB__REPOSITORY:-}/blob/$ref/${changelog#./}"
+    budget=$((VC_BODY_LIMIT - 2 - $(printf '%s' "$pointer" | LC_ALL=C wc -c)))
+    # head keeps one byte past the budget, so a line that ends exactly at the
+    # budget keeps its newline. The \001 leaves the last line unfinished in
+    # every case, and sed drops it: the part of a line the cut split, or only
+    # the \001.
+    { LC_ALL=C head -c "$((budget + 1))" "$file" && printf '\001'; } | LC_ALL=C sed '$d' ||
+      fail "could not cut the text to cap"
+    printf '\n%s\n' "$pointer"
+  ) || status=$?
+  rm -f -- "$file"
+  return "$status"
+}
+
 vc_open_pr() {
   local branch="$1" base="$2" title="$3" body="$4" response status=0
   require_cmd jq
@@ -624,23 +666,24 @@ vc_open_pr() {
     '{title: $title, head: $head, base: $base, body: .}' \
     --arg title "$title" --arg head "$branch" --arg base "$base") || status=$?
   if ((status == 5)); then
+    github_error_text <<<"$response"
     return 5
   fi
-  vc_require_api_success "$status" "POST pulls"
+  vc_require_api_success "$status" "POST pulls" "$response"
   jq -r '"\(.number) \(.html_url)"' <<<"$response" ||
     fail "GitHub API POST pulls returned a malformed response"
 }
 
 # vc_open_pr_or_recover <branch> <base> <title> <body> <recover>: opens the PR
 # and sets the global VC_PR_URL to its URL. When GitHub answers 422, another
-# run may have opened the PR first, so it runs <recover> with what happened.
-# <recover> runs in this shell and must exit.
+# run may have opened the PR first, so it runs <recover> with what happened and
+# GitHub's messages. <recover> runs in this shell and must exit.
 vc_open_pr_or_recover() {
   local branch="$1" recover="$5" created status=0
   created=$(vc_open_pr "$branch" "$2" "$3" "$4") || status=$?
   case "$status" in
     0) ;;
-    5) "$recover" "GitHub answered 422 to opening the PR from $branch" ;;
+    5) "$recover" "GitHub answered 422 to opening the PR from $branch${created:+ ($created)}" ;;
     *) exit "$status" ;;
   esac
   # shellcheck disable=SC2034  # the action scripts read it
@@ -648,11 +691,11 @@ vc_open_pr_or_recover() {
 }
 
 vc_update_pr_body() {
-  local number="$1" body="$2" status=0
+  local number="$1" body="$2" response status=0
   [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail "'$number' is not a pull request number"
-  printf '%s' "$body" | vc_api_json_request "the pull request" PATCH "pulls/$number" '{body: .}' >/dev/null ||
+  response=$(printf '%s' "$body" | vc_api_json_request "the pull request" PATCH "pulls/$number" '{body: .}') ||
     status=$?
-  vc_require_api_success "$status" "PATCH pulls/$number"
+  vc_require_api_success "$status" "PATCH pulls/$number" "$response"
 }
 
 # ── Setting the version ───────────────────────────────────────────────────────

@@ -680,7 +680,7 @@ test_list_release_prs() {
 }
 
 test_open_pr() {
-  section "open_pr prints the new PR and returns 5 on 422"
+  section "open_pr prints the new PR, and GitHub's messages with 5 on 422"
   new_fixture
   fake_github_response "$TEST_DIR/canned" POST "$PULLS" 201 "$(pull_json 9 release/v1.1.0 "$REPOSITORY")"
   assert_equals "open_pr prints the new PR's number and URL" "9 $PR_URL/9" \
@@ -691,7 +691,13 @@ test_open_pr() {
   fake_github_response "$TEST_DIR/canned" POST "$PULLS" 422 '{"message":"Validation Failed"}'
   local output status=0
   output=$(vc_in "$WORK" vc_open_pr release/v1.1.0 main 'Release v1.1.0' body 2>&1) || status=$?
-  assert_equals "a 422 returns 5 without a message" "5 " "$status $output"
+  assert_equals "a 422 returns 5 and prints GitHub's message" "5 Validation Failed" "$status $output"
+  fake_github_response "$TEST_DIR/canned" POST "$PULLS" 422 \
+    '{"message":"Validation Failed","errors":[{"message":"body is too long (maximum is 65536 characters)"},"A second error."]}'
+  status=0
+  output=$(vc_in "$WORK" vc_open_pr release/v1.1.0 main 'Release v1.1.0' body 2>&1) || status=$?
+  assert_equals "a 422 with an errors array prints each message on one line" \
+    "5 Validation Failed: body is too long (maximum is 65536 characters); A second error." "$status $output"
 }
 
 test_update_pr_body() {
@@ -704,6 +710,50 @@ test_update_pr_body() {
   assert_equals "the request sends only the body" \
     'PATCH https://api.github.test/'"$PULLS"'/9 {"body":"minor: v1.0.1 to 1.1.0\n\n- entry"}' \
     "$(cat "$TEST_DIR/gh.log")"
+  fake_github_response "$TEST_DIR/canned" PATCH "$PULLS/9" 422 \
+    '{"message":"Validation Failed","errors":[{"message":"body is too long (maximum is 65536 characters)"}]}'
+  assert_fails_with "a 422 names GitHub's messages" \
+    "::error::GitHub API PATCH pulls/9 returned 422: Validation Failed: body is too long (maximum is 65536 characters)" \
+    vc_in "$WORK" vc_update_pr_body 9 body
+}
+
+# write_lines <file> <count> <line>: <count> copies of <line>, each ending in a
+# newline.
+write_lines() {
+  awk -v count="$2" -v line="$3" 'BEGIN { for (i = 0; i < count; i++) print line }' >"$1"
+}
+
+test_cap_body() {
+  section "cap_body keeps a text at the cap and cuts a longer one after a whole line"
+  new_fixture
+  local text="$TEST_DIR/text" pointer pointer_bytes lines expected
+  pointer="The section continues in the changelog: $SERVER_URL/$REPOSITORY/blob/v1.1.0/CHANGELOG.md"
+  # 600 lines of 100 bytes, each with 48 two-byte characters.
+  write_lines "$text" 600 "- $(printf '\303\251%.0s' {1..48})x"
+  assert_equals "the text is 60000 bytes" 60000 "$(LC_ALL=C wc -c <"$text" | tr -d ' ')"
+  vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" >"$TEST_DIR/capped" 2>&1 || true
+  assert_succeeds "a text of exactly 60000 bytes comes back unchanged" cmp -s "$text" "$TEST_DIR/capped"
+  # Lines of 103 bytes, each with 50 two-byte characters.
+  write_lines "$text" 1000 "- $(printf '\303\251%.0s' {1..50})"
+  vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" >"$TEST_DIR/capped" 2>&1 || true
+  pointer_bytes=$(printf '%s' "$pointer" | LC_ALL=C wc -c | tr -d ' ')
+  assert_equals "the cut falls inside a two-byte character" 1 \
+    $(((60000 - 1 - pointer_bytes) % 103 % 2))
+  # The most whole lines that fit with a blank line and the pointer.
+  lines=$(((60000 - 1 - pointer_bytes) / 103))
+  expected=$(head -n "$lines" "$text")$'\n\n'"$pointer"
+  assert_equals "a longer text keeps the whole lines that fit, then a blank line and the link" \
+    "$expected" "$(cat "$TEST_DIR/capped")"
+  assert_succeeds "the result is at most 60000 bytes" \
+    test "$(printf '%s' "$expected" | LC_ALL=C wc -c | tr -d ' ')" -le 60000
+  vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" >"$TEST_DIR/capped-again" 2>&1 || true
+  assert_succeeds "the same text gives the same result" cmp -s "$TEST_DIR/capped" "$TEST_DIR/capped-again"
+  write_lines "$text" 1 "$(printf 'x%.0s' {1..60001})"
+  assert_equals "a first line longer than the cap leaves only the link" $'\n'"$pointer" \
+    "$(vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" 2>&1)"
+  assert_equals "a leading ./ is left out of the link" \
+    "${pointer%/CHANGELOG.md}/docs/CHANGELOG.md" \
+    "$(vc_in "$WORK" vc_cap_body v1.1.0 ./docs/CHANGELOG.md <"$text" 2>&1 | tail -n 1)"
 }
 
 test_sourcing
@@ -751,5 +801,6 @@ test_find_open_pr
 test_list_release_prs
 test_open_pr
 test_update_pr_body
+test_cap_body
 
 finish_tests

@@ -25,7 +25,10 @@ case "$status" in
       fail "GitHub Environment lookup returned a malformed or mismatched response"
     ;;
   4) fail "GitHub Environment '$environment_name' does not exist in '$repository'" ;;
-  5) fail "GitHub Environment lookup failed with HTTP 422" ;;
+  5)
+    detail=$(github_error_text <<<"$response")
+    fail "GitHub Environment lookup failed with HTTP 422${detail:+: $detail}"
+    ;;
   # github_api has already reported the failure.
   *) exit "$status" ;;
 esac

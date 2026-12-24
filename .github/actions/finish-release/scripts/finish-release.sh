@@ -48,9 +48,10 @@ accept_open_pr() {
 
 # create_github_release: creates the release for the tag. Its notes are the
 # changelog section the tagged commit has for the version, or [Unreleased] for
-# a candidate, which is marked as a prerelease.
+# a candidate, which is marked as a prerelease. Notes over the cap end with a
+# link to the changelog at the tag.
 create_github_release() {
-  local heading=$version prerelease=false notes="" status=0
+  local heading=$version prerelease=false notes="" response detail status=0
   if vc_is_candidate_version "$version"; then
     # A candidate ships the entries under [Unreleased] and leaves them there.
     heading=Unreleased
@@ -59,20 +60,22 @@ create_github_release() {
   if [[ -n "$changelog" ]]; then
     # The tagged text, so a later run still publishes what the tag shipped.
     notes=$(vc_changelog_section_at_ref "refs/tags/$tag" "$changelog" "$heading") || exit
+    notes=$(printf '%s' "$notes" | vc_cap_body "$tag" "$changelog") || exit
   fi
   # shellcheck disable=SC2016  # a jq filter; jq expands $tag and $prerelease
-  printf '%s' "$notes" | vc_api_json_request "the release" POST releases \
+  response=$(printf '%s' "$notes" | vc_api_json_request "the release" POST releases \
     '{tag_name: $tag, name: $tag, body: ., prerelease: $prerelease}' \
-    --arg tag "$tag" --argjson prerelease "$prerelease" >/dev/null || status=$?
+    --arg tag "$tag" --argjson prerelease "$prerelease") || status=$?
   if ((status != 5)); then
-    vc_require_api_success "$status" "POST releases"
+    vc_require_api_success "$status" "POST releases" "$response"
     return 0
   fi
+  detail=$(github_error_text <<<"$response")
   # Another run may have created it first.
   status=0
-  github_api GET "releases/tags/$tag" >/dev/null || status=$?
-  ((status != 4)) || fail "GitHub API POST releases returned 422, and no release exists for $tag"
-  vc_require_api_success "$status" "GET releases/tags/$tag"
+  response=$(github_api GET "releases/tags/$tag") || status=$?
+  ((status != 4)) || fail "GitHub API POST releases returned 422${detail:+ ($detail)}, and no release exists for $tag"
+  vc_require_api_success "$status" "GET releases/tags/$tag" "$response"
 }
 
 # Nothing may reach the remote for another event, branch or commit.
@@ -133,11 +136,11 @@ fi
 
 if [[ "$create_release" == true ]]; then
   status=0
-  github_api GET "releases/tags/$tag" >/dev/null || status=$?
+  response=$(github_api GET "releases/tags/$tag") || status=$?
   case "$status" in
     0) ;;
     4) create_github_release ;;
-    *) vc_require_api_success "$status" "GET releases/tags/$tag" ;;
+    *) vc_require_api_success "$status" "GET releases/tags/$tag" "$response" ;;
   esac
 fi
 
