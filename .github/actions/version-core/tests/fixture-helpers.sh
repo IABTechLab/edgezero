@@ -51,10 +51,10 @@ set -euo pipefail
 #   replace_line <file> <old> <new>
 #                               replaces the first line equal to <old>; a \n in
 #                               <new> starts another line; fails on no match
-#   fill_unreleased <repo> <bytes>
-#                               replaces FIRST_ENTRY in <repo>'s changelog with
+#   push_entries <bytes>        replaces FIRST_ENTRY in WORK's changelog with
 #                               ASCII entries that come to <bytes> bytes, at
-#                               least 3, joined by newlines
+#                               least 3, joined by newlines, and pushes that
+#                               commit to main
 #   tree_status <repo>          the porcelain status, untracked files included
 #   shallow_clone <name>        clones the copy's remote into $FIXTURE/<name>
 #                               with --depth 1 and no tags
@@ -112,6 +112,8 @@ set -euo pipefail
 #   serve_open_pr_from <branch> <number>
 #                               PR <number> is open from <branch>, and its body
 #                               can be written
+#   serve_release <tag>         no GitHub release exists for <tag>, and creating
+#                               one succeeds
 #   requests <METHOD> [url-path]
 #                               the logged requests whose URL starts with
 #                               <url-path>
@@ -156,6 +158,16 @@ set -euo pipefail
 #                               carried the scoped header, and run.log has the
 #                               token and the header value only on their
 #                               ::add-mask:: lines
+#   cap_link <ref>              the last line of a text capped with a link to the
+#                               changelog at <ref>
+#   assert_sent_at_cap <METHOD> <url-path-and-query> <text>
+#                               the .body sent with the one request to exactly
+#                               that URL is 60000 bytes and equals <text>
+#   assert_sent_capped <METHOD> <url-path-and-query> <text> <ref>
+#                               that .body is at most 60000 bytes and more than
+#                               59000, ends with a blank line and cap_link <ref>,
+#                               and before them is the start of <text>, cut at
+#                               the end of a line
 #   assert_version_wiring <action.yml> <script> <expected>
 #                               the action's EDGEZERO__VERSION__ variables and
 #                               their values, one "NAME value" per line, equal
@@ -286,8 +298,9 @@ replace_line() {
 }
 
 # Each entry but the last is 99 bytes, and the last takes the rest, 3 to 102.
-fill_unreleased() {
-  awk -v total="$2" -v entry="$FIRST_ENTRY" '
+push_entries() {
+  local changelog="$WORK/CHANGELOG.md"
+  awk -v total="$1" -v entry="$FIRST_ENTRY" '
     !done && $0 == entry {
       pad = "x"
       while (length(pad) < 128) pad = pad pad
@@ -298,8 +311,10 @@ fill_unreleased() {
       next
     }
     { print }
-    END { exit (done ? 0 : 1) }' "$1/CHANGELOG.md" >"$1/CHANGELOG.md.filled"
-  mv -- "$1/CHANGELOG.md.filled" "$1/CHANGELOG.md"
+    END { exit (done ? 0 : 1) }' "$changelog" >"$changelog.filled"
+  mv -- "$changelog.filled" "$changelog"
+  commit_all "$WORK" "Add many entries"
+  git -C "$WORK" push -q origin main
 }
 
 tree_status() {
@@ -459,6 +474,11 @@ serve_open_pr_from() {
   serve PATCH "$PULLS/$2" 200 "$(pull_json "$2" "$1")"
 }
 
+serve_release() {
+  serve GET "$RELEASES/tags/$1" 404 '{"message":"Not Found"}'
+  serve POST "$RELEASES" 201 '{"id":1}'
+}
+
 requests() {
   awk -v prefix="$1 $API_URL/${2-}" 'index($0, prefix) == 1' "$TEST_DIR/gh.log"
 }
@@ -556,6 +576,28 @@ assert_token_hygiene() {
   assert_equals "run.log has the token and its header value only on their ::add-mask:: lines" \
     "::add-mask::$TOKEN"$'\n'"::add-mask::$ENCODED_TOKEN" \
     "$(grep -F -e "$TOKEN" -e "$ENCODED_TOKEN" "$TEST_DIR/run.log" || true)"
+}
+
+cap_link() {
+  printf 'The section continues in the changelog: %s/%s/blob/%s/CHANGELOG.md\n' "$SERVER_URL" "$REPOSITORY" "$1"
+}
+
+assert_sent_at_cap() {
+  assert_equals "the text sent is 60000 bytes" 60000 "$(request_body_bytes "$1" "$2")"
+  assert_equals "the text sent is the whole text" "$3" "$(request_bodies "$1" "$2")"
+}
+
+assert_sent_capped() {
+  local size sent kept link
+  link=$(cap_link "$4")
+  size=$(request_body_bytes "$1" "$2")
+  assert_succeeds "the text sent is at most 60000 bytes ($size)" test "$size" -le 60000
+  assert_succeeds "the text sent is more than 59000 bytes ($size)" test "$size" -gt 59000
+  sent=$(request_bodies "$1" "$2")
+  kept=${sent%$'\n\n'"$link"}
+  assert_equals "it ends with a blank line and the link" "$sent" "$kept"$'\n\n'"$link"
+  assert_succeeds "before them is the start of the full text, cut at the end of a line" \
+    test "${3:0:$((${#kept} + 1))}" == "$kept"$'\n'
 }
 
 assert_version_wiring() {

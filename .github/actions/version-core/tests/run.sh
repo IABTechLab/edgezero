@@ -674,12 +674,12 @@ test_clean_root_unresolved() {
 # ---------------------------------------------------------------------------
 
 test_find_open_pr() {
-  section "find_open_pr filters by owner and checks the head repository and the base"
+  section "find_open_pr filters by owner and checks the head repository"
   new_fixture
   local query="$PULLS?state=open&head=example:release/v1.1.0"
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 \
-    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 6 release/v1.1.0-extra "$REPOSITORY"),$(pull_json 4 release/v1.1.0 "$REPOSITORY" develop),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
-  assert_equals "find_open_pr prints the repository's PR into main" "7 $PR_URL/7" \
+    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 6 release/v1.1.0-extra "$REPOSITORY"),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
+  assert_equals "find_open_pr prints the repository's PR" "7 $PR_URL/7" \
     "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
   assert_succeeds "the logged URL contains head=example:release/v1.1.0" \
     grep -qF "GET https://api.github.test/$query" "$TEST_DIR/gh.log"
@@ -688,11 +688,21 @@ test_find_open_pr() {
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 6 release/v1.1.0-extra "$REPOSITORY")]"
   assert_equals "the repository's PR from another branch prints nothing" "" \
     "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
+  assert_equals "the token goes only to standard input" "" \
+    "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$TEST_DIR/gh.log" || true)"
+}
+
+test_find_open_pr_base() {
+  section "find_open_pr checks the base"
+  new_fixture
+  local query="$PULLS?state=open&head=example:release/v1.1.0"
+  fake_github_response "$TEST_DIR/canned" GET "$query" 200 \
+    "[$(pull_json 4 release/v1.1.0 "$REPOSITORY" develop),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
+  assert_equals "find_open_pr prints the PR into the base it is given" "7 $PR_URL/7" \
+    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
   fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 4 release/v1.1.0 "$REPOSITORY" develop)]"
   assert_equals "the repository's PR into another base prints nothing" "" \
     "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
-  assert_equals "the token goes only to standard input" "" \
-    "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$TEST_DIR/gh.log" || true)"
 }
 
 test_list_release_prs() {
@@ -760,7 +770,7 @@ test_cap_body() {
   section "cap_body keeps a text at the cap and cuts a longer one after a whole line"
   new_fixture
   local text="$TEST_DIR/text" pointer pointer_bytes lines expected
-  pointer="The section continues in the changelog: $SERVER_URL/$REPOSITORY/blob/v1.1.0/CHANGELOG.md"
+  pointer=$(cap_link v1.1.0)
   # 600 lines of 100 bytes, each with 48 two-byte characters.
   write_lines "$text" 600 "- $(printf '\303\251%.0s' {1..48})x"
   assert_equals "the text is 60000 bytes" 60000 "$(LC_ALL=C wc -c <"$text" | tr -d ' ')"
@@ -833,6 +843,7 @@ test_push_lease_empty_sha
 test_push_lease_replaces
 test_clean_root_unresolved
 test_find_open_pr
+test_find_open_pr_base
 test_list_release_prs
 test_open_pr
 test_update_pr_body

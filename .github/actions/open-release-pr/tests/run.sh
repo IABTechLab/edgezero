@@ -487,46 +487,28 @@ test_empty_changelog() {
   assert_equals "the second run pushes nothing" "" "$(pushes)"
 }
 
-# fill_main <bytes>: pushes a commit to main whose [Unreleased] entries come to
-# <bytes> bytes.
-fill_main() {
-  fill_unreleased "$WORK" "$1"
-  commit_all "$WORK" "Add many entries"
-  git -C "$WORK" push -q origin main
-}
-
 test_body_at_cap() {
   section "a body of exactly 60000 bytes is sent unchanged"
   new_fixture
   # The first line and the blank line after it take 24 bytes.
-  fill_main $((60000 - 24))
+  push_entries $((60000 - 24))
   serve_new_pr 1.1.0
   release clone minor
   assert_run_succeeds "a body of exactly 60000 bytes opens Release v1.1.0"
-  assert_equals "the body sent is 60000 bytes" 60000 "$(request_body_bytes POST "$PULLS")"
-  assert_equals "a body of exactly 60000 bytes is sent unchanged" \
-    $'minor: v1.0.1 to 1.1.0\n\n'"$(remote_section refs/heads/release/v1.1.0 1.1.0)" \
-    "$(request_bodies POST "$PULLS")"
+  assert_sent_at_cap POST "$PULLS" $'minor: v1.0.1 to 1.1.0\n\n'"$(remote_section refs/heads/release/v1.1.0 1.1.0)"
 }
 
 test_body_over_cap() {
   section "a body over 60000 bytes ends with a link to the changelog on the branch"
   new_fixture
-  fill_main 170000
+  push_entries 170000
   serve_new_pr 1.1.0
   release first minor
   assert_run_succeeds "a body over 60000 bytes opens Release v1.1.0"
-  local size sent kept full
-  local pointer="The section continues in the changelog: $SERVER_URL/$REPOSITORY/blob/release/v1.1.0/CHANGELOG.md"
-  size=$(request_body_bytes POST "$PULLS")
-  assert_succeeds "the body sent is at most 60000 bytes ($size)" test "$size" -le 60000
-  assert_succeeds "the body sent is more than 59000 bytes ($size)" test "$size" -gt 59000
+  assert_sent_capped POST "$PULLS" $'minor: v1.0.1 to 1.1.0\n\n'"$(remote_section refs/heads/release/v1.1.0 1.1.0)" \
+    release/v1.1.0
+  local sent
   sent=$(request_bodies POST "$PULLS")
-  kept=${sent%$'\n\n'"$pointer"}
-  assert_equals "it ends with a blank line and the link" "$sent" "$kept"$'\n\n'"$pointer"
-  full=$'minor: v1.0.1 to 1.1.0\n\n'"$(remote_section refs/heads/release/v1.1.0 1.1.0)"
-  assert_succeeds "the rest is the start of the full body, cut at the end of a line" \
-    test "${full:0:$((${#kept} + 1))}" == "$kept"$'\n'
   serve_open_pr 1.1.0 9
   reset_logs
   release second minor
@@ -561,13 +543,6 @@ test_422_errors() {
 finish_merge() {
   new_clone "$1"
   run_finish_release "$FIXTURE/$1" "$MERGED_FROM"
-}
-
-# serve_release <tag>: no GitHub release exists for <tag>, and creating one
-# succeeds.
-serve_release() {
-  serve GET "$RELEASES/tags/$1" 404 '{"message":"Not Found"}'
-  serve POST "$RELEASES" 201 '{"id":1}'
 }
 
 # The tag, prerelease flag and notes of the last release request.

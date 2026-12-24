@@ -47,8 +47,7 @@ readonly DEV_SHA RELEASE_SHA
 new_fixture() {
   copy_fixture
   reset_logs
-  serve GET "$RELEASES/tags/v1.1.0" 404 '{"message":"Not Found"}'
-  serve POST "$RELEASES" 201 '{"id":1}'
+  serve_release v1.1.0
   serve_new_pr_from "$NEXT_BRANCH"
 }
 
@@ -470,9 +469,7 @@ test_release_422_errors() {
 ENTRIES_SHA=""
 release_with_entries() {
   reset_main "$DEV_SHA"
-  fill_unreleased "$WORK" "$1"
-  commit_all "$WORK" "Add many entries"
-  git -C "$WORK" push -q origin main
+  push_entries "$1"
   ENTRIES_SHA=$(git -C "$WORK" rev-parse HEAD)
   set_main_version 1.1.0
 }
@@ -483,9 +480,7 @@ test_notes_at_cap() {
   release_with_entries 60000
   BEFORE="$ENTRIES_SHA" finish clone
   assert_run_succeeds "the run succeeds"
-  assert_equals "the notes sent are 60000 bytes" 60000 "$(request_body_bytes POST "$RELEASES")"
-  assert_equals "release notes of exactly 60000 bytes are the whole section" \
-    "$(remote_section refs/tags/v1.1.0 1.1.0)" "$(request_bodies POST "$RELEASES")"
+  assert_sent_at_cap POST "$RELEASES" "$(remote_section refs/tags/v1.1.0 1.1.0)"
 }
 
 test_notes_over_cap() {
@@ -494,17 +489,7 @@ test_notes_over_cap() {
   release_with_entries 170000
   BEFORE="$ENTRIES_SHA" finish clone
   assert_run_succeeds "the run succeeds"
-  local size sent kept full
-  local pointer="The section continues in the changelog: $SERVER_URL/$REPOSITORY/blob/v1.1.0/CHANGELOG.md"
-  size=$(request_body_bytes POST "$RELEASES")
-  assert_succeeds "the notes sent are at most 60000 bytes ($size)" test "$size" -le 60000
-  assert_succeeds "the notes sent are more than 59000 bytes ($size)" test "$size" -gt 59000
-  sent=$(request_bodies POST "$RELEASES")
-  kept=${sent%$'\n\n'"$pointer"}
-  assert_equals "they end with a blank line and the link" "$sent" "$kept"$'\n\n'"$pointer"
-  full=$(remote_section refs/tags/v1.1.0 1.1.0)
-  assert_succeeds "the rest is the start of the section, cut at the end of a line" \
-    test "${full:0:$((${#kept} + 1))}" == "$kept"$'\n'
+  assert_sent_capped POST "$RELEASES" "$(remote_section refs/tags/v1.1.0 1.1.0)" v1.1.0
   assert_equals "the bump PR still opens" "Start 1.1.1-dev development" \
     "$(request_json POST "$PULLS" | jq -r '.title')"
 }
