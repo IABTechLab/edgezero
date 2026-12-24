@@ -1,0 +1,690 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Tests for the version-core library. They need git, cargo and jq, and use no
+# network or credentials: each test that touches a repository copies a fixture
+# whose remote is a local bare repository, and library calls find the fake
+# GitHub curl and a logging git first on PATH.
+
+TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-version-core-test.XXXXXX")
+REAL_GIT=$(command -v git)
+readonly TESTS_DIR ACTION_DIR WORK_DIR REAL_GIT
+readonly LIB="$ACTION_DIR/scripts/version-lib.sh"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+# shellcheck source=../../deploy-core/tests/harness.sh
+source "$ACTION_DIR/../deploy-core/tests/harness.sh"
+
+readonly TOKEN='test-token-9f2c'
+# base64 of x-access-token:test-token-9f2c
+readonly ENCODED_TOKEN='eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbi05ZjJj'
+readonly REPOSITORY='example/application'
+readonly SERVER_URL='https://github.example'
+readonly PULLS='repos/example/application/pulls'
+readonly PR_URL='https://github.example/example/application/pull'
+readonly BIN="$WORK_DIR/bin"
+
+link_fake_github_curl "$BIN"
+ln -s "$TESTS_DIR/git-shim.sh" "$BIN/git"
+if [[ ! -x "$BIN/git" ]]; then
+  fail "the git shim is executable"
+  exit 1
+fi
+
+"$TESTS_DIR/make-fixture.sh" "$WORK_DIR/template"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+# new_fixture [name]: a fresh copy of the fixture at $TEST_DIR/<name>, with its
+# clone's origin pointing at the copy's own remote. Sets TEST_DIR, which also
+# holds the logs and canned responses, FIXTURE and WORK, the clone.
+TEST_DIR=""
+FIXTURE=""
+WORK=""
+new_fixture() {
+  TEST_DIR=$(mktemp -d "$WORK_DIR/test.XXXXXX")
+  FIXTURE="$TEST_DIR/${1:-fixture}"
+  WORK="$FIXTURE/work"
+  mkdir -p "$FIXTURE"
+  cp -R "$WORK_DIR/template/." "$FIXTURE/"
+  git -C "$WORK" remote set-url origin "file://$FIXTURE/remote.git"
+  : >"$TEST_DIR/git.log"
+  : >"$TEST_DIR/gh.log"
+}
+
+# vc <function> [args...]: runs a library function in a child shell, so its
+# `fail` exits only that shell.
+vc() {
+  # shellcheck disable=SC2016  # "$1" and "$@" expand in the child shell
+  bash -c 'source "$1"; shift; "$@"' _ "$LIB" "$@"
+}
+
+# vc_in <dir> <function> [args...]: vc from <dir>, with the fake curl and the
+# git shim first on PATH. BEFORE_PUSH becomes the shim's FAKE_GIT_BEFORE_PUSH.
+vc_in() {
+  local dir="$1"
+  shift
+  # shellcheck disable=SC2016  # "$1" and "$@" expand in the child shell
+  (cd -- "$dir" && env PATH="$BIN:$PATH" \
+    FAKE_GIT_REAL="$REAL_GIT" \
+    FAKE_GIT_LOG="$TEST_DIR/git.log" \
+    FAKE_GIT_BEFORE_PUSH="${BEFORE_PUSH-}" \
+    FAKE_GH_DIR="$TEST_DIR/canned" \
+    FAKE_GH_LOG="$TEST_DIR/gh.log" \
+    RUNNER_TEMP="$TEST_DIR" \
+    GITHUB_SERVER_URL="$SERVER_URL" \
+    EDGEZERO__GITHUB__API_URL='https://api.github.test' \
+    EDGEZERO__GITHUB__REPOSITORY="$REPOSITORY" \
+    EDGEZERO__GITHUB__TOKEN="$TOKEN" \
+    bash -c 'source "$1"; shift; "$@"' _ "$LIB" "$@")
+}
+
+# Commits every change in <repo> with the fixture's identity and a fixed date.
+commit_all() {
+  git -C "$1" add -A
+  GIT_AUTHOR_DATE=2000-01-01T00:00:01Z GIT_COMMITTER_DATE=2000-01-01T00:00:01Z \
+    git -C "$1" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
+    -c commit.gpgsign=false commit -q --allow-empty -m "$2"
+}
+
+# replace_line <file> <old> <new>: replaces the first line equal to <old>. A \n
+# in <new> starts another line. Fails when no line matches.
+replace_line() {
+  awk -v old="$2" -v new="$3" '
+    !done && $0 == old { $0 = new; done = 1 }
+    { print }
+    END { exit (done ? 0 : 1) }' "$1" >"$1.edited"
+  mv -- "$1.edited" "$1"
+}
+
+# A --depth 1 clone of the fixture's remote with no tags, at $FIXTURE/<name>.
+shallow_clone() {
+  git clone -q --depth 1 --no-tags "file://$FIXTURE/remote.git" "$FIXTURE/$1"
+}
+
+assert_shallow() {
+  assert_equals "the clone is shallow" true "$(git -C "$1" rev-parse --is-shallow-repository)"
+}
+
+# The lines of a diff that a change removed or added.
+changed_lines() {
+  grep -E '^[-+]' | grep -vE '^(---|\+\+\+) ' || true
+}
+
+# Pushes a second commit to main that sets the workspace version to 0.2.0, so
+# the seed commit is no longer a branch tip.
+push_second_version() {
+  replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' 'version = "0.2.0"'
+  commit_all "$WORK" "Set version 0.2.0"
+  git -C "$WORK" push -q origin main
+}
+
+# Succeeds when the git log has a <command> call and each one carries the
+# scoped header key.
+logged_with_scoped_key() {
+  local lines
+  lines=$(grep "^$1 " "$TEST_DIR/git.log") || return 1
+  ! grep -qvF -- " GIT_CONFIG_KEY_0=http.$SERVER_URL/.extraheader" <<<"$lines"
+}
+
+# A pull request in the shape GitHub returns: <number> <head ref> <head repository>.
+pull_json() {
+  jq -nc --argjson number "$1" --arg ref "$2" --arg repository "$3" --arg url "$PR_URL/$1" \
+    '{number: $number, html_url: $url, head: {ref: $ref, repo: {full_name: $repository}}}'
+}
+
+# ---------------------------------------------------------------------------
+# Versions
+# ---------------------------------------------------------------------------
+
+test_sourcing() {
+  section "sourcing"
+  local caller_script_dir
+  # shellcheck disable=SC2016  # "$1" expands in the child shell
+  caller_script_dir=$(bash -c 'SCRIPT_DIR=caller-owned; source "$1"; printf "%s" "$SCRIPT_DIR"' \
+    _ "$LIB" 2>&1) || true
+  assert_equals "sourcing version-lib keeps the caller's SCRIPT_DIR" caller-owned "$caller_script_dir"
+}
+
+test_version_patterns() {
+  section "version patterns"
+  local version
+  assert_succeeds "release accepts 1.2.3" vc vc_is_release_version 1.2.3
+  for version in v1.2.3 1.2 01.2.3; do
+    assert_fails "release rejects $version" vc vc_is_release_version "$version"
+  done
+  assert_succeeds "dev accepts 1.2.3-dev" vc vc_is_dev_version 1.2.3-dev
+  for version in 1.2.3-rc.1 1.2.3-rc.12; do
+    assert_succeeds "candidate accepts $version" vc vc_is_candidate_version "$version"
+  done
+  for version in 1.2.3-rc 1.2.3-rc.0 1.2.3-rc.01 1.2.3-rc-axum.1 1.2.3-beta.1 1.2.3-dev; do
+    assert_fails "candidate rejects $version" vc vc_is_candidate_version "$version"
+  done
+  for version in 1.2.3 1.2.3-dev 1.2.3-rc.4; do
+    assert_equals "release_core of $version is 1.2.3" 1.2.3 "$(vc vc_release_core "$version" 2>&1)"
+  done
+  assert_fails_with "release_core rejects another suffix" "is not a release, development or candidate version" \
+    vc vc_release_core 1.2.3-beta.1
+}
+
+test_version_gt() {
+  section "version_gt compares numerically"
+  assert_succeeds "1.10.0 is greater than 1.9.0" vc vc_version_gt 1.10.0 1.9.0
+  assert_fails "1.0.0 is not greater than 1.0.0" vc vc_version_gt 1.0.0 1.0.0
+  local output status=0
+  output=$(vc vc_version_gt 1.8.0 1.7.0 2>&1) || status=$?
+  assert_equals "1.8.0 is greater than 1.7.0 without an octal error" "0 " "$status $output"
+}
+
+test_semver_order() {
+  section "semver order"
+  local versions=(1.4.0 1.4.1 1.5.0-rc.1 1.5.0-rc.2 1.5.0-rc.10 1.5.0)
+  local i j expected="" actual=""
+  for ((i = 0; i < ${#versions[@]}; i++)); do
+    expected+="${versions[i]} >"
+    actual+="${versions[i]} >"
+    for ((j = 0; j < ${#versions[@]}; j++)); do
+      if ((j < i)); then expected+=" ${versions[j]}"; fi
+      if vc vc_semver_gt "${versions[i]}" "${versions[j]}" 2>/dev/null; then
+        actual+=" ${versions[j]}"
+      fi
+    done
+    expected+=$'\n'
+    actual+=$'\n'
+  done
+  assert_equals "each version is above every earlier one and no later one" "$expected" "$actual"
+}
+
+assert_next_version() {
+  assert_equals "from $1, $2 gives $3" "$3" "$(vc vc_next_version "$1" "$2" 2>&1)"
+}
+
+test_next_version() {
+  section "next version table"
+  assert_next_version 1.0.1 patch 1.0.2
+  assert_next_version 1.0.1 minor 1.1.0
+  assert_next_version 1.0.1 major 2.0.0
+  assert_next_version 1.4.0 patch 1.4.1
+  assert_next_version 1.4.0 minor 1.5.0
+  assert_next_version 1.4.0 major 2.0.0
+  assert_next_version 1.5.0-rc.1 patch 1.5.0
+  assert_next_version 1.5.0-rc.1 minor 1.5.0
+  assert_next_version 1.5.0-rc.1 major 2.0.0
+  assert_next_version 1.4.1-rc.1 minor 1.5.0
+  assert_next_version 1.0.0-rc.1 major 1.0.0
+  assert_fails_with "a choice other than patch, minor or major fails" "patch, minor or major" \
+    vc vc_next_version 1.0.1 1.1.0
+}
+
+test_next_dev_version() {
+  section "next dev version"
+  assert_equals "1.0.1 gives 1.0.2-dev" 1.0.2-dev "$(vc vc_next_dev_version 1.0.1 2>&1)"
+  assert_equals "1.5.0-rc.1 gives 1.5.1-dev" 1.5.1-dev "$(vc vc_next_dev_version 1.5.0-rc.1 2>&1)"
+}
+
+# ---------------------------------------------------------------------------
+# Workspace manifest and lockfiles
+# ---------------------------------------------------------------------------
+
+test_write_workspace_version() {
+  section "write changes only the workspace.package line"
+  new_fixture
+  local status=0
+  vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev || status=$?
+  assert_equals "the write succeeds" 0 "$status"
+  assert_equals "write changes only the workspace.package line" \
+    $'-version = "0.1.0"\n+version = "1.0.2-dev"' \
+    "$(git -C "$WORK" diff --unified=0 -- Cargo.toml | changed_lines)"
+  assert_equals "[workspace.metadata.example] still says 0.1.0" 'version = "0.1.0"' \
+    "$(awk '/^\[/ { section = $0 } section == "[workspace.metadata.example]" && /^version = /' "$WORK/Cargo.toml")"
+  assert_equals "read prints the written version" 1.0.2-dev \
+    "$(vc vc_read_workspace_version <"$WORK/Cargo.toml" 2>&1)"
+}
+
+test_write_without_version() {
+  section "write fails when [workspace.package] has no version"
+  new_fixture
+  replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' ''
+  cp "$WORK/Cargo.toml" "$TEST_DIR/Cargo.toml.before"
+  assert_fails_with "write fails when [workspace.package] has no version" "[workspace.package]" \
+    vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev
+  assert_succeeds "the failed write leaves Cargo.toml unchanged" \
+    cmp -s "$TEST_DIR/Cargo.toml.before" "$WORK/Cargo.toml"
+  assert_equals "the failed write leaves no temporary file" "" \
+    "$(git -C "$WORK" status --porcelain --untracked-files=all -- . ':!Cargo.toml')"
+  local status=0
+  vc vc_read_workspace_version <"$WORK/Cargo.toml" >/dev/null 2>&1 || status=$?
+  assert_equals "read returns 1 without a version" 1 "$status"
+}
+
+test_check_members() {
+  section "check_members names a member that reports another version"
+  new_fixture
+  assert_succeeds "check_members accepts the fixture at 0.1.0" vc_in "$WORK" vc_check_members "$WORK" 0.1.0
+  replace_line "$WORK/crates/beta/Cargo.toml" 'version = { workspace = true }' 'version = "0.0.1"'
+  assert_fails_with "check_members names a member that reports another version" beta \
+    vc_in "$WORK" vc_check_members "$WORK" 0.1.0
+}
+
+test_check_inheritance_literal() {
+  section "check_inheritance names a member with a literal version equal to the workspace's"
+  new_fixture
+  replace_line "$WORK/crates/beta/Cargo.toml" 'version = { workspace = true }' 'version = "0.1.0"'
+  assert_fails_with "check_inheritance names a member with a literal version equal to the workspace's" beta \
+    vc_in "$WORK" vc_check_inheritance "$WORK"
+  assert_equals "it names no inheriting member" "" \
+    "$(vc_in "$WORK" vc_check_inheritance "$WORK" 2>&1 | grep -F alpha || true)"
+}
+
+test_check_inheritance_spellings() {
+  section "check_inheritance accepts both inheritance spellings"
+  new_fixture
+  assert_succeeds "crates/alpha uses version.workspace = true" \
+    grep -qxF 'version.workspace = true' "$WORK/crates/alpha/Cargo.toml"
+  assert_succeeds "crates/beta uses version = { workspace = true }" \
+    grep -qxF 'version = { workspace = true }' "$WORK/crates/beta/Cargo.toml"
+  assert_succeeds "check_inheritance accepts both inheritance spellings" \
+    vc_in "$WORK" vc_check_inheritance "$WORK"
+}
+
+test_lockfile_discovery() {
+  section "lockfile discovery picks root and nested, skips member-internal"
+  new_fixture real
+  ln -s real "$TEST_DIR/link"
+  local root="$TEST_DIR/link/work" output status=0
+  # A registry package that shares a member's name is not a path entry.
+  mkdir -p "$root/examples/registry" "$root/examples/untracked"
+  printf '%s\n' 'version = 4' '' '[[package]]' 'name = "alpha"' 'version = "0.0.1"' \
+    'source = "registry+https://github.com/rust-lang/crates.io-index"' >"$root/examples/registry/Cargo.lock"
+  commit_all "$root" "Add a registry lockfile"
+  cp "$root/Cargo.lock" "$root/examples/untracked/Cargo.lock"
+  output=$(vc_in "$root" vc_lockfile_workspaces "$root" 2>"$TEST_DIR/stderr") || status=$?
+  assert_equals "lockfile discovery picks root and nested, skips member-internal" \
+    $'0\n.\nexamples/nested' "$status"$'\n'"$output"
+  assert_succeeds "the member-internal lockfile is skipped with a warning" \
+    grep -qF '::warning::skipping crates/beta/Cargo.lock: not a workspace root' "$TEST_DIR/stderr"
+  assert_equals "lockfiles without a member path entry, and untracked ones, get no warning" "" \
+    "$(grep -E 'examples/(registry|untracked)' "$TEST_DIR/stderr" || true)"
+}
+
+test_refresh_lockfiles() {
+  section "refresh rewrites only member version lines"
+  new_fixture
+  local status=0
+  vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev || status=$?
+  vc_in "$WORK" vc_refresh_lockfiles "$WORK" 2>/dev/null || status=$?
+  assert_equals "the write and refresh succeed" 0 "$status"
+  local member_line=$'-version = "0.1.0"\n+version = "1.0.2-dev"'
+  assert_equals "refresh rewrites only member version lines" \
+    "$member_line"$'\n'"$member_line"$'\n'"$member_line" \
+    "$(git -C "$WORK" diff --unified=0 -- Cargo.lock examples/nested/Cargo.lock | changed_lines)"
+  assert_succeeds "the member-internal lockfile is untouched" \
+    git -C "$WORK" diff --quiet -- crates/beta/Cargo.lock
+}
+
+# ---------------------------------------------------------------------------
+# Changelog
+# ---------------------------------------------------------------------------
+
+test_preflight_other_version() {
+  section "preflight fails on an existing heading at another version"
+  new_fixture
+  replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' '## [1.2.0] - 2025-01-01\n\n## [0.0.9] - 2026-01-01'
+  assert_fails_with "preflight fails on an existing heading at another version" "already has ## [1.2.0]" \
+    vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.2.0 0.1.0
+}
+
+test_preflight_rerun() {
+  section "preflight passes on an existing heading when the workspace already says it"
+  new_fixture
+  replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' '## [1.2.0] - 2025-01-01\n\n## [0.0.9] - 2026-01-01'
+  cp "$WORK/CHANGELOG.md" "$TEST_DIR/CHANGELOG.md.before"
+  assert_succeeds "preflight passes on an existing heading when the workspace already says it" \
+    vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.2.0 1.2.0
+  assert_succeeds "preflight writes nothing" cmp -s "$TEST_DIR/CHANGELOG.md.before" "$WORK/CHANGELOG.md"
+}
+
+test_preflight_without_unreleased() {
+  section "preflight fails without an Unreleased heading"
+  new_fixture
+  replace_line "$WORK/CHANGELOG.md" '## [Unreleased]' ''
+  assert_fails_with "preflight fails without an Unreleased heading" "no ## [Unreleased] heading" \
+    vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.1.0 0.1.0
+}
+
+test_preflight_link() {
+  section "preflight fails on an [Unreleased] definition that is not a compare link"
+  new_fixture
+  replace_line "$WORK/CHANGELOG.md" '[Unreleased]: https://example.invalid/compare/v0.0.9...HEAD' \
+    '[Unreleased]: https://example.invalid/releases/tag/v0.0.9'
+  assert_fails_with "preflight fails on an [Unreleased] definition that is not a compare link" \
+    "/compare/<ref>...HEAD" vc_in "$WORK" vc_preflight_changelog CHANGELOG.md 1.1.0 0.1.0
+}
+
+test_cut_entries() {
+  section "cut moves unreleased entries under the dated heading"
+  new_fixture
+  local status=0
+  vc_in "$WORK" vc_cut_changelog CHANGELOG.md 1.1.0 2026-12-10 || status=$?
+  assert_equals "the cut succeeds" 0 "$status"
+  assert_equals "cut moves unreleased entries under the dated heading" \
+    $'## [Unreleased]\n\n## [1.1.0] - 2026-12-10\n\n- Add the example entry.\n\n## [0.0.9] - 2026-01-01' \
+    "$(awk '/^## \[Unreleased\]/ { inside = 1 } inside { print } /^## \[0\.0\.9\]/ { exit }' "$WORK/CHANGELOG.md")"
+  cp "$WORK/CHANGELOG.md" "$TEST_DIR/CHANGELOG.md.cut"
+  status=0
+  vc_in "$WORK" vc_cut_changelog CHANGELOG.md 1.1.0 2026-12-11 || status=$?
+  assert_equals "a second cut for the same version succeeds" 0 "$status"
+  assert_succeeds "a second cut for the same version changes nothing" \
+    cmp -s "$TEST_DIR/CHANGELOG.md.cut" "$WORK/CHANGELOG.md"
+}
+
+test_cut_links() {
+  section "cut maintains link definitions"
+  new_fixture
+  vc_in "$WORK" vc_cut_changelog CHANGELOG.md 1.1.0 2026-12-10 || true
+  assert_equals "cut maintains link definitions" \
+    $'[Unreleased]: https://example.invalid/compare/v1.1.0...HEAD\n[1.1.0]: https://example.invalid/compare/v0.0.9...v1.1.0\n[0.0.9]: https://example.invalid/releases/tag/v0.0.9' \
+    "$(grep -E '^\[[^]]+\]: ' "$WORK/CHANGELOG.md" || true)"
+}
+
+test_cut_without_links() {
+  section "cut without link definitions adds none"
+  new_fixture
+  replace_line "$WORK/CHANGELOG.md" '[Unreleased]: https://example.invalid/compare/v0.0.9...HEAD' ''
+  replace_line "$WORK/CHANGELOG.md" '[0.0.9]: https://example.invalid/releases/tag/v0.0.9' ''
+  local status=0
+  vc_in "$WORK" vc_cut_changelog CHANGELOG.md 1.1.0 2026-12-10 || status=$?
+  assert_equals "the cut succeeds" 0 "$status"
+  assert_succeeds "the cut adds the heading" grep -qxF '## [1.1.0] - 2026-12-10' "$WORK/CHANGELOG.md"
+  assert_equals "cut without link definitions adds none" "" \
+    "$(grep -E '^\[[^]]+\]: ' "$WORK/CHANGELOG.md" || true)"
+}
+
+test_changelog_section() {
+  section "changelog_section prints only that section's body"
+  new_fixture
+  replace_line "$WORK/CHANGELOG.md" '## [0.0.9] - 2026-01-01' \
+    '## [0.5.0] - 2026-06-01\n\n- Add the middle entry.\n\n- Add the second middle entry.\n\n## [0.0.9] - 2026-01-01'
+  assert_equals "changelog_section prints only that section's body for Unreleased" \
+    '- Add the example entry.' "$(vc_in "$WORK" vc_changelog_section CHANGELOG.md Unreleased 2>&1)"
+  assert_equals "changelog_section prints only that section's body for a version" \
+    $'- Add the middle entry.\n\n- Add the second middle entry.' \
+    "$(vc_in "$WORK" vc_changelog_section CHANGELOG.md 0.5.0 2>&1)"
+}
+
+# ---------------------------------------------------------------------------
+# Remote access
+# ---------------------------------------------------------------------------
+
+test_newest_tags() {
+  section "newest tags read remote tags from a shallow clone"
+  new_fixture
+  local tag clone="$FIXTURE/shallow"
+  for tag in v0.0.9 v0.0.10 v1.08.0 v0.1.0-rc.1 v0.0.12-rc-axum.202611.1 ts-x; do
+    git -C "$WORK" tag "$tag"
+  done
+  git -C "$WORK" push -q origin --tags
+  shallow_clone shallow
+  assert_shallow "$clone"
+  assert_equals "the clone has no local tags" "" "$(git -C "$clone" tag --list)"
+  assert_equals "newest_release_tag prints 0.0.10" 0.0.10 "$(vc_in "$clone" vc_newest_release_tag 2>&1)"
+  assert_equals "newest_tag prints 0.1.0-rc.1" 0.1.0-rc.1 "$(vc_in "$clone" vc_newest_tag 2>&1)"
+}
+
+test_no_tags() {
+  section "newest tags print nothing without tags"
+  new_fixture
+  local status=0 output
+  output=$(vc_in "$WORK" vc_newest_tag 2>&1) || status=$?
+  assert_equals "newest_tag prints nothing and succeeds" "0 " "$status $output"
+  status=0
+  output=$(vc_in "$WORK" vc_newest_release_tag 2>&1) || status=$?
+  assert_equals "newest_release_tag prints nothing and succeeds" "0 " "$status $output"
+}
+
+test_unreadable_origin() {
+  section "remote lookups fail when origin cannot be read"
+  new_fixture
+  git -C "$WORK" remote set-url origin "file://$FIXTURE/missing.git"
+  # In a condition, errexit is off inside the call, as it is for most callers.
+  # shellcheck disable=SC2016  # expands in the child shell
+  assert_equals "newest_tag fails rather than printing nothing" failed \
+    "$(vc_in "$WORK" eval 'if tag=$(vc_newest_tag); then echo "printed [$tag]"; else echo failed; fi' 2>/dev/null)"
+  # shellcheck disable=SC2016  # expands in the child shell
+  assert_equals "remote_ref_sha fails rather than reporting the ref absent" failed \
+    "$(vc_in "$WORK" eval 'if sha=$(vc_remote_ref_sha refs/heads/main); then echo "printed [$sha]"; else echo failed; fi' 2>/dev/null)"
+  assert_fails_with "manifest_at_ref fails" "could not fetch main" vc_in "$WORK" vc_manifest_at_ref main
+  assert_fails_with "push_lease fails on an error other than the lease" "could not push" \
+    vc_in "$WORK" vc_push_lease HEAD refs/heads/main ''
+}
+
+test_next_candidate_number() {
+  section "next candidate number"
+  new_fixture
+  local tag
+  for tag in v1.5.0-rc.1 v1.5.0-rc.2 v1.5.0-rc.10 v1.4.0-rc.7; do
+    git -C "$WORK" tag "$tag"
+  done
+  git -C "$WORK" push -q origin --tags
+  assert_equals "1.5.0 gives 11" 11 "$(vc_in "$WORK" vc_next_candidate_number 1.5.0 2>&1)"
+  assert_equals "1.6.0 gives 1" 1 "$(vc_in "$WORK" vc_next_candidate_number 1.6.0 2>&1)"
+}
+
+test_manifest_at_tag() {
+  section "manifest_at_ref reads a tag's Cargo.toml in a shallow clone"
+  new_fixture
+  git -C "$WORK" tag v0.1.0
+  git -C "$WORK" push -q origin v0.1.0
+  push_second_version
+  shallow_clone shallow
+  assert_shallow "$FIXTURE/shallow"
+  local manifest
+  manifest=$(vc_in "$FIXTURE/shallow" vc_manifest_at_ref v0.1.0 2>&1) || true
+  assert_equals "manifest_at_ref reads a tag's Cargo.toml in a shallow clone" 0.1.0 \
+    "$(vc vc_read_workspace_version <<<"$manifest" 2>&1)"
+}
+
+test_manifest_at_sha() {
+  section "manifest_at_ref reads a commit by SHA in a shallow clone"
+  new_fixture
+  local seed manifest
+  seed=$(git -C "$WORK" rev-parse HEAD)
+  push_second_version
+  shallow_clone shallow
+  assert_shallow "$FIXTURE/shallow"
+  assert_fails "the SHA is not in the shallow clone" git -C "$FIXTURE/shallow" cat-file -e "$seed"
+  manifest=$(vc_in "$FIXTURE/shallow" vc_manifest_at_ref "$seed" 2>&1) || true
+  assert_equals "manifest_at_ref reads a commit by SHA in a shallow clone" 0.1.0 \
+    "$(vc vc_read_workspace_version <<<"$manifest" 2>&1)"
+  assert_equals "file_at_ref reads any path" '- Add the first entry.' \
+    "$(vc_in "$FIXTURE/shallow" vc_file_at_ref "$seed" CHANGELOG.md 2>&1 | grep -F 'first entry' || true)"
+}
+
+test_commit_parents() {
+  section "commit_parents reads the parent of a depth-1 fetch"
+  new_fixture
+  local clone="$FIXTURE/shallow" seed tip
+  seed=$(git -C "$WORK" rev-parse HEAD)
+  push_second_version
+  tip=$(git -C "$WORK" rev-parse HEAD)
+  shallow_clone shallow
+  assert_shallow "$clone"
+  git -C "$clone" fetch -q --depth 1 origin "$tip"
+  assert_equals "rev-list shows no parent after a depth-1 fetch" "$tip" \
+    "$(git -C "$clone" rev-list --parents -n 1 FETCH_HEAD)"
+  assert_equals "commit_parents reads the parent of a depth-1 fetch" "$seed" \
+    "$(vc_in "$clone" vc_commit_parents FETCH_HEAD 2>&1)"
+}
+
+test_scoped_header() {
+  section "remote commands carry the scoped header only in the environment"
+  new_fixture
+  local clone="$FIXTURE/shallow" status=0
+  git -C "$WORK" tag v0.1.0
+  git -C "$WORK" push -q origin v0.1.0
+  shallow_clone shallow
+  assert_shallow "$clone"
+  vc_in "$clone" vc_remote_version_tags >/dev/null 2>&1 || status=$?
+  vc_in "$clone" vc_manifest_at_ref main >/dev/null 2>&1 || status=$?
+  vc_in "$clone" vc_push_lease HEAD refs/heads/scoped '' >/dev/null 2>&1 || status=$?
+  assert_equals "the three remote commands succeed" 0 "$status"
+  local command
+  for command in ls-remote fetch push; do
+    assert_succeeds "$command carries http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0" \
+      logged_with_scoped_key "$command"
+  done
+  assert_equals "the git log has no ARGV-LEAK" "" "$(grep -x ARGV-LEAK "$TEST_DIR/git.log" || true)"
+  assert_equals "git config has no extraheader" "" \
+    "$(git -C "$clone" config --get-regexp extraheader || true)"
+  assert_fails "the token is not in .git/config" \
+    grep -qF -e "$TOKEN" -e "$ENCODED_TOKEN" "$clone/.git/config"
+  assert_equals "push_lease with an empty SHA creates the branch" \
+    "$(git -C "$clone" rev-parse HEAD)" "$(git -C "$FIXTURE/remote.git" rev-parse refs/heads/scoped 2>&1)"
+}
+
+test_init_credentials_masks() {
+  section "init_credentials masks the token and its encoding"
+  new_fixture
+  assert_equals "init_credentials masks the token and its encoding" \
+    "::add-mask::$TOKEN"$'\n'"::add-mask::$ENCODED_TOKEN" "$(vc_in "$WORK" vc_init_credentials 2>&1)"
+}
+
+test_init_credentials_extraheader() {
+  section "init_credentials fails when an extraheader is configured"
+  new_fixture
+  git -C "$WORK" config "http.$SERVER_URL/.extraheader" 'AUTHORIZATION: basic bGVmdG92ZXI='
+  assert_fails_with "init_credentials fails when an extraheader is configured" extraheader \
+    vc_in "$WORK" vc_init_credentials
+}
+
+test_push_lease_moved() {
+  section "push_lease refuses when the remote ref moved"
+  new_fixture
+  local release=refs/heads/release/v1.1.0 first other expected status=0
+  commit_all "$WORK" "Release v1.1.0"
+  first=$(git -C "$WORK" rev-parse HEAD)
+  git -C "$WORK" push -q origin "HEAD:$release"
+  commit_all "$WORK" "Competing release v1.1.0"
+  other=$(git -C "$WORK" rev-parse HEAD)
+  git -C "$WORK" reset -q --hard "$first"
+  commit_all "$WORK" "Rebuilt release v1.1.0"
+  expected=$(vc_in "$WORK" vc_remote_ref_sha "$release" 2>&1) || true
+  assert_equals "remote_ref_sha reads the branch" "$first" "$expected"
+  assert_equals "remote_ref_sha prints nothing for an absent ref" "" \
+    "$(vc_in "$WORK" vc_remote_ref_sha refs/heads/absent 2>&1)"
+  BEFORE_PUSH="git -C '$WORK' push -q --force origin $other:$release" \
+    vc_in "$WORK" vc_push_lease HEAD "$release" "$expected" >"$TEST_DIR/stdout" 2>&1 || status=$?
+  assert_equals "push_lease refuses when the remote ref moved, returning 3" 3 "$status"
+  assert_equals "the refusal prints nothing" "" "$(cat "$TEST_DIR/stdout")"
+  assert_equals "the remote ref keeps the other commit" "$other" \
+    "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
+}
+
+# ---------------------------------------------------------------------------
+# Pull requests
+# ---------------------------------------------------------------------------
+
+test_find_open_pr() {
+  section "find_open_pr filters by owner and checks the head repository"
+  new_fixture
+  local query="$PULLS?state=open&head=example:release/v1.1.0"
+  fake_github_response "$TEST_DIR/canned" GET "$query" 200 \
+    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
+  assert_equals "find_open_pr prints the repository's PR" "7 $PR_URL/7" \
+    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
+  assert_succeeds "the logged URL contains head=example:release/v1.1.0" \
+    grep -qF "GET https://api.github.test/$query" "$TEST_DIR/gh.log"
+  fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 5 release/v1.1.0 fork/application)]"
+  assert_equals "a fork's PR prints nothing" "" "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 2>&1)"
+  assert_equals "the token goes only to standard input" "" \
+    "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$TEST_DIR/gh.log" || true)"
+}
+
+test_list_release_prs() {
+  section "list_release_prs follows pages and filters"
+  new_fixture
+  local query="$PULLS?state=open&base=main&per_page=100" page_one number
+  page_one="$(pull_json 3 release/v1.0.2 fork/application),$(pull_json 4 feature/x "$REPOSITORY")"
+  for ((number = 100; number < 198; number++)); do
+    page_one+=",$(pull_json "$number" "feature/$number" "$REPOSITORY")"
+  done
+  fake_github_response "$TEST_DIR/canned" GET "$query&page=1" 200 "[$page_one]"
+  fake_github_response "$TEST_DIR/canned" GET "$query&page=2" 200 "[$(pull_json 12 release/v1.1.0 "$REPOSITORY")]"
+  assert_equals "page 1 has 100 entries" 100 "$(jq length "$TEST_DIR/canned/$(fake_github_key GET "$query&page=1").json")"
+  assert_equals "list_release_prs follows pages and filters" "12 release/v1.1.0 $PR_URL/12" \
+    "$(vc_in "$WORK" vc_list_release_prs main 2>&1)"
+  assert_equals "it requests page 1 and page 2 only" $'&page=1\n&page=2' \
+    "$(grep -o '&page=[0-9]*' "$TEST_DIR/gh.log" || true)"
+}
+
+test_open_pr() {
+  section "open_pr prints the new PR and returns 5 on 422"
+  new_fixture
+  fake_github_response "$TEST_DIR/canned" POST "$PULLS" 201 "$(pull_json 9 release/v1.1.0 "$REPOSITORY")"
+  assert_equals "open_pr prints the new PR's number and URL" "9 $PR_URL/9" \
+    "$(vc_in "$WORK" vc_open_pr release/v1.1.0 main 'Release v1.1.0' $'minor: v1.0.1 to 1.1.0\n\n- entry' 2>&1)"
+  assert_equals "the request sends the title, head, base and body" \
+    'POST https://api.github.test/'"$PULLS"' {"title":"Release v1.1.0","head":"release/v1.1.0","base":"main","body":"minor: v1.0.1 to 1.1.0\n\n- entry"}' \
+    "$(cat "$TEST_DIR/gh.log")"
+  fake_github_response "$TEST_DIR/canned" POST "$PULLS" 422 '{"message":"Validation Failed"}'
+  local output status=0
+  output=$(vc_in "$WORK" vc_open_pr release/v1.1.0 main 'Release v1.1.0' body 2>&1) || status=$?
+  assert_equals "a 422 returns 5 without a message" "5 " "$status $output"
+}
+
+test_update_pr_body() {
+  section "update_pr_body sends PATCH pulls/<number>"
+  new_fixture
+  fake_github_response "$TEST_DIR/canned" PATCH "$PULLS/9" 200 "$(pull_json 9 release/v1.1.0 "$REPOSITORY")"
+  local output status=0
+  output=$(vc_in "$WORK" vc_update_pr_body 9 $'minor: v1.0.1 to 1.1.0\n\n- entry' 2>&1) || status=$?
+  assert_equals "update_pr_body succeeds and prints nothing" "0 " "$status $output"
+  assert_equals "the request sends only the body" \
+    'PATCH https://api.github.test/'"$PULLS"'/9 {"body":"minor: v1.0.1 to 1.1.0\n\n- entry"}' \
+    "$(cat "$TEST_DIR/gh.log")"
+}
+
+test_sourcing
+test_version_patterns
+test_version_gt
+test_semver_order
+test_next_version
+test_next_dev_version
+test_write_workspace_version
+test_write_without_version
+test_check_members
+test_check_inheritance_literal
+test_check_inheritance_spellings
+test_lockfile_discovery
+test_refresh_lockfiles
+test_preflight_other_version
+test_preflight_rerun
+test_preflight_without_unreleased
+test_preflight_link
+test_cut_entries
+test_cut_links
+test_cut_without_links
+test_changelog_section
+test_newest_tags
+test_no_tags
+test_unreadable_origin
+test_next_candidate_number
+test_manifest_at_tag
+test_manifest_at_sha
+test_commit_parents
+test_scoped_header
+test_init_credentials_masks
+test_init_credentials_extraheader
+test_push_lease_moved
+test_find_open_pr
+test_list_release_prs
+test_open_pr
+test_update_pr_body
+
+finish_tests
