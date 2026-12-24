@@ -11,6 +11,21 @@
   registered as router state rejects identities as `Unsupported`. See
   [Cloudflare client certificates](docs/guide/adapters/cloudflare.md#client-certificates).
 
+### Release versioning
+
+- Each release tag now matches the workspace version in `Cargo.toml`, and `main` carries the next
+  development version, such as `1.1.1-dev` after `v1.1.0`. Releases and candidates follow Semantic
+  Versioning. See [Versioning](docs/guide/versioning.md) for the policy and how to pin a version.
+- `edgezero --version` prints the version of the CLI. The `--version <n>` of `healthcheck` and
+  `rollback` still names a platform service version.
+- Four composite actions release any Cargo workspace whose members share one version:
+  `set-workspace-version` sets the version and refreshes the lockfiles, `open-release-pr` opens
+  the release or candidate PR, `finish-release` tags the merged release and opens the next
+  development-version PR, and `verify-release-tag` fails a tag that doesn't match the manifest.
+- EdgeZero releases through three workflows that call them: `release-prepare.yml`, `release.yml`
+  and `release-tag-guard.yml`. See [Release actions](docs/guide/release-actions.md) for cutting a
+  release and for adopting the actions in another project.
+
 ## [1.1.0] - 2026-12-23
 
 ### Toolchain and dependency upgrades
