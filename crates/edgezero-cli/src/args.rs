@@ -21,7 +21,7 @@ secrets, finish provisioning from your generated CLI: `<your-app>-cli provision 
 --local`.";
 
 #[derive(Parser, Debug)]
-#[command(name = "edgezero", about = "EdgeZero CLI")]
+#[command(name = "edgezero", version, about = "EdgeZero CLI")]
 pub struct Args {
     #[command(subcommand)]
     pub cmd: Command,
@@ -1404,6 +1404,40 @@ mod tests {
             Args::try_parse_from(["edgezero", "healthcheck"].into_iter().chain(present))
                 .expect_err(missing);
         }
+    }
+
+    #[test]
+    fn version_flag_prints_package_version() {
+        use clap::error::ErrorKind;
+
+        let error = Args::try_parse_from(["edgezero", "--version"])
+            .expect_err("`--version` prints the version instead of parsing");
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        assert!(
+            error.to_string().contains(env!("CARGO_PKG_VERSION")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn healthcheck_keeps_its_service_version_flag() {
+        let args = Args::try_parse_from([
+            "edgezero",
+            "healthcheck",
+            "--adapter",
+            "fastly",
+            "--service-id",
+            "svc",
+            "--domain",
+            "example.com",
+            "--version",
+            "3",
+        ])
+        .expect("parse healthcheck --version");
+        let Command::Healthcheck(healthcheck) = args.cmd else {
+            panic!("expected Command::Healthcheck");
+        };
+        assert_eq!(healthcheck.version, "3");
     }
 
     #[test]
