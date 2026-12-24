@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Sourced library for the release version actions: version patterns and order,
 # the workspace version and its lockfiles, the changelog cut, remote git access
-# with a scoped credential header, and pull request lookups. Sourcing it only
-# defines functions, sets VERSION_CORE_DIR and sources deploy-core's common.sh;
-# each function checks for the commands it needs.
+# with a scoped credential header, pull request lookups and the tag check.
+# Sourcing it only defines functions, sets VERSION_CORE_DIR and sources
+# deploy-core's common.sh; each function checks for the commands it needs.
 #
 # Callers often run these functions inside $(...), if or ||, where errexit is
 # off, so every command that can fail stops explicitly. A failed remote lookup
@@ -488,6 +488,22 @@ vc_remote_ref_sha() {
   awk -v ref="$ref" '$2 == ref { print $1 }' <<<"$refs"
 }
 
+# vc_tag_commit <tag>: prints the commit of refs/tags/<tag> on origin, or nothing
+# when origin has no such tag. For an annotated tag, origin lists the tag object
+# and, as <tag>^{}, its commit; such a tag fails.
+vc_tag_commit() {
+  local tag="$1" refs sha ref commit=""
+  refs=$(vc_git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}") ||
+    fail "could not read the tag $tag on origin"
+  while read -r sha ref; do
+    case "$ref" in
+      "refs/tags/$tag") commit=$sha ;;
+      "refs/tags/$tag^{}") fail "$tag is an annotated tag; release and candidate tags must be lightweight" ;;
+    esac
+  done <<<"$refs"
+  if [[ -n "$commit" ]]; then printf '%s\n' "$commit"; fi
+}
+
 vc_file_at_ref() {
   local ref="$1" path="$2"
   vc_git fetch --quiet --no-tags --depth 1 origin "$ref" || fail "could not fetch $ref from origin"
@@ -553,6 +569,25 @@ vc_push_or_recover() {
     3) "$recover" "the push to $branch was rejected" ;;
     *) exit "$status" ;;
   esac
+}
+
+# vc_push_fast_forward <local ref> <remote ref>: pushes without any force, so a
+# token that may bypass the rule against non-fast-forward pushes still cannot
+# rewrite <remote ref>. Returns 3, printing nothing, when <remote ref> moved
+# and the push would not fast-forward it. Any other refusal, such as a
+# declining hook or ruleset, prints git's output and fails.
+vc_push_fast_forward() {
+  local local_ref="$1" remote_ref="$2" output status=0
+  [[ "$local_ref" != +* ]] || fail "push_fast_forward never forces, so '$local_ref' must not start with +"
+  output=$(vc_git push --porcelain origin "$local_ref:$remote_ref" 2>&1) || status=$?
+  if ((status == 0)); then
+    return 0
+  fi
+  if grep -qE '^!.*\[rejected\] \((fetch first|non-fast-forward)\)$' <<<"$output"; then
+    return 3
+  fi
+  printf '%s\n' "$output" >&2
+  fail "could not push $local_ref to $remote_ref on origin"
 }
 
 # ── Pull requests ─────────────────────────────────────────────────────────────
@@ -705,6 +740,87 @@ vc_update_pr_body() {
   response=$(printf '%s' "$body" | vc_api_json_request "the pull request" PATCH "pulls/$number" '{body: .}') ||
     status=$?
   vc_require_api_success "$status" "PATCH pulls/$number" "$response"
+}
+
+# ── The tag check ─────────────────────────────────────────────────────────────
+
+# vc_check_tag <tag> <base>: prints the version of <tag> without its v. It fails,
+# naming <tag>, unless:
+# 1. <tag> is v followed by a release or candidate version. Nothing remote is
+#    read before this passes.
+# 2. <tag> is a lightweight tag on origin whose commit is an ancestor of the tip
+#    of <base> on origin.
+# 3. No other release or candidate tag on origin sorts above it.
+# 4. With P the newest other tag, its version is one of the next versions after
+#    P, or a candidate of one of them numbered one above that version's newest
+#    candidate on origin. Without P it passes.
+vc_check_tag() {
+  local tag="$1" base="$2" version commit tip response compare versions other others="" newest="" \
+    choice next highest number candidate expected="" list status=0 follows=false
+  local fix='A repository admin can delete the tag and its release; the next release needs the right tag.'
+  version=${tag#v}
+  if [[ "$tag" != v* ]] || ! { vc_is_release_version "$version" || vc_is_candidate_version "$version"; }; then
+    fail "'$tag' is not a release or candidate tag: v followed by X.Y.Z or X.Y.Z-rc.N"
+  fi
+
+  commit=$(vc_tag_commit "$tag") || exit
+  [[ -n "$commit" ]] || fail "origin has no tag $tag"
+  tip=$(vc_remote_ref_sha "refs/heads/$base") || exit
+  [[ -n "$tip" ]] || fail "origin has no branch $base to check $tag against"
+  require_cmd jq
+  # The status is ahead or identical exactly when the first commit is an
+  # ancestor of the second, so no clone needs history.
+  response=$(github_api GET "compare/$commit...$tip") || status=$?
+  vc_require_api_success "$status" "GET compare/$commit...$tip for $tag" "$response"
+  compare=$(jq -er '.status | strings' <<<"$response") ||
+    fail "GitHub API GET compare/$commit...$tip for $tag returned a malformed response"
+  case "$compare" in
+    ahead | identical) ;;
+    *) fail "$tag is not on $base: its commit $commit is not an ancestor of $base's tip $tip (compare status: $compare)" ;;
+  esac
+
+  # Origin lists each tag once, so leaving out the version under check leaves
+  # every other tag.
+  versions=$(vc_remote_version_tags) || exit
+  while IFS= read -r other; do
+    [[ -n "$other" && "$other" != "$version" ]] || continue
+    others+="$other"$'\n'
+    if [[ -z "$newest" ]] || vc_semver_gt "$other" "$newest"; then
+      newest=$other
+    fi
+  done <<<"$versions"
+  if [[ -z "$newest" ]]; then
+    printf '%s\n' "$version"
+    return 0
+  fi
+  if vc_semver_gt "$newest" "$version"; then
+    fail "$tag is not the newest tag on origin: v$newest sorts above it. $fix"
+  fi
+
+  for choice in patch minor major; do
+    next=$(vc_next_version "$newest" "$choice") || exit
+    highest=0
+    while IFS= read -r other; do
+      [[ "$other" == "$next"-rc.* ]] || continue
+      number=$((10#${other##*.}))
+      if ((number > highest)); then highest=$number; fi
+    done <<<"$others"
+    for candidate in "$next" "$next-rc.$((highest + 1))"; do
+      if [[ "$version" == "$candidate" ]]; then follows=true; fi
+      case "$expected " in
+        *" v$candidate "*) ;;
+        *) expected+=" v$candidate" ;;
+      esac
+    done
+  done
+  if [[ "$follows" != true ]]; then
+    # " va vb vc" reads "va, vb or vc". It always has at least two entries.
+    expected=${expected# }
+    list=${expected% *}
+    fail "$tag does not follow v$newest, the newest other tag on origin:" \
+      "the next tag is one of ${list// /, } or ${expected##* }. $fix"
+  fi
+  printf '%s\n' "$version"
 }
 
 # ── Setting the version ───────────────────────────────────────────────────────

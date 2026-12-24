@@ -110,6 +110,14 @@ set -euo pipefail
 #                               can be written
 #   serve_release <tag>         no GitHub release exists for <tag>, and creating
 #                               one succeeds
+#   serve_compare <tag> <status> [branch]
+#                               GET compare/<tag's commit>...<branch's tip>,
+#                               with both read from the copy's remote now,
+#                               answers {"status":"<status>"}; branch defaults
+#                               to main
+#   publish <tag> [ref]         tag_remote <tag> [ref], then serve_compare
+#                               against main with status identical when the
+#                               tag is on main's tip and ahead otherwise
 #   requests <METHOD> [url-path]
 #                               the logged requests whose URL starts with
 #                               <url-path>
@@ -129,6 +137,8 @@ set -euo pipefail
 # The copy's remote
 #   remote <git arguments...>   git in the copy's bare remote
 #   remote_sha <ref>            the SHA of <ref>, or nothing when it is absent
+#   tag_remote <tag> [ref]      makes the lightweight tag <tag> at <ref>
+#                               (default main)
 #   parents <ref>               the parents of <ref>, space-separated
 #   remote_version <ref>        the workspace version in Cargo.toml at <ref>
 #   remote_section <ref> <heading>
@@ -465,6 +475,22 @@ serve_release() {
   serve POST "$RELEASES" 201 '{"id":1}'
 }
 
+serve_compare() {
+  local commit tip
+  commit=$(remote rev-parse --verify "refs/tags/$1^{commit}")
+  tip=$(remote rev-parse --verify "refs/heads/${3:-main}")
+  serve GET "repos/$REPOSITORY/compare/$commit...$tip" 200 "$(jq -nc --arg status "$2" '{status: $status}')"
+}
+
+publish() {
+  local status=ahead
+  tag_remote "$1" "${2:-main}"
+  if [[ "$(remote_sha "refs/tags/$1")" == "$(remote_sha refs/heads/main)" ]]; then
+    status=identical
+  fi
+  serve_compare "$1" "$status"
+}
+
 requests() {
   awk -v prefix="$1 $API_URL/${2-}" 'index($0, prefix) == 1' "$TEST_DIR/gh.log"
 }
@@ -498,6 +524,10 @@ remote() {
 
 remote_sha() {
   remote rev-parse -q --verify "$1" || true
+}
+
+tag_remote() {
+  remote tag "$1" "${2:-main}"
 }
 
 parents() {

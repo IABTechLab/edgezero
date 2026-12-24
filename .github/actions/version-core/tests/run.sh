@@ -64,6 +64,35 @@ changed_lines() {
   grep -E '^[-+]' | grep -vE '^(---|\+\+\+) ' || true
 }
 
+readonly ADMIN_FIX='A repository admin can delete the tag and its release; the next release needs the right tag.'
+CHECK_OUTPUT=""
+PUSH_STATUS=0
+
+# check_tag_passes <description> <tag>: vc_check_tag <tag> main passes from
+# WORK and prints only the version without its v.
+check_tag_passes() {
+  assert_equals "$1" "${2#v}" "$(vc_in "$WORK" vc_check_tag "$2" main 2>&1)"
+}
+
+# check_tag_fails <description> <tag> <needle>...: vc_check_tag <tag> main fails
+# from WORK, and its output, kept in CHECK_OUTPUT, contains every needle.
+check_tag_fails() {
+  local description="$1" tag="$2" needle
+  shift 2
+  if CHECK_OUTPUT=$(vc_in "$WORK" vc_check_tag "$tag" main 2>&1); then
+    fail "$description (expected non-zero exit)"
+    return
+  fi
+  for needle in "$@"; do
+    if [[ "$CHECK_OUTPUT" != *"$needle"* ]]; then
+      fail "$description (failed, but not with: $needle)"
+      printf '%s\n' "$CHECK_OUTPUT" | sed 's/^/      /' >&2
+      return
+    fi
+  done
+  pass "$description"
+}
+
 # Pushes a second commit to main that sets the workspace version to 0.2.0, so
 # the seed commit is no longer a branch tip.
 push_second_version() {
@@ -654,6 +683,55 @@ test_push_lease_replaces() {
   assert_equals "the remote ref is the new commit" "$ours" "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
 }
 
+# push_main: vc_push_fast_forward HEAD refs/heads/main from WORK, with its
+# output in $TEST_DIR/stdout and its status in PUSH_STATUS.
+push_main() {
+  PUSH_STATUS=0
+  vc_in "$WORK" vc_push_fast_forward HEAD refs/heads/main >"$TEST_DIR/stdout" 2>&1 || PUSH_STATUS=$?
+}
+
+test_push_fast_forward() {
+  section "push_fast_forward never forces and returns 3 only when the branch moved"
+  new_fixture
+  local other="$FIXTURE/other" moved hook="$FIXTURE/remote.git/hooks/pre-receive"
+  commit_all "$WORK" "First change"
+  push_main
+  assert_equals "a push onto an unchanged branch returns 0" 0 "$PUSH_STATUS"
+  assert_equals "main is the pushed commit" "$(git -C "$WORK" rev-parse HEAD)" "$(remote_sha refs/heads/main)"
+
+  git clone -q "file://$FIXTURE/remote.git" "$other"
+  commit_all "$other" "Competing change"
+  git -C "$other" push -q origin main
+  moved=$(remote_sha refs/heads/main)
+  commit_all "$WORK" "Second change"
+  push_main
+  assert_equals "a push after main moved to a commit the clone lacks returns 3" 3 "$PUSH_STATUS"
+  assert_equals "that refusal prints nothing" "" "$(cat "$TEST_DIR/stdout")"
+  assert_equals "main keeps the competing commit" "$moved" "$(remote_sha refs/heads/main)"
+
+  git -C "$WORK" fetch -q origin main
+  push_main
+  assert_equals "the push after fetching the competing commit returns 3" 3 "$PUSH_STATUS"
+  assert_equals "that refusal prints nothing" "" "$(cat "$TEST_DIR/stdout")"
+  assert_equals "main still has the competing commit" "$moved" "$(remote_sha refs/heads/main)"
+
+  git -C "$WORK" reset -q --hard FETCH_HEAD
+  commit_all "$WORK" "Third change"
+  mkdir -p "$(dirname -- "$hook")"
+  printf '#!/bin/sh\necho "the ruleset declines this push" >&2\nexit 1\n' >"$hook"
+  chmod +x "$hook"
+  push_main
+  assert_equals "a push a pre-receive hook declines fails rather than returning 3" 1 "$PUSH_STATUS"
+  assert_succeeds "it prints the hook's message" grep -qF "the ruleset declines this push" "$TEST_DIR/stdout"
+  assert_equals "main is unchanged" "$moved" "$(remote_sha refs/heads/main)"
+
+  assert_fails_with "a local ref that starts with + fails" "never forces" \
+    vc_in "$WORK" vc_push_fast_forward +HEAD refs/heads/main
+  assert_equals "four pushes ran" 4 "$(pushes | count_lines)"
+  assert_equals "no push has --force, --force-with-lease or a + refspec" "" \
+    "$(pushes | grep -E -- ' (-f|--force|--force-with-lease)( |=|$)| \+' || true)"
+}
+
 test_clean_root_unresolved() {
   section "require_clean_root fails when a path does not resolve"
   new_fixture
@@ -799,6 +877,130 @@ test_cap_body() {
     "$(vc_in "$WORK" vc_cap_body v1.1.0 ./docs/CHANGELOG.md <"$text" 2>&1 | tail -n 1)"
 }
 
+# ---------------------------------------------------------------------------
+# The tag check, on the fixture whose main says 1.0.2-dev and whose seed commit
+# has the tag v1.0.1
+# ---------------------------------------------------------------------------
+
+test_check_tag_form() {
+  section "check_tag rejects a malformed tag before any remote access"
+  new_fixture
+  local tag shown
+  for tag in 1.1.0 v1.1 v1.1.0-rc.0 v1.1.0-dev v1.1.0-beta.1 v01.1.0 'v1.1.0 ' $'v1.1.0\n' ''; do
+    shown=$(printf '%q' "$tag")
+    reset_logs
+    assert_fails_with "check_tag rejects $shown" "is not a release or candidate tag" \
+      vc_in "$WORK" vc_check_tag "$tag" main
+    assert_no_remote_access "$shown"
+  done
+}
+
+test_check_tag_absent() {
+  section "check_tag fails for a tag origin does not have"
+  new_fixture
+  assert_equals "tag_commit prints the commit of a lightweight tag" "$(remote_sha refs/tags/v1.0.1)" \
+    "$(vc_in "$WORK" vc_tag_commit v1.0.1 2>&1)"
+  assert_equals "tag_commit prints nothing for an absent tag" "" "$(vc_in "$WORK" vc_tag_commit v1.1.0 2>&1)"
+  reset_logs
+  check_tag_fails "an untagged v1.1.0 fails" v1.1.0 "origin has no tag v1.1.0"
+  assert_equals "no GitHub request is made" "" "$(cat "$TEST_DIR/gh.log")"
+}
+
+test_check_tag_annotated() {
+  section "check_tag rejects an annotated tag"
+  new_fixture
+  remote -c user.name=Test -c user.email=test@example.com tag -a -m "Release v1.1.0" v1.1.0 main
+  check_tag_fails "an annotated v1.1.0 fails" v1.1.0 "v1.1.0" "lightweight"
+  assert_equals "no GitHub request is made" "" "$(cat "$TEST_DIR/gh.log")"
+}
+
+test_check_tag_off_branch() {
+  section "check_tag fails for a tag whose commit is not on the base branch"
+  local status start
+  # behind: the tag's commit is above main's tip. diverged: it branches from
+  # the seed commit.
+  for status in behind diverged; do
+    if [[ "$status" == behind ]]; then start=main; else start=main~1; fi
+    new_fixture
+    git -C "$WORK" checkout -q --detach "$start"
+    commit_all "$WORK" "Change off main"
+    git -C "$WORK" push -q origin HEAD:refs/heads/side
+    tag_remote v1.1.0 side
+    serve_compare v1.1.0 "$status"
+    check_tag_fails "a compare status of $status fails" v1.1.0 "v1.1.0 is not on main"
+  done
+}
+
+test_check_tag_compare_error() {
+  section "check_tag reports a failed compare as an API error"
+  new_fixture
+  # The fake GitHub answers 404 to a request it has no answer for.
+  tag_remote v1.1.0
+  check_tag_fails "a 404 compare fails as an API error" v1.1.0 "GitHub API GET compare/" "returned 404"
+  assert_equals "it does not say the tag is off main" "" "$(grep -F 'not on main' <<<"$CHECK_OUTPUT" || true)"
+}
+
+test_check_tag_each_next() {
+  section "check_tag accepts each next version after v1.0.1 and its first candidate"
+  local tag
+  for tag in v1.0.2 v1.1.0 v2.0.0 v1.0.2-rc.1 v1.1.0-rc.1 v2.0.0-rc.1; do
+    new_fixture
+    publish "$tag"
+    check_tag_passes "$tag on main's tip passes" "$tag"
+  done
+  assert_equals "main's manifest says 1.0.2-dev" 1.0.2-dev "$(remote_version main)"
+  assert_equals "the check lists origin's tags once" 1 "$(grep -c '^ls-remote --tags ' "$TEST_DIR/git.log")"
+  new_fixture
+  publish v1.1.0 main~1
+  check_tag_passes "v1.1.0 on the commit below main's tip passes" v1.1.0
+}
+
+test_check_tag_skipped() {
+  section "check_tag rejects a tag that skips a version, naming the admin fix"
+  local tag
+  for tag in v1.0.3 v1.2.0 v3.0.0 v1.1.0-rc.2; do
+    new_fixture
+    publish "$tag"
+    check_tag_fails "$tag fails" "$tag" "$tag does not follow v1.0.1" "$ADMIN_FIX"
+  done
+  assert_succeeds "the message lists the tags that would follow" grep -qF \
+    'the next tag is one of v1.0.2, v1.0.2-rc.1, v1.1.0, v1.1.0-rc.1, v2.0.0 or v2.0.0-rc.1' <<<"$CHECK_OUTPUT"
+}
+
+test_check_tag_candidates() {
+  section "check_tag after a candidate accepts the next candidate and the releases"
+  local tag
+  for tag in v1.1.0-rc.2 v1.1.0 v2.0.0; do
+    new_fixture
+    tag_remote v1.1.0-rc.1
+    publish "$tag"
+    check_tag_passes "$tag passes after v1.1.0-rc.1" "$tag"
+  done
+  for tag in v1.1.0-rc.3 v1.1.1; do
+    new_fixture
+    tag_remote v1.1.0-rc.1
+    publish "$tag"
+    check_tag_fails "$tag fails after v1.1.0-rc.1" "$tag" "$tag does not follow v1.1.0-rc.1" "$ADMIN_FIX"
+  done
+}
+
+test_check_tag_not_newest() {
+  section "check_tag rejects a tag below another tag on origin"
+  new_fixture
+  publish v1.1.0
+  tag_remote v1.1.1
+  check_tag_fails "v1.1.0 fails when v1.1.1 is on origin" v1.1.0 \
+    "v1.1.0 is not the newest tag on origin: v1.1.1 sorts above it" "$ADMIN_FIX"
+}
+
+test_check_tag_first() {
+  section "check_tag accepts any well-formed tag on a remote without version tags"
+  new_fixture
+  remote tag -d v1.0.1 >/dev/null
+  publish v0.3.0
+  check_tag_passes "v0.3.0 on main passes" v0.3.0
+}
+
 test_sourcing
 test_version_patterns
 test_version_gt
@@ -848,5 +1050,20 @@ test_list_release_prs
 test_open_pr
 test_update_pr_body
 test_cap_body
+
+# The tests below run on the fixture whose main says 1.0.2-dev.
+rm -rf -- "$WORK_DIR/template"
+build_dev_template
+test_push_fast_forward
+test_check_tag_form
+test_check_tag_absent
+test_check_tag_annotated
+test_check_tag_off_branch
+test_check_tag_compare_error
+test_check_tag_each_next
+test_check_tag_skipped
+test_check_tag_candidates
+test_check_tag_not_newest
+test_check_tag_first
 
 finish_tests
