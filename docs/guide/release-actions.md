@@ -15,7 +15,7 @@ share one version can call them.
 | `set-workspace-version` | Sets the workspace version and refreshes the lockfiles. For a release, it also starts the release's changelog section.                      |
 | `open-release-pr`       | Computes the next release or candidate version from the newest tag and opens its PR, or rebuilds that PR when the base branch has moved.    |
 | `finish-release`        | After the release PR merges, tags the merge commit, creates the GitHub release and opens the PR that moves to the next development version. |
-| `verify-release-tag`    | Fails a tag-triggered job when the tag doesn't match the workspace version.                                                                 |
+| `verify-release-tag`    | Fails a tag-triggered job when the tag isn't a release or candidate tag, or doesn't match the workspace version.                            |
 
 `open-release-pr` and `finish-release` run `set-workspace-version` themselves. EdgeZero calls the
 other three from three workflows:
@@ -50,8 +50,8 @@ After a tag for `X.Y.Z` or `X.Y.Z-rc.N`, the next development version is `X.Y.(Z
 ## Cut a release
 
 1. **Get the changelog right first.** Fix the wording under `[Unreleased]` in ordinary PRs before
-   you start. The release branch is rebuilt whenever `main` moves, and a rebuild replaces any
-   commit pushed to it by hand.
+   you start. Running Prepare release again after `main` moves rebuilds the release branch, and a
+   rebuild replaces any commit pushed to it by hand.
 2. **Choose the size from what `[Unreleased]` lists.**
    - `patch` when it lists only fixes.
    - `minor` when it lists any addition.
@@ -71,9 +71,13 @@ After a tag for `X.Y.Z` or `X.Y.Z-rc.N`, the next development version is `X.Y.(Z
    starts with the choice and the result, such as `minor: v1.4.0 to 1.5.0`, followed by the new
    changelog section. The diff sets the version in `Cargo.toml` and the lockfiles, and moves the
    `[Unreleased]` entries under `## [X.Y.Z] - YYYY-MM-DD`, dated the UTC day the branch was built.
+   GitHub refuses a PR body over 65,536 characters, so a body over 60,000 bytes stops after the
+   last whole line that fits and ends with a link to the full section in the changelog on the
+   branch.
 5. **Squash-merge it.** The merge starts Release, which tags the merge commit `vX.Y.Z`, creates
    the GitHub release with the changelog section as its notes, and opens
-   `Start X.Y.(Z+1)-dev development`.
+   `Start X.Y.(Z+1)-dev development`. Notes over 60,000 bytes are cut the same way, with the link
+   pointing at the changelog at the tag.
 6. **Merge the `Start` PR before anything else.** Until it merges, `main` still says the release
    version, even after new commits land on it, and Prepare release refuses to start:
 
@@ -114,8 +118,9 @@ again, so the entries merged in between land in the release's section. It force-
 writes the PR body again, and notes the rebuild in the job summary. Commits pushed to the branch by
 hand, and edits to the PR body, are replaced.
 
-**Update branch** would leave the newer entries under `[Unreleased]` in the tagged commit, outside
-the release's section and its notes.
+**Update branch** would merge `main` into the release branch instead. An entry added at the end of
+`[Unreleased]` lands inside the release's section, and one added directly under the heading
+conflicts. Either way the PR body and the section's date stay as the first run wrote them.
 
 Running Prepare release again when nothing has moved pushes nothing. It only writes the PR body
 again.
@@ -144,8 +149,8 @@ pending run per group, though: when a new run arrives, it cancels the older pend
 tagging run can end cancelled as well as failed.
 
 To recover, re-run that run. Open the Release run for the push that merged the release PR and
-choose **Re-run all jobs**. Only the run of the push that set the version can tag it, and a re-run
-keeps that push as its event. A new run, or another push, can't tag it.
+choose **Re-run all jobs**. Only the run of the push that set the version can tag that commit, and
+a re-run keeps that push as its event. The run of any other push can't tag it.
 
 Until the re-run succeeds:
 
@@ -174,6 +179,28 @@ Re-running is safe at any point. Each step of `finish-release` skips what alread
 - the GitHub release is created only when none exists for the tag.
 - the `Start` PR is opened only when `main` still says the version and no such PR is open.
 
+### When a re-run can't pass
+
+A re-run can't help when:
+
+- the tagging run was never created.
+- the run is more than 30 days old, GitHub's limit for re-runs.
+- the action failed before the tag. A re-run uses the action code at the release commit, so a fix
+  merged later never reaches it.
+
+Revert the release instead:
+
+1. Revert the release commit in a PR and merge it. `main` says the development version again, so
+   the revert's Release run stops without tagging.
+2. Run Prepare release again with the same choice. It rebuilds `release/vX.Y.Z` on the new tip of
+   `main`, replacing the merged branch.
+3. Merge the new release PR. Its Release run tags the new release commit.
+
+### When the `Start` PR was closed
+
+If `Start X.Y.(Z+1)-dev development` was closed without merging, re-run the Release run of the
+release's merge, which opens the PR again, or reopen the PR.
+
 ### Fix a wrong tag
 
 A `v*` tag can't be fixed in place. The **Release tags are permanent** ruleset stops anyone from
@@ -181,11 +208,12 @@ moving or deleting one, and it has no bypass actors. A moved tag would give ever
 different code under the same pin. For EdgeZero, that includes projects that run these actions
 from an EdgeZero tag with their own write tokens.
 
-Removing a wrong tag takes an admin who disables that ruleset first, and the change shows in the
-ruleset history.
+The usual fix is the next release. Removing a wrong tag takes an admin who disables that ruleset
+first, and the change shows in the ruleset history. Deleting the tag leaves the rest of the release
+in place: its GitHub release, and the `## [X.Y.Z]` section on `main`.
 
-`verify-release-tag` fails a tag-triggered job whose tag doesn't match the workspace version, so it
-stops a build from a bad tag. It can't remove the tag.
+`verify-release-tag` fails a tag-triggered job whose `v*` tag isn't a release or candidate tag, or
+doesn't match the workspace version, so it stops a build from a bad tag. It can't remove the tag.
 
 ## What a calling repository needs
 
@@ -194,8 +222,9 @@ The actions work in a repository that meets these conditions.
 ### Workspace and changelog
 
 - **One workspace version.** Every member of the root workspace takes its version from
-  `[workspace.package] version`, with `version.workspace = true`. The actions fail and name each
-  member that doesn't.
+  `[workspace.package] version`, with `version.workspace = true` or
+  `version = { workspace = true }`, the form EdgeZero uses. The actions fail and name each member
+  that doesn't.
 - **Every other version string comes from the workspace version at build time**, for example
   through `env!("CARGO_PKG_VERSION")`. The actions write only `[workspace.package] version`, the
   lockfiles and the changelog. A string fixed by hand on the release branch would be lost, because
@@ -203,9 +232,11 @@ The actions work in a repository that meets these conditions.
   string. The versions of generated applications and test fixtures aren't the product's version,
   and the actions leave them alone.
 - **Lockfiles.** The actions refresh every tracked `Cargo.lock` that records a workspace member, in
-  a directory that is a workspace root, with `cargo metadata`. They skip any other lockfile with a
-  warning, because Cargo never reads it. Keep your `--locked` checks in CI, so a lockfile that
-  disagrees with the manifest fails.
+  a directory that is a workspace root, with `cargo metadata`. A lockfile that records a member
+  but sits outside a workspace root gets a warning and is skipped, because Cargo never reads it.
+  A lockfile that records no member is skipped without a warning, because the version never
+  changes it. Keep your `--locked` checks in CI, so a lockfile that disagrees with the manifest
+  fails.
 - **A Keep a Changelog file.** `CHANGELOG.md`, or the file the `changelog` input names, has a
   `## [Unreleased]` heading and `## [X.Y.Z] - YYYY-MM-DD` sections. Pass an empty `changelog` to
   skip it. Link reference definitions are optional. An `[Unreleased]:` definition must have the
@@ -229,7 +260,7 @@ The actions work in a repository that meets these conditions.
 
 Set the development version once, in an ordinary PR, before the workflows land. Run
 `set-workspace-version` from the root of your repository, using a checkout of EdgeZero at the full
-SHA you pin:
+SHA you pin. For a newest tag of `v1.2.0`, the development version is `1.2.1-dev`:
 
 ```sh
 git clone https://github.com/IABTechLab/edgezero.git ../edgezero
@@ -248,7 +279,7 @@ lockfiles. A development version leaves the changelog alone. It needs `cargo`, `
   `Cargo.toml` with Bash and `awk` and needs none of the others. The actions install nothing.
 - **Checkout.** Check out with `persist-credentials: false`, and run the actions from the
   repository root with no changes to tracked files. When git already has an `http.*.extraheader`,
-  the actions fail with
+  `open-release-pr` and `finish-release` fail with
   `git already has an http extraheader configured; check out with persist-credentials: false`.
 - **Token.** Pass it as the `github-token` input, never inside a `run:` script. It needs write
   access to contents and pull requests. The actions give it to git only through the environment of
@@ -263,6 +294,9 @@ lockfiles. A development version leaves the changelog alone. It needs `cargo`, `
   repositories inherit the organization's setting.
 - **One base branch.** `base-branch`, `main` by default, is where every release and candidate comes
   from. Maintenance branches aren't supported.
+- **No branch named `release`.** The actions push `release/vX.Y.Z` and `release/start-<N>`, and git
+  refuses both names while a branch named `release` exists. `finish-release` would hit that after it
+  has pushed the tag.
 - **A base branch that takes only PRs.** Its rules require a PR for every change and have no
   bypass actors. `finish-release` tags any push that sets a new version, so a direct push from
   someone who may bypass the rules would be tagged with no PR, no review and no checks. The actions
@@ -561,9 +595,9 @@ covers each one:
 - **Pins.** It pins EdgeZero's crates by tag and the actions to the full SHA of the same tag, and
   moves both together (decision 9).
 - **The tag check.** Its release build on `v*` tags is a reusable-workflow call, which can't take a
-  step. So `verify-release-tag` runs first in the build's `checks` job, which the build needs. That
-  job also runs on pushes to `main`, so the step has the condition
-  `startsWith(github.ref, 'refs/tags/v')` (Phase C).
+  step. So `verify-release-tag` is the first tag step of the build's `checks` job, after checkout,
+  and the build needs that job. That job also runs on pushes to `main`, so the step has the
+  condition `startsWith(github.ref, 'refs/tags/v')` (Phase C).
 
 One choice changes how an action is called. Once publication is on, Trusted Server's publisher
 creates the GitHub release with the signed binaries, and it refuses to run when a release or draft

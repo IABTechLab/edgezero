@@ -63,6 +63,9 @@ no release holds yet, pin a commit:
 edgezero-core = { git = "https://github.com/IABTechLab/edgezero.git", rev = "<sha>" }
 ```
 
+Pin every EdgeZero crate in a project to the same tag or `rev`. Crates from two refs build two
+copies of `edgezero-core`, whose types don't match.
+
 Don't add a `version` key next to `git`. Cargo checks it against the version in EdgeZero's
 manifest, and a requirement such as `"1.1"` does not match a development version like
 `1.1.1-dev` or a candidate like `1.2.0-rc.1`.
@@ -83,9 +86,9 @@ When `main` already holds a breaking change, that release is a major release.
 - `edgezero --version` prints the version of the CLI you built, such as `edgezero 1.4.1-dev` for
   a build of `main`. Builds of `v1.1.0` and older tags don't have this flag.
 - [`CHANGELOG.md`](https://github.com/IABTechLab/edgezero/blob/main/CHANGELOG.md) follows
-  [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each release has a
+  [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each release from `v1.0.0` on has a
   `## [X.Y.Z] - YYYY-MM-DD` section, and changes that no release holds yet are under
-  `## [Unreleased]`.
+  `## [Unreleased]`. The changes of the `v0.0.x` tags are in the `[1.0.0]` section.
 - The [GitHub releases](https://github.com/IABTechLab/edgezero/releases) page lists each release
   with its notes.
 

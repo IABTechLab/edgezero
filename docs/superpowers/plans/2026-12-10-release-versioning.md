@@ -328,7 +328,7 @@ Generated app CLIs declare their own `Args` in `templates/cli/src/main.rs.hbs`, 
 - [ ] **Step 9: Run the full prescribed suite.** This is the first development version to go through every gate.
   Run: `VICEROY_BIN=<repaired viceroy> scripts/run_tests.sh`, with Viceroy built per `patches/viceroy/README.md`. It runs the workspace tests, the native harness, the feature compilation checks, the adapter feature matrices and integration suites, the generated project, `examples/app-demo` and the outbound documentation contracts. It does not run `cargo fmt` or `cargo clippy`, which is why Step 8 runs them.
   Then run `bash .github/actions/deploy-core/tests/run.sh`.
-  Expected: both pass, and `cargo run -p edgezero-cli -- --version` prints `edgezero 1.1.1-dev`.
+  Expected: both pass, and `cargo run -p edgezero-cli --bin edgezero -- --version` prints `edgezero 1.1.1-dev`.
 - [ ] **Step 10: Commit.**
   `git add -A Cargo.toml Cargo.lock CHANGELOG.md crates docs examples scripts && git commit -m "Align main to 1.1.1-dev, add edgezero --version and document versioning"`
 
@@ -541,7 +541,7 @@ This task is manual and produces no code. It needs an account or organization wh
   - `release-tag-guard.yml` passes.
   - Merge the bump PR, then cut a second candidate the same way. Expected: `Release v1.2.0-rc.2`, tagged after it merges, followed by `Start 1.2.1-dev development` again. Merge that bump PR too.
 - [ ] **Step 3: Refresh a stale release PR.** Dispatch `release-prepare.yml` with `minor`. It opens `Release v1.2.0`. Merge another PR that adds a changelog entry, so the release PR falls behind `main`. Dispatch `release-prepare.yml` with `minor` again.
-  Expected: the same PR is rebuilt on the new tip, its `[1.2.0]` section has the new entry, and dispatching once more pushes nothing and leaves the PR's body as it was. Squash-merge it. `release.yml` tags `v1.2.0`, creates a release whose notes equal the section, and opens `Start 1.2.1-dev development`. The fork deleted the candidate's merged `release/start-1.2.1-dev`, so this is a new branch. Task 5's tests cover replacing a merged branch that still exists.
+  Expected: the same PR is rebuilt on the new tip, its `[1.2.0]` section has the new entry, and dispatching once more pushes nothing and leaves the PR's body as it was. Squash-merge it. `release.yml` tags `v1.2.0`, creates a release whose notes equal the section, unless the section is over the 60,000-byte cap, and opens `Start 1.2.1-dev development`. The fork deleted the candidate's merged `release/start-1.2.1-dev`, so this is a new branch. Task 5's tests cover replacing a merged branch that still exists.
 - [ ] **Step 4: Re-run.**
   - Re-run `release.yml`. Expected: no new tag, release or PR.
   - Before merging the bump PR, dispatch `release-prepare.yml` with `patch`. Expected: it fails because `main` says `1.2.0`, and nothing is pushed. Then merge the bump PR.

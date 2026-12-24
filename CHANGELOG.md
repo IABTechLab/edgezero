@@ -25,6 +25,14 @@
 - EdgeZero releases through three workflows that call them: `release-prepare.yml`, `release.yml`
   and `release-tag-guard.yml`. See [Release actions](docs/guide/release-actions.md) for cutting a
   release and for adopting the actions in another project.
+- **Behavior change:** `require-github-environment` accepts any 2xx answer to its environment
+  lookup, not only 200. A failed lookup now reads
+  `GitHub API GET environments/<encoded name> failed with HTTP <status>`, followed by GitHub's
+  message when the response is JSON, or
+  `GitHub API GET environments/<encoded name> failed: curl exited <code>`. These replace
+  `GitHub Environment lookup failed with HTTP <status>` and
+  `GitHub Environment lookup failed before receiving a response`. A 422 still reads
+  `GitHub Environment lookup failed with HTTP 422`, now followed by GitHub's messages.
 
 ## [1.1.0] - 2026-12-23
 
