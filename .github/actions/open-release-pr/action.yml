@@ -1,0 +1,82 @@
+name: EdgeZero open release PR
+description: Compute the next release or candidate version from the newest tag, build release/v<version> on the base branch's tip and open or refresh its pull request.
+
+inputs:
+  bump:
+    description: Version part to increase from the newest tag, patch, minor or major.
+    required: true
+  prerelease:
+    description: Open a release candidate (X.Y.Z-rc.N) instead of a release.
+    required: false
+    default: "false"
+  github-token:
+    description: Token that can write contents and pull requests.
+    required: true
+  base-branch:
+    description: Branch every release and candidate comes from.
+    required: false
+    default: main
+  changelog:
+    description: Changelog to cut for a release and to take the PR body from, or empty to skip it.
+    required: false
+    default: CHANGELOG.md
+  git-user-name:
+    description: Author name of the release commit.
+    required: false
+    default: github-actions[bot]
+  git-user-email:
+    description: Author email of the release commit.
+    required: false
+    default: 41898282+github-actions[bot]@users.noreply.github.com
+outputs:
+  version:
+    description: The release or candidate version.
+    value: ${{ steps.open.outputs.version }}
+  pr-url:
+    description: The URL of the release pull request.
+    value: ${{ steps.open.outputs.pr-url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Open release pull request
+      id: open
+      shell: bash
+      env:
+        EDGEZERO__VERSION__BUMP: ${{ inputs.bump }}
+        EDGEZERO__VERSION__PRERELEASE: ${{ inputs.prerelease }}
+        EDGEZERO__VERSION__BASE_BRANCH: ${{ inputs.base-branch }}
+        EDGEZERO__VERSION__CHANGELOG: ${{ inputs.changelog }}
+        EDGEZERO__VERSION__GIT_USER_NAME: ${{ inputs.git-user-name }}
+        EDGEZERO__VERSION__GIT_USER_EMAIL: ${{ inputs.git-user-email }}
+        EDGEZERO__GITHUB__API_URL: ${{ github.api_url }}
+        EDGEZERO__GITHUB__REPOSITORY: ${{ github.repository }}
+        EDGEZERO__GITHUB__TOKEN: ${{ inputs.github-token }}
+        BASH_ENV: ""
+        ENV: ""
+        FASTLY_API_TOKEN: ""
+        FASTLY_SERVICE_ID: ""
+        FASTLY_TOKEN: ""
+        FASTLY_KEY: ""
+        FASTLY_API_KEY: ""
+        FASTLY_AUTH_TOKEN: ""
+        FASTLY_API_ENDPOINT: ""
+        FASTLY_ENDPOINT: ""
+        FASTLY_API_URL: ""
+        FASTLY_PROFILE: ""
+        FASTLY_SERVICE_NAME: ""
+        FASTLY_DEBUG: ""
+        FASTLY_DEBUG_MODE: ""
+        FASTLY_CONFIG_FILE: ""
+        FASTLY_CARGO_PROFILE: ""
+        FASTLY_HOME: ""
+        CLOUDFLARE_API_TOKEN: ""
+        CLOUDFLARE_API_KEY: ""
+        CLOUDFLARE_ACCOUNT_ID: ""
+        CLOUDFLARE_EMAIL: ""
+        CF_API_TOKEN: ""
+        CF_API_KEY: ""
+        CF_ACCOUNT_ID: ""
+        SPIN_AUTH_TOKEN: ""
+        FERMYON_TOKEN: ""
+      run: exec "$GITHUB_ACTION_PATH/scripts/open-release-pr.sh"

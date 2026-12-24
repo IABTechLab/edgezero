@@ -749,7 +749,8 @@ test_workspace_step_scrub() {
   # could otherwise run code with a provider token in scope.
   local a p missing
   for a in build-app-cli deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
-    package-application-release-fastly require-github-environment set-workspace-version; do
+    package-application-release-fastly require-github-environment set-workspace-version \
+    open-release-pr; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_env_scrub "$p")
     assert_equals "$a: every run: step blanks BASH_ENV and ENV" "" "$missing"
@@ -760,7 +761,8 @@ test_workspace_step_scrub() {
   # in every shell step. Typed credentials are installed only in the step that
   # needs them; ambient service IDs, endpoints, profiles, and tokens stay inert.
   for a in deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
-    package-application-release-fastly require-github-environment set-workspace-version; do
+    package-application-release-fastly require-github-environment set-workspace-version \
+    open-release-pr; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_fastly_env_boundary "$p")
     assert_equals "$a: every run: step replaces all Fastly environment aliases" "" "$missing"
@@ -2294,6 +2296,20 @@ in version true none
 out version
 EOF
   )" "$(parse_action_surface "$ACTIONS_DIR/set-workspace-version/action.yml")"
+
+  assert_equals "open-release-pr public surface" "$(
+    cat <<'EOF'
+in base-branch false main
+in bump true none
+in changelog false CHANGELOG.md
+in git-user-email false 41898282+github-actions[bot]@users.noreply.github.com
+in git-user-name false github-actions[bot]
+in github-token true none
+in prerelease false "false"
+out pr-url
+out version
+EOF
+  )" "$(parse_action_surface "$ACTIONS_DIR/open-release-pr/action.yml")"
 }
 
 test_fastly_release_action_wiring() {
