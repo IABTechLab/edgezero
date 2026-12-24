@@ -532,6 +532,19 @@ vc_push_lease() {
   fail "could not push $local_ref to $remote_ref on origin"
 }
 
+# vc_push_or_recover <branch> <recorded SHA> <recover>: pushes HEAD to <branch>
+# with the lease on <recorded SHA>. When the lease rejects the push, it runs
+# <recover> with what happened. <recover> runs in this shell and must exit.
+vc_push_or_recover() {
+  local branch="$1" recorded="$2" recover="$3" status=0
+  vc_push_lease HEAD "refs/heads/$branch" "$recorded" || status=$?
+  case "$status" in
+    0) ;;
+    3) "$recover" "the push to $branch was rejected" ;;
+    *) exit "$status" ;;
+  esac
+}
+
 # ── Pull requests ─────────────────────────────────────────────────────────────
 
 # Stops unless a github_api status is 0. github_api has already reported every
@@ -618,6 +631,22 @@ vc_open_pr() {
     fail "GitHub API POST pulls returned a malformed response"
 }
 
+# vc_open_pr_or_recover <branch> <base> <title> <body> <recover>: opens the PR
+# and sets the global VC_PR_URL to its URL. When GitHub answers 422, another
+# run may have opened the PR first, so it runs <recover> with what happened.
+# <recover> runs in this shell and must exit.
+vc_open_pr_or_recover() {
+  local branch="$1" recover="$5" created status=0
+  created=$(vc_open_pr "$branch" "$2" "$3" "$4") || status=$?
+  case "$status" in
+    0) ;;
+    5) "$recover" "GitHub answered 422 to opening the PR from $branch" ;;
+    *) exit "$status" ;;
+  esac
+  # shellcheck disable=SC2034  # the action scripts read it
+  read -r _ VC_PR_URL <<<"$created"
+}
+
 vc_update_pr_body() {
   local number="$1" body="$2" status=0
   [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail "'$number' is not a pull request number"
@@ -627,6 +656,22 @@ vc_update_pr_body() {
 }
 
 # ── Setting the version ───────────────────────────────────────────────────────
+
+# vc_check_release_run <base> <changelog>: the checks open-release-pr and
+# finish-release make after their own inputs and before any git command. It
+# exports EDGEZERO__VERSION__CHANGELOG as <changelog>, because
+# set-workspace-version reads that variable with the same default.
+vc_check_release_run() {
+  export EDGEZERO__VERSION__CHANGELOG="$2"
+  require_input_matching base-branch "$1" "$VC_BRANCH_PATTERN"
+  require_cmd git
+  require_cmd curl
+  require_cmd jq
+  require_cmd cargo
+  # Before any git command, so git's own messages print neither credential.
+  vc_init_credentials
+  vc_require_clean_root
+}
 
 # Fails unless the current directory is the root of a work tree whose tracked
 # files match HEAD, because a commit made there with `commit -a` takes every

@@ -7,24 +7,15 @@ set -euo pipefail
 TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
 CORE_DIR=$(cd -- "$ACTION_DIR/../version-core" && pwd)
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-set-version-test.XXXXXX")
-readonly TESTS_DIR ACTION_DIR CORE_DIR WORK_DIR
+readonly TESTS_DIR ACTION_DIR CORE_DIR
 readonly SCRIPT="$ACTION_DIR/scripts/set-workspace-version.sh"
-readonly LIB="$CORE_DIR/scripts/version-lib.sh"
-readonly BIN="$WORK_DIR/bin"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
-
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-# A runner's own settings must not reach the script under test.
-unset GITHUB_ACTION_PATH EDGEZERO__VERSION__VERSION EDGEZERO__VERSION__CHANGELOG \
-  EDGEZERO__VERSION__RELEASE_DATE
 
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$ACTION_DIR/../deploy-core/tests/harness.sh"
 # shellcheck source=../../version-core/tests/fixture-helpers.sh
 source "$CORE_DIR/tests/fixture-helpers.sh"
 
-link_fake_github_curl "$BIN"
+setup_runner set-version
 build_fixture_template
 
 new_fixture() {

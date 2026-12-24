@@ -2,16 +2,25 @@
 set -euo pipefail
 
 # Sourced helpers for runners that test against the release version fixture.
-# The runner sources deploy-core's harness.sh first and sets WORK_DIR, its
-# scratch directory, before calling them. Some helpers also read the runner's
-# BIN, the directory with the fake curl and the git shim, SCRIPT, the action
-# script under test, LIB, version-lib.sh, and SET_VERSION,
-# set-workspace-version.sh.
+# The runner sources deploy-core's harness.sh first, then this file, and calls
+# setup_runner before any other helper. Some helpers also read the runner's
+# SCRIPT, the action script under test.
 #
 # Constants: TOKEN and ENCODED_TOKEN, the base64 header value git sends for it;
 # REPOSITORY, SERVER_URL, API_URL, PULLS and PR_URL, the GitHub the fakes
 # stand for; RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the
 # fixture changelog's one [Unreleased] entry; REAL_GIT, the git the shim runs.
+#
+# The runner
+#   setup_runner <name>         sets WORK_DIR, a scratch directory named after
+#                               <name> that is removed on exit; BIN, a directory
+#                               in it with the fake curl; LIB, version-lib.sh;
+#                               and SET_VERSION, set-workspace-version.sh. It
+#                               keeps the developer's git configuration away
+#                               from the fixtures and the actions' commits, and
+#                               unsets the runner's own GitHub step files and
+#                               EDGEZERO__ settings, so none of them reaches the
+#                               code under test
 #
 # The fixture
 #   build_fixture_template      builds the fixture once, at $WORK_DIR/template
@@ -129,8 +138,9 @@ set -euo pipefail
 #                               from the run and the github-token input
 
 FIXTURE_HELPERS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ACTIONS_ROOT=$(cd -- "$FIXTURE_HELPERS_DIR/../.." && pwd)
 REAL_GIT=$(command -v git)
-readonly FIXTURE_HELPERS_DIR REAL_GIT
+readonly FIXTURE_HELPERS_DIR ACTIONS_ROOT REAL_GIT
 readonly TOKEN='test-token-9f2c'
 # base64 of x-access-token:test-token-9f2c
 readonly ENCODED_TOKEN='eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbi05ZjJj'
@@ -147,6 +157,28 @@ TEST_DIR=""
 FIXTURE=""
 WORK=""
 RUN_STATUS=0
+
+# ---------------------------------------------------------------------------
+# The runner
+# ---------------------------------------------------------------------------
+
+setup_runner() {
+  WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-$1-test.XXXXXX")
+  BIN="$WORK_DIR/bin"
+  LIB="$ACTIONS_ROOT/version-core/scripts/version-lib.sh"
+  SET_VERSION="$ACTIONS_ROOT/set-workspace-version/scripts/set-workspace-version.sh"
+  readonly WORK_DIR BIN LIB SET_VERSION
+  trap 'rm -rf -- "$WORK_DIR"' EXIT
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  unset GITHUB_ACTION_PATH GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY \
+    GITHUB_EVENT_NAME GITHUB_EVENT_PATH GITHUB_REF GITHUB_SHA \
+    EDGEZERO__GITHUB__API_URL EDGEZERO__GITHUB__REPOSITORY EDGEZERO__GITHUB__TOKEN \
+    EDGEZERO__VERSION__BUMP EDGEZERO__VERSION__PRERELEASE EDGEZERO__VERSION__BASE_BRANCH \
+    EDGEZERO__VERSION__CHANGELOG EDGEZERO__VERSION__CREATE_RELEASE EDGEZERO__VERSION__GIT_USER_NAME \
+    EDGEZERO__VERSION__GIT_USER_EMAIL EDGEZERO__VERSION__RELEASE_DATE EDGEZERO__VERSION__TAG \
+    EDGEZERO__VERSION__VERSION
+  link_fake_github_curl "$BIN"
+}
 
 # ---------------------------------------------------------------------------
 # The fixture

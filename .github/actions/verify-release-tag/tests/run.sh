@@ -8,23 +8,15 @@ set -euo pipefail
 TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
 CORE_DIR=$(cd -- "$ACTION_DIR/../version-core" && pwd)
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-verify-release-tag-test.XXXXXX")
-readonly TESTS_DIR ACTION_DIR CORE_DIR WORK_DIR
+readonly TESTS_DIR ACTION_DIR CORE_DIR
 readonly SCRIPT="$ACTION_DIR/scripts/verify-release-tag.sh"
-readonly BIN="$WORK_DIR/bin"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
-
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-# A runner's own settings and step files must not reach the code under test.
-unset GITHUB_ACTION_PATH GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY \
-  EDGEZERO__VERSION__TAG
 
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$ACTION_DIR/../deploy-core/tests/harness.sh"
 # shellcheck source=../../version-core/tests/fixture-helpers.sh
 source "$CORE_DIR/tests/fixture-helpers.sh"
 
-link_fake_github_curl "$BIN"
+setup_runner verify-release-tag
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -33,6 +25,7 @@ link_fake_github_curl "$BIN"
 # new_tree [version]: sets TEST_DIR to a new directory whose Cargo.toml has
 # <version> under [workspace.package], or has no version there.
 new_tree() {
+  # shellcheck disable=SC2153  # setup_runner sets WORK_DIR
   TEST_DIR=$(mktemp -d "$WORK_DIR/test.XXXXXX")
   {
     printf '[workspace]\nmembers = []\n\n[workspace.package]\n'

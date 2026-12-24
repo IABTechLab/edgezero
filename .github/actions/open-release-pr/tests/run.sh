@@ -9,23 +9,8 @@ set -euo pipefail
 TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
 CORE_DIR=$(cd -- "$ACTION_DIR/../version-core" && pwd)
-SET_VERSION_DIR=$(cd -- "$ACTION_DIR/../set-workspace-version" && pwd)
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-open-release-pr-test.XXXXXX")
-readonly TESTS_DIR ACTION_DIR CORE_DIR SET_VERSION_DIR WORK_DIR
+readonly TESTS_DIR ACTION_DIR CORE_DIR
 readonly SCRIPT="$ACTION_DIR/scripts/open-release-pr.sh"
-readonly SET_VERSION="$SET_VERSION_DIR/scripts/set-workspace-version.sh"
-# shellcheck disable=SC2034  # fixture-helpers.sh reads it
-readonly LIB="$CORE_DIR/scripts/version-lib.sh"
-readonly BIN="$WORK_DIR/bin"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
-
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-# A runner's own settings and step files must not reach the code under test.
-unset GITHUB_ACTION_PATH GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY \
-  EDGEZERO__GITHUB__API_URL EDGEZERO__GITHUB__REPOSITORY EDGEZERO__GITHUB__TOKEN \
-  EDGEZERO__VERSION__BUMP EDGEZERO__VERSION__PRERELEASE EDGEZERO__VERSION__BASE_BRANCH \
-  EDGEZERO__VERSION__CHANGELOG EDGEZERO__VERSION__GIT_USER_NAME EDGEZERO__VERSION__GIT_USER_EMAIL \
-  EDGEZERO__VERSION__RELEASE_DATE EDGEZERO__VERSION__VERSION
 
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$ACTION_DIR/../deploy-core/tests/harness.sh"
@@ -34,7 +19,7 @@ source "$CORE_DIR/tests/fixture-helpers.sh"
 
 readonly SECOND_ENTRY='- Add the second entry.'
 
-link_fake_github_curl "$BIN"
+setup_runner open-release-pr
 link_git_shim "$BIN"
 build_dev_template
 

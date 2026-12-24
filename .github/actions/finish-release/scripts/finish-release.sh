@@ -19,18 +19,9 @@ base="${EDGEZERO__VERSION__BASE_BRANCH:-main}"
 changelog="${EDGEZERO__VERSION__CHANGELOG-CHANGELOG.md}"
 user_name="${EDGEZERO__VERSION__GIT_USER_NAME:-$VC_DEFAULT_GIT_USER_NAME}"
 user_email="${EDGEZERO__VERSION__GIT_USER_EMAIL:-$VC_DEFAULT_GIT_USER_EMAIL}"
-# set-workspace-version reads the same variable, with the same default.
-export EDGEZERO__VERSION__CHANGELOG="$changelog"
 
 require_input_matching create-release "$create_release" '^(true|false)$'
-require_input_matching base-branch "$base" "$VC_BRANCH_PATTERN"
-require_cmd git
-require_cmd curl
-require_cmd jq
-require_cmd cargo
-# Before any git command, so git's own messages print neither credential.
-vc_init_credentials
-vc_require_clean_root
+vc_check_release_run "$base" "$changelog"
 
 version=""
 tag=""
@@ -46,6 +37,7 @@ finish() {
 }
 
 # accept_open_pr <what happened>: another run may have opened the bump PR first.
+# shellcheck disable=SC2317  # vc_push_or_recover and vc_open_pr_or_recover call it
 accept_open_pr() {
   local open
   open=$(vc_find_open_pr "$branch") || exit
@@ -167,19 +159,7 @@ if [[ -n "$open" ]]; then
   finish
 fi
 vc_commit_version "$base" "$base_sha" "$next" "$title" "$user_name" "$user_email"
-status=0
-vc_push_lease HEAD "refs/heads/$branch" "$recorded" || status=$?
-case "$status" in
-  0) ;;
-  3) accept_open_pr "the push to $branch was rejected" ;;
-  *) exit "$status" ;;
-esac
-status=0
-created=$(vc_open_pr "$branch" "$base" "$title" "Moves $base to $next after $tag.") || status=$?
-case "$status" in
-  0) ;;
-  5) accept_open_pr "GitHub answered 422 to opening the PR from $branch" ;;
-  *) exit "$status" ;;
-esac
-read -r _ pr_url <<<"$created"
+vc_push_or_recover "$branch" "$recorded" accept_open_pr
+vc_open_pr_or_recover "$branch" "$base" "$title" "Moves $base to $next after $tag." accept_open_pr
+pr_url=$VC_PR_URL
 finish

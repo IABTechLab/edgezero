@@ -18,19 +18,10 @@ base="${EDGEZERO__VERSION__BASE_BRANCH:-main}"
 changelog="${EDGEZERO__VERSION__CHANGELOG-CHANGELOG.md}"
 user_name="${EDGEZERO__VERSION__GIT_USER_NAME:-$VC_DEFAULT_GIT_USER_NAME}"
 user_email="${EDGEZERO__VERSION__GIT_USER_EMAIL:-$VC_DEFAULT_GIT_USER_EMAIL}"
-# set-workspace-version reads the same variable, with the same default.
-export EDGEZERO__VERSION__CHANGELOG="$changelog"
 
 require_input_matching bump "$bump" '^(patch|minor|major)$'
 require_input_matching prerelease "$prerelease" '^(true|false)$'
-require_input_matching base-branch "$base" "$VC_BRANCH_PATTERN"
-require_cmd git
-require_cmd curl
-require_cmd jq
-require_cmd cargo
-# Before any git command, so git's own messages print neither credential.
-vc_init_credentials
-vc_require_clean_root
+vc_check_release_run "$base" "$changelog"
 
 # is_current <branch SHA> <base SHA>: the branch is one commit whose only parent
 # is the base tip.
@@ -71,6 +62,7 @@ finish_current() {
 # recover <what happened>: reads the branch, the base tip and the PR again, and
 # accepts a PR that is now current. Anything else stays as it is for the next
 # run to rebuild.
+# shellcheck disable=SC2317  # vc_push_or_recover and vc_open_pr_or_recover call it
 recover() {
   local branch_sha base_tip open number url
   branch_sha=$(vc_remote_ref_sha "refs/heads/$branch") || exit
@@ -136,13 +128,7 @@ if [[ -n "$changelog" ]]; then
 fi
 body=$(release_body "$section")
 
-status=0
-vc_push_lease HEAD "refs/heads/$branch" "$recorded" || status=$?
-case "$status" in
-  0) ;;
-  3) recover "the push to $branch was rejected" ;;
-  *) exit "$status" ;;
-esac
+vc_push_or_recover "$branch" "$recorded" recover
 if [[ -n "$pr_number" ]]; then
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     printf '%s\n' "The branch $branch was rebuilt on $base at $base_sha for $pr_url, replacing any commits pushed to it by hand." \
@@ -151,13 +137,5 @@ if [[ -n "$pr_number" ]]; then
   vc_update_pr_body "$pr_number" "$body"
   finish "$pr_url"
 fi
-status=0
-created=$(vc_open_pr "$branch" "$base" "Release v$version" "$body") || status=$?
-case "$status" in
-  0) ;;
-  # Another run may have opened the PR first.
-  5) recover "GitHub answered 422 to opening the PR from $branch" ;;
-  *) exit "$status" ;;
-esac
-read -r _ pr_url <<<"$created"
-finish "$pr_url"
+vc_open_pr_or_recover "$branch" "$base" "Release v$version" "$body" recover
+finish "$VC_PR_URL"

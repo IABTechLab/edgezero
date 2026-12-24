@@ -8,21 +8,14 @@ set -euo pipefail
 
 TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-version-core-test.XXXXXX")
-readonly TESTS_DIR ACTION_DIR WORK_DIR
-readonly LIB="$ACTION_DIR/scripts/version-lib.sh"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
-
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+readonly TESTS_DIR ACTION_DIR
 
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$ACTION_DIR/../deploy-core/tests/harness.sh"
 # shellcheck source=fixture-helpers.sh
 source "$TESTS_DIR/fixture-helpers.sh"
 
-readonly BIN="$WORK_DIR/bin"
-
-link_fake_github_curl "$BIN"
+setup_runner version-core
 link_git_shim "$BIN"
 
 build_fixture_template
