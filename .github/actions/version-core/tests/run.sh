@@ -425,7 +425,7 @@ test_version_tags() {
   for tag in v0.0.9 v0.0.10 v1.08.0 v0.1.0-rc.1 v0.0.12-rc-axum.202611.1 ts-x; do
     git -C "$WORK" tag "$tag"
   done
-  git -C "$WORK" tag -a -m "Release v0.2.0" v0.2.0
+  git -C "$WORK" -c user.name=Test -c user.email=test@example.com tag -a -m "Release v0.2.0" v0.2.0
   git -C "$WORK" push -q origin --tags
   shallow_clone shallow
   assert_shallow "$clone"
