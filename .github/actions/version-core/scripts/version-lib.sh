@@ -458,8 +458,8 @@ vc_init_deploy_key() {
 }
 
 # vc_write_known_hosts <file>: writes `<host> <key>` to <file> for each SSH host
-# key that the GitHub API's GET /meta lists, so the push trusts only those. It
-# fails unless ssh_keys is a non-empty list of one-line strings.
+# key that the GitHub API's GET /meta lists, for the push's UserKnownHostsFile.
+# It fails unless ssh_keys is a non-empty list of one-line strings.
 vc_write_known_hosts() {
   local file="$1" host response status=0
   host=$(vc_ssh_host) || exit
@@ -547,12 +547,13 @@ vc_branch_tip_version() {
 
 # vc_push_fast_forward <key file> <known_hosts file> <local ref> <remote ref>:
 # pushes to git@<host>:<owner>/<repo>.git over SSH with the deploy key in <key
-# file>, trusting only the host keys in <known_hosts file>. The ssh command
-# reaches git only through the environment of this one push. It pushes without
-# any force, so a key that may bypass the rule against non-fast-forward pushes
-# still cannot rewrite <remote ref>. Returns 3, printing nothing, when <remote
-# ref> moved and the push would not fast-forward it. Any other refusal, such as
-# a declining hook or ruleset, prints git's output and fails.
+# file> and <known_hosts file> as the UserKnownHostsFile. ssh still reads its
+# default GlobalKnownHostsFile, /etc/ssh/ssh_known_hosts, as well. The ssh
+# command reaches git only through the environment of this one push. It pushes
+# without any force, so a key that may bypass the rule against non-fast-forward
+# pushes still cannot rewrite <remote ref>. Returns 3, printing nothing, when
+# <remote ref> moved and the push would not fast-forward it. Any other refusal,
+# such as a declining hook or ruleset, prints git's output and fails.
 vc_push_fast_forward() {
   local key_file="$1" known_hosts="$2" local_ref="$3" remote_ref="$4" \
     repository="${EDGEZERO__GITHUB__REPOSITORY:-}" host ssh_command output status=0
