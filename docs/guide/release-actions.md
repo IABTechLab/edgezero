@@ -124,9 +124,10 @@ run per group, though, so a third run that arrives while one runs and one waits 
 one. The cancelled run's release ends the same way.
 
 Re-running the earlier run doesn't help, because its tag is no longer the newest and fails the
-check. Instead, open a PR that moves the earlier release's entries out of the next release's
-section and under their own heading, `## [X.Y.Z] - YYYY-MM-DD`, dated the UTC day of the earlier
-tag's push. If the changelog has link reference definitions, update them the way a cut does.
+check. Don't delete the earlier tag or its release, because both are right. Instead, open a PR that
+moves the earlier release's entries out of the next release's section and under their own heading,
+`## [X.Y.Z] - YYYY-MM-DD`, dated the UTC day of the earlier tag's push. If the changelog has link
+reference definitions, update them the way a cut does.
 
 ## Recover a failed finish run
 
@@ -177,9 +178,12 @@ messages:
 'v1.5' is not a release or candidate tag: v followed by X.Y.Z or X.Y.Z-rc.N
 v1.5.0 is an annotated tag; release and candidate tags must be lightweight
 v1.5.0 is not on main: its commit <sha> is not an ancestor of main's tip <sha> (compare status: diverged)
-v1.5.0 is not the newest tag on origin: v1.20.0 sorts above it. A repository admin can delete the tag and its release; the next release needs the right tag.
+v1.5.0 is not the newest tag on origin: v1.20.0 sorts above it. If v1.20.0 was published after v1.5.0 on purpose, v1.5.0 is right: keep it, and move the entries v1.5.0 shipped under their own ## [1.5.0] heading in a pull request. Otherwise one of the two tags is wrong, and a repository admin can delete it and its release.
 v1.20.0 does not follow v1.4.0, the newest other tag on origin: the next tag is one of v1.4.1, v1.4.1-rc.1, v1.5.0, v1.5.0-rc.1, v2.0.0 or v2.0.0-rc.1. A repository admin can delete the tag and its release; the next release needs the right tag.
 ```
+
+If a tag fails only because a newer tag was published right after it, the tag is right. See
+[Publish one release at a time](#publish-one-release-at-a-time) instead.
 
 The tag stays until a repository admin deletes it, because the tag ruleset lets only admins move
 or delete a `v*` tag. A wrong release or candidate tag that sorts above every other, such as

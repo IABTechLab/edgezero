@@ -775,8 +775,12 @@ test_check_tag_not_newest() {
   new_fixture
   publish v1.1.0
   tag_remote v1.1.1
-  check_tag_fails "v1.1.0 fails when v1.1.1 is on origin" v1.1.0 \
-    "v1.1.0 is not the newest tag on origin: v1.1.1 sorts above it" "$ADMIN_FIX"
+  check_tag_fails "v1.1.0 fails when v1.1.1 is on origin, naming both ways out" v1.1.0 \
+    "v1.1.0 is not the newest tag on origin: v1.1.1 sorts above it. If v1.1.1 was published after v1.1.0 on purpose, v1.1.0 is right: keep it, and move the entries v1.1.0 shipped under their own ## [1.1.0] heading in a pull request. Otherwise one of the two tags is wrong, and a repository admin can delete it and its release."
+  publish v1.2.0-rc.1
+  tag_remote v1.2.0
+  check_tag_fails "a candidate below a newer tag is kept with no changelog move" v1.2.0-rc.1 \
+    "v1.2.0-rc.1 is not the newest tag on origin: v1.2.0 sorts above it. If v1.2.0 was published after v1.2.0-rc.1 on purpose, v1.2.0-rc.1 is right: keep it. Otherwise one of the two tags is wrong, and a repository admin can delete it and its release."
 }
 
 test_check_tag_first() {

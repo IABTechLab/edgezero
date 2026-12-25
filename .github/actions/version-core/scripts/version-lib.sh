@@ -544,7 +544,7 @@ vc_require_api_success() {
 #    candidate on origin. Without P it passes.
 vc_check_tag() {
   local tag="$1" base="$2" version commit tip response compare versions other others="" newest="" \
-    choice next highest number candidate expected="" list status=0 follows=false
+    choice next highest number candidate expected="" list status=0 follows=false keep
   local fix='A repository admin can delete the tag and its release; the next release needs the right tag.'
   version=${tag#v}
   if [[ "$tag" != v* ]] || ! { vc_is_release_version "$version" || vc_is_candidate_version "$version"; }; then
@@ -582,7 +582,14 @@ vc_check_tag() {
     return 0
   fi
   if vc_semver_gt "$newest" "$version"; then
-    fail "$tag is not the newest tag on origin: v$newest sorts above it. $fix"
+    # A right tag fails here too when the next one was published before its
+    # finish run reached this check.
+    keep="If v$newest was published after $tag on purpose, $tag is right: keep it"
+    if vc_is_release_version "$version"; then
+      keep+=", and move the entries $tag shipped under their own ## [$version] heading in a pull request"
+    fi
+    fail "$tag is not the newest tag on origin: v$newest sorts above it. $keep." \
+      "Otherwise one of the two tags is wrong, and a repository admin can delete it and its release."
   fi
 
   for choice in patch minor major; do
