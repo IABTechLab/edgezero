@@ -626,6 +626,11 @@ test_push_fast_forward() {
   assert_succeeds "it prints the hook's message" grep -qF "the ruleset declines this push" "$TEST_DIR/stdout"
   assert_equals "main is unchanged" "$moved" "$(remote_sha refs/heads/main)"
 
+  # Without the hook, and with the remote's own refusal to delete its HEAD
+  # branch off, as for an App that may bypass the deletion rule, the remote
+  # would accept a deletion of main.
+  rm -f -- "$hook"
+  remote config receive.denyDeleteCurrent ignore
   assert_fails_with "a local ref that starts with + fails" "never forces" \
     vc_in "$WORK" vc_push_fast_forward +HEAD refs/heads/main
   assert_fails_with "an empty local ref fails rather than deleting the branch" "an empty one would delete" \
