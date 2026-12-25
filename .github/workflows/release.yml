@@ -1,30 +1,59 @@
 name: Release
 
-# The App token, not GITHUB_TOKEN, pushes the tag, so the push starts
-# tag-triggered workflows.
-# The App key lives only in the release environment, which admits only main.
-# A missing environment is created without policy or key, so the token step
-# fails before any write: set the environment up before this runs.
+# A maintainer publishes a release with a new v* tag on a main commit.
+# A tag-push run uses the tagged commit's copy of this file, which nobody may
+# have reviewed, so the release App key never runs on the tag event. The push
+# run holds no secrets and only dispatches this workflow on main. The dispatched
+# run finishes the release from main's reviewed copy.
+# The release environment, with a deployment-branch policy that admits only
+# main, RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY, must exist before a
+# release. A missing environment is created without policy or key.
 
 on:
   push:
-    branches: [main]
-    paths:
-      - Cargo.toml
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release or candidate tag to finish.
+        required: true
+        type: string
+      release-date:
+        description: Date of a release's changelog heading, YYYY-MM-DD, or empty for today in UTC.
+        required: false
+        default: ""
+        type: string
 
-permissions:
-  contents: read
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
-  finish-release:
+  start:
+    name: Start release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the finish run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="$(date -u +%Y-%m-%d)"
+        shell: bash
+
+  finish:
     name: Finish release
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     environment: release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # On this job alone, so a tag-push run never joins the group and cancels a
+    # pending finish.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -37,7 +66,6 @@ jobs:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
-          permission-pull-requests: write
 
       - name: Retrieve Rust version
         id: rust-version
@@ -53,5 +81,6 @@ jobs:
       - name: Finish release
         uses: ./.github/actions/finish-release
         with:
-          create-release: true
+          tag: ${{ inputs.tag }}
+          release-date: ${{ inputs.release-date }}
           github-token: ${{ steps.app-token.outputs.token }}
