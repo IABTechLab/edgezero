@@ -112,11 +112,21 @@ newest candidate tag of that version, or 1.
 
 Wait for a release's Release runs to finish before you publish the next tag.
 
-The finish job runs in the concurrency group `release`, which never cancels a run in progress.
-GitHub keeps only one pending run per group, though. When a new run arrives, it cancels the older
-pending one. So two tags published within a minute can lose the first tag's finish run. If that
-run was a release's, its changelog section is cut together with the next release's. Re-running the
-cancelled run doesn't help, because its tag is no longer the newest and fails the check.
+A finish run checks its tag only once the checkout, the App token and the Rust setup are done,
+about a minute after it starts. If the next tag exists by then, the check fails, because the newer
+tag sorts above the earlier one. The earlier release's `Finish` commit never lands. Later, the next
+release's `Finish` commit cuts both releases' `[Unreleased]` entries under the next release's
+heading.
+
+The finish job runs in the concurrency group `release`, which never cancels a run in progress. Two
+finish runs don't cancel each other: one runs and the other waits. GitHub keeps only one waiting
+run per group, though, so a third run that arrives while one runs and one waits cancels the waiting
+one. The cancelled run's release ends the same way.
+
+Re-running the earlier run doesn't help, because its tag is no longer the newest and fails the
+check. Instead, open a PR that moves the earlier release's entries out of the next release's
+section and under their own heading, `## [X.Y.Z] - YYYY-MM-DD`, dated the UTC day of the earlier
+tag's push. If the changelog has link reference definitions, update them the way a cut does.
 
 ## Recover a failed finish run
 
@@ -124,8 +134,10 @@ Most failures happen before the push and leave `main` alone. Read the error in t
 job, fix its cause, then do one of these:
 
 - Re-run the failed Release run on `main`, the one with the Finish release job. A re-run keeps its
-  inputs, the release date included. It uses the workflow and the actions from the commit it first
-  ran on.
+  inputs, the release date included. It checks out the commit it first ran on, so the workflow and
+  the `finish-release` entry script come from that commit. In EdgeZero, which calls the action by
+  local path, the scripts that entry script runs after it checks out `main`'s tip, such as
+  `set-workspace-version`, come from the tip.
 - Run Release from the Actions tab on `main`, with the tag. This uses `main`'s current workflow and
   actions, so it picks up a fix merged since. Give the UTC date of the tag push as `release-date`,
   or the changelog heading gets today's date:
@@ -346,6 +358,7 @@ jobs:
     name: Start release
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: write
     steps:
@@ -362,6 +375,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     environment: release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     concurrency:
@@ -399,9 +413,13 @@ jobs:
           github-token: ${{ steps.app-token.outputs.token }}
 ```
 
-The concurrency group is set on the finish job, not on the workflow. The start job passes the UTC
+The concurrency group is set on the finish job, not on the workflow. The timeouts keep a hung step
+from holding the `release` group for GitHub's default of six hours. The start job passes the UTC
 date of the tag push, so a re-run of the finish run keeps the release's date. EdgeZero reads its
 Rust version from `.tool-versions`. Set up `cargo` the way your other jobs do.
+
+The start job's `gh workflow run` must name the file the workflow lives in. Trusted Server already
+has a `release.yml`, so it puts this workflow in a file of its own and names that file.
 
 ### Verify a tag and build from it
 
@@ -545,8 +563,9 @@ the actions require of Trusted Server, from reading its repository:
   Its browser script hard-codes `const VERSION = '0.1.0'` today, so it takes its version from the
   workspace version at build time instead.
 - **`verify-release-tag` in its `checks` job.** That job also runs on pushes to `main`, so the step
-  is limited to `v` tags. The job needs `contents: read`. Its own refusal of tags on commits
-  outside every branch stays.
+  is limited to `v` tags. The job needs `contents: read`. Its checkout must use
+  `persist-credentials: false`, or the step fails with the extraheader error. Its own refusal of
+  tags on commits outside every branch stays.
 
   ```yaml
   - name: Verify release tag
