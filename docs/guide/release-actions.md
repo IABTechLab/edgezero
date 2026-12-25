@@ -417,10 +417,11 @@ jobs:
           github-token: ${{ steps.app-token.outputs.token }}
 ```
 
-The concurrency group is set on the finish job, not on the workflow. The timeouts keep a hung step
-from holding the `release` group for GitHub's default of six hours. The start job passes the UTC
-date of the tag push, so a re-run of the finish run keeps the release's date. EdgeZero reads its
-Rust version from `.tool-versions`. Set up `cargo` the way your other jobs do.
+The concurrency group is set on the finish job, not on the workflow. The timeouts stop a hung job
+long before GitHub's default of six hours, so a hung finish job doesn't hold the `release` group
+that long. The start job passes the UTC date of the tag push, so a re-run of the finish run keeps
+the release's date. EdgeZero reads its Rust version from `.tool-versions`. Set up `cargo` the way
+your other jobs do.
 
 The start job's `gh workflow run` must name the file the workflow lives in. Trusted Server already
 has a `release.yml`, so it puts this workflow in a file of its own and names that file.
