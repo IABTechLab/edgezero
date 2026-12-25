@@ -164,10 +164,9 @@ setup_runner() {
   trap 'rm -rf -- "$WORK_DIR"' EXIT
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   unset GITHUB_ACTION_PATH GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY \
-    GITHUB_EVENT_NAME GITHUB_EVENT_PATH GITHUB_REF GITHUB_SHA \
+    GITHUB_REF GITHUB_SHA \
     EDGEZERO__GITHUB__API_URL EDGEZERO__GITHUB__REPOSITORY EDGEZERO__GITHUB__TOKEN \
-    EDGEZERO__VERSION__BUMP EDGEZERO__VERSION__PRERELEASE EDGEZERO__VERSION__BASE_BRANCH \
-    EDGEZERO__VERSION__CHANGELOG EDGEZERO__VERSION__CREATE_RELEASE EDGEZERO__VERSION__GIT_USER_NAME \
+    EDGEZERO__VERSION__BASE_BRANCH EDGEZERO__VERSION__CHANGELOG EDGEZERO__VERSION__GIT_USER_NAME \
     EDGEZERO__VERSION__GIT_USER_EMAIL EDGEZERO__VERSION__RELEASE_DATE EDGEZERO__VERSION__TAG \
     EDGEZERO__VERSION__VERSION
   link_fake_github_curl "$BIN"
@@ -184,7 +183,7 @@ build_fixture_template() {
 build_dev_template() {
   local work="$WORK_DIR/template/work"
   build_fixture_template
-  if ! { commit_version "$work" 1.0.2-dev "Start 1.0.2 development" &&
+  if ! { commit_version "$work" 1.0.2-dev "Set 1.0.2-dev" &&
     git -C "$work" tag v1.0.1 HEAD~1 &&
     git -C "$work" push -q origin main v1.0.1; } >"$WORK_DIR/template.log" 2>&1; then
     cat "$WORK_DIR/template.log" >&2
