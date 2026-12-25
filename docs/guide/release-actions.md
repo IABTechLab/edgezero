@@ -27,12 +27,12 @@ share one version can call them.
 - **Start release** runs on each pushed `v*` tag, such as the one the Releases page creates. It
   holds no secrets. It only starts Release again on `main`, with the tag and the UTC date of the
   push as inputs.
-- **Finish release** runs in that second run, on `main`, in the `release` environment. It creates
-  a token for the release App and runs `finish-release` with it. The App may push to `main` past
-  its rules, so the `Finish` commit needs no PR.
+- **Finish release** runs in that second run, on `main`, in the `release` environment. It runs
+  `finish-release` with the release deploy key. That key may push to `main` past its rules, so the
+  `Finish` commit needs no PR. `finish-release` reads with the job's `github.token`.
 
 A run started by a tag push uses the tagged commit's copy of the workflow, which may not have been
-reviewed. So the job that holds the App key never runs on the tag event, and the finish run uses
+reviewed. So the job that holds the deploy key never runs on the tag event, and the finish run uses
 `main`'s reviewed copy. EdgeZero publishes nothing from its tags, and its finish run already checks
 the tag, so its workflow doesn't call `verify-release-tag`.
 
@@ -87,7 +87,7 @@ After a tag for `X.Y.Z` or `X.Y.Z-rc.N`, the next development version is `X.Y.(Z
    generated notes. The finish run doesn't write them.
 4. **Check the Release run.** Publishing pushes the tag, which starts a Release run with the
    Start release job. That job starts a second Release run on `main`, with the Finish release job.
-   When it passes, `main` has a new commit, `Finish vX.Y.Z`, pushed by the release App. It sets
+   When it passes, `main` has a new commit, `Finish vX.Y.Z`, pushed with the deploy key. It sets
    `X.Y.(Z+1)-dev`, unless `main` says that already, and moves the `[Unreleased]` entries under
    `## [X.Y.Z] - YYYY-MM-DD`, dated the UTC day of the tag push. `main`'s CI runs on it like on
    any other push.
@@ -112,11 +112,10 @@ newest candidate tag of that version, or 1.
 
 Wait for a release's Release runs to finish before you publish the next tag.
 
-A finish run checks its tag only once the checkout, the App token and the Rust setup are done,
-about a minute after it starts. If the next tag exists by then, the check fails, because the newer
-tag sorts above the earlier one. The earlier release's `Finish` commit never lands. Later, the next
-release's `Finish` commit cuts both releases' `[Unreleased]` entries under the next release's
-heading.
+A finish run checks its tag only once the checkout and the Rust setup are done, about a minute
+after it starts. If the next tag exists by then, the check fails, because the newer tag sorts above
+the earlier one. The earlier release's `Finish` commit never lands. Later, the next release's
+`Finish` commit cuts both releases' `[Unreleased]` entries under the next release's heading.
 
 The finish job runs in the concurrency group `release`, which never cancels a run in progress. Two
 finish runs don't cancel each other: one runs and the other waits. GitHub keeps only one waiting
@@ -263,7 +262,8 @@ the base branch.
 
 - **Tools.** Every action needs `git` and `jq`. `finish-release` and `verify-release-tag` also
   need `curl` and `base64`. `finish-release` and `set-workspace-version` also need `cargo` and
-  `realpath`. Set up `cargo` the way your other jobs do. The actions install nothing.
+  `realpath`. `finish-release` also needs `ssh`. Set up `cargo` the way your other jobs do. The
+  actions install nothing.
 - **Checkout.** Check out with `persist-credentials: false`. `finish-release` and
   `verify-release-tag` read tags and branches from `origin` with their own token. When git already
   has an `http.*.extraheader`, they fail with:
@@ -276,13 +276,18 @@ the base branch.
   `finish-release` runs from the repository root, with no changes to tracked files, on the commit
   the run is for.
 
-- **Token.** Pass it as the `github-token` input, never inside a `run:` script. The actions give
-  it to git only through the environment of each git command, and mask it in the logs.
-  `finish-release` needs a token that can write contents and push to the base branch past its
-  rules. In practice that is a token for a GitHub App that is a bypass actor of the base branch's
-  ruleset. Its push then starts the base branch's CI like any other push, which a push with
-  `GITHUB_TOKEN` wouldn't. `verify-release-tag` only reads, so the default `github.token` works
-  with `contents: read`.
+- **Token.** `finish-release` and `verify-release-tag` only read with their `github-token`, so
+  the default `github.token` works with `contents: read`. If you pass another token, pass it as
+  the input, never inside a `run:` script. The actions give it to git only through the environment
+  of each git command, and mask it in the logs.
+- **Deploy key.** `finish-release` uses its `deploy-key` input only to push. Pass the private key
+  of a deploy key with write access from a secret, never inside a `run:` script. The base branch's
+  ruleset needs the bypass actor "Deploy keys", so the push gets past its rules. The action masks
+  the key and writes it to a temporary file outside the workspace. It pushes over SSH and checks
+  the host against the SSH keys that GitHub's API lists at `GET /meta`, and no others. It removes
+  the key and known_hosts files when it exits. A push with a deploy key starts the base branch's CI
+  like any other push, which a push with `GITHUB_TOKEN` wouldn't. That is why `finish-release`
+  pushes with a deploy key.
 - **A finish job on the base branch.** `finish-release` fails before it touches the remote unless
   `GITHUB_REF` is `refs/heads/<base-branch>`. A job on the tag push, without the key, starts the
   finish job with `workflow_dispatch`, as EdgeZero's workflow does. Events caused by
@@ -292,36 +297,50 @@ the base branch.
 - **One base branch.** `base-branch`, `main` by default, is where every release and candidate comes
   from. Maintenance branches aren't supported.
 
-## Set up the App, environment and rulesets
+## Set up the deploy key, environment and rulesets
 
-An org admin sets these up before the finish workflow merges. Each project creates its own App,
-because an App's private key can mint tokens for every installation of that App.
+An org or repository admin does this once per repository, before the finish workflow merges.
 
-1. **The release App.** Create a GitHub App with the repository permission Contents, read and
-   write, and no other. Install it on the repository.
-2. **The `release` environment.** Limit its deployment branches to `main`. Add the variable
-   `RELEASE_APP_CLIENT_ID`, holding the App's client ID, and the secret `RELEASE_APP_PRIVATE_KEY`,
-   holding a private key generated for the App. Create the environment before the workflow runs.
-   When a job names an environment that doesn't exist, GitHub creates it with no branch policy and
-   no key. The token step then fails before any write, but the new environment still needs its
-   policy.
-3. **The base branch ruleset.** Add the release App as a bypass actor, with bypass mode "always".
-   Its rules don't change. The App's push then skips the PR, review and status-check rules.
-   EdgeZero's `main` ruleset has no other bypass actor.
-4. **The tag ruleset "Release tags are permanent".** Target tags matching `refs/tags/v*`, with the
+1. **The key pair.** Generate a key pair with no passphrase:
+
+   ```sh
+   ssh-keygen -t ed25519 -N "" -C "<owner>/<repo> release" -f release-deploy-key
+   ```
+
+2. **The deploy key.** In the repository's Settings, under Deploy keys, add
+   `release-deploy-key.pub` with the title `Release` and **Allow write access**.
+3. **The `release` environment.** Limit its deployment branches to `main`. Add the secret
+   `RELEASE_DEPLOY_KEY`, holding the contents of `release-deploy-key`. Then delete both local
+   files. Create the environment before the workflow runs. When a job names an environment that
+   doesn't exist, GitHub creates it with no branch policy and no key. `finish-release` then fails
+   on the empty `deploy-key` before any write, but the new environment still needs its policy.
+4. **The base branch ruleset.** Add the bypass actor "Deploy keys", with bypass mode "always", the
+   only mode GitHub offers for deploy keys. Its rules don't change. The key's push then skips the
+   PR, review and status-check rules. This bypass admits every deploy key with write access, not
+   only the release key, so keep the release key the repository's only write key. Read-only keys
+   can't push at all. EdgeZero's existing `EDGEZERO_DEPLOY_KEY` is read-only, and its `main`
+   ruleset has no other bypass actor.
+5. **The tag ruleset "Release tags are permanent".** Target tags matching `refs/tags/v*`, with the
    rules `update` and `deletion`, which restrict updates and deletions. Its only bypass actor is
    the role "Repository admin", so an admin can delete a wrong tag. Anyone who can publish a
-   release can still create a `v*` tag.
+   release can still create a `v*` tag. So can the release key, but it can't move or delete one.
 
 A moved tag would give everyone who pinned it different code under the same pin. For EdgeZero,
-that includes projects that run these actions from an EdgeZero tag with their own write tokens.
+that includes projects that run these actions from an EdgeZero tag with their own deploy keys.
 The actions don't need immutable releases, and EdgeZero leaves them off.
+
+### Rotation
+
+The key doesn't expire, and the finish job pushes with the key itself, not with a short-lived
+token. A leaked key can push to the base branch past its rules until an admin deletes it. To
+rotate it, generate a new key pair, add the new public key as a deploy key with write access,
+replace the `RELEASE_DEPLOY_KEY` secret, then delete the old deploy key.
 
 ## Workflow examples
 
-Pin each EdgeZero action by its full commit SHA, with the tag in a comment. The actions receive
-write tokens, and a SHA doesn't depend on anyone's tag rules. Use the SHA of the newest EdgeZero
-release tag that contains the actions (see
+Pin each EdgeZero action by its full commit SHA, with the tag in a comment. `finish-release`
+receives a key that can push past the base branch's rules, and a SHA doesn't depend on anyone's
+tag rules. Use the SHA of the newest EdgeZero release tag that contains the actions (see
 [Which EdgeZero tags have the actions](#which-edgezero-tags-have-the-actions)). The examples pin
 every other action by full SHA too, `actions/checkout` and the Rust toolchain setup included. Do
 the same at least in every job that holds a key or a write token.
@@ -390,14 +409,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Create release App token
-        id: app-token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          permission-contents: write
-
       - name: Retrieve Rust version
         id: rust-version
         run: echo "rust-version=$(grep '^rust ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
@@ -414,14 +425,15 @@ jobs:
         with:
           tag: ${{ inputs.tag }}
           release-date: ${{ inputs.release-date }}
-          github-token: ${{ steps.app-token.outputs.token }}
+          deploy-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 ```
 
-The concurrency group is set on the finish job, not on the workflow. The timeouts stop a hung job
-long before GitHub's default of six hours, so a hung finish job doesn't hold the `release` group
-that long. The start job passes the UTC date of the tag push, so a re-run of the finish run keeps
-the release's date. EdgeZero reads its Rust version from `.tool-versions`. Set up `cargo` the way
-your other jobs do.
+The finish job keeps `contents: read`. `finish-release` reads with the default `github.token` and
+pushes with the deploy key. The concurrency group is set on the finish job, not on the workflow.
+The timeouts stop a hung job long before GitHub's default of six hours, so a hung finish job
+doesn't hold the `release` group that long. The start job passes the UTC date of the tag push, so
+a re-run of the finish run keeps the release's date. EdgeZero reads its Rust version from
+`.tool-versions`. Set up `cargo` the way your other jobs do.
 
 The start job's `gh workflow run` must name the file the workflow lives in. Trusted Server already
 has a `release.yml`, so it puts this workflow in a file of its own and names that file.
@@ -499,15 +511,16 @@ Output: `version`, the version that was set.
 
 `finish-release`:
 
-| Input            | Default                                                 | Meaning                                                                                           |
-| ---------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `tag`            | required                                                | The release or candidate tag, `v` followed by `X.Y.Z` or `X.Y.Z-rc.N`, on the base branch.        |
-| `github-token`   | required                                                | A token that can read the repository and push to the base branch past its rules.                  |
-| `base-branch`    | `main`                                                  | The branch every release and candidate comes from.                                                |
-| `changelog`      | `CHANGELOG.md`                                          | The changelog whose `[Unreleased]` entries a release moves under its own heading. Empty skips it. |
-| `release-date`   | empty                                                   | The date of a release's changelog heading, `YYYY-MM-DD`. Empty means today in UTC.                |
-| `git-user-name`  | `github-actions[bot]`                                   | Author name of the `Finish` commit.                                                               |
-| `git-user-email` | `41898282+github-actions[bot]@users.noreply.github.com` | Author email of the `Finish` commit.                                                              |
+| Input            | Default                                                 | Meaning                                                                                            |
+| ---------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `tag`            | required                                                | The release or candidate tag, `v` followed by `X.Y.Z` or `X.Y.Z-rc.N`, on the base branch.         |
+| `deploy-key`     | required                                                | The private key of a deploy key with write access that may push to the base branch past its rules. |
+| `github-token`   | `github.token`                                          | A token that can read the repository's contents.                                                   |
+| `base-branch`    | `main`                                                  | The branch every release and candidate comes from.                                                 |
+| `changelog`      | `CHANGELOG.md`                                          | The changelog whose `[Unreleased]` entries a release moves under its own heading. Empty skips it.  |
+| `release-date`   | empty                                                   | The date of a release's changelog heading, `YYYY-MM-DD`. Empty means today in UTC.                 |
+| `git-user-name`  | `github-actions[bot]`                                   | Author name of the `Finish` commit.                                                                |
+| `git-user-email` | `41898282+github-actions[bot]@users.noreply.github.com` | Author email of the `Finish` commit.                                                               |
 
 | Output         | Meaning                                                                       |
 | -------------- | ----------------------------------------------------------------------------- |
@@ -554,9 +567,10 @@ the actions require of Trusted Server, from reading its repository:
   section.
 - **A development version on `main`.** Its workspace version is `0.1.0` on `main` and at its
   newest tag, `v1.2.0`. It sets `1.2.1-dev` once with `set-workspace-version`, in an ordinary PR.
-- **Its own release App and `release` environment.** The App is a bypass actor of its `main`
-  ruleset. That ruleset has three other bypass actors. They don't affect the actions, because
-  `finish-release` acts only on tags.
+- **Its own deploy key and `release` environment.** It has no deploy keys today, so the release
+  key would be its only one. Its `main` ruleset gets the bypass actor "Deploy keys". That ruleset
+  already has three other bypass actors. They don't affect the actions, because `finish-release`
+  acts only on tags.
 - **A finish workflow in the shape of EdgeZero's**, with a start job on its `v*` tags and a finish
   job on its `main`.
 - **Its tags and releases.** While its publication is off, its maintainers release from the

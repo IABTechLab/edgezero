@@ -16,7 +16,7 @@ In scope:
   - `verify-release-tag` makes the same check of a tag without writing anything, for a tag-triggered job such as a publisher.
 - EdgeZero's release workflow, which calls `finish-release`.
 - `edgezero --version`.
-- A release GitHub App that may push to `main` past its rules, a `release` environment that only `main` can use, and a tag ruleset.
+- A deploy key that may push to `main` past its rules, a `release` environment that only `main` can use, and a tag ruleset.
 - Documentation: a versioning page for people who use EdgeZero, and a release guide for maintainers of EdgeZero and of downstream projects, with Trusted Server as the worked example. Updates to the pages that show pins.
 
 Out of scope:
@@ -38,7 +38,7 @@ The last two items are listed under follow-ups.
 
 Each entry gives the answer, then the reason.
 
-1. **Approach: release from the Releases page, and a workflow moves `main` afterwards.** The owner approved an earlier revision of this spec on 2026-12-18. That revision opened a release PR that wrote the version, tagged its merge commit, and opened a second PR to move `main` on. #585 implemented it. On 2026-12-24 the owner found that process too complicated: "i just want to able to use release from GH that will create new tag and do all the steps? .. it seem to complicated" and "why i need to go action when I can just go to release and generate new release". Two options were offered. One was a single workflow button that writes the version, tags it and moves `main`. The other was the Releases page, with the tag as the only version. The owner chose the second: "i want 1 but I want to main to move version up like we discussed". The owner then said "yes" to the App pushing straight to `main` (decision 7). The owner also asked that the actions stay reusable for Trusted Server. This revision replaces the release PRs, the `Start` PR and the rule that tags match the manifest.
+1. **Approach: release from the Releases page, and a workflow moves `main` afterwards.** The owner approved an earlier revision of this spec on 2026-12-18. That revision opened a release PR that wrote the version, tagged its merge commit, and opened a second PR to move `main` on. #585 implemented it. On 2026-12-24 the owner found that process too complicated: "i just want to able to use release from GH that will create new tag and do all the steps? .. it seem to complicated" and "why i need to go action when I can just go to release and generate new release". Two options were offered. One was a single workflow button that writes the version, tags it and moves `main`. The other was the Releases page, with the tag as the only version. The owner chose the second: "i want 1 but I want to main to move version up like we discussed". The owner then said "yes" to a release App pushing straight to `main`, later replaced by a deploy key (decision 7). The owner also asked that the actions stay reusable for Trusted Server. This revision replaces the release PRs, the `Start` PR and the rule that tags match the manifest.
 2. **The manifest at a tag says the development version before it.** GitHub creates the tag on a commit that already exists. Nothing can change that commit's files first. So:
    - A git dependency at `tag = "v1.2.0"` resolves EdgeZero's packages as version `1.1.1-dev`. A `version = "1.2"` key next to it fails: "if you are looking for the prerelease package it needs to be specified explicitly". Both results come from Cargo 1.100.1, run on 2026-12-24 against a local git repository whose `Cargo.toml` said `1.1.1-dev` at the tag `v1.2.0`.
    - `edgezero --version` on a build of `v1.2.0` prints `edgezero 1.1.1-dev`.
@@ -56,8 +56,8 @@ Each entry gives the answer, then the reason.
 
    After `v1.1.0` that allows `v1.1.1`, `v1.2.0`, `v2.0.0` and each of them with `-rc.1`. The last rule keeps semver's increment-by-one numbering and catches typos such as `v1.20.0`. The check is my call. It keeps the version rules the owner accepted on 2026-12-11 and 2026-12-18, now applied to a typed tag instead of a computed one.
 6. **Candidates: `vX.Y.Z-rc.N`, published from the Releases page as pre-releases.** The owner chose a candidate path on 2026-12-11 and candidates on `main` on 2026-12-17. A candidate moves `main` like a release does and leaves the changelog alone, so its entries stay under `[Unreleased]` until the release. Integration branches get no tags. Unreleased work is pinned by commit, `rev = "<sha>"`. Every new tag starts with `v`. Earlier tags without one, such as `ts-axum-rc-20261111`, are ignored. One maintainer may release alone, as the owner chose on 2026-12-18. Publishing a release needs no approval.
-7. **The finish commit goes straight to `main`, pushed by a release App.** The owner chose this on 2026-12-24 over opening a `Start <N> development` PR for each release. The App is the only bypass actor of the `main` ruleset, so its push skips the PR, review and status-check rules. It needs only the contents write permission. Its key lives in the `release` environment, and that environment's deployment-branch policy admits only `main`. A job started by a tag push runs the tagged commit's copy of the workflow. A tag on an unreviewed commit would then run unreviewed code. So the job that holds the key never runs on the tag event. A tag-push job without the key starts the finish job on `main` with `workflow_dispatch`, and the finish job runs `main`'s reviewed copy (see EdgeZero's workflow).
-8. **One tag ruleset: nobody but a repository admin may move or delete a `v*` tag.** The Releases page creates the tag as the maintainer who publishes, so the earlier revision's creation ruleset, which only the App could bypass, is dropped. Anyone who can publish a release can create a `v*` tag. Admins may bypass the ruleset so they can delete a mistyped tag (see Gotchas). The earlier revision had no bypass actors. Both changes are my call. Downstream projects run these actions from an EdgeZero tag with their own write tokens, so a moved tag would run different scripts under the same pin. That is why tags stay permanent for everyone else. Immutable releases stay off, as the owner chose on 2026-12-11. The seven irregular tags the owner chose to delete on 2026-12-18 were already gone from the remote on 2026-12-23.
+7. **The finish commit goes straight to `main`, pushed with a deploy key.** The owner chose a straight push on 2026-12-24 over opening a `Start <N> development` PR for each release. That revision pushed with a token from a release GitHub App. On 2026-12-25 the owner chose a repository deploy key over the App, after weighing a PR-based finish and a manual version bump. The `main` ruleset gets the bypass actor "Deploy keys", so the key's push skips the PR, review and status-check rules. That bypass admits every deploy key with write access, so the release key stays the repository's only write key (see Gotchas). `finish-release` reads with the job's `github.token` and uses the key only for the push. The private key lives in the `release` environment as the secret `RELEASE_DEPLOY_KEY`, and that environment's deployment-branch policy admits only `main`. A job started by a tag push runs the tagged commit's copy of the workflow. A tag on an unreviewed commit would then run unreviewed code. So the job that holds the key never runs on the tag event. A tag-push job without the key starts the finish job on `main` with `workflow_dispatch`, and the finish job runs `main`'s reviewed copy (see EdgeZero's workflow).
+8. **One tag ruleset: nobody but a repository admin may move or delete a `v*` tag.** The Releases page creates the tag as the maintainer who publishes, so the earlier revision's creation ruleset, which only that revision's App could bypass, is dropped. Anyone who can publish a release can create a `v*` tag. Admins may bypass the ruleset so they can delete a mistyped tag (see Gotchas). The earlier revision had no bypass actors. Both changes are my call. Downstream projects run these actions from an EdgeZero tag with their own deploy keys, so a moved tag would run different scripts under the same pin. That is why tags stay permanent for everyone else. Immutable releases stay off, as the owner chose on 2026-12-11. The seven irregular tags the owner chose to delete on 2026-12-18 were already gone from the remote on 2026-12-23.
 9. **Changelog: Keep a Changelog headings, with the released text labeled by its tags.** This is unchanged from the approved revision, and #585 has applied it. The headings are `## [Unreleased]` and `## [X.Y.Z] - YYYY-MM-DD`. The text is split into `[1.0.0]`, `[1.0.1]`, `[1.1.0]` and `[Unreleased]` by what each tag shipped. A released section keeps the text its tag shipped. #571's later rewording of two `v1.0.0` bullets is a new entry under `[Unreleased]`. `finish-release` cuts each later release's section after the tag, from `[Unreleased]` as the tagged commit had it.
 10. **Tags: lightweight and unsigned.** The Releases page creates lightweight tags, and Trusted Server's publisher requires one. Three things vouch for a tag. Creating it takes write access. The tag ruleset keeps it in place. The check of decision 5 refuses a bad tag before `main` moves.
 
@@ -73,6 +73,10 @@ Each entry gives the answer, then the reason.
 | `edgezero healthcheck` and `edgezero rollback` already take a required `--version <n>`, the platform service version | `crates/edgezero-cli/src/args.rs` |
 | Users pin the deploy actions by ref | `uses: IABTechLab/edgezero/.github/actions/deploy-fastly@<ref>` in `docs/guide/deploy-github-actions.md` and `docs/guide/deploy-action-adoption.md` |
 | `main` requires a PR with one approval, squash merges only, linear history and passing checks, and has no bypass actors | `main` ruleset 13333642, read on 2026-12-24: rules `deletion`, `non_fast_forward`, `pull_request` (`allowed_merge_methods: [squash]`, `required_approving_review_count: 1`), `required_linear_history`, `required_status_checks`; `bypass_actors: []` |
+| The `main` ruleset is a repository ruleset, so it accepts a deploy-key bypass actor. GitHub added deploy keys as ruleset bypass actors on 2024-04-30 | ruleset 13333642 |
+| A deploy-key bypass actor covers every deploy key with write access. It names no single key, and its only bypass mode is `always`. A read-only deploy key can't push at all | REST `actor_type: DeployKey`, `actor_id: null`, `bypass_mode: always` |
+| The repository has one deploy key, `EDGEZERO_DEPLOY_KEY`, and it is read-only | the repository's deploy keys |
+| The repository's other default-branch ruleset, for Copilot code review, is disabled | the repository's rulesets |
 | Nothing protects tags | the repository's rulesets all target branches; immutable releases are off |
 | The pinned actionlint rejects `concurrency.queue` | actionlint 1.7.7 reports `unexpected key "queue" for "concurrency" section` |
 
@@ -94,6 +98,8 @@ Trusted Server, read on 2026-12-23:
 | Its browser script hard-codes its version | `const VERSION = '0.1.0';` in `crates/trusted-server-js/lib/src/core/index.ts` |
 | A test requires every `uses:` line in its release workflows to match `actions/<name>@v<N>` | `scripts/release/phase1.test.mjs` |
 | Its changelog uses Keep a Changelog headings, and what `v1.2.0` shipped is still under `[Unreleased]` | `CHANGELOG.md` at `main` |
+
+Trusted Server has no deploy keys. Its `main` ruleset 4270201 is a repository ruleset, so it accepts a deploy-key bypass actor. Both were read later than the table above, for the deploy key.
 
 ## How other projects compare
 
@@ -140,12 +146,12 @@ Their environment variables use the `EDGEZERO__VERSION__` prefix, because `EDGEZ
 | Action | Inputs | What it does |
 | --- | --- | --- |
 | `set-workspace-version` | `version` | Checks everything first, then writes the version and refreshes the lockfiles. Output: `version` |
-| `finish-release` | `tag` (required), `github-token`, `base-branch` (default `main`), `changelog` (default `CHANGELOG.md`, empty to skip), `release-date` (default today, UTC), `git-user-name`, `git-user-email` | Checks the tag, then pushes one commit to the base branch with the next development version and, for a release, the changelog section. Outputs: `version`, `tag`, `next-version`, `commit` |
+| `finish-release` | `tag` (required), `deploy-key` (required), `github-token` (default `${{ github.token }}`), `base-branch` (default `main`), `changelog` (default `CHANGELOG.md`, empty to skip), `release-date` (default today, UTC), `git-user-name`, `git-user-email` | Checks the tag, then pushes one commit to the base branch with the next development version and, for a release, the changelog section. Outputs: `version`, `tag`, `next-version`, `commit` |
 | `verify-release-tag` | `tag` (default `${{ github.ref_name }}`), `github-token` (default `${{ github.token }}`), `base-branch` (default `main`) | Checks the tag the same way and writes nothing. Output: `version` |
 
 A maintainer can also run `.github/actions/set-workspace-version/scripts/set-workspace-version.sh <version>` from a checkout.
 
-`finish-release` runs that script as a child process, with the token and the five GitHub file-command variables removed from its environment: `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STATE` and `GITHUB_STEP_SUMMARY`. Otherwise its own `version` output would land in the caller's output file and overwrite `finish-release`'s.
+`finish-release` runs that script as a child process, with the token, the deploy key and the five GitHub file-command variables removed from its environment: `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STATE` and `GITHUB_STEP_SUMMARY`. Otherwise its own `version` output would land in the caller's output file and overwrite `finish-release`'s.
 
 #585 removes `open-release-pr`, the pull-request and body-cap helpers in `version-core`, their tests and fakes, and the workflows `release-prepare.yml` and `release-tag-guard.yml`.
 
@@ -158,9 +164,9 @@ The actions work in any repository that meets these conditions:
 - Every release and candidate tag is a lightweight tag that starts with `v`, on a commit on the base branch.
 - The base branch says a development version before the first tag the actions see.
 - The changelog uses Keep a Changelog headings and has a `## [Unreleased]` heading, or the caller passes `changelog: ''`. Link reference definitions are optional. When an `[Unreleased]:` definition exists, it must have the form `<base>/compare/<ref>...HEAD`.
-- The job provides `git`, `curl` and `jq`. `finish-release` and `set-workspace-version` also need `cargo`, which the calling job sets up the same way its other jobs do. The actions install nothing.
-- The token is passed to the action as an input, never put into a `run:` script. The checkout uses `persist-credentials: false`. The actions fail if any `http.*.extraheader` is already configured.
-- `finish-release`'s token can write contents and push to the base branch past its rules. In practice it comes from a GitHub App that is a bypass actor of the base branch's ruleset. `verify-release-tag` only reads, so `github.token` works.
+- The job provides `git`, `curl` and `jq`. `finish-release` also needs `ssh`. `finish-release` and `set-workspace-version` also need `cargo`, which the calling job sets up the same way its other jobs do. The actions install nothing.
+- The token and the deploy key are passed to the action as inputs, never put into a `run:` script. The checkout uses `persist-credentials: false`. The actions fail if any `http.*.extraheader` is already configured.
+- `finish-release` and `verify-release-tag` only read with their token, so `github.token` works with `contents: read`. `finish-release` pushes with its `deploy-key`, the private key of a deploy key with write access. The base branch's ruleset has the bypass actor "Deploy keys", so that push gets past its rules.
 - `finish-release` runs in a job whose ref is the base branch. It checks `GITHUB_REF`. A tag-push job without the key starts that job with `workflow_dispatch` (decision 7). The finish job runs in a concurrency group with `cancel-in-progress: false`.
 - `base-branch` is the branch every release and candidate comes from. Maintenance branches are not supported.
 
@@ -168,12 +174,22 @@ The actions work in any repository that meets these conditions:
 
 The actions never read local tags. A default `actions/checkout` is shallow and fetches no tags, so a check against local tags would pass without checking anything. The actions list tags with `git ls-remote --tags origin`. To read a file at a tag or branch, they fetch that one ref with `--depth 1` and read the file from it. Whether a tag's commit is on the base branch comes from the REST compare endpoint, `GET compare/<tag commit>...<base tip>`. Its `status` is `ahead` or `identical` exactly when the tag's commit is an ancestor of the tip. So no checkout needs history.
 
-Every `ls-remote`, `fetch` and `push` authenticates with the token the action receives, because a private repository refuses even reads without it:
+Every `ls-remote` and `fetch` authenticates with the token the action receives, because a private repository refuses even reads without it:
 
 - The token travels as `AUTHORIZATION: basic <base64 of x-access-token:<token>>`, set as `http.<server-url>/.extraheader` through the `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0` environment variables of that one git command. It never appears in a command's arguments or in `.git/config`. The `<server-url>` scope comes from `GITHUB_SERVER_URL`, so git sends the header to no other host.
 - Before the first git command, each action registers both the token and the encoded header value with `::add-mask::`.
 - Each action fails before its first remote command if `git config --get-regexp '^http\..*extraheader$'` finds a header. A leftover header from a checkout without `persist-credentials: false` would otherwise send two `Authorization` headers.
 - REST calls go through `github_api`, which passes the token to `curl` on standard input.
+
+Only `finish-release`'s push uses the deploy key. It goes over SSH:
+
+- The `deploy-key` input reaches the script as `EDGEZERO__GITHUB__DEPLOY_KEY`. The value must be non-empty and contain a line matching `-----BEGIN .*PRIVATE KEY-----`. Otherwise the action fails with "deploy-key must be a private key" and never prints the value.
+- Before any git command, the action registers each non-empty line of the key with `::add-mask::`.
+- It writes the key to a `mktemp` file under `RUNNER_TEMP`, or `TMPDIR`, or `/tmp`, never in the workspace, with mode 600. It strips any CR characters and ends the file with exactly one newline, because OpenSSH rejects a key without one.
+- It builds known_hosts in a second `mktemp` file, one `<host> <key>` line for each entry of `.ssh_keys[]` in the API's `GET /meta`. It reads `/meta` after the trigger check and before the first push, so a run from another ref makes no GitHub request. It fails before any push when that request fails or lists no keys, or lists anything but one-line strings. It never uses `ssh-keyscan` or `StrictHostKeyChecking=accept-new`. The request goes through `github_api`, which requests a path that starts with `/` as `<api url><path>`, not under `repos/<repository>/`.
+- The push URL is `git@<host>:<owner>/<repo>.git`. `<host>` is the host of `GITHUB_SERVER_URL`, `https://github.com` by default, which must be `https://` followed by a hostname. `<owner>/<repo>` is `EDGEZERO__GITHUB__REPOSITORY`. The push runs `git` without the token's header.
+- The push alone gets `GIT_SSH_COMMAND` and `GIT_SSH_VARIANT=ssh`, in the environment of that one git command. Neither is exported to the script or written to `.git/config`. The command is `ssh -F /dev/null -i <key file> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<known_hosts file> -o GlobalKnownHostsFile=/dev/null`, with both paths quoted by `printf %q`. `GlobalKnownHostsFile=/dev/null` keeps ssh from also trusting the runner's `/etc/ssh/ssh_known_hosts`, so the keys from `GET /meta` are the only host keys it accepts.
+- An EXIT trap removes both files with deploy-core's `cleanup_sensitive_temps`, which fails a clean run if the removal fails.
 
 ### `set-workspace-version`
 
@@ -211,7 +227,7 @@ A tag that fails step 4 has no place in the sequence. Its message says that a re
 5. **Changelog.** This step applies only to a release version, and only when `changelog` is not empty. If the tip's changelog already has `## [V]`, there is nothing to do. Otherwise it compares the `[Unreleased]` section at the tag with the one at the tip:
    - **Equal:** it adds `## [V] - <release-date>` below `## [Unreleased]`. The entries move into the new section, and `## [Unreleased]` is left empty. When the file has an `[Unreleased]: <base>/compare/<prev>...HEAD` definition, the cut rewrites it to `<base>/compare/vV...HEAD` and adds `[V]: <base>/compare/<prev>...vV` below it.
    - **Different:** a PR changed `[Unreleased]` after the tag was made. Some of its entries are then not in the release, and the action can't tell which. It makes no cut and records the problem for step 7.
-6. **Commit and push.** If steps 4 and 5 changed anything, it commits on the tip as `Finish v<V>`, as `git-user-name` and `git-user-email`, and pushes the commit to `refs/heads/<base-branch>` as a plain fast-forward. It never passes `--force` or `--force-with-lease`, because the App may bypass the rule that blocks non-fast-forward pushes. If the push is rejected because the branch moved, it goes back to step 3, at most three times.
+6. **Commit and push.** If steps 4 and 5 changed anything, it commits on the tip as `Finish v<V>`, as `git-user-name` and `git-user-email`, and pushes the commit to `refs/heads/<base-branch>` as a plain fast-forward, over SSH with the deploy key. It never passes `--force` or `--force-with-lease`, because the deploy key may bypass the rule that blocks non-fast-forward pushes. If the push is rejected because the branch moved, it goes back to step 3, at most three times.
 7. **Report.** It writes its outputs. `commit` is the SHA of the `Finish` commit this run pushed, and is empty when the run pushed nothing. If step 5 found a difference, the run then fails with a message. The message says to move the entries the tag shipped under `## [V] - <release-date>` in an ordinary PR. After that PR merges, a re-run passes. The version push of step 6 has already landed.
 
 A re-run after success finds the version set and the heading present, and pushes nothing.
@@ -229,18 +245,19 @@ EdgeZero calls `finish-release` by local path (`./.github/actions/finish-release
 `.github/workflows/release.yml` has two triggers and two jobs:
 
 - **`start`** runs on pushed `v*` tags, the push the Releases page makes when it creates the tag. It has `permissions: actions: write` and no secrets. It runs `gh workflow run release.yml --ref main` with the tag and its UTC date as inputs, using `GITHUB_TOKEN`. GitHub starts runs for `workflow_dispatch` events caused by `GITHUB_TOKEN`. The tag name reaches the command through an environment variable, never inside `run:`. It has `timeout-minutes: 5`.
-- **`finish`** runs on `workflow_dispatch` with the inputs `tag` (required) and `release-date` (optional), only when `github.ref` is `refs/heads/main`. It declares `environment: release` and runs in concurrency group `release` with `cancel-in-progress: false`. It mints the App token with `actions/create-github-app-token`, narrowed with `permission-contents: write`. It installs Rust from `.tool-versions` the way `test.yml` does, then calls `finish-release`. Actions in this job are pinned to full commit SHAs. It has `timeout-minutes: 15`, because `github_api` sets no curl timeout and a hung call would otherwise hold the `release` group for GitHub's default of six hours.
+- **`finish`** runs on `workflow_dispatch` with the inputs `tag` (required) and `release-date` (optional), only when `github.ref` is `refs/heads/main`. It declares `environment: release` and runs in concurrency group `release` with `cancel-in-progress: false`. It has `permissions: contents: read`. It installs Rust from `.tool-versions` the way `test.yml` does, then calls `finish-release` with `deploy-key: ${{ secrets.RELEASE_DEPLOY_KEY }}` and no `github-token`, so the default `github.token` does the reads. Actions in this job are pinned to full commit SHAs. It has `timeout-minutes: 15`, because `github_api` sets no curl timeout and a hung call would otherwise hold the `release` group for GitHub's default of six hours.
 
 A maintainer recovers a failed finish run by re-running it, or by running Release from the Actions tab with the tag.
 
 ### Repository settings
 
-An org admin sets these up before #585 merges:
+An org or repository admin sets these up once, before #585 merges:
 
-- **The `main` ruleset.** Add the release App as its only bypass actor, with bypass mode "always". Its rules don't change.
-- **The release App.** It has the repository permission Contents, read and write, and no other. It is installed on `IABTechLab/edgezero`.
-- **The `release` environment.** Its deployment-branch policy admits only `main`. It holds the variable `RELEASE_APP_CLIENT_ID` and the secret `RELEASE_APP_PRIVATE_KEY`. It must exist before the workflow runs. When a job names an environment that doesn't exist, GitHub creates it with no branch policy and no key.
-- **Tag ruleset "Release tags are permanent".** Target `tag`, include `refs/tags/v*`, rules `update` and `deletion`, with the role "Repository admin" as its only bypass actor.
+- **The deploy key.** Generate a key pair with no passphrase, with `ssh-keygen -t ed25519 -N "" -C "IABTechLab/edgezero release" -f release-deploy-key`. In the repository's Settings, under Deploy keys, add `release-deploy-key.pub` with the title `Release` and "Allow write access".
+- **The `release` environment.** Its deployment-branch policy admits only `main`. It holds the secret `RELEASE_DEPLOY_KEY`, the contents of `release-deploy-key`. Both local key files are then deleted. The environment must exist before the workflow runs. When a job names an environment that doesn't exist, GitHub creates it with no branch policy and no key, so `finish-release` fails on the empty `deploy-key` before any write.
+- **The `main` ruleset.** Add the bypass actor "Deploy keys", with bypass mode "always", the only mode GitHub offers for deploy keys. Its rules don't change. The bypass admits every deploy key with write access, so the release key stays the repository's only write key. Read-only keys can't push at all, and the existing `EDGEZERO_DEPLOY_KEY` is read-only.
+- **Tag ruleset "Release tags are permanent".** Target `tag`, include `refs/tags/v*`, rules `update` and `deletion`, with the role "Repository admin" as its only bypass actor. The deploy key doesn't change it. The release key can create a `v*` tag but can't move or delete one.
+- **Rotation.** Generate a new key pair, add the new public key, replace the secret, then delete the old deploy key.
 
 ### Trusted Server as a downstream user
 
@@ -248,7 +265,7 @@ Trusted Server can adopt all three actions, candidates included. [Its adoption s
 
 1. **`## [Unreleased]`, holding only unreleased entries.** What `v1.2.0` shipped is still under it. The first release through `finish-release` would move those entries into the new release's section, unless they first move under their own `[1.2.0]` heading.
 2. **A development version on `main`, `1.2.1-dev`,** from its newest tag `v1.2.0`, set once with `set-workspace-version` in an ordinary PR.
-3. **Its own release App, as a bypass actor of its `main` ruleset, and its own `release` environment.** The other bypass actors of its ruleset don't affect the actions. `finish-release` acts only on tags.
+3. **Its own deploy key with write access, the bypass actor "Deploy keys" on its `main` ruleset, and its own `release` environment.** It has no deploy keys today, so the release key would be its only one. Its ruleset already has three other bypass actors. They don't affect the actions. `finish-release` acts only on tags.
 4. **Its finish workflow,** in the shape of EdgeZero's: a `start` job on its `v*` tags and a `finish` job on its `main`.
 5. **Its tags and releases.** While its publication is off, its maintainers can release from the Releases page as EdgeZero's do. Once publication is on, its publisher creates the GitHub release with the signed binaries and refuses to run when a release or draft already exists. So its maintainers then push only the tag. Its adoption spec decides how.
 6. **Its build sets the tag's version.** Its tag-triggered build runs `set-workspace-version` with the tag's version before building, so the binaries and the browser script report the release (decision 2). Its browser script then takes its version from the workspace version at build time.
@@ -258,7 +275,7 @@ Trusted Server can adopt all three actions, candidates included. [Its adoption s
 
 ### Versioning the actions
 
-The actions ship inside EdgeZero's tags. Changes to their inputs or behavior go in EdgeZero's changelog under the same semver rules as the crates. A downstream project pins them by full commit SHA, which `check-action-pins.sh` accepts, or by tag. A SHA is the recommendation, because these actions receive write tokens and a SHA doesn't depend on the tag ruleset. No EdgeZero tag contains the actions until the first release after #585 merges. A downstream project that wants them earlier pins the merge commit's SHA. A project that also depends on EdgeZero's crates pins the actions to the full SHA of the tag its crates use, and moves both pins in one PR.
+The actions ship inside EdgeZero's tags. Changes to their inputs or behavior go in EdgeZero's changelog under the same semver rules as the crates. A downstream project pins them by full commit SHA, which `check-action-pins.sh` accepts, or by tag. A SHA is the recommendation, because `finish-release` receives a deploy key that can push past the base branch's rules, and a SHA doesn't depend on the tag ruleset. No EdgeZero tag contains the actions until the first release after #585 merges. A downstream project that wants them earlier pins the merge commit's SHA. A project that also depends on EdgeZero's crates pins the actions to the full SHA of the tag its crates use, and moves both pins in one PR.
 
 ### Token
 
@@ -266,7 +283,7 @@ GitHub's [workflow trigger docs](https://docs.github.com/en/actions/how-tos/writ
 
 - the tag the Releases page creates is pushed as the maintainer, so it starts `release.yml`'s `start` job.
 - `start` dispatches `finish` with `GITHUB_TOKEN`, which is one of the exceptions.
-- `finish` pushes with the App token, so the `Finish` commit starts `main`'s CI like any other push.
+- `finish` pushes with the deploy key, not with `GITHUB_TOKEN`. A push made with a deploy key starts `on: push` workflows, so the `Finish` commit starts `main`'s CI like any other push. That is why the push uses a deploy key.
 
 ### Lockfile drift
 
@@ -292,7 +309,7 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
   - How to cut a candidate: the same, with `-rc.N` and "Set as a pre-release".
   - Publishing one release at a time, and waiting for its finish run.
   - How to recover a failed finish run, what to do when `[Unreleased]` changed after the tag, and how an admin removes a wrong tag.
-  - What a calling repository needs, the App, environment and ruleset setup, and one workflow example per action, pinned by full SHA with the tag in a comment.
+  - What a calling repository needs, the deploy key, environment and ruleset setup with the key's rotation, and one workflow example per action, pinned by full SHA with the tag in a comment.
   - Trusted Server as the worked example of those requirements.
   - That no tag before the first release after #585 merges contains the actions.
 - **Edits.** `docs/guide/cli-reference.md` documents `edgezero --version`. The getting-started and CLI reference install examples use `--tag vX.Y.Z` and `tag = "vX.Y.Z"` and link to the versioning page. The two deploy guides say once that `<ref>` is the full SHA of a release tag. `docs/.vitepress/config.mts` lists both pages. `CHANGELOG.md` has an `[Unreleased]` entry for the actions, `edgezero --version` and the versioning page.
@@ -303,7 +320,7 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
 
 1. This revision of the spec, approved by the owner. Issue #584's title and requirements are then updated to match decisions 1, 2 and 5.
 2. #585, "Part of #584", carries the spec, the plan and the implementation. It keeps what still applies from the earlier revision: `set-workspace-version` without the changelog, `version-core`, the `deploy-core` changes, `main` at `1.1.1-dev`, the changelog split and `edgezero --version`. It reworks `finish-release` and `verify-release-tag`, replaces `release.yml`, removes `open-release-pr`, `release-prepare.yml` and `release-tag-guard.yml`, and rewrites the release guide and the versioning page.
-3. The repository settings above, by an org admin. #585 merges after they exist and after a trial on a fork.
+3. The repository settings above, by an org or repository admin. #585 merges after they exist and after a trial on a fork.
 4. The first release from the Releases page. The actions and `edgezero --version` alone make it at least `minor`, so `v1.2.0`, unless a breaking entry makes it `v2.0.0`. Its finish run moves `main` to `1.2.1-dev` and cuts `[1.2.0]`. #584 closes after it.
 
 #585's own merge pushes no tag, so nothing runs `finish-release` until the first release.
@@ -312,12 +329,14 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
 
 - **The tagged tree says the version before it.** See decision 2. Read the tags and the changelog, not `Cargo.toml`, to see what a tag is.
 - **Prerelease versions and version requirements.** A requirement like `"1.2"` doesn't match `1.1.1-dev` or `1.2.0-rc.1`. Cargo also checks a `version` key written next to `git` against the dependency's manifest, so `{ git = "...", tag = "v1.2.0", version = "1.2" }` fails to resolve (decision 2). Every internal dependency is a path dependency with no version requirement. The documentation shows pins without a `version` key.
-- **One release at a time.** A finish run reaches the tag check only after the checkout, the App token and the Rust setup, about a minute in. If the next tag exists by then, the earlier run fails step 3 of the tag check, because a newer tag sorts above it. Its `Finish` commit never lands. Later, the next release's `Finish` commit cuts both releases' `[Unreleased]` entries under the next release's heading. The concurrency group doesn't cause this. With `cancel-in-progress: false`, two finish runs never cancel each other: one runs and one waits. Separately, a third run that arrives while one runs and one waits cancels the waiting one, with the same result. Re-running the earlier run doesn't help, because its tag still fails step 3. The earlier tag and its release are right, so nobody deletes them, and the step 3 message says to keep a tag that a newer tag followed on purpose. The release guide says to publish one release at a time and to wait for its Release run to finish. The recovery is a PR that moves the earlier release's entries under its own heading.
+- **One release at a time.** A finish run reaches the tag check only after the checkout and the Rust setup, about a minute in. If the next tag exists by then, the earlier run fails step 3 of the tag check, because a newer tag sorts above it. Its `Finish` commit never lands. Later, the next release's `Finish` commit cuts both releases' `[Unreleased]` entries under the next release's heading. The concurrency group doesn't cause this. With `cancel-in-progress: false`, two finish runs never cancel each other: one runs and one waits. Separately, a third run that arrives while one runs and one waits cancels the waiting one, with the same result. Re-running the earlier run doesn't help, because its tag still fails step 3. The earlier tag and its release are right, so nobody deletes them, and the step 3 message says to keep a tag that a newer tag followed on purpose. The release guide says to publish one release at a time and to wait for its Release run to finish. The recovery is a PR that moves the earlier release's entries under its own heading.
 - **`[Unreleased]` changed after the tag.** Step 5 of `finish-release` then makes no cut, and the run fails after the version push. The fix is a PR that moves the tag's entries by hand.
 - **A wrong tag stays until an admin deletes it.** A tag that fails the check moves nothing. While it is the newest tag, though, every tag that sorts below it fails step 3, and a tag above it passes only if it is one of the next versions after the wrong tag. The fix is that an admin deletes the wrong tag and its GitHub release, which the ruleset allows only them, and the maintainer publishes the right tag.
 - **Choosing the size is a person's job.** `patch` is right only when `[Unreleased]` lists fixes alone. A patch release comes from `main`, so it ships everything merged since the last tag. The check confirms that a tag is one of the next versions, not that it is the right one (see Follow-ups).
 - **After a candidate, `main` sorts above the coming release.** After `v1.5.0-rc.1`, `main` says `1.5.1-dev`, which semver orders above `1.5.0`. The release of `1.5.0` then changes only the changelog.
 - **`v1.0.0`, `v1.0.1` and `v1.1.0` keep saying `0.1.0`.** No check reads them except as the previous tag in step 4 of the tag check.
+- **The deploy-key bypass covers every write deploy key.** GitHub's bypass actor "Deploy keys" names no single key. In the REST API it is `actor_type: DeployKey` with `actor_id: null`, and its only bypass mode is `always`. So every deploy key with write access may push to `main` past its rules, and a write key added later for another purpose would get the same reach. The release key must stay the repository's only write key. Read-only keys, such as `EDGEZERO_DEPLOY_KEY`, can't push at all.
+- **The key doesn't expire.** The App's private key didn't either, but the App handed `finish-release` a one-hour token, while the deploy key itself reaches the push. A leaked key can push to `main` past its rules until an admin deletes it. Rotation is under Repository settings.
 
 ## Follow-ups
 
@@ -331,11 +350,16 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
 
 ## Verification
 
-- Action tests run with no network, against a path-only fixture workspace and a bare git remote, with `curl` faked. They reuse the shared assertion helpers, fixtures and fake `curl` that #585 added. They are registered in `.github/actions/deploy-core/tests/run.sh`, in the public-surface test and in the environment-scrub test, like the other actions.
+- Action tests run with no network, against a path-only fixture workspace and a bare git remote, with `curl` faked and a logging `ssh` that pushes to the bare remote. They reuse the shared assertion helpers, fixtures and fake `curl` that #585 added. They are registered in `.github/actions/deploy-core/tests/run.sh`, in the public-surface test and in the environment-scrub test, like the other actions.
 - The tag check is tested for each rule: a malformed tag, an annotated tag, a tag off the base branch, a failed compare request, a tag below the newest, a skipped version such as `v1.3.0` after `v1.1.0`, a skipped candidate number, the first tag of a repository, and each accepted next version.
 - `finish-release` is tested for a release, a candidate, the release after a candidate, a re-run, a base branch that moved before the push, a base branch whose `[Unreleased]` changed before the first push, a changed `[Unreleased]`, and a trigger from another ref. A test checks that no push it makes carries a force flag.
-- Workflows, on a fork with its own test App, a `release` environment, a copy of the `main` ruleset's rules with the App as bypass actor, and the tag ruleset:
-  - publishing a release from the Releases page starts `start`, which starts `finish` on `main`. `main` gets one `Finish vX.Y.Z` commit with `X.Y.(Z+1)-dev` and the `[X.Y.Z]` section, pushed by the App, and `main`'s CI runs on it.
+- `github_api` requests a path that starts with `/` from the API root, which a deploy-core test checks.
+- The deploy key is tested. An empty value and one without a private-key line fail with "deploy-key must be a private key" and aren't printed. A key with CRs and no final newline is written without CRs, with one final newline and mode 600, and each non-empty line is masked. `GET /meta` gives one known_hosts line per SSH key, and a failed request, an empty list or a multi-line entry fails. So does a `GITHUB_SERVER_URL` that isn't `https://` followed by a hostname. The push goes to the SSH URL with both files in its `GIT_SSH_COMMAND`, and neither SSH variable is left in the script's environment or `.git/config`. No key or known_hosts file is left after a run that passed or failed.
+- Workflows, on a fork with its own deploy key with write access, a `release` environment holding it, a copy of the `main` ruleset's rules with the bypass actor "Deploy keys", and the tag ruleset:
+  - publishing a release from the Releases page starts `start`, which starts `finish` on `main`. `main` gets one `Finish vX.Y.Z` commit with `X.Y.(Z+1)-dev` and the `[X.Y.Z]` section, pushed with the deploy key.
+  - the deploy-key bypass lets that push through the copy of `main`'s ruleset.
+  - that push starts `main`'s `on: push` CI.
+  - the known_hosts that `finish-release` builds from `GET /meta` lets SSH verify the host with `StrictHostKeyChecking=yes`.
   - a candidate moves `main` and leaves the changelog alone. The release after it only cuts the changelog.
   - a skipped version or a mistyped tag fails the finish run and leaves `main` alone. An admin can delete that tag, and a non-admin can't move or delete any `v*` tag.
   - re-running a finish run after it succeeded pushes nothing.
