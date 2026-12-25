@@ -28,7 +28,7 @@ tested toolchain is the one in `.tool-versions` at the release's tag.
 | `X.Y.Z-dev`  | Unreleased work on `main` after the tag for `X.Y.(Z-1)`, or after a candidate of it. |
 
 Each release and candidate has a tag: `v` followed by its version, such as `v1.5.0` or
-`v1.5.0-rc.1`. No tag ever carries `-dev`. Only branches do.
+`v1.5.0-rc.1`. No tag name carries `-dev`.
 
 ## Version order
 
@@ -44,6 +44,22 @@ release that can come next. After `1.4.0`, `main` says `1.4.1-dev`.
 After a candidate of `1.5.0`, `main` says `1.5.1-dev` until `1.5.0` is released, although
 `1.5.0` is not out yet. `1.5.1-dev` sorts above the coming `1.5.0`, so read the tags, not the
 version on `main`, to see what has shipped.
+
+## What the manifest at a tag says
+
+A maintainer publishes each release and candidate from the GitHub Releases page, which tags a
+commit that is already on `main`. Nothing changes that commit's files first. So the workspace
+version in `Cargo.toml` at a tag is the development version that `main` said when the tag was
+made, not the tag's version. `v1.2.0` says `1.1.1-dev`. Right after the tag, a workflow moves
+`main` to the next development version.
+
+For a git dependency on EdgeZero, this means:
+
+- A dependency at `tag = "v1.2.0"` resolves EdgeZero's packages as version `1.1.1-dev`.
+- A `version = "1.2"` key next to it fails to resolve. Cargo reports that "if you are looking for
+  the prerelease package it needs to be specified explicitly".
+
+Read the tags and the changelog, not `Cargo.toml`, to see what a tag is.
 
 ## Pin a version
 
@@ -67,8 +83,9 @@ Pin every EdgeZero crate in a project to the same tag or `rev`. Crates from two 
 copies of `edgezero-core`, whose types don't match.
 
 Don't add a `version` key next to `git`. Cargo checks it against the version in EdgeZero's
-manifest, and a requirement such as `"1.1"` does not match a development version like
-`1.1.1-dev` or a candidate like `1.2.0-rc.1`.
+manifest at that ref, which is a development version such as `1.1.1-dev` (see
+[What the manifest at a tag says](#what-the-manifest-at-a-tag-says)). A requirement such as
+`"1.2"` doesn't match it.
 
 Pin the composite actions by the full commit SHA of a release tag, with the tag in a comment:
 
@@ -83,8 +100,11 @@ When `main` already holds a breaking change, that release is a major release.
 
 ## What a version holds
 
-- `edgezero --version` prints the version of the CLI you built, such as `edgezero 1.4.1-dev` for
-  a build of `main`. Builds of `v1.1.0` and older tags don't have this flag.
+- `edgezero --version` prints the workspace version of the source you built. A build of `main`
+  prints a development version, such as `edgezero 1.4.1-dev`. A build of a tag prints the
+  development version `main` had when the tag was made, so a build of `v1.2.0` prints
+  `edgezero 1.1.1-dev`. The flag tells a build of `main` from another build, not which tag a build
+  came from. Builds of `v1.1.0` and older tags don't have this flag.
 - [`CHANGELOG.md`](https://github.com/IABTechLab/edgezero/blob/main/CHANGELOG.md) follows
   [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each release from `v1.0.0` on has a
   `## [X.Y.Z] - YYYY-MM-DD` section, and changes that no release holds yet are under
@@ -94,16 +114,17 @@ When `main` already holds a breaking change, that release is a major release.
 
 ## What vouches for a tag
 
-Release and candidate tags are lightweight, so none is signed. Three things vouch for a tag
-instead:
+Release and candidate tags are lightweight and unsigned. Three things vouch for a tag instead:
 
-- Only EdgeZero's release GitHub App can create `v*` tags.
-- Nobody can move or delete a `v*` tag.
-- `verify-release-tag` checks each new tag against the version in its manifest.
+- Creating it takes write access to the repository.
+- A tag ruleset keeps it in place. Nobody but a repository admin can move or delete a `v*` tag.
+- A check refuses a bad tag before `main` moves. The tag must be on `main`, sort above every other
+  release and candidate tag, and be the next patch, minor or major release, or the next candidate
+  of one, after the newest other tag.
 
 ## Tags from before this policy
 
-`v1.0.0`, `v1.0.1` and `v1.1.0` were made by hand before this policy. They stay as published, so
+`v1.0.0`, `v1.0.1` and `v1.1.0` were published before this policy. They stay as published, so
 existing pins keep resolving to the same code, and they are irregular:
 
 - `v1.1.0` and every older tag say `0.1.0` in their manifests.

@@ -16,10 +16,10 @@ Print the version of the CLI:
 edgezero --version
 ```
 
-`-V` is the short form. A build of the release tag `vX.Y.Z` prints `edgezero X.Y.Z`, and a
-build of `main` prints a development version, such as `edgezero 1.4.1-dev`. Builds of `v1.1.0`
-and older tags don't have this flag. See [Versioning](/guide/versioning) for what each kind of
-version means.
+`-V` is the short form. A build of `main` prints a development version, such as
+`edgezero 1.4.1-dev`. A build of a tag prints the development version `main` had when the tag
+was made, so a build of `v1.2.0` prints `edgezero 1.1.1-dev`. Builds of `v1.1.0` and older tags
+don't have this flag. See [Versioning](/guide/versioning) for what each kind of version means.
 
 This top-level flag takes no value. The `--version <n>` of
 [`healthcheck`](#edgezero-healthcheck) and [`rollback`](#edgezero-rollback) is a different flag

@@ -13,18 +13,21 @@
 
 ### Release versioning
 
-- Each release tag now matches the workspace version in `Cargo.toml`, and `main` carries the next
-  development version, such as `1.1.1-dev` after `v1.1.0`. Releases and candidates follow Semantic
-  Versioning. See [Versioning](docs/guide/versioning.md) for the policy and how to pin a version.
+- Releases and candidates follow Semantic Versioning, and `main` carries the next development
+  version, such as `1.1.1-dev` after `v1.1.0`. The workspace version in `Cargo.toml` at a tag is
+  the development version `main` had when the tag was made, not the tag's version. See
+  [Versioning](docs/guide/versioning.md) for the policy and how to pin a version.
 - `edgezero --version` prints the version of the CLI. The `--version <n>` of `healthcheck` and
   `rollback` still names a platform service version.
-- Four composite actions release any Cargo workspace whose members share one version:
-  `set-workspace-version` sets the version and refreshes the lockfiles, `open-release-pr` opens
-  the release or candidate PR, `finish-release` tags the merged release and opens the next
-  development-version PR, and `verify-release-tag` fails a tag that doesn't match the manifest.
-- EdgeZero releases through three workflows that call them: `release-prepare.yml`, `release.yml`
-  and `release-tag-guard.yml`. See [Release actions](docs/guide/release-actions.md) for cutting a
-  release and for adopting the actions in another project.
+- A maintainer releases from the GitHub Releases page by publishing the next `v` tag on `main`.
+  The Release workflow, `release.yml`, then checks the tag and pushes one `Finish v<V>` commit to
+  `main` that sets the next development version and, for a release, moves the `[Unreleased]`
+  entries under the release's own heading. See [Release actions](docs/guide/release-actions.md)
+  for cutting a release and for adopting the actions in another project.
+- Three composite actions release any Cargo workspace whose members share one version:
+  `set-workspace-version` sets the version and refreshes the lockfiles, `finish-release` checks a
+  new tag and pushes that `Finish` commit to the base branch, and `verify-release-tag` fails a
+  tag-triggered job whose tag isn't the next release or candidate on the base branch.
 - **Behavior change:** `require-github-environment` accepts any 2xx answer to its environment
   lookup, not only 200. A failed lookup now reads
   `GitHub API GET environments/<encoded name> failed with HTTP <status>`, followed by GitHub's

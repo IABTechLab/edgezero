@@ -1,13 +1,14 @@
 name: Release
 
 # A maintainer publishes a release with a new v* tag on a main commit.
-# A tag-push run uses the tagged commit's copy of this file, which nobody may
-# have reviewed, so the release App key never runs on the tag event. The push
+# A tag-push run uses the tagged commit's copy of this file, which may not have
+# been reviewed, so the release App key never runs on the tag event. The push
 # run holds no secrets and only dispatches this workflow on main. The dispatched
 # run finishes the release from main's reviewed copy.
-# The release environment, with a deployment-branch policy that admits only
-# main, RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY, must exist before a
-# release. A missing environment is created without policy or key.
+# The release environment must exist before a release, with a deployment-branch
+# policy that admits only main, the variable RELEASE_APP_CLIENT_ID and the
+# secret RELEASE_APP_PRIVATE_KEY. A missing environment is created without
+# policy or key, so the token step fails.
 
 on:
   push:

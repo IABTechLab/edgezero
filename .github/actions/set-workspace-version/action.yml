@@ -1,5 +1,5 @@
 name: EdgeZero set workspace version
-description: Set the Cargo workspace version, and refresh lockfiles.
+description: Set the Cargo workspace version and refresh lockfiles.
 
 inputs:
   version:
