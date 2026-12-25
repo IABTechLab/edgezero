@@ -31,7 +31,7 @@ Tasks 1 to 6, 8 and 9 are #585's code. Tasks 7, 10 and 11 are manual. An org or 
 - The finish commit's message is `Finish v<V>`. Its default author is `github-actions[bot]`, `41898282+github-actions[bot]@users.noreply.github.com`.
 - A push to the base branch is a plain fast-forward push. No `--force`, no `--force-with-lease` and no `+` refspec, because the deploy key may bypass the rule against non-fast-forward pushes. At most three attempts.
 - Credentials: every `ls-remote` and `fetch` goes through `vc_git` with the token. Each action calls `vc_init_credentials` before its first remote command. `curl` runs only inside `github_api`. The token never appears in arguments, `.git/config` or logs.
-- Only the push uses the deploy key, over SSH to `git@<host>:<owner>/<repo>.git`, as the spec's "Remote access and credentials" describes. It runs `git` itself, not through `vc_git`, so it carries no token. `GIT_SSH_COMMAND` and `GIT_SSH_VARIANT=ssh` are set in that one git command's environment, never exported and never written to `.git/config`. Known hosts come only from `GET /meta`, never from `ssh-keyscan` or `StrictHostKeyChecking=accept-new`. The key is masked before any git command, lives only in a mode-600 `mktemp` file outside the workspace, and never appears in arguments, `.git/config` or logs.
+- Only the push uses the deploy key, over SSH to `git@<host>:<owner>/<repo>.git`, as the spec's "Remote access and credentials" describes. It runs `git` itself, not through `vc_git`, so it carries no token. `GIT_SSH_COMMAND` and `GIT_SSH_VARIANT=ssh` are set in that one git command's environment, never exported and never written to `.git/config`. Known hosts come only from `GET /meta`, never from `ssh-keyscan` or `StrictHostKeyChecking=accept-new`. The script removes `EDGEZERO__GITHUB__DEPLOY_KEY` from its environment as soon as it reads it, so no process it starts sees the key. The key is masked before any git command, written only to a mode-600 `mktemp` file in a temporary directory outside the checkout, and never appears in arguments, `.git/config` or logs.
 - Composite steps run `exec "$GITHUB_ACTION_PATH/scripts/<name>.sh"` with the inputs in `env:` and the provider-credential scrub list the existing actions use. Nothing is interpolated into `run:`. Step outputs are written only with `append_output <name> "<value>"`.
 - Another action runs `set-workspace-version.sh` only through `vc_run_set_workspace_version`.
 - Every `uses:` in a workflow that holds a secret is pinned to a full SHA with the tag in a comment. `.github/actions/deploy-core/tests/check-action-pins.sh` must pass. Checkouts use `persist-credentials: false`. zizmor must stay clean.
@@ -44,11 +44,11 @@ Tasks 1 to 6, 8 and 9 are #585's code. Tasks 7, 10 and 11 are manual. An org or 
 ## Review Focus
 
 1. **An annotated tag.** `git tag -a` pushed by hand. `ls-remote` gives the tag object's SHA, not the commit, so the compare call would ask about the wrong object. The check rejects it and says tags must be lightweight. Owner: Task 3.
-2. **A tag typed with stray characters,** such as a trailing newline or space from the dispatch form. The form check rejects it before any remote access. Owner: Task 3.
+2. **A tag typed with stray characters,** such as a trailing newline or space from the dispatch form. The form check rejects it before any remote access. `finish-release` reads `GET /meta` only after the tag check, so it makes no remote access for such a tag either. Owner: Tasks 3 and 4.
 3. **A push GitHub declines,** for example when the ruleset doesn't have the bypass actor "Deploy keys" yet, or the key is read-only. That push fails at once with git's message and is not retried as if `main` had moved. Owner: Tasks 3 and 4.
 4. **A base branch that says a release or candidate version,** set by hand. The finish run fails before writing and names the version. Owner: Task 4.
 5. **A finish run for an older tag after a newer one exists.** It fails at step 3 of the tag check and pushes nothing. Owner: Task 3.
-6. **The deploy key's value.** A value that isn't a private key fails without being printed. The key never reaches the logs, the workspace or `.git/config`, and both temporary files are gone after every exit. Owner: Tasks 3 and 4.
+6. **The deploy key's value.** A value that isn't a private key fails without being printed. The key never reaches the logs, the workspace, `.git/config` or the environment of a process the script starts, and both temporary files are gone after every exit the shell handles. A temporary directory that ssh would read differently, or one inside the checkout, fails before either file exists. Owner: Tasks 3 and 4.
 7. **The SSH host check.** Known hosts come only from `GET /meta`. A failed request, or one that lists no keys, fails before any push. Owner: Task 3.
 
 ---
@@ -96,17 +96,17 @@ The library keeps the pull-request, cap and lease helpers for now, because the o
 - Modify: `.github/actions/deploy-core/scripts/common.sh`: `github_api` requests a path that starts with `/` as `$api_url$path` instead of `$api_url/repos/$repository/$path`
 - Modify: `.github/actions/deploy-core/tests/run.sh`: a test for that path
 - Create: `.github/actions/version-core/tests/ssh-shim.sh`: a logging `ssh` that runs `git-receive-pack` against the bare remote, so the SSH push runs offline, and logs the key file's mode and the known_hosts lines but never the key
-- Modify: `.github/actions/version-core/tests/git-shim.sh`: logs `GIT_SSH_COMMAND` and `GIT_SSH_VARIANT`, and flags a line of the deploy key in any argument
-- Modify: `.github/actions/deploy-core/tests/fake-github-curl.sh`: flags a line of the deploy key in any argument
+- Modify: `.github/actions/version-core/tests/git-shim.sh`: logs `GIT_SSH_COMMAND` and `GIT_SSH_VARIANT`, flags a line of the test's deploy key, `FAKE_DEPLOY_KEY`, in any argument, and logs `DEPLOY-KEY-ENV` when `EDGEZERO__GITHUB__DEPLOY_KEY` is in its environment
+- Modify: `.github/actions/deploy-core/tests/fake-github-curl.sh`: flags a line of `FAKE_DEPLOY_KEY` in any argument, and logs `DEPLOY-KEY-ENV` the same way. The ssh shim does both too
 
 **Interfaces:**
 - Produces:
   - `vc_tag_commit <tag>`: prints the commit SHA of `refs/tags/<tag>` on origin, or nothing when the tag is absent. Fails, naming the tag, when it is annotated (origin also lists `refs/tags/<tag>^{}`): "release and candidate tags must be lightweight".
   - `vc_check_tag <tag> <base>`: runs the spec's tag check and prints the version without its `v`. It reads the remote version tags once and excludes the tag under check once, for step 3, for the previous tag `P` and for the candidate number.
-  - `vc_init_deploy_key <key file>`: checks `EDGEZERO__GITHUB__DEPLOY_KEY` without printing it. Unless it is non-empty and has a line matching `-----BEGIN .*PRIVATE KEY-----`, it fails with "deploy-key must be a private key". It prints `::add-mask::` for each non-empty line, then writes the key to `<key file>` with mode 600, without CRs and with exactly one final newline. It runs before any git command.
+  - `vc_init_deploy_key <key file>`: reads `EDGEZERO__GITHUB__DEPLOY_KEY` and unsets it at once, so no process started after it sees the key. It checks the key without printing it. Unless it is non-empty and has a line matching `-----BEGIN .*PRIVATE KEY-----`, it fails with "deploy-key must be a private key". It prints `::add-mask::` for each non-empty line, then writes the key to `<key file>` with mode 600, without CRs and with exactly one final newline. It runs in the script's own shell, before any git command, and runs no git itself.
   - `vc_write_known_hosts <file>`: writes one `<host> <key>` line to `<file>` for each entry of `.ssh_keys[]` from `github_api GET /meta`. A failed request, or a list that is empty or holds anything but one-line strings, fails.
   - `vc_ssh_host`: prints the host of `GITHUB_SERVER_URL` (default `https://github.com`). It fails unless the URL is `https://` followed by a hostname.
-  - `vc_push_fast_forward <key file> <known_hosts file> <local ref> <remote ref>`: runs `git push --porcelain git@<host>:<owner>/<repo>.git <local>:<remote>` itself, not through `vc_git`, with `<host>` from `vc_ssh_host` and `<owner>/<repo>` from `EDGEZERO__GITHUB__REPOSITORY`. Only that git command gets `GIT_SSH_COMMAND`, the spec's `ssh -F /dev/null -i <key file> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<known_hosts file> -o GlobalKnownHostsFile=/dev/null` with both paths quoted by `printf %q`, and `GIT_SSH_VARIANT=ssh`. It fails unless both files are non-empty. It never forces, and refuses an empty local ref or one that starts with `+`. Returns 0 on success. Returns 3 when the remote refused it because the branch moved: a `[rejected]` line with `(fetch first)` or `(non-fast-forward)`. Anything else prints git's output and fails, including `[remote rejected]`.
+  - `vc_push_fast_forward <key file> <known_hosts file> <local ref> <remote ref>`: runs `git push --porcelain git@<host>:<owner>/<repo>.git <local>:<remote>` itself, not through `vc_git`, with `<host>` from `vc_ssh_host` and `<owner>/<repo>` from `EDGEZERO__GITHUB__REPOSITORY`. Only that git command gets `GIT_SSH_COMMAND`, the spec's `ssh -F /dev/null -i <key file> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<known_hosts file> -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=30` with both paths quoted by `printf %q`, and `GIT_SSH_VARIANT=ssh`. It fails unless both files are non-empty. It never forces, and refuses an empty local ref or one that starts with `+`. Returns 0 on success. Returns 3 when the remote refused it because the branch moved: a `[rejected]` line with `(fetch first)` or `(non-fast-forward)`. Anything else prints git's output and fails with "could not push <local> to <remote> on git@<host>:<owner>/<repo>.git", including `[remote rejected]`.
   - Fixture helpers: `tag_remote <tag> [ref]` makes a lightweight tag in the copy's remote at `<ref>` (default `main`). `serve_compare <tag> <status> [ref]` serves `GET compare/<tag commit>...<ref tip>` with `{"status":"<status>"}` (default ref `main`). `publish <tag> [ref]` does both, with status `ahead`, or `identical` when the tag is on the tip.
 
 `vc_check_tag` order, each failure naming the tag:
@@ -129,11 +129,11 @@ Failures of steps 3 and 4 add: "A repository admin can delete the tag and its re
   - `test_check_tag_candidates`: with `v1.1.0-rc.1` on origin, `v1.1.0-rc.2`, `v1.1.0` and `v2.0.0` pass, and `v1.1.0-rc.3` and `v1.1.1` fail.
   - `test_check_tag_not_newest`: with `v1.1.0` and `v1.1.1` on origin, `v1.1.0` fails step 3.
   - `test_check_tag_first`: on a remote with no version tags, `v0.3.0` on `main` passes.
-  - `test_push_fast_forward`: a push onto an unchanged branch returns 0. A push after the remote branch moved returns 3. A push declined by a `pre-receive` hook in the bare remote fails with the hook's message. The `git` shim's log shows no `--force`, no `--force-with-lease` and no refspec that starts with `+`. The push goes to the SSH URL with both files in its `GIT_SSH_COMMAND`, and neither SSH variable is left in the script's environment or `.git/config`.
-  - `test_init_deploy_key`: an empty value and one without a private-key line fail with "deploy-key must be a private key" and don't print the value. A key with CRs and no final newline is written without CRs, with one final newline and mode 600, and each non-empty line is masked.
-  - `test_write_known_hosts`: `GET /meta` gives one `<host> <key>` line per entry of `ssh_keys`. A failed request, an empty `ssh_keys` and an entry with a line break each fail.
-  - `test_ssh_host`: without `GITHUB_SERVER_URL` the host is `github.com`. A URL that isn't `https://` followed by a hostname fails.
-  - `test_set_workspace_version_credentials`: `vc_run_set_workspace_version` passes the child neither the token nor the deploy key.
+  - `test_push_fast_forward`: a push onto an unchanged branch returns 0. A push after the remote branch moved returns 3. A push declined by a `pre-receive` hook in the bare remote fails with the hook's message and names the SSH URL. The `git` shim's log shows no `--force`, no `--force-with-lease` and no refspec that starts with `+`. The push goes to the SSH URL with the spec's ssh command, both files in it, and `GIT_SSH_VARIANT=ssh`. A git command run after the push in the same shell has neither SSH variable, and `.git/config` gets neither. A missing key file or an empty known_hosts file fails before any push.
+  - `test_init_deploy_key`: a key without a final newline, with one, with CRLF and no final newline, and with CRLF and extra final newlines is each written without CRs, with one final newline and mode 600, and each non-empty line is masked. An empty value, one without a private-key line, and one whose `BEGIN` marker is split across lines fail with "deploy-key must be a private key", don't print the value and write nothing. A git run before `vc_init_deploy_key` sees `EDGEZERO__GITHUB__DEPLOY_KEY`; one run after it, from the same shell, doesn't.
+  - `test_write_known_hosts`: `GET /meta` gives one `<host> <key>` line per entry of `ssh_keys`, requested from the API root. No `ssh_keys`, an empty list, a string instead of a list, an entry that isn't a string, an entry with a line break, a body that isn't JSON, a failed request and a 404 each fail.
+  - `test_ssh_host`: without `GITHUB_SERVER_URL` the host is `github.com`, and a trailing slash is dropped. `http://`, a path, a port, a user, a leading `-` and an empty label each fail.
+  - `test_set_workspace_version_credentials`: `vc_run_set_workspace_version` passes the child neither the token nor the deploy key, while the child still sees the other `EDGEZERO__GITHUB__` settings.
   - `deploy-core/tests/run.sh` checks that `github_api GET /meta` requests `<api url>/meta`.
 - [ ] **Step 2:** `bash .github/actions/version-core/tests/run.sh`. Expected: the new tests fail, because the functions don't exist.
 - [ ] **Step 3:** Implement the functions above, the `github_api` change and the fixture helpers. Capture the real `--porcelain` lines from the fixture before writing the pattern.
@@ -150,13 +150,15 @@ Failures of steps 3 and 4 add: "A repository admin can delete the tag and its re
 - Modify: `.github/actions/deploy-core/tests/run.sh`: the `finish-release` public surface
 
 **Interfaces:**
-- Consumes: `vc_check_tag`, `vc_init_deploy_key`, `vc_write_known_hosts`, `vc_push_fast_forward`, `vc_branch_tip_version`, `vc_changelog_section_at_ref`, `vc_changelog_section`, `vc_cut_changelog`, `vc_run_set_workspace_version`, `vc_next_dev_version`, `vc_version_gt`, `vc_require_clean_root`, `vc_init_credentials`, and deploy-core's `cleanup_sensitive_temps`.
+- Consumes: `vc_check_tag`, `vc_init_deploy_key`, `vc_write_known_hosts`, `vc_push_fast_forward`, `vc_branch_tip_version`, `vc_changelog_section_at_ref`, `vc_changelog_section`, `vc_changelog_has_heading`, `vc_preflight_changelog`, `vc_cut_changelog`, `vc_run_set_workspace_version`, `vc_next_dev_version`, `vc_release_core`, `vc_is_release_version`, `vc_is_dev_version`, `vc_version_gt`, `vc_require_clean_root`, `vc_init_credentials`, and deploy-core's `cleanup_sensitive_temps`, `canonical_path` and `is_under`.
 - Produces: inputs `tag` (required), `deploy-key` (required, "Private key of a deploy key with write access that may push to the base branch past its rules."), `github-token` (default `${{ github.token }}`, "Token that can read the repository's contents."), `base-branch` (default `main`), `changelog` (default `CHANGELOG.md`, empty skips it), `release-date` (default empty, meaning today in UTC), `git-user-name`, `git-user-email`. Outputs `version`, `tag`, `next-version`, and `commit`: the SHA of the `Finish` commit this run pushed, empty when it pushed nothing. Variables `EDGEZERO__GITHUB__DEPLOY_KEY` (from `deploy-key`), `EDGEZERO__VERSION__TAG`, `__BASE_BRANCH`, `__CHANGELOG`, `__RELEASE_DATE`, `__GIT_USER_NAME`, `__GIT_USER_EMAIL`.
 
 The script follows the spec's `finish-release` steps 1 to 7. These are the parts the spec leaves open:
 
-- Before any remote command, it checks the inputs: the tag is present, the base branch matches `VC_BRANCH_PATTERN`, and a non-empty `release-date` matches `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`. It requires `git`, `curl`, `jq`, `cargo` and `ssh`, then runs `vc_init_deploy_key`, `vc_init_credentials`, `vc_require_clean_root` and the trigger check, in that order, because `vc_init_credentials` already runs `git`. `vc_check_release_run` and `vc_commit_version` are no longer called.
-- It makes the key file and the known_hosts file with `mktemp` under `RUNNER_TEMP`, or `TMPDIR`, or `/tmp`, never in the workspace, and installs an EXIT trap that removes both with `cleanup_sensitive_temps`. `vc_init_deploy_key` writes the key file. After the trigger check and before the first push it runs `vc_write_known_hosts` on the other file, so a run from another ref makes no GitHub request. Each attempt pushes to `refs/heads/<base>` with `vc_push_fast_forward`, passing both files.
+- Before any remote command, it checks the inputs: the tag is present, the base branch matches `VC_BRANCH_PATTERN`, and a non-empty `release-date` matches `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`. It requires `git`, `curl`, `jq`, `cargo` and `ssh`.
+- It installs an EXIT trap that removes the key file and the known_hosts file with `cleanup_sensitive_temps` on every exit the shell handles. A SIGKILL leaves them in `RUNNER_TEMP`. The temporary directory is `RUNNER_TEMP`, or `TMPDIR`, or `/tmp`. Before it creates either file, it fails unless that directory matches `^/[A-Za-z0-9._/-]+$`, because ssh expands `%`, `~` and whitespace in the paths it is given. It also fails when `canonical_path` of the directory `is_under` `canonical_path .`, the checkout's root, which `vc_require_clean_root` then checks against `git rev-parse --show-toplevel`. That check runs no git, because no git command may run before the masks. Then it makes both files with `mktemp`.
+- It runs `vc_init_deploy_key` on the key file, `vc_init_credentials`, `vc_require_clean_root` and the trigger check, in that order, because `vc_init_credentials` already runs `git`. `vc_check_release_run` and `vc_commit_version` are no longer called.
+- After the tag check, and after it reads `[Unreleased]` at the tag, it runs `vc_write_known_hosts` on the other file, just before the push loop. So a run from another ref, or with a malformed tag, makes no remote access. Each attempt pushes to `refs/heads/<base>` with `vc_push_fast_forward`, passing both files.
 - `vc_run_set_workspace_version` removes `EDGEZERO__GITHUB__DEPLOY_KEY` from the child's environment, as it removes the token.
 - For a release with a changelog, it reads `[Unreleased]` at `refs/tags/<tag>` once, before the push loop.
 - Each attempt reads the tip, checks out its SHA detached, and runs `set-workspace-version` only when the next version's core is greater than the tip's. Then, if the heading is missing, it runs `vc_preflight_changelog` and compares the two `[Unreleased]` sections. It commits with `commit -a` only when something changed.
@@ -170,23 +172,30 @@ The script follows the spec's `finish-release` steps 1 to 7. These are the parts
   - `test_release_after_candidate`: after the candidate run, `v1.1.0` only cuts the changelog. The version stays `1.1.1-dev`.
   - `test_rerun`: a second run of the same tag succeeds, pushes nothing, and writes `commit=` empty.
   - `test_base_moved_once`: a `BEFORE_PUSH` hook pushes one commit to `main` before the first push. The run succeeds in two push attempts. The `Finish` commit's parent is the moved tip, and the moved commit's change is kept.
+  - `test_base_moved_unreleased_changed`: the hook's commit also adds an entry to `[Unreleased]`. The second attempt reads the changelog again, so the run pushes `1.1.1-dev` on the moved tip without a `## [1.1.0]` heading, writes its outputs and fails with "differs".
   - `test_base_keeps_moving`: the hook moves `main` before every push. The run fails after exactly three push attempts.
-  - `test_push_declined`: a `pre-receive` hook declines every push. The run fails after one attempt with the hook's message.
+  - `test_push_declined`: a `pre-receive` hook declines every push. The run fails after one attempt with the hook's message, and the key file and known_hosts that ssh was given are gone.
   - `test_unreleased_changed`: after `publish v1.1.0`, a commit adds an entry to `[Unreleased]` on `main`. The run pushes `1.1.1-dev` without a `## [1.1.0]` heading, writes its outputs and fails with "differs".
   - `test_unreleased_changed_after_candidate`: the same after a candidate run. Nothing is pushed, and the run fails.
   - `test_heading_present`: a `## [1.1.0]` heading already on `main` means no cut and success.
   - `test_no_changelog`: `CHANGELOG=` moves the version and touches no changelog.
+  - `test_default_release_date`: an empty `release-date` dates the heading today in UTC.
   - `test_other_ref`: `REF=refs/heads/other` fails with no remote access. `SHA=` set to another commit fails with no remote access.
+  - `test_bad_inputs`: a missing tag, a `base-branch` outside `VC_BRANCH_PATTERN` such as `main&per_page=1`, and a malformed tag such as `'v1.1.0 '` each fail with no remote access.
+  - `test_temp_dir`: a `RUNNER_TEMP` with a space, `%` or `~`, or a relative one, fails with no remote access, and so does a `TMPDIR` inside the checkout without `RUNNER_TEMP`, which leaves nothing in the checkout.
   - `test_bad_tag`: `publish v1.2.0` fails the tag check and writes nothing.
   - `test_base_not_dev`: `main` set to `1.1.0` fails, naming it, and writes nothing.
   - `test_bad_release_date`: `RELEASE_DATE=2026-1-2` fails with no remote access.
-  - `test_no_force`: across the runs above, no logged push has `--force`, `--force-with-lease` or a `+` refspec.
-  - `test_deploy_key`: ssh runs once, for `git-receive-pack` on `git@<host>:<owner>/<repo>.git`, with the spec's options and no token header. The key file and known_hosts are made in `RUNNER_TEMP`, the key file with mode 600 and one final newline, and known_hosts holds `GET /meta`'s keys for that host. No other git command has the SSH variables. No argument, output, log line other than its mask, file in the clone, or `.git/config` holds the key.
-  - `test_key_without_newline` and `test_default_server`: a key without a final newline still works, and without `GITHUB_SERVER_URL` the push goes to `git@github.com`.
+  - `test_token`: the token stays out of arguments and `.git/config`, `ls-remote` and `fetch` carry the scoped header, and the logs hold the token only on its masks.
+  - `test_deploy_key`: ssh runs once, for `git-receive-pack` on `git@<host>:<owner>/<repo>.git`, with the spec's ssh command and no token header. The key file and known_hosts are made in `RUNNER_TEMP`, the key file with mode 600 and one final newline, and known_hosts holds `GET /meta`'s keys for that host. Both are gone after the run. No other git command has the SSH variables. No `git`, `ssh` or `curl` the run starts has `EDGEZERO__GITHUB__DEPLOY_KEY` in its environment. No argument, output, log line other than its mask, file in the clone, or `.git/config` holds the key, and the run's log starts with the key's masks.
+  - `test_key_without_newline`: a key without a final newline is written with one.
+  - `test_default_server`: without `GITHUB_SERVER_URL` the push goes to `git@github.com`, and known_hosts names `github.com`.
   - `test_bad_deploy_key`: an empty `deploy-key`, and one that isn't a private key, fail with no remote access and print none of the value.
-  - `test_meta_without_keys` and `test_meta_request_fails`: ssh never runs and `main` is unchanged.
+  - `test_meta_without_keys`: a `GET /meta` with no `ssh_keys`, and one with an empty list, fail before any push. ssh never runs and `main` is unchanged.
+  - `test_meta_request_fails`: a `GET /meta` that answers 503, and one curl can't make, fail before any push. ssh never runs and `main` is unchanged.
+  - `test_git_user`, `test_nested_outputs` and `test_action_wiring`, kept from the old runner and adjusted to the new inputs. `test_action_wiring` checks the `EDGEZERO__VERSION__` variables and that `deploy-key` reaches `EDGEZERO__GITHUB__DEPLOY_KEY`. The public-surface test in `deploy-core/tests/run.sh` checks that `github-token` defaults to `${{ github.token }}`. `test_nested_outputs` checks that `version` is the tag's version, not the child's.
+  - `test_no_force`, last: across the runs above, no logged push has `--force`, `--force-with-lease` or a `+` refspec, and every push is `HEAD:refs/heads/main` to the repository's SSH URL.
   - Every run, passed or failed, leaves nothing in `RUNNER_TEMP`.
-  - `test_token`, `test_git_user`, `test_nested_outputs` and `test_action_wiring`, kept from the old runner and adjusted to the new inputs. `test_action_wiring` checks that `deploy-key` reaches `EDGEZERO__GITHUB__DEPLOY_KEY` and that `github-token` defaults to `${{ github.token }}`. `test_nested_outputs` checks that `version` is the tag's version, not the child's.
 - [ ] **Step 2:** `bash .github/actions/finish-release/tests/run.sh`. Expected: failures, because the script is still the old one.
 - [ ] **Step 3:** Rewrite `finish-release.sh`, `action.yml` and `vc_preflight_changelog`. Update the `finish-release` public surface in `deploy-core/tests/run.sh`.
 - [ ] **Step 4:** `bash .github/actions/deploy-core/tests/run.sh`. Expected: no failures.
@@ -230,12 +239,12 @@ Done once by an org or repository admin before #585 merges. Nothing in #585 depe
 
 - [ ] **Step 1:** Generate a key pair with no passphrase, with `ssh-keygen -t ed25519 -N "" -C "IABTechLab/edgezero release" -f release-deploy-key`.
 - [ ] **Step 2:** In the repository's Settings, under Deploy keys, add `release-deploy-key.pub` with the title `Release` and "Allow write access".
-- [ ] **Step 3:** Create the `release` environment. Its deployment-branch policy admits only `main`. Add the secret `RELEASE_DEPLOY_KEY`, holding the contents of `release-deploy-key`. Then delete both local files.
+- [ ] **Step 3:** Create the `release` environment. Its deployment-branch policy admits only `main`. Add the secret `RELEASE_DEPLOY_KEY` to that environment, holding the contents of `release-deploy-key`. Store it only there, never as a repository or organization secret named `RELEASE_DEPLOY_KEY`, because a job on any branch could read one of those without the environment's branch policy. Then delete both local files.
 - [ ] **Step 4:** Add the bypass actor "Deploy keys" to the `main` ruleset, with bypass mode "always", the only mode GitHub offers for deploy keys. It admits every deploy key with write access, so the release key stays the repository's only write key. The existing `EDGEZERO_DEPLOY_KEY` is read-only and can't push.
 - [ ] **Step 5:** Create the tag ruleset "Release tags are permanent": target `tag`, include `refs/tags/v*`, rules `update` and `deletion`, with the role "Repository admin" as its only bypass actor. The release key can then create a `v*` tag but can't move or delete one.
 - [ ] **Step 6:** Read back the deploy keys, the environment and both rulesets with `gh api`, and record the results on #585.
 
-**Rotation.** Later, generate a new pair, add the new public key, replace the secret, then delete the old deploy key.
+**Rotation.** Later, generate a new pair, add the new public key, replace the secret in the `release` environment, then delete the old deploy key and both new local key files.
 
 ### Task 8: EdgeZero's release workflow
 
@@ -286,15 +295,17 @@ The workflow is named `Release`. Its triggers are `push` of tags `v*`, and `work
 
 On a fork with its own deploy key with write access, a `release` environment holding it, a copy of the `main` ruleset's rules with the bypass actor "Deploy keys", and the tag ruleset, check each workflow bullet of the spec's Verification section:
 
-- [ ] **Step 1:** Publish a candidate from the Releases page. `main` gets one `Finish` commit with the next development version and an unchanged changelog, pushed with the deploy key. Check that:
+- [ ] **Step 1:** Publish a release with no candidate before it from the Releases page, such as the next minor version. `start` starts `finish` on `main`, and `main` gets one `Finish vX.Y.Z` commit, pushed with the deploy key, that both sets `X.Y.(Z+1)-dev` and cuts the `[X.Y.Z]` section. Check that:
   - the deploy-key bypass lets that push through the copy of `main`'s ruleset.
   - that push starts `main`'s `on: push` CI.
   - the known_hosts that `finish-release` builds from `GET /meta` lets SSH verify the host with `StrictHostKeyChecking=yes`.
-- [ ] **Step 2:** Publish its release. The `Finish` commit only cuts the changelog.
-- [ ] **Step 3:** Publish a skipped version. The finish run fails and `main` is unchanged. An admin deletes the tag. A non-admin cannot move or delete any `v*` tag.
-- [ ] **Step 4:** Re-run a successful finish run. It pushes nothing.
-- [ ] **Step 5:** Dispatch `Release` from another branch. The `release` environment rejects the job, or the `if` skips it.
-- [ ] **Step 6:** Record the run links on #585.
+- [ ] **Step 2:** Publish a candidate of the next version. `main` gets one `Finish` commit with the next development version and an unchanged changelog.
+- [ ] **Step 3:** Publish that candidate's release. The `Finish` commit only cuts the changelog.
+- [ ] **Step 4:** Publish a skipped version, such as a mistyped tag. The finish run fails and `main` is unchanged. An admin deletes the tag. A non-admin cannot move or delete any `v*` tag.
+- [ ] **Step 5:** Re-run a successful finish run. It pushes nothing.
+- [ ] **Step 6:** Test the environment's branch policy itself. On a branch other than `main`, add a workflow with one `workflow_dispatch` job that declares `environment: release` and has no `if`, and dispatch it on that branch with `gh workflow run <file> --ref <branch>`. GitHub dispatches only a workflow whose file is also on the default branch, so commit the same file to the fork's `main` first. GitHub refuses the job because the branch may not deploy to `release`, and none of its steps runs.
+- [ ] **Step 7:** Dispatch `Release` from a branch other than `main`. Its `finish` job is skipped.
+- [ ] **Step 8:** Record the run links on #585.
 
 ### Task 11: The first release (manual)
 

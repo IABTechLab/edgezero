@@ -283,11 +283,18 @@ the base branch.
 - **Deploy key.** `finish-release` uses its `deploy-key` input only to push. Pass the private key
   of a deploy key with write access from a secret, never inside a `run:` script. The base branch's
   ruleset needs the bypass actor "Deploy keys", so the push gets past its rules. The action masks
-  the key and writes it to a temporary file outside the workspace. It pushes over SSH and checks
-  the host against the SSH keys that GitHub's API lists at `GET /meta`, and no others. It removes
-  the key and known_hosts files when it exits. A push with a deploy key starts the base branch's CI
-  like any other push, which a push with `GITHUB_TOKEN` wouldn't. That is why `finish-release`
-  pushes with a deploy key.
+  the key, removes it from its own environment, so no command it runs sees it, and writes it to a
+  file in `RUNNER_TEMP`. It pushes over SSH and checks the host against the SSH keys that GitHub's
+  API lists at `GET /meta`, and no others. It gives up on a connection that doesn't open within
+  30 seconds. It removes the key and known_hosts files on every exit the shell handles. A SIGKILL,
+  such as the one that ends a cancelled job after its grace period, leaves them in `RUNNER_TEMP`.
+  A push with a deploy key starts the base branch's CI like any other push, which a push with
+  `GITHUB_TOKEN` wouldn't. That is why `finish-release` pushes with a deploy key.
+- **Temporary directory.** `finish-release` writes those files to `RUNNER_TEMP`, or `TMPDIR`
+  without it, or `/tmp`. That directory must be an absolute path of letters, digits, `.`, `_`, `-`
+  and `/`, because ssh expands `%`, `~` and whitespace in the paths it is given, and it must be
+  outside the checkout. Otherwise the action fails before it writes the key. GitHub's runners
+  meet both conditions.
 - **A finish job on the base branch.** `finish-release` fails before it touches the remote unless
   `GITHUB_REF` is `refs/heads/<base-branch>`. A job on the tag push, without the key, starts the
   finish job with `workflow_dispatch`, as EdgeZero's workflow does. Events caused by
@@ -310,10 +317,14 @@ An org or repository admin does this once per repository, before the finish work
 2. **The deploy key.** In the repository's Settings, under Deploy keys, add
    `release-deploy-key.pub` with the title `Release` and **Allow write access**.
 3. **The `release` environment.** Limit its deployment branches to `main`. Add the secret
-   `RELEASE_DEPLOY_KEY`, holding the contents of `release-deploy-key`. Then delete both local
-   files. Create the environment before the workflow runs. When a job names an environment that
-   doesn't exist, GitHub creates it with no branch policy and no key. `finish-release` then fails
-   on the empty `deploy-key` before any write, but the new environment still needs its policy.
+   `RELEASE_DEPLOY_KEY` to the environment, holding the contents of `release-deploy-key`. Then
+   delete both local files. Store the key only as a secret of the `release` environment. Never add
+   `RELEASE_DEPLOY_KEY` as a repository or organization secret: a job on any branch could read
+   it there, without the environment's branch policy, and the workflow falls back to it when the
+   environment lacks the secret. Create the environment before the workflow runs. When a job names
+   an environment that doesn't exist, GitHub creates it with no branch policy and no key.
+   `finish-release` then fails on the empty `deploy-key` before any write, but the new environment
+   still needs its policy.
 4. **The base branch ruleset.** Add the bypass actor "Deploy keys", with bypass mode "always", the
    only mode GitHub offers for deploy keys. Its rules don't change. The key's push then skips the
    PR, review and status-check rules. This bypass admits every deploy key with write access, not
@@ -334,7 +345,8 @@ The actions don't need immutable releases, and EdgeZero leaves them off.
 The key doesn't expire, and the finish job pushes with the key itself, not with a short-lived
 token. A leaked key can push to the base branch past its rules until an admin deletes it. To
 rotate it, generate a new key pair, add the new public key as a deploy key with write access,
-replace the `RELEASE_DEPLOY_KEY` secret, then delete the old deploy key.
+replace the `RELEASE_DEPLOY_KEY` secret in the `release` environment, then delete the old deploy key
+and both new local key files.
 
 ## Workflow examples
 
