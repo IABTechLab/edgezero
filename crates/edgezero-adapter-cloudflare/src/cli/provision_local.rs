@@ -15,7 +15,7 @@ use super::provision_cloud::is_real_namespace_id;
 pub(super) const RECORD_SHARD_CLASS_NAME: &str = "EdgeZeroRecordShard";
 
 /// Wrangler SQLite migration tag for [`RECORD_SHARD_CLASS_NAME`].
-pub(super) const RECORD_MIGRATION_TAG: &str = "edgezero-records-v1";
+const RECORD_MIGRATION_TAG: &str = "edgezero-records-v1";
 
 /// If `path` already declares a `[[kv_namespaces]]` entry with
 /// `binding = binding` AND its `id` looks like a real Cloudflare

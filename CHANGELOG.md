@@ -7,8 +7,9 @@
 - **Breaking:** All `[stores.kv]` IDs now use SQLite Durable Objects, not Workers KV.
   Existing application data is **not migrated**. Back it up and plan the
   [cutover](docs/guide/adapters/cloudflare.md#upgrading-from-workers-kv) before
-  provisioning and deploying. Verify that config bindings and tracked namespace IDs
-  do not refer to old application data before running `config push`.
+  provisioning and deploying: Cloudflare can't roll a Worker back past this migration.
+  Verify that config bindings and tracked namespace IDs do not refer to old application
+  data before running `config push`.
 - **Breaking:** The Cloudflare body limit is now **1 MiB**, including ordinary KV.
   Larger writes within the portable 25 MiB limit return `KvError::LimitExceeded`
   (503 when converted to `EdgeError`). Follow listing cursors even through empty pages.

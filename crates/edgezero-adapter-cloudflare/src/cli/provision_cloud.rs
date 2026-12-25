@@ -11,9 +11,9 @@ use edgezero_core::manifest::CLOUDFLARE_KV_SHARDS as SHARD_BINDING;
 
 use super::WRANGLER_INSTALL_HINT;
 use super::provision_local::{
-    RECORD_MIGRATION_TAG, RECORD_SHARD_CLASS_NAME, check_kv_namespaces_writeback_shape,
-    existing_real_namespace_id, prepare_application_kv, read_namespace_id, read_wrangler,
-    upsert_kv_namespace, upsert_record_durable_object_file,
+    RECORD_SHARD_CLASS_NAME, check_kv_namespaces_writeback_shape, existing_real_namespace_id,
+    prepare_application_kv, read_namespace_id, read_wrangler, upsert_kv_namespace,
+    upsert_record_durable_object_file,
 };
 
 /// Cloud-mode `provision` arm: shells out to `wrangler kv namespace
@@ -72,15 +72,13 @@ pub(super) fn provision(
     // and only then a later store's knowable-up-front conflict aborts the
     // run, orphaning the freshly-created namespace. All checks are pure
     // local reads, so a bad manifest fails before any account mutation.
-    let mut entries: Vec<_> = prepare_application_kv(
-        &mut read_wrangler(&wrangler_path)?,
-        &wrangler_path,
-        stores,
-        deployed,
-    )?
-    .into_iter()
-    .map(ProvisionEntry::note)
-    .collect();
+    let mut doc = read_wrangler(&wrangler_path)?;
+    let original = doc.to_string();
+    let mut entries: Vec<_> = prepare_application_kv(&mut doc, &wrangler_path, stores, deployed)?
+        .into_iter()
+        .map(ProvisionEntry::note)
+        .collect();
+    let kv_pending = doc.to_string() != original;
     for store in stores.config {
         preflight_one_kv_store(store, &wrangler_path, deployed)?;
     }
@@ -105,9 +103,8 @@ pub(super) fn provision(
         }
     }
     if pending_error.is_none()
-        && !stores.kv.is_empty()
         && let Err(err) =
-            provision_record_durable_object(stores, &wrangler_path, dry_run, &mut entries)
+            provision_application_kv(stores, &wrangler_path, kv_pending, dry_run, &mut entries)
     {
         pending_error = Some(err);
     }
@@ -145,20 +142,29 @@ pub(super) fn provision(
     })
 }
 
-fn provision_record_durable_object(
+/// Report each application KV store. They share one Durable Object binding and
+/// migration, so `pending` (either is missing from the manifest) applies to all.
+fn provision_application_kv(
     stores: &ProvisionStores<'_>,
     wrangler_path: &Path,
+    pending: bool,
     dry_run: bool,
     out: &mut Vec<ProvisionEntry>,
 ) -> Result<(), String> {
-    if !dry_run {
-        upsert_record_durable_object_file(wrangler_path, stores)?;
+    let (action, status) = match (pending, dry_run) {
+        (false, _) => (ProvisionAction::AlreadyPresent, "already present in"),
+        (true, true) => (ProvisionAction::WouldCreate, "would be added to"),
+        (true, false) => {
+            upsert_record_durable_object_file(wrangler_path, stores)?;
+            (ProvisionAction::Created, "added to")
+        }
+    };
+    for store in stores.kv {
+        out.push(ProvisionEntry::for_store(action, StoreKind::Kv, store, format!(
+            "cloudflare KV `{}` (logical id `{}`): durable object binding `{SHARD_BINDING}` and SQLite migration for `{RECORD_SHARD_CLASS_NAME}` {status} {}",
+            store.platform, store.logical, wrangler_path.display()
+        )));
     }
-    let action = if dry_run { "would upsert" } else { "upserted" };
-    out.push(ProvisionEntry::note(format!(
-        "cloudflare: {action} durable object binding `{SHARD_BINDING}` -> class `{RECORD_SHARD_CLASS_NAME}` (SQLite migration `{RECORD_MIGRATION_TAG}`) in {}",
-        wrangler_path.display()
-    )));
     Ok(())
 }
 
@@ -770,12 +776,13 @@ id = "00112233445566778899aabbccddeeff"
                 true,
             )
             .expect("dry-run succeeds");
-        assert_eq!(out.status_lines().len(), 3);
+        assert_eq!(out.status_lines().len(), 4);
         assert!(
             out.status_lines()[0].contains("would run `wrangler kv namespace create app_config`")
         );
         assert!(out.status_lines()[1].contains("EDGEZERO_RECORD_SHARDS"));
-        assert!(out.status_lines()[2].contains("runtime-managed via `wrangler secret put`"));
+        assert!(out.status_lines()[2].contains(TEST_KV_ID_ALT));
+        assert!(out.status_lines()[3].contains("runtime-managed via `wrangler secret put`"));
         // Manifest untouched.
         let after = fs::read_to_string(dir.path().join("wrangler.toml")).expect("read");
         assert_eq!(after, "name = \"demo\"\n", "dry-run mutated wrangler.toml");
@@ -1683,7 +1690,18 @@ id = "00112233445566778899aabbccddeeff"
         let run = |dry_run| {
             provision(dir.path(), Some("wrangler.toml"), &stores, None, dry_run).expect("valid")
         };
+        let assert_kv = |outcome: &ProvisionOutcome, action| {
+            let reported: Vec<_> = outcome
+                .entries
+                .iter()
+                .filter_map(|entry| Some((entry.action, entry.store.as_ref()?)))
+                .filter(|(_, store)| store.kind == StoreKind::Kv)
+                .map(|(reported_action, store)| (reported_action, store.logical.as_str()))
+                .collect();
+            assert_eq!(reported, [(action, "identity"), (action, "sessions")]);
+        };
         let preview = run(true);
+        assert_kv(&preview, ProvisionAction::WouldCreate);
         assert!(preview.deployed.is_none());
         assert_eq!(fs::read_to_string(&path).expect("read"), original);
         let fake = fake_wrangler_returning(
@@ -1694,6 +1712,7 @@ id = "00112233445566778899aabbccddeeff"
         let _path = PathPrepend::new(fake.path());
         let outcome = run(false);
         assert!(outcome.error.is_none());
+        assert_kv(&outcome, ProvisionAction::Created);
         let state = outcome.deployed.expect("created");
         let namespaces = state.sub_tables.get("kv_namespaces").expect("kv");
         assert_eq!(namespaces.len(), 1);
@@ -1702,8 +1721,12 @@ id = "00112233445566778899aabbccddeeff"
         assert!(rendered.contains(original));
         assert_eq!(rendered.matches("[[migrations]]").count(), 2);
         assert!(!rendered.contains("identity"));
-        assert!(run(false).error.is_none());
-        assert_eq!(fs::read_to_string(&path).expect("read"), rendered);
+        for dry_run in [true, false] {
+            let repeated = run(dry_run);
+            assert!(repeated.error.is_none());
+            assert_kv(&repeated, ProvisionAction::AlreadyPresent);
+            assert_eq!(fs::read_to_string(&path).expect("read"), rendered);
+        }
     }
 
     #[test]

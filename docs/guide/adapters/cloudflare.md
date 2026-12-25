@@ -510,6 +510,14 @@ Objects, including IDs without a record layout. A new store starts empty. Neithe
 a successful provision nor an existing Workers KV binding means the data was copied.
 Configuration still uses Workers KV.
 
+**The upgrade can't be rolled back in place.** Cloudflare refuses to
+[roll back](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)
+to a version from before a Durable Object migration. It also
+[applies the migration all at once](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/):
+only `wrangler deploy` can ship it, not an uploaded version or a gradual deployment.
+To keep a way back, deploy the upgrade as a separate Worker and move traffic to it,
+as in steps 4 and 5.
+
 1. Before deploying, inventory and back up the old namespaces and their primary
    and preview IDs. Match `[[kv_namespaces]]` by the resolved binding name and
    `[adapters.cloudflare.deployed]` maps by logical ID. Check environment overrides.
@@ -517,7 +525,7 @@ Configuration still uses Workers KV.
    reuse an old application namespace. Use a separate, verified config namespace.
    Provision can warn about overlap but cannot determine historical ownership.
 2. Decide whether to start empty or copy the data yourself. For a copy, plan a
-   write pause or reconciliation and a rollback window. Check for values over
+   write pause or reconciliation. Check for values over
    1 MiB: Cloudflare rejects them with `KvError::LimitExceeded` (503 via `EdgeError`)
    even when they fit the portable 25 MiB limit. Update any manual wiring as above;
    the old `key_value_store::CloudflareKvStore` is no longer available.
@@ -525,11 +533,22 @@ Configuration still uses Workers KV.
    then preview and run cloud provision. Check the shared binding and SQLite
    migration above. Keep `EDGEZERO_RECORD_SHARDS` free of conflicting bindings
    while the Durable Object binding remains, even after removing `[stores.kv]`.
-4. Deploy to the target Worker, populate the new stores if needed and verify
-   reads, writes and pagination before switching traffic. After verification and
-   the rollback window, remove only confirmed obsolete application bindings and
-   corresponding tracked `kv_namespaces` and `preview_kv_namespaces` entries.
-   Keep config mappings and Durable Object migration history intact.
+4. Give the upgrade its own Worker: change `name` in `wrangler.toml` and leave out
+   the production routes and custom domains. Set its secrets again, because they
+   belong to a Worker. Deploy it, populate the new stores if needed, and verify
+   reads, writes and pagination. The old Worker keeps serving production.
+   If you deploy over the existing Worker instead, all traffic moves to the new
+   stores at once and you can only fix forward.
+5. Move the routes and custom domains to the new Worker. To go back, return them to
+   the old Worker, which still reads Workers KV. Writes made in between exist only
+   in the new Worker's Durable Objects. After the cutover, keep deploying to the new
+   Worker, because the data belongs to it. `wrangler.toml` is gitignored, and
+   provision names a regenerated one after the adapter crate, so set the new `name`
+   in every checkout and CI job that deploys.
+6. When you no longer need the old Worker, remove only confirmed obsolete
+   application bindings and corresponding tracked `kv_namespaces` and
+   `preview_kv_namespaces` entries. Keep config mappings and Durable Object
+   migration history intact.
 
 ### Migrating existing namespace IDs
 

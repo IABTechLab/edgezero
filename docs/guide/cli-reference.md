@@ -1033,7 +1033,10 @@ A dry run's `would_create` pairs with a real run's `created` or
 current state, so a label that is already present still shows `would_create`.
 Cloudflare reports a namespace restored from the tracked
 `[adapters.cloudflare.deployed]` id, or a local id it will not promote, as
-`already_present`: no namespace is created.
+`already_present`: no namespace is created. Its application KV stores share one
+Durable Object binding and migration in `wrangler.toml`, so every `kv` entry in a run
+has the same action. `created` and `already_present` describe that file: Cloudflare
+creates the Durable Object class when you deploy.
 
 With `--local`, every entry is a `note` with `store: null`, one per step line
 the text output prints. For `--local --dry-run` those are the preview's
