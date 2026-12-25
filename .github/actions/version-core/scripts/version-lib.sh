@@ -501,6 +501,8 @@ vc_branch_tip_version() {
 vc_push_fast_forward() {
   local local_ref="$1" remote_ref="$2" output status=0
   [[ "$local_ref" != +* ]] || fail "push_fast_forward never forces, so '$local_ref' must not start with +"
+  # An empty <local ref> makes the refspec :<remote ref>, which deletes it.
+  [[ -n "$local_ref" ]] || fail "push_fast_forward needs a local ref; an empty one would delete $remote_ref"
   output=$(vc_git push --porcelain origin "$local_ref:$remote_ref" 2>&1) || status=$?
   if ((status == 0)); then
     return 0

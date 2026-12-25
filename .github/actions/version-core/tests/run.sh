@@ -628,7 +628,10 @@ test_push_fast_forward() {
 
   assert_fails_with "a local ref that starts with + fails" "never forces" \
     vc_in "$WORK" vc_push_fast_forward +HEAD refs/heads/main
-  assert_equals "four pushes ran" 4 "$(pushes | count_lines)"
+  assert_fails_with "an empty local ref fails rather than deleting the branch" "an empty one would delete" \
+    vc_in "$WORK" vc_push_fast_forward "" refs/heads/main
+  assert_equals "main survives the empty local ref" "$moved" "$(remote_sha refs/heads/main)"
+  assert_equals "four pushes ran, none for a refused local ref" 4 "$(pushes | count_lines)"
   assert_equals "no push has --force, --force-with-lease or a + refspec" "" \
     "$(pushes | grep -E -- ' (-f|--force|--force-with-lease)( |=|$)| \+' || true)"
 }
