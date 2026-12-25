@@ -186,6 +186,28 @@ test_base_moved_once() {
   assert_equals "the commit output is main's tip" "$(remote_sha refs/heads/main)" "$(output_value commit)"
 }
 
+test_base_moved_unreleased_changed() {
+  section "main moving with a changed [Unreleased] before the push reads the changelog again"
+  copy_fixture
+  publish v1.1.0
+  local other="$FIXTURE/other" moved
+  git clone -q "file://$FIXTURE/remote.git" "$other"
+  replace_line "$other/CHANGELOG.md" "$FIRST_ENTRY" "$LATER_ENTRY\n$FIRST_ENTRY"
+  commit_all "$other" "Add a later entry"
+  moved=$(git -C "$other" rev-parse HEAD)
+  # The first attempt cuts the section it read; the second must see the new
+  # entry. The second push of the same commit changes nothing.
+  BEFORE_PUSH="git -C '$other' push -q origin HEAD:refs/heads/main" finish clone v1.1.0
+  assert_run_fails "the run fails when [Unreleased] changed before its first push" \
+    "[Unreleased] at v1.1.0 differs from main, so the run cut no changelog section."
+  assert_equals "it pushes twice" 2 "$(pushes | count_lines)"
+  assert_equals "Finish v1.1.0's only parent is the moved tip" "Finish v1.1.0 $moved" \
+    "$(remote log -1 --format=%s main) $(parents main)"
+  assert_equals "main says 1.1.1-dev" 1.1.1-dev "$(remote_version main)"
+  assert_equals "the changelog is the moved tip's, with no ## [1.1.0]" "$(changelog_at "$moved")" "$(changelog_at main)"
+  assert_equals "the commit output is main's tip" "$(remote_sha refs/heads/main)" "$(output_value commit)"
+}
+
 test_base_keeps_moving() {
   section "main moving before every push fails after three attempts"
   copy_fixture
@@ -423,6 +445,7 @@ test_candidate
 test_release_after_candidate
 test_rerun
 test_base_moved_once
+test_base_moved_unreleased_changed
 test_base_keeps_moving
 test_push_declined
 test_unreleased_changed
