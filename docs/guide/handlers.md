@@ -813,14 +813,15 @@ async fn update_user(
 
 Extractors return `EdgeError` on failure, which automatically converts to appropriate HTTP responses:
 
-| Error                  | Status Code              |
-| ---------------------- | ------------------------ |
-| JSON parse error       | 400 Bad Request          |
-| Body byte-cap overflow | 413 Payload Too Large    |
-| Inbound read deadline  | 408 Request Timeout      |
-| Validation error       | 422 Unprocessable Entity |
-| Missing path param     | 400 Bad Request          |
-| Type conversion error  | 400 Bad Request          |
+| Error                                                  | Status Code                |
+| ------------------------------------------------------ | -------------------------- |
+| JSON parse error                                       | 400 Bad Request            |
+| Missing or non-JSON `Content-Type` on a JSON extractor | 415 Unsupported Media Type |
+| Body byte-cap overflow                                 | 413 Payload Too Large      |
+| Inbound read deadline                                  | 408 Request Timeout        |
+| Validation error                                       | 422 Unprocessable Entity   |
+| Missing path param                                     | 400 Bad Request            |
+| Type conversion error                                  | 400 Bad Request            |
 
 `body_bytes`, `json_within`, `form_within`, and the body extractors return
 `EdgeError::PayloadTooLarge` for overflow; malformed JSON or form input remains 400.
@@ -855,6 +856,7 @@ use edgezero_core::error::EdgeError;
 EdgeError::bad_request("Invalid input")           // 400
 EdgeError::not_found("/missing/path")             // 404
 EdgeError::method_not_allowed(&method, &allowed)  // 405
+EdgeError::unsupported_media_type("Not JSON")     // 415
 EdgeError::validation("Field too short")          // 422
 
 // Server errors
