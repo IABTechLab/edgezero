@@ -458,7 +458,7 @@ vc_init_deploy_key() {
 }
 
 # vc_write_known_hosts <file>: writes `<host> <key>` to <file> for each SSH host
-# key that the GitHub API's GET /meta lists, for the push's UserKnownHostsFile.
+# key that the GitHub API's GET /meta lists. The push trusts only those keys.
 # It fails unless ssh_keys is a non-empty list of one-line strings.
 vc_write_known_hosts() {
   local file="$1" host response status=0
@@ -547,13 +547,14 @@ vc_branch_tip_version() {
 
 # vc_push_fast_forward <key file> <known_hosts file> <local ref> <remote ref>:
 # pushes to git@<host>:<owner>/<repo>.git over SSH with the deploy key in <key
-# file> and <known_hosts file> as the UserKnownHostsFile. ssh still reads its
-# default GlobalKnownHostsFile, /etc/ssh/ssh_known_hosts, as well. The ssh
-# command reaches git only through the environment of this one push. It pushes
-# without any force, so a key that may bypass the rule against non-fast-forward
-# pushes still cannot rewrite <remote ref>. Returns 3, printing nothing, when
-# <remote ref> moved and the push would not fast-forward it. Any other refusal,
-# such as a declining hook or ruleset, prints git's output and fails.
+# file>. It trusts only the host keys in <known_hosts file>: ssh reads no
+# configuration and no global known hosts file such as /etc/ssh/ssh_known_hosts.
+# The ssh command reaches git only through the environment of this one push. It
+# pushes without any force, so a key that may bypass the rule against
+# non-fast-forward pushes still cannot rewrite <remote ref>. Returns 3, printing
+# nothing, when <remote ref> moved and the push would not fast-forward it. Any
+# other refusal, such as a declining hook or ruleset, prints git's output and
+# fails.
 vc_push_fast_forward() {
   local key_file="$1" known_hosts="$2" local_ref="$3" remote_ref="$4" \
     repository="${EDGEZERO__GITHUB__REPOSITORY:-}" host ssh_command output status=0
@@ -568,6 +569,7 @@ vc_push_fast_forward() {
   require_cmd ssh
   ssh_command="ssh -F /dev/null -i $(printf %q "$key_file") -o IdentitiesOnly=yes -o IdentityAgent=none"
   ssh_command+=" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$(printf %q "$known_hosts")"
+  ssh_command+=" -o GlobalKnownHostsFile=/dev/null"
   output=$(GIT_SSH_COMMAND="$ssh_command" GIT_SSH_VARIANT=ssh \
     git push --porcelain "git@$host:$repository.git" "$local_ref:$remote_ref" 2>&1) || status=$?
   if ((status == 0)); then

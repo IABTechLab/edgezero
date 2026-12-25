@@ -437,7 +437,7 @@ test_deploy_key() {
   key_path=$(key_file_used)
   known_path=$(ssh_option UserKnownHostsFile)
   assert_equals "ssh runs once, with the options, the host and git-receive-pack for the repository" \
-    "ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
+    "ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path -o GlobalKnownHostsFile=/dev/null git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
     "$(grep '^ssh ' "$TEST_DIR/ssh.log")"
   assert_equals "the key file was made in RUNNER_TEMP" "$TEST_DIR/edgezero-deploy-key." "${key_path%.*}."
   assert_equals "the known_hosts file was made in RUNNER_TEMP" "$TEST_DIR/edgezero-known-hosts." "${known_path%.*}."
@@ -448,7 +448,7 @@ test_deploy_key() {
   assert_fails "the key file is gone" test -e "$key_path"
   assert_fails "the known_hosts file is gone" test -e "$known_path"
   assert_equals "the push goes to git@<host>:<owner>/<repo>.git with the ssh command and no header" \
-    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path GIT_SSH_VARIANT=ssh" \
+    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path -o GlobalKnownHostsFile=/dev/null GIT_SSH_VARIANT=ssh" \
     "$(pushes)"
   assert_equals "no other git command has GIT_SSH_COMMAND or GIT_SSH_VARIANT" "" \
     "$(grep -v '^push ' "$TEST_DIR/git.log" | grep -v ' GIT_SSH_COMMAND= GIT_SSH_VARIANT=$' || true)"

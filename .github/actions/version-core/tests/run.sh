@@ -725,10 +725,10 @@ test_push_fast_forward() {
   assert_equals "a push onto an unchanged branch returns 0" 0 "$PUSH_STATUS"
   assert_equals "main is the pushed commit" "$(git -C "$WORK" rev-parse HEAD)" "$(remote_sha refs/heads/main)"
   assert_equals "it pushes to git@<host>:<owner>/<repo>.git with GIT_SSH_VARIANT=ssh" \
-    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS GIT_SSH_VARIANT=ssh" \
+    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o GlobalKnownHostsFile=/dev/null GIT_SSH_VARIANT=ssh" \
     "$(pushes)"
   assert_equals "ssh gets the options, the host and git-receive-pack for the repository" \
-    "ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
+    "ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o GlobalKnownHostsFile=/dev/null git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
     "$(grep '^ssh ' "$TEST_DIR/ssh.log")"
   assert_equals "only the push has GIT_SSH_COMMAND or GIT_SSH_VARIANT" "" \
     "$(grep -v '^push ' "$TEST_DIR/git.log" | grep -v ' GIT_SSH_COMMAND= GIT_SSH_VARIANT=$' || true)"
