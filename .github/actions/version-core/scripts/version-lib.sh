@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Sourced library for the release version actions: version patterns and order,
 # the workspace version and its lockfiles, the changelog cut, remote git access
-# with a scoped credential header, the tag check and setting the version.
+# with a scoped credential header, the push with a deploy key over SSH, the tag
+# check and setting the version.
 # Sourcing it only defines functions, sets VERSION_CORE_DIR and sources
 # deploy-core's common.sh; each function checks for the commands it needs.
 #
@@ -28,6 +29,9 @@ readonly VC_DEFAULT_GIT_USER_NAME='github-actions[bot]'
 # shellcheck disable=SC2034  # the action scripts take them as their defaults
 readonly VC_DEFAULT_GIT_USER_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 readonly VC_UNRELEASED_LINK_PATTERN='^\[Unreleased\]:[[:space:]]*([^[:space:]]+)/compare/([^[:space:]]+)\.\.\.HEAD[[:space:]]*$'
+# A line of the deploy-key input that marks it as a private key.
+readonly VC_PRIVATE_KEY_PATTERN='-----BEGIN .*PRIVATE KEY-----'
+readonly VC_HOSTNAME_PATTERN='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'
 
 # ── Versions ──────────────────────────────────────────────────────────────────
 
@@ -423,6 +427,54 @@ vc_git() {
     git "$@"
 }
 
+# Prints the host of GITHUB_SERVER_URL, which takes pushes over SSH.
+vc_ssh_host() {
+  local server="${GITHUB_SERVER_URL:-https://github.com}" host
+  host=${server#https://}
+  host=${host%/}
+  [[ "$server" == https://* && "$host" =~ $VC_HOSTNAME_PATTERN ]] ||
+    fail "GITHUB_SERVER_URL must be https:// followed by a host name, not '$server'"
+  printf '%s\n' "$host"
+}
+
+# vc_init_deploy_key <key file>: checks EDGEZERO__GITHUB__DEPLOY_KEY without
+# printing it, masks each of its lines, then writes it to <key file> with mode
+# 600, without carriage returns and with exactly one final newline, which
+# OpenSSH needs. Run it before any git command.
+vc_init_deploy_key() {
+  local file="$1" key="${EDGEZERO__GITHUB__DEPLOY_KEY:-}" line found=false
+  key=${key//$'\r'/}
+  # Process substitution keeps the key out of here-string temporary files.
+  while IFS= read -r line; do
+    if [[ "$line" =~ $VC_PRIVATE_KEY_PATTERN ]]; then found=true; fi
+  done < <(printf '%s\n' "$key")
+  [[ "$found" == true ]] || fail "deploy-key must be a private key"
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then printf '::add-mask::%s\n' "$line"; fi
+  done < <(printf '%s\n' "$key")
+  while [[ "$key" == *$'\n' ]]; do key=${key%$'\n'}; done
+  chmod 600 "$file" || fail "could not restrict the deploy key file"
+  printf '%s\n' "$key" >"$file" || fail "could not write the deploy key file"
+}
+
+# vc_write_known_hosts <file>: writes `<host> <key>` to <file> for each SSH host
+# key that the GitHub API's GET /meta lists, so the push trusts only those. It
+# fails unless ssh_keys is a non-empty list of one-line strings.
+vc_write_known_hosts() {
+  local file="$1" host response status=0
+  host=$(vc_ssh_host) || exit
+  require_cmd jq
+  response=$(github_api GET /meta) || status=$?
+  vc_require_api_success "$status" "GET /meta" "$response"
+  jq -er --arg host "$host" '
+    .ssh_keys
+    | select(type == "array" and length > 0
+        and all(.[]; type == "string" and length > 0 and ((contains("\n") or contains("\r")) | not)))
+    | .[]
+    | "\($host) \(.)"' <<<"$response" >"$file" ||
+    fail "GitHub API GET /meta lists no usable SSH host keys in ssh_keys"
+}
+
 vc_remote_version_tags() {
   local refs ref version
   refs=$(vc_git ls-remote --tags origin) || fail "could not list the tags on origin"
@@ -493,17 +545,30 @@ vc_branch_tip_version() {
   printf '%s %s\n' "$sha" "$version"
 }
 
-# vc_push_fast_forward <local ref> <remote ref>: pushes without any force, so a
-# token that may bypass the rule against non-fast-forward pushes still cannot
-# rewrite <remote ref>. Returns 3, printing nothing, when <remote ref> moved
-# and the push would not fast-forward it. Any other refusal, such as a
-# declining hook or ruleset, prints git's output and fails.
+# vc_push_fast_forward <key file> <known_hosts file> <local ref> <remote ref>:
+# pushes to git@<host>:<owner>/<repo>.git over SSH with the deploy key in <key
+# file>, trusting only the host keys in <known_hosts file>. The ssh command
+# reaches git only through the environment of this one push. It pushes without
+# any force, so a key that may bypass the rule against non-fast-forward pushes
+# still cannot rewrite <remote ref>. Returns 3, printing nothing, when <remote
+# ref> moved and the push would not fast-forward it. Any other refusal, such as
+# a declining hook or ruleset, prints git's output and fails.
 vc_push_fast_forward() {
-  local local_ref="$1" remote_ref="$2" output status=0
+  local key_file="$1" known_hosts="$2" local_ref="$3" remote_ref="$4" \
+    repository="${EDGEZERO__GITHUB__REPOSITORY:-}" host ssh_command output status=0
   [[ "$local_ref" != +* ]] || fail "push_fast_forward never forces, so '$local_ref' must not start with +"
   # An empty <local ref> makes the refspec :<remote ref>, which deletes it.
   [[ -n "$local_ref" ]] || fail "push_fast_forward needs a local ref; an empty one would delete $remote_ref"
-  output=$(vc_git push --porcelain origin "$local_ref:$remote_ref" 2>&1) || status=$?
+  [[ -s "$key_file" && -s "$known_hosts" ]] ||
+    fail "push_fast_forward needs a deploy key file and a known_hosts file, not '$key_file' and '$known_hosts'"
+  [[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "repository must use owner/name form"
+  host=$(vc_ssh_host) || exit
+  require_cmd git
+  require_cmd ssh
+  ssh_command="ssh -F /dev/null -i $(printf %q "$key_file") -o IdentitiesOnly=yes -o IdentityAgent=none"
+  ssh_command+=" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$(printf %q "$known_hosts")"
+  output=$(GIT_SSH_COMMAND="$ssh_command" GIT_SSH_VARIANT=ssh \
+    git push --porcelain "git@$host:$repository.git" "$local_ref:$remote_ref" 2>&1) || status=$?
   if ((status == 0)); then
     return 0
   fi
@@ -642,13 +707,13 @@ vc_require_clean_root() {
   esac
 }
 
-# Runs set-workspace-version as a child without the token or the caller's
-# GitHub file commands, so its `version` output cannot replace the caller's. Its
-# standard output goes to standard error, so none of it reaches a caller that
-# captures output.
+# Runs set-workspace-version as a child without the token, the deploy key or the
+# caller's GitHub file commands, so its `version` output cannot replace the
+# caller's. Its standard output goes to standard error, so none of it reaches a
+# caller that captures output.
 vc_run_set_workspace_version() {
   env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
-    -u EDGEZERO__GITHUB__TOKEN \
+    -u EDGEZERO__GITHUB__TOKEN -u EDGEZERO__GITHUB__DEPLOY_KEY \
     "$VERSION_CORE_DIR/../../set-workspace-version/scripts/set-workspace-version.sh" "$1" >&2 ||
     fail "could not set the workspace version to $1"
 }

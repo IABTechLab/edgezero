@@ -4,7 +4,7 @@ set -euo pipefail
 # Tests for the version-core library. They need git, cargo and jq, and use no
 # network or credentials: each test that touches a repository copies a fixture
 # whose remote is a local bare repository, and library calls find the fake
-# GitHub curl and a logging git first on PATH.
+# GitHub curl, a logging git and a logging ssh first on PATH.
 
 TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
@@ -24,12 +24,25 @@ build_fixture_template
 # Helpers
 # ---------------------------------------------------------------------------
 
-# new_fixture [name]: copy_fixture with empty logs for the fake curl and git.
+# new_fixture [name]: copy_fixture with empty logs for the fakes, and the push's
+# files: KEY_FILE, as the action writes it, and KNOWN_HOSTS, for SSH_HOST.
 new_fixture() {
   copy_fixture "$@"
+  reset_logs
   # shellcheck disable=SC2153  # copy_fixture sets TEST_DIR
-  : >"$TEST_DIR/git.log"
-  : >"$TEST_DIR/gh.log"
+  KEY_FILE="$TEST_DIR/deploy-key"
+  KNOWN_HOSTS="$TEST_DIR/known_hosts"
+  cp "$EXPECTED_KEY" "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+  known_hosts_for "$SSH_HOST" >"$KNOWN_HOSTS"
+}
+
+# known_hosts_for <host>: the known_hosts lines for HOST_KEYS at <host>.
+known_hosts_for() {
+  local key
+  while IFS= read -r key; do
+    printf '%s %s\n' "$1" "$key"
+  done <<<"$HOST_KEYS"
 }
 
 # vc <function> [args...]: runs a library function in a child shell, so its
@@ -40,7 +53,9 @@ vc() {
 }
 
 # vc_in <dir> <function> [args...]: vc from <dir>, with the fake curl and the
-# git shim first on PATH.
+# git and ssh shims first on PATH. The ssh shim reaches SSH_REMOTE, by default
+# the copy's remote, and the deploy key is EDGEZERO__GITHUB__DEPLOY_KEY when set,
+# else DEPLOY_KEY.
 vc_in() {
   local dir="$1"
   shift
@@ -48,6 +63,9 @@ vc_in() {
   (cd -- "$dir" && env PATH="$BIN:$PATH" \
     FAKE_GIT_REAL="$REAL_GIT" \
     FAKE_GIT_LOG="$TEST_DIR/git.log" \
+    FAKE_SSH_LOG="$TEST_DIR/ssh.log" \
+    FAKE_SSH_REMOTE="${SSH_REMOTE-$FIXTURE/remote.git}" \
+    FAKE_SSH_EXPECTED_KEY="$EXPECTED_KEY" \
     FAKE_GH_DIR="$TEST_DIR/canned" \
     FAKE_GH_LOG="$TEST_DIR/gh.log" \
     RUNNER_TEMP="$TEST_DIR" \
@@ -55,6 +73,7 @@ vc_in() {
     EDGEZERO__GITHUB__API_URL='https://api.github.test' \
     EDGEZERO__GITHUB__REPOSITORY="$REPOSITORY" \
     EDGEZERO__GITHUB__TOKEN="$TOKEN" \
+    EDGEZERO__GITHUB__DEPLOY_KEY="${EDGEZERO__GITHUB__DEPLOY_KEY-$DEPLOY_KEY}" \
     bash -c 'source "$1"; shift; "$@"' _ "$LIB" "$@")
 }
 
@@ -66,6 +85,8 @@ changed_lines() {
 readonly ADMIN_FIX='A repository admin can delete the tag and its release; the next release needs the right tag.'
 CHECK_OUTPUT=""
 PUSH_STATUS=0
+KEY_FILE=""
+KNOWN_HOSTS=""
 
 # check_tag_passes <description> <tag>: vc_check_tag <tag> main passes from
 # WORK and prints only the version without its v.
@@ -454,8 +475,8 @@ test_unreadable_origin() {
   assert_equals "remote_ref_sha fails rather than reporting the ref absent" failed \
     "$(vc_in "$WORK" eval 'if sha=$(vc_remote_ref_sha refs/heads/main); then echo "printed [$sha]"; else echo failed; fi' 2>/dev/null)"
   assert_fails_with "manifest_at_ref fails" "could not fetch main" vc_in "$WORK" vc_manifest_at_ref main
-  assert_fails_with "push_fast_forward fails on an error other than a moved branch" "could not push" \
-    vc_in "$WORK" vc_push_fast_forward HEAD refs/heads/main
+  SSH_REMOTE="$FIXTURE/missing.git" assert_fails_with "push_fast_forward fails on an error other than a moved branch" \
+    "could not push" vc_in "$WORK" vc_push_fast_forward "$KEY_FILE" "$KNOWN_HOSTS" HEAD refs/heads/main
 }
 
 test_manifest_at_tag() {
@@ -525,7 +546,7 @@ test_branch_tip_version() {
 }
 
 test_scoped_header() {
-  section "remote commands carry the scoped header only in the environment"
+  section "remote reads carry the scoped header only in the environment, and the push none"
   new_fixture
   local clone="$FIXTURE/shallow" status=0
   git -C "$WORK" tag v0.1.0
@@ -534,14 +555,18 @@ test_scoped_header() {
   assert_shallow "$clone"
   vc_in "$clone" vc_remote_version_tags >/dev/null 2>&1 || status=$?
   vc_in "$clone" vc_manifest_at_ref main >/dev/null 2>&1 || status=$?
-  vc_in "$clone" vc_push_fast_forward HEAD refs/heads/scoped >/dev/null 2>&1 || status=$?
+  vc_in "$clone" vc_push_fast_forward "$KEY_FILE" "$KNOWN_HOSTS" HEAD refs/heads/scoped >/dev/null 2>&1 || status=$?
   assert_equals "the three remote commands succeed" 0 "$status"
   local command
-  for command in ls-remote fetch push; do
+  for command in ls-remote fetch; do
     assert_succeeds "$command carries http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0" \
       logged_with_scoped_key "$command"
   done
-  assert_equals "the git log has no ARGV-LEAK" "" "$(grep -x ARGV-LEAK "$TEST_DIR/git.log" || true)"
+  assert_equals "the push carries no header and goes over ssh" \
+    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/scoped GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh " \
+    "$(pushes | sed 's/\(GIT_SSH_COMMAND=ssh \).*/\1/')"
+  assert_equals "the git and ssh logs have no ARGV-LEAK" "" \
+    "$(grep -hx ARGV-LEAK "$TEST_DIR/git.log" "$TEST_DIR/ssh.log" || true)"
   assert_equals "git config has no extraheader" "" \
     "$(git -C "$clone" config --get-regexp extraheader || true)"
   assert_fails "the token is not in .git/config" \
@@ -573,6 +598,104 @@ test_init_credentials_unreadable_config() {
     "could not read the git configuration" vc_in "$WORK" vc_init_credentials
 }
 
+test_ssh_host() {
+  section "ssh_host is the host of GITHUB_SERVER_URL"
+  assert_equals "without GITHUB_SERVER_URL it is github.com" github.com "$(vc vc_ssh_host 2>&1)"
+  assert_equals "a trailing slash is dropped" github.example \
+    "$(GITHUB_SERVER_URL=https://github.example/ vc vc_ssh_host 2>&1)"
+  local server
+  for server in http://github.example https://github.example/path https://github.example:22 \
+    'https://-github.example' 'https://github..example' 'https://user@github.example'; do
+    GITHUB_SERVER_URL="$server" assert_fails_with "$server fails" \
+      "GITHUB_SERVER_URL must be https:// followed by a host name, not '$server'" vc vc_ssh_host
+  done
+}
+
+# init_key <key>: vc_init_deploy_key with EDGEZERO__GITHUB__DEPLOY_KEY=<key> into
+# a new file, with its output in $TEST_DIR/stdout and its status in
+# PUSH_STATUS. The file is $TEST_DIR/key, made with mode 644.
+init_key() {
+  rm -f -- "$TEST_DIR/key"
+  : >"$TEST_DIR/key"
+  chmod 644 "$TEST_DIR/key"
+  PUSH_STATUS=0
+  EDGEZERO__GITHUB__DEPLOY_KEY="$1" vc_in "$WORK" vc_init_deploy_key "$TEST_DIR/key" \
+    >"$TEST_DIR/stdout" 2>&1 || PUSH_STATUS=$?
+}
+
+# key_mode <file>: its permissions as ls -l prints them.
+key_mode() {
+  # shellcheck disable=SC2012  # ls -l prints the same permissions with BSD and GNU tools
+  ls -l "$1" | cut -c1-10
+}
+
+test_init_deploy_key() {
+  section "init_deploy_key masks each line and writes the key with one final newline and mode 600"
+  new_fixture
+  local masks="" line crlf
+  while IFS= read -r line; do masks+="::add-mask::$line"$'\n'; done <<<"$DEPLOY_KEY"
+  crlf="${DEPLOY_KEY//$'\n'/$'\r\n'}"$'\r\n\r\n\n'
+  local -a names=("without a final newline" "with one final newline" "with CRLF and extra final newlines")
+  local -a keys=("$DEPLOY_KEY" "$DEPLOY_KEY"$'\n' "$crlf")
+  local i
+  for ((i = 0; i < ${#keys[@]}; i++)); do
+    init_key "${keys[i]}"
+    assert_equals "a key ${names[i]} is accepted" 0 "$PUSH_STATUS"
+    assert_equals "a key ${names[i]}: each line is masked, and nothing else printed" "${masks%$'\n'}" \
+      "$(cat "$TEST_DIR/stdout")"
+    assert_succeeds "a key ${names[i]} is written without carriage returns and with one final newline" \
+      cmp -s "$EXPECTED_KEY" "$TEST_DIR/key"
+    assert_equals "a key ${names[i]}: the file has mode 600" -rw------- "$(key_mode "$TEST_DIR/key")"
+  done
+
+  local value
+  for value in "" not-a-key-5d1e $'-----BEGIN SPLIT\nPRIVATE KEY-----\nc2VjcmV0LXZhbHVlLTkxYjI='; do
+    init_key "$value"
+    assert_equals "a value that is not a private key fails: [${value%%$'\n'*}]" \
+      "1 ::error::deploy-key must be a private key" "$PUSH_STATUS $(cat "$TEST_DIR/stdout")"
+    assert_equals "that value is not written" "" "$(cat "$TEST_DIR/key")"
+  done
+  assert_equals "no git command or request runs" "" "$(cat "$TEST_DIR/git.log" "$TEST_DIR/gh.log")"
+}
+
+test_write_known_hosts() {
+  section "write_known_hosts writes GET /meta's SSH host keys for the server's host"
+  new_fixture
+  local file="$TEST_DIR/known_hosts.written"
+  assert_succeeds "it succeeds" vc_in "$WORK" vc_write_known_hosts "$file"
+  assert_equals "each key is on its own line after the host" "$(known_hosts_for "$SSH_HOST")" "$(cat "$file")"
+  assert_equals "it requests GET /meta from the API root" "GET $API_URL/meta" "$(cat "$TEST_DIR/gh.log")"
+
+  local response
+  for response in '{"ssh_key_fingerprints":{}}' '{"ssh_keys":[]}' '{"ssh_keys":"ssh-ed25519 AAAA"}' \
+    '{"ssh_keys":["ssh-ed25519 AAAA",7]}' '{"ssh_keys":["ssh-ed25519 AAAA\nhost ssh-rsa BBBB"]}' 'not json'; do
+    serve GET meta 200 "$response"
+    assert_fails_with "a response of $response fails" "GitHub API GET /meta lists no usable SSH host keys in ssh_keys" \
+      vc_in "$WORK" vc_write_known_hosts "$file"
+  done
+  serve GET meta 500 '{"message":"Server Error"}'
+  assert_fails_with "a failed request fails, naming GitHub's message" \
+    "GitHub API GET /meta failed with HTTP 500: Server Error" vc_in "$WORK" vc_write_known_hosts "$file"
+  serve GET meta 404 '{"message":"Not Found"}'
+  assert_fails_with "a 404 fails" "GitHub API GET /meta returned 404" vc_in "$WORK" vc_write_known_hosts "$file"
+}
+
+test_set_workspace_version_credentials() {
+  section "run_set_workspace_version passes neither the token nor the deploy key"
+  new_fixture
+  local spy="$TEST_DIR/spy" real_cargo status=0
+  real_cargo=$(command -v cargo)
+  mkdir -p "$spy"
+  printf '#!/bin/sh\nenv | sed -n "s/^\\(EDGEZERO__GITHUB__[A-Z_]*\\)=.*/\\1/p" >>"%s"\nexec "%s" "$@"\n' \
+    "$TEST_DIR/cargo-env" "$real_cargo" >"$spy/cargo"
+  chmod +x "$spy/cargo"
+  PATH="$spy:$PATH" vc_in "$WORK" vc_run_set_workspace_version 0.2.0-dev >/dev/null 2>&1 || status=$?
+  assert_equals "the child sets the version" 0 "$status"
+  assert_succeeds "the child ran cargo" test -s "$TEST_DIR/cargo-env"
+  assert_equals "cargo saw neither EDGEZERO__GITHUB__TOKEN nor EDGEZERO__GITHUB__DEPLOY_KEY" "" \
+    "$(grep -E '^EDGEZERO__GITHUB__(TOKEN|DEPLOY_KEY)$' "$TEST_DIR/cargo-env" || true)"
+}
+
 test_remote_ref_sha_full_name() {
   section "remote_ref_sha requires a full ref name and prints nothing for an absent ref"
   new_fixture
@@ -584,11 +707,13 @@ test_remote_ref_sha_full_name() {
     "$(vc_in "$WORK" vc_remote_ref_sha refs/heads/absent 2>&1)"
 }
 
-# push_main: vc_push_fast_forward HEAD refs/heads/main from WORK, with its
-# output in $TEST_DIR/stdout and its status in PUSH_STATUS.
+# push_main: vc_push_fast_forward with KEY_FILE and KNOWN_HOSTS for HEAD and
+# refs/heads/main from WORK, with its output in $TEST_DIR/stdout and its status
+# in PUSH_STATUS.
 push_main() {
   PUSH_STATUS=0
-  vc_in "$WORK" vc_push_fast_forward HEAD refs/heads/main >"$TEST_DIR/stdout" 2>&1 || PUSH_STATUS=$?
+  vc_in "$WORK" vc_push_fast_forward "$KEY_FILE" "$KNOWN_HOSTS" HEAD refs/heads/main \
+    >"$TEST_DIR/stdout" 2>&1 || PUSH_STATUS=$?
 }
 
 test_push_fast_forward() {
@@ -599,6 +724,16 @@ test_push_fast_forward() {
   push_main
   assert_equals "a push onto an unchanged branch returns 0" 0 "$PUSH_STATUS"
   assert_equals "main is the pushed commit" "$(git -C "$WORK" rev-parse HEAD)" "$(remote_sha refs/heads/main)"
+  assert_equals "it pushes to git@<host>:<owner>/<repo>.git with GIT_SSH_VARIANT=ssh" \
+    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS GIT_SSH_VARIANT=ssh" \
+    "$(pushes)"
+  assert_equals "ssh gets the options, the host and git-receive-pack for the repository" \
+    "ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
+    "$(grep '^ssh ' "$TEST_DIR/ssh.log")"
+  assert_equals "only the push has GIT_SSH_COMMAND or GIT_SSH_VARIANT" "" \
+    "$(grep -v '^push ' "$TEST_DIR/git.log" | grep -v ' GIT_SSH_COMMAND= GIT_SSH_VARIANT=$' || true)"
+  assert_equals "the push sets nothing in .git/config" "" \
+    "$(git -C "$WORK" config --get-regexp '^(core\.sshcommand|ssh\.variant|remote\.)' | grep -v '^remote\.origin\.' || true)"
 
   git clone -q "file://$FIXTURE/remote.git" "$other"
   commit_all "$other" "Competing change"
@@ -627,16 +762,21 @@ test_push_fast_forward() {
   assert_equals "main is unchanged" "$moved" "$(remote_sha refs/heads/main)"
 
   # Without the hook, and with the remote's own refusal to delete its HEAD
-  # branch off, as for an App that may bypass the deletion rule, the remote
-  # would accept a deletion of main.
+  # branch off, as for a deploy key that may bypass the deletion rule, the
+  # remote would accept a deletion of main.
   rm -f -- "$hook"
   remote config receive.denyDeleteCurrent ignore
   assert_fails_with "a local ref that starts with + fails" "never forces" \
-    vc_in "$WORK" vc_push_fast_forward +HEAD refs/heads/main
+    vc_in "$WORK" vc_push_fast_forward "$KEY_FILE" "$KNOWN_HOSTS" +HEAD refs/heads/main
   assert_fails_with "an empty local ref fails rather than deleting the branch" "an empty one would delete" \
-    vc_in "$WORK" vc_push_fast_forward "" refs/heads/main
+    vc_in "$WORK" vc_push_fast_forward "$KEY_FILE" "$KNOWN_HOSTS" "" refs/heads/main
   assert_equals "main survives the empty local ref" "$moved" "$(remote_sha refs/heads/main)"
-  assert_equals "four pushes ran, none for a refused local ref" 4 "$(pushes | count_lines)"
+  assert_fails_with "a missing key file fails" "needs a deploy key file and a known_hosts file" \
+    vc_in "$WORK" vc_push_fast_forward "$TEST_DIR/absent" "$KNOWN_HOSTS" HEAD refs/heads/main
+  assert_fails_with "an empty known_hosts file fails" "needs a deploy key file and a known_hosts file" \
+    vc_in "$WORK" vc_push_fast_forward "$KEY_FILE" /dev/null HEAD refs/heads/main
+  assert_equals "four pushes ran, none for a refused local ref or a missing file" 4 "$(pushes | count_lines)"
+  assert_equals "each push ran ssh once" 4 "$(grep -c '^ssh ' "$TEST_DIR/ssh.log")"
   assert_equals "no push has --force, --force-with-lease or a + refspec" "" \
     "$(pushes | grep -E -- ' (-f|--force|--force-with-lease)( |=|$)| \+' || true)"
 }
@@ -825,6 +965,10 @@ test_scoped_header
 test_init_credentials_masks
 test_init_credentials_extraheader
 test_init_credentials_unreadable_config
+test_ssh_host
+test_init_deploy_key
+test_write_known_hosts
+test_set_workspace_version_credentials
 test_remote_ref_sha_full_name
 test_clean_root_unresolved
 

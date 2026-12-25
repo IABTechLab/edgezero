@@ -9,7 +9,9 @@ set -euo pipefail
 # https://host/repos/o/r/compare/a1b2...c3d4 is GET_repos_o_r_compare_a1b2...c3d4.
 #
 # Each request appends "METHOD URL BODY" (no trailing space without a body) to
-# $FAKE_GH_LOG.
+# $FAKE_GH_LOG, then ARGV-LEAK when an argument contains EDGEZERO__GITHUB__TOKEN
+# or a line of EDGEZERO__GITHUB__DEPLOY_KEY, and NO-AUTH when standard input is
+# not the token's Authorization header.
 
 method=GET
 url=""
@@ -20,6 +22,10 @@ for argument in "$@"; do
   if [[ -n "${EDGEZERO__GITHUB__TOKEN:-}" && "$argument" == *"$EDGEZERO__GITHUB__TOKEN"* ]]; then
     argv_leak=true
   fi
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    if [[ -n "$line" && "$argument" == *"$line"* ]]; then argv_leak=true; fi
+  done <<<"${EDGEZERO__GITHUB__DEPLOY_KEY:-}"
 done
 while (($#)); do
   case "$1" in

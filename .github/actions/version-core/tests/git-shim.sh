@@ -4,9 +4,10 @@ set -euo pipefail
 # Logging git, linked into a test's bin directory as `git`.
 #
 # Each call appends one line to $FAKE_GIT_LOG: its arguments, then
-# GIT_CONFIG_KEY_0= and that variable's value. GIT_CONFIG_VALUE_0 is never
-# logged. When an argument contains EDGEZERO__GITHUB__TOKEN or its base64
-# header value, an ARGV-LEAK line follows.
+# GIT_CONFIG_KEY_0=, GIT_SSH_COMMAND= and GIT_SSH_VARIANT= with those variables'
+# values. GIT_CONFIG_VALUE_0 is never logged. When an argument contains
+# EDGEZERO__GITHUB__TOKEN, its base64 header value or a line of
+# EDGEZERO__GITHUB__DEPLOY_KEY, an ARGV-LEAK line follows.
 #
 # Before a push it runs $FAKE_GIT_BEFORE_PUSH, when set, with `bash -c`, so a
 # test can move a remote ref between a lookup and the push. That command runs
@@ -18,18 +19,26 @@ set -euo pipefail
 real_git="${FAKE_GIT_REAL:?}"
 log="${FAKE_GIT_LOG:?}"
 
-printf '%s GIT_CONFIG_KEY_0=%s\n' "$*" "${GIT_CONFIG_KEY_0-}" >>"$log"
+printf '%s GIT_CONFIG_KEY_0=%s GIT_SSH_COMMAND=%s GIT_SSH_VARIANT=%s\n' \
+  "$*" "${GIT_CONFIG_KEY_0-}" "${GIT_SSH_COMMAND-}" "${GIT_SSH_VARIANT-}" >>"$log"
 
 token="${EDGEZERO__GITHUB__TOKEN:-}"
+encoded=""
 if [[ -n "$token" ]]; then
   encoded=$(printf '%s' "x-access-token:$token" | base64 | tr -d '\n')
-  for argument in "$@"; do
-    if [[ "$argument" == *"$token"* || "$argument" == *"$encoded"* ]]; then
-      printf 'ARGV-LEAK\n' >>"$log"
-      break
-    fi
-  done
 fi
+for argument in "$@"; do
+  leak=false
+  if [[ -n "$token" && ("$argument" == *"$token"* || "$argument" == *"$encoded"*) ]]; then leak=true; fi
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    if [[ -n "$line" && "$argument" == *"$line"* ]]; then leak=true; fi
+  done <<<"${EDGEZERO__GITHUB__DEPLOY_KEY:-}"
+  if [[ "$leak" == true ]]; then
+    printf 'ARGV-LEAK\n' >>"$log"
+    break
+  fi
+done
 
 # The subcommand is the first argument that is neither an option nor the value
 # of -C or -c.

@@ -190,7 +190,8 @@ assert_safe_tarball() {
 
 # github_api <method> <path> [body-file]
 #
-# Requests <path> under $EDGEZERO__GITHUB__REPOSITORY. Prints the response body
+# Requests <path> under $EDGEZERO__GITHUB__REPOSITORY, or under the API root
+# when <path> starts with /, as /meta does. Prints the response body
 # and returns 0 for 2xx, 4 for 404 and 5 for 422, so a caller can branch on an
 # absent or rejected resource.
 #
@@ -212,6 +213,11 @@ github_api() {
     fail "api-url must be an https URL"
   require_cmd curl
 
+  local url="$api_url/repos/$repository/$path"
+  if [[ "$path" == /* ]]; then
+    url="$api_url$path"
+  fi
+
   local body_args=()
   if [[ -n "$body_file" ]]; then
     body_args=(--header 'Content-Type: application/json' --data-binary "@$body_file")
@@ -232,7 +238,7 @@ github_api() {
     --header @- \
     --header 'X-GitHub-Api-Version: 2022-11-28' \
     "${body_args[@]+"${body_args[@]}"}" \
-    "$api_url/repos/$repository/$path") || curl_status=$?
+    "$url") || curl_status=$?
 
   local result=0 failure="" detail=""
   if ((curl_status != 0)); then

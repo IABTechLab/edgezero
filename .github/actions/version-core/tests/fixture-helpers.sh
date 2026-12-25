@@ -7,15 +7,19 @@ set -euo pipefail
 # SCRIPT, the action script under test.
 #
 # Constants: TOKEN and ENCODED_TOKEN, the base64 header value git sends for it;
-# REPOSITORY, SERVER_URL and API_URL, the GitHub the fakes stand for;
-# RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the fixture
-# changelog's one [Unreleased] entry; REAL_GIT, the git the shim runs.
+# DEPLOY_KEY, a stand-in private key without a final newline; REPOSITORY,
+# SERVER_URL and API_URL, the GitHub the fakes stand for; SSH_HOST, the host of
+# SERVER_URL; HOST_KEYS, the two SSH host keys the fake GET /meta lists, one per
+# line; RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the fixture
+# changelog's one [Unreleased] entry; REAL_GIT, the git the shims run.
 #
 # The runner
 #   setup_runner <name>         sets WORK_DIR, a scratch directory named after
 #                               <name> that is removed on exit; BIN, a directory
 #                               in it with the fake curl; LIB, version-lib.sh;
-#                               and SET_VERSION, set-workspace-version.sh. It
+#                               SET_VERSION, set-workspace-version.sh; and
+#                               EXPECTED_KEY, a file holding DEPLOY_KEY and one
+#                               newline, as the action must write it. It
 #                               keeps the developer's git configuration away
 #                               from the fixtures and the actions' commits, and
 #                               unsets the runner's own GitHub step files and
@@ -32,7 +36,8 @@ set -euo pipefail
 #                               "fixture") and sets TEST_DIR, a new directory
 #                               under WORK_DIR for the test's logs, FIXTURE, the
 #                               copy, and WORK, its clone with origin pointing at
-#                               the copy's remote
+#                               the copy's remote. GET /meta answers with
+#                               HOST_KEYS
 #   commit_all <repo> <message> commits every change, even none, with the
 #                               fixture's identity and a fixed date
 #   commit_version <repo> <version> <message>
@@ -49,20 +54,22 @@ set -euo pipefail
 #   assert_shallow <dir> [description]
 #                               asserts that <dir> is a shallow clone
 #   new_clone <name>            shallow_clone, then assert_shallow
-#   link_git_shim <bin>         links git-shim.sh into <bin> as git; returns 1
-#                               after counting a failure when it is not
-#                               executable
+#   link_git_shim <bin>         links git-shim.sh into <bin> as git and
+#                               ssh-shim.sh as ssh; returns 1 after counting a
+#                               failure when either is not executable
 #
 # Running an action
 #   run_script <script> <dir> [NAME=value...]
 #                               runs <script> from <dir> with BIN first on PATH,
 #                               the fakes' logs and canned answers under
-#                               TEST_DIR, empty step output and summary files at
-#                               $TEST_DIR/output and $TEST_DIR/summary, the
-#                               GitHub settings above, and each NAME=value.
-#                               BEFORE_PUSH becomes the shim's
-#                               FAKE_GIT_BEFORE_PUSH. RUN_STATUS is the exit
-#                               status, and $TEST_DIR/run.log has the output
+#                               TEST_DIR, which is also RUNNER_TEMP, empty step
+#                               output and summary files at $TEST_DIR/output and
+#                               $TEST_DIR/summary, the GitHub settings above,
+#                               the ssh shim pointed at the copy's remote, and
+#                               each NAME=value. BEFORE_PUSH becomes the git
+#                               shim's FAKE_GIT_BEFORE_PUSH. RUN_STATUS is the
+#                               exit status, and $TEST_DIR/run.log has the
+#                               output
 #   run_action_script <dir> [NAME=value...]
 #                               run_script with SCRIPT
 #   run_finish_release <dir> <tag> [NAME=value...]
@@ -70,7 +77,8 @@ set -euo pipefail
 #                               a run on main: GITHUB_REF is REF, by default
 #                               refs/heads/main, GITHUB_SHA is SHA, by default
 #                               <dir>'s HEAD, and the release date is
-#                               RELEASE_DATE. BASE_BRANCH and CHANGELOG pass
+#                               RELEASE_DATE. The deploy key is DEPLOY_KEY and
+#                               one newline. BASE_BRANCH and CHANGELOG pass
 #                               through
 #   show_run_log                prints run.log indented on standard error
 #   assert_run_succeeds <description>
@@ -78,7 +86,8 @@ set -euo pipefail
 #                               the last run failed, and its output contains
 #                               every needle
 #   output_value <name>         the value the last run wrote for output <name>
-#   reset_logs                  empties the git shim's and the fake curl's logs
+#   reset_logs                  empties the shims' and the fake curl's logs, the
+#                               run log and the step files
 #
 # The fake GitHub, after copy_fixture
 #   serve <METHOD> <url-path-and-query> <status> [body]
@@ -105,13 +114,14 @@ set -euo pipefail
 #   remote_section <ref> <heading>
 #                               that changelog section at <ref>
 #   pushes                      the push lines of the git shim's log
+#   ssh_log                     the ssh shim's log
 #   count_lines                 the number of lines on standard input
 #
 # Shared assertions
 #   assert_nothing_written <description>
 #                               the last run pushed, posted and patched nothing
 #   assert_no_remote_access [description]
-#                               the last run reached neither origin nor the
+#                               the last run reached neither origin, ssh nor the
 #                               GitHub API
 #   logged_with_scoped_key <command>
 #                               succeeds when $TEST_DIR/git.log, the git shim's
@@ -121,16 +131,17 @@ set -euo pipefail
 #                               after a run from <clone>, neither log has the
 #                               token in an argument, its .git/config has no
 #                               header or token, each git command, by default
-#                               ls-remote, fetch and push, carried the scoped
-#                               header, and run.log has the token and the header
-#                               value only on their ::add-mask:: lines
+#                               ls-remote and fetch, carried the scoped header,
+#                               and run.log has the token and the header value
+#                               only on their ::add-mask:: lines
 #   assert_version_wiring <action.yml> <script> <expected>
 #                               the action's EDGEZERO__VERSION__ variables and
 #                               their values, one "NAME value" per line, equal
 #                               <expected>, and <script> reads each variable
-#   assert_github_wiring <action.yml>
+#   assert_github_wiring <action.yml> [lines]
 #                               the action's EDGEZERO__GITHUB__ variables come
-#                               from the run and the github-token input
+#                               from the run and the github-token input, then
+#                               any further "NAME value" <lines>
 
 FIXTURE_HELPERS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ACTIONS_ROOT=$(cd -- "$FIXTURE_HELPERS_DIR/../.." && pwd)
@@ -141,7 +152,17 @@ readonly TOKEN='test-token-9f2c'
 readonly ENCODED_TOKEN='eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbi05ZjJj'
 readonly REPOSITORY='example/application'
 readonly SERVER_URL='https://github.example'
+# shellcheck disable=SC2034  # for the runners
+readonly SSH_HOST='github.example'
 readonly API_URL='https://api.github.test'
+# Built here so that no file holds a whole PEM block for scanners to flag.
+readonly DEPLOY_KEY_LABEL='TEST PRIVATE KEY'
+readonly DEPLOY_KEY="-----BEGIN $DEPLOY_KEY_LABEL-----
+ZGVwbG95LWtleS1saW5lLW9uZS10ZXN0LTdmM2E=
+ZGVwbG95LWtleS1saW5lLXR3by10ZXN0LTJkOWI=
+-----END $DEPLOY_KEY_LABEL-----"
+readonly HOST_KEYS='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRlc3QtaG9zdC1rZXktZWQyNTUxOQ
+ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIdGVzdC1ob3N0LWtleS1lY2RzYQ'
 # shellcheck disable=SC2034  # for the runners
 readonly FIRST_ENTRY='- Add the example entry.'
 # Not readonly: a runner can override it for one call.
@@ -160,12 +181,14 @@ setup_runner() {
   BIN="$WORK_DIR/bin"
   LIB="$ACTIONS_ROOT/version-core/scripts/version-lib.sh"
   SET_VERSION="$ACTIONS_ROOT/set-workspace-version/scripts/set-workspace-version.sh"
-  readonly WORK_DIR BIN LIB SET_VERSION
+  EXPECTED_KEY="$WORK_DIR/expected-deploy-key"
+  readonly WORK_DIR BIN LIB SET_VERSION EXPECTED_KEY
   trap 'rm -rf -- "$WORK_DIR"' EXIT
+  printf '%s\n' "$DEPLOY_KEY" >"$EXPECTED_KEY"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   unset GITHUB_ACTION_PATH GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STATE GITHUB_STEP_SUMMARY \
-    GITHUB_REF GITHUB_SHA \
-    EDGEZERO__GITHUB__API_URL EDGEZERO__GITHUB__REPOSITORY EDGEZERO__GITHUB__TOKEN \
+    GITHUB_REF GITHUB_SERVER_URL GITHUB_SHA \
+    EDGEZERO__GITHUB__API_URL EDGEZERO__GITHUB__DEPLOY_KEY EDGEZERO__GITHUB__REPOSITORY EDGEZERO__GITHUB__TOKEN \
     EDGEZERO__VERSION__BASE_BRANCH EDGEZERO__VERSION__CHANGELOG EDGEZERO__VERSION__GIT_USER_NAME \
     EDGEZERO__VERSION__GIT_USER_EMAIL EDGEZERO__VERSION__RELEASE_DATE EDGEZERO__VERSION__TAG \
     EDGEZERO__VERSION__VERSION
@@ -199,6 +222,7 @@ copy_fixture() {
   mkdir -p "$FIXTURE"
   cp -R "$WORK_DIR/template/." "$FIXTURE/"
   git -C "$WORK" remote set-url origin "file://$FIXTURE/remote.git"
+  serve GET meta 200 "$(jq -nc --arg keys "$HOST_KEYS" '{ssh_keys: ($keys | split("\n"))}')"
 }
 
 commit_all() {
@@ -247,11 +271,14 @@ new_clone() {
 }
 
 link_git_shim() {
-  ln -s "$FIXTURE_HELPERS_DIR/git-shim.sh" "$1/git"
-  if [[ ! -x "$1/git" ]]; then
-    fail "the git shim is executable"
-    return 1
-  fi
+  local shim
+  for shim in git ssh; do
+    ln -s "$FIXTURE_HELPERS_DIR/$shim-shim.sh" "$1/$shim"
+    if [[ ! -x "$1/$shim" ]]; then
+      fail "the $shim shim is executable"
+      return 1
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -268,6 +295,9 @@ run_script() {
     FAKE_GIT_REAL="$REAL_GIT" \
     FAKE_GIT_LOG="$TEST_DIR/git.log" \
     FAKE_GIT_BEFORE_PUSH="${BEFORE_PUSH-}" \
+    FAKE_SSH_LOG="$TEST_DIR/ssh.log" \
+    FAKE_SSH_REMOTE="$FIXTURE/remote.git" \
+    FAKE_SSH_EXPECTED_KEY="$EXPECTED_KEY" \
     FAKE_GH_DIR="$TEST_DIR/canned" \
     FAKE_GH_LOG="$TEST_DIR/gh.log" \
     RUNNER_TEMP="$TEST_DIR" \
@@ -296,6 +326,7 @@ run_finish_release() {
     EDGEZERO__VERSION__BASE_BRANCH="${BASE_BRANCH-main}" \
     EDGEZERO__VERSION__CHANGELOG="${CHANGELOG-CHANGELOG.md}" \
     EDGEZERO__VERSION__RELEASE_DATE="$RELEASE_DATE" \
+    EDGEZERO__GITHUB__DEPLOY_KEY="$DEPLOY_KEY"$'\n' \
     "$@"
 }
 
@@ -334,8 +365,10 @@ output_value() {
 }
 
 reset_logs() {
-  : >"$TEST_DIR/git.log"
-  : >"$TEST_DIR/gh.log"
+  local file
+  for file in git.log gh.log ssh.log run.log output summary; do
+    : >"$TEST_DIR/$file"
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -401,6 +434,10 @@ pushes() {
   grep '^push ' "$TEST_DIR/git.log" || true
 }
 
+ssh_log() {
+  cat "$TEST_DIR/ssh.log" 2>/dev/null || true
+}
+
 count_lines() {
   wc -l | tr -d ' '
 }
@@ -417,6 +454,7 @@ assert_nothing_written() {
 assert_no_remote_access() {
   local prefix="${1:+$1: }"
   assert_equals "${prefix}no remote command runs" "" "$(grep -E '^(ls-remote|fetch|push) ' "$TEST_DIR/git.log" || true)"
+  assert_equals "${prefix}no ssh runs" "" "$(ssh_log)"
   assert_equals "${prefix}no GitHub request is made" "" "$(cat "$TEST_DIR/gh.log")"
 }
 
@@ -429,7 +467,7 @@ logged_with_scoped_key() {
 assert_token_hygiene() {
   local clone="$1" command
   shift
-  (($# > 0)) || set -- ls-remote fetch push
+  (($# > 0)) || set -- ls-remote fetch
   assert_equals "the token stays out of arguments and .git/config: no ARGV-LEAK in the git log" "" \
     "$(grep -x ARGV-LEAK "$TEST_DIR/git.log" || true)"
   assert_equals "the fake curl log has no ARGV-LEAK or NO-AUTH" "" \
@@ -458,9 +496,10 @@ assert_version_wiring() {
 
 assert_github_wiring() {
   # shellcheck disable=SC2016  # GitHub expressions, never expanded
-  assert_equals "the GitHub settings come from the run and the token input" \
-    'EDGEZERO__GITHUB__API_URL ${{ github.api_url }}
+  local expected='EDGEZERO__GITHUB__API_URL ${{ github.api_url }}
 EDGEZERO__GITHUB__REPOSITORY ${{ github.repository }}
-EDGEZERO__GITHUB__TOKEN ${{ inputs.github-token }}' \
+EDGEZERO__GITHUB__TOKEN ${{ inputs.github-token }}'
+  if [[ -n "${2-}" ]]; then expected+=$'\n'"$2"; fi
+  assert_equals "the GitHub settings come from the run and the action's inputs" "$expected" \
     "$(sed -n 's/^ *\(EDGEZERO__GITHUB__[A-Z_]*\): *\(.*\)$/\1 \2/p' "$1")"
 }

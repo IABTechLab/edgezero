@@ -5,9 +5,13 @@ inputs:
   tag:
     description: The release or candidate tag, v followed by X.Y.Z or X.Y.Z-rc.N, on the base branch.
     required: true
-  github-token:
-    description: Token that can read the repository and push to the base branch past its rules.
+  deploy-key:
+    description: Private key of a deploy key with write access that may push to the base branch past its rules.
     required: true
+  github-token:
+    description: Token that can read the repository's contents.
+    required: false
+    default: ${{ github.token }}
   base-branch:
     description: Branch every release and candidate comes from.
     required: false
@@ -58,6 +62,7 @@ runs:
         EDGEZERO__GITHUB__API_URL: ${{ github.api_url }}
         EDGEZERO__GITHUB__REPOSITORY: ${{ github.repository }}
         EDGEZERO__GITHUB__TOKEN: ${{ inputs.github-token }}
+        EDGEZERO__GITHUB__DEPLOY_KEY: ${{ inputs.deploy-key }}
         BASH_ENV: ""
         ENV: ""
         FASTLY_API_TOKEN: ""

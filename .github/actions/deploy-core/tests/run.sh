@@ -987,6 +987,12 @@ test_github_api() {
   assert_equals "default API URL is https://api.github.com" \
     'GET https://api.github.com/repos/o/r/found' "$(cat "$GH_DIR/log")"
 
+  : >"$GH_DIR/log"
+  fake_github_response "$canned" GET meta 200 '{"ssh_keys":[]}'
+  assert_equals "a path that starts with / is requested under the API root, not the repository" \
+    $'0 {"ssh_keys":[]}\nGET https://api.github.test/meta' \
+    "$(github_api_result GET /meta)"$'\n'"$(cat "$GH_DIR/log")"
+
   assert_equals "warning escapes like notice" \
     '::warning::a%0Ab' "$(github_api_env warning $'a\nb' 2>&1 >/dev/null)"
 }
@@ -2313,9 +2319,10 @@ EOF
     cat <<'EOF'
 in base-branch false main
 in changelog false CHANGELOG.md
+in deploy-key true none
 in git-user-email false 41898282+github-actions[bot]@users.noreply.github.com
 in git-user-name false github-actions[bot]
-in github-token true none
+in github-token false ${{ github.token }}
 in release-date false ""
 in tag true none
 out commit

@@ -10,7 +10,8 @@ set -euo pipefail
 # built again on the new tip, at most three times in all. A re-run after
 # success pushes nothing. It runs from the root of a clean checkout of the base
 # branch, in a run on that branch. The composite action passes its inputs in
-# the environment.
+# the environment. The token does every read; only the push uses the deploy
+# key, over SSH, with the host keys that GitHub's GET /meta lists.
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../version-core/scripts/version-lib.sh
@@ -35,7 +36,18 @@ require_cmd git
 require_cmd curl
 require_cmd jq
 require_cmd cargo
+require_cmd ssh
+
+# The deploy key and its known_hosts live in RUNNER_TEMP, outside the checkout,
+# and are removed on every exit.
+key_file=""
+known_hosts=""
+trap 'cleanup_sensitive_temps "$key_file" "$known_hosts"' EXIT
+temp_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+key_file=$(mktemp "$temp_dir/edgezero-deploy-key.XXXXXX") || fail "could not create a file for the deploy key"
+known_hosts=$(mktemp "$temp_dir/edgezero-known-hosts.XXXXXX") || fail "could not create a file for the known hosts"
 # Before any git command, so git's own messages print neither credential.
+vc_init_deploy_key "$key_file"
 vc_init_credentials
 vc_require_clean_root
 
@@ -44,6 +56,7 @@ vc_require_clean_root
 head_sha=$(git rev-parse --verify -q HEAD) || fail "could not read the checked-out HEAD"
 [[ "$head_sha" == "${GITHUB_SHA:-}" ]] ||
   fail "the checked-out HEAD $head_sha is not GITHUB_SHA ${GITHUB_SHA:-}; check out the commit the run is for"
+vc_write_known_hosts "$known_hosts"
 
 version=$(vc_check_tag "$tag" "$base") || exit
 next=$(vc_next_dev_version "$version") || exit
@@ -91,7 +104,7 @@ while :; do
   git -c user.name="$user_name" -c user.email="$user_email" commit -q -a -m "Finish $tag" ||
     fail "could not commit Finish $tag"
   status=0
-  vc_push_fast_forward HEAD "refs/heads/$base" || status=$?
+  vc_push_fast_forward "$key_file" "$known_hosts" HEAD "refs/heads/$base" || status=$?
   case "$status" in
     0)
       commit=$(git rev-parse --verify HEAD) || fail "could not read the pushed commit"
