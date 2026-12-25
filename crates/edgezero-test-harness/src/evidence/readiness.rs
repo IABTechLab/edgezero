@@ -1256,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn p5_inventory_is_twenty_three_unique_cases() {
+    fn p5_inventory_requires_complete_correlated_evidence() {
         let cases = p5_cases();
         assert_eq!(cases.len(), 23);
         assert_eq!(cases.iter().collect::<HashSet<_>>().len(), 23);
@@ -1266,7 +1266,8 @@ mod tests {
                     .iter()
                     .filter(|case| case.starts_with(&format!("parity/{coding}/")))
                     .count(),
-                6
+                6,
+                "coding cohort {coding}",
             );
         }
         for case in [
@@ -1276,12 +1277,11 @@ mod tests {
             "optimizer-initial",
             "optimizer-next",
         ] {
-            assert!(cases.iter().any(|known| known == case));
+            assert!(
+                cases.iter().any(|known| known == case),
+                "{case}: in inventory"
+            );
         }
-    }
-
-    #[test]
-    fn p5_inventory_requires_complete_correlated_evidence() {
         let mut probes = p5_matrix();
         assert_eq!(probes.len(), 23);
         validate_outbound_readiness_client(&probes, REVISION).unwrap();
@@ -1547,7 +1547,7 @@ mod tests {
     }
 
     #[test]
-    fn readiness_client_inventory_is_twelve_unique_legs() {
+    fn readiness_client_accepts_complete_correlated_typed_evidence() {
         let legs = readiness_client_legs();
         assert_eq!(legs.len(), 12);
         assert_eq!(
@@ -1562,17 +1562,14 @@ mod tests {
                 legs.iter()
                     .filter(|leg| leg.repetition == repetition)
                     .count(),
-                4
+                4,
+                "repetition {repetition}",
             );
         }
         assert!(
             legs.iter()
                 .all(|leg| leg.mode == "client" && leg.read_limit == 16_384)
         );
-    }
-
-    #[test]
-    fn readiness_client_accepts_complete_correlated_typed_evidence() {
         let mut probes = client_matrix();
         for probe in &probes {
             validate_outbound_readiness_client_probe(probe, REVISION).unwrap();

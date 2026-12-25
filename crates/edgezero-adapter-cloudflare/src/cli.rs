@@ -175,6 +175,7 @@ impl Adapter for CloudflareCliAdapter {
             | Capability::IngressAdmissionAbort
             | Capability::OutboundAuthorityOverride
             | Capability::OutboundBatchCancellation
+            | Capability::OutboundClientIdentity
             | Capability::OutboundConnectTimeout
             | Capability::OutboundHeaderFidelity
             | Capability::OutboundDeadlines
@@ -1199,8 +1200,12 @@ mod integrated_contract_tests {
             ),
             (Capability::OutboundCacheBypass, CapabilitySupport::Native),
             (
-                Capability::OutboundClientIdentity,
+                Capability::OutboundPublicDestination,
                 CapabilitySupport::Unsupported,
+            ),
+            (
+                Capability::OutboundClientIdentity,
+                CapabilitySupport::BestEffort,
             ),
             (
                 Capability::OutboundImageOptimizer,

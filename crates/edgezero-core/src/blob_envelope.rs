@@ -105,13 +105,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn new_then_verify_round_trips() {
-        let envelope =
-            BlobEnvelope::new(json!({ "greeting": "hi" }), "2026-06-17T00:00:00Z".into());
-        envelope.verify().unwrap();
-    }
-
-    #[test]
     fn sha_mismatch_display_does_not_leak_the_stored_hash() {
         // The stored SHA is blob-controlled and this Display is formatted into
         // diagnostics that reach HTTP responses and logs by many callers.
@@ -122,6 +115,7 @@ mod tests {
         let err = envelope
             .verify()
             .expect_err("a tampered sha must fail verify");
+        assert!(matches!(err, BlobEnvelopeError::ShaMismatch { .. }));
         assert!(
             !err.to_string().contains(SENTINEL),
             "the stored hash must never appear in the error Display: {err}"
@@ -135,49 +129,38 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_version() {
-        let mut envelope = BlobEnvelope::new(json!({ "x": 1_i32 }), "2026-06-17T00:00:00Z".into());
-        envelope.version = 99;
-        assert!(matches!(
-            envelope.verify(),
-            Err(BlobEnvelopeError::UnknownVersion(99))
-        ));
-    }
-
-    #[test]
-    fn detects_sha_mismatch() {
-        let mut envelope = BlobEnvelope::new(json!({ "x": 1_i32 }), "2026-06-17T00:00:00Z".into());
-        envelope.sha256 = "ff".repeat(32);
-        assert!(matches!(
-            envelope.verify(),
-            Err(BlobEnvelopeError::ShaMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn json_round_trip_preserves_fields() {
+    fn json_round_trip_preserves_verification() {
         let envelope = BlobEnvelope::new(json!({ "x": 1_i32 }), "2026-06-17T00:00:00Z".into());
-        let json_str = serde_json::to_string(&envelope).unwrap();
-        let parsed: BlobEnvelope = serde_json::from_str(&json_str).unwrap();
-        parsed.verify().unwrap();
-    }
+        envelope.verify().expect("original envelope");
+        let json = serde_json::to_string(&envelope).expect("serialized envelope");
+        let decoded: BlobEnvelope = serde_json::from_str(&json).expect("parsed envelope");
+        decoded.verify().expect("round-trip envelope");
 
-    #[test]
-    fn tolerates_additional_ignored_fields() {
-        // Spec 12.1 forward-compat: an envelope carrying extra fields
-        // (e.g., a future `signature` envelope add-on) deserialises
-        // cleanly without `deny_unknown_fields`. The known fields verify
-        // unchanged; the extras are dropped.
-        let envelope = BlobEnvelope::new(json!({ "x": 1_i32 }), "2026-06-17T00:00:00Z".into());
-        let with_extras = json!({
-            "data": envelope.data,
-            "sha256": envelope.sha256,
-            "version": envelope.version,
-            "generated_at": envelope.generated_at,
-            "signature": "future-field-the-runtime-ignores",
-            "extra_metadata": { "tool": "v2-author" },
-        });
-        let parsed: BlobEnvelope = serde_json::from_value(with_extras).unwrap();
-        parsed.verify().unwrap();
+        for (case, version, extras) in [
+            ("future fields", envelope.version, true),
+            ("unsupported version", 99, false),
+        ] {
+            let mut input = serde_json::to_value(&envelope).expect(case);
+            input["version"] = json!(version);
+            if extras {
+                input["signature"] = json!("future-field-the-runtime-ignores");
+                input["extra_metadata"] = json!({ "tool": "v2-author" });
+            }
+            let parsed: BlobEnvelope = serde_json::from_value(input).expect(case);
+            assert_eq!(parsed.data, envelope.data, "{case}: data");
+            assert_eq!(parsed.sha256, envelope.sha256, "{case}: digest");
+            assert_eq!(
+                parsed.generated_at, envelope.generated_at,
+                "{case}: timestamp"
+            );
+            if extras {
+                parsed.verify().expect(case);
+            } else {
+                assert!(
+                    matches!(parsed.verify(), Err(BlobEnvelopeError::UnknownVersion(99))),
+                    "{case}: unsupported version"
+                );
+            }
+        }
     }
 }

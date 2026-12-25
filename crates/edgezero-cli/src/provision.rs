@@ -5016,6 +5016,10 @@ manifest = "crates/cf/wrangler.toml"
         greeting: String,
     }
 
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the fixture uses the default-empty diagnostic metadata"
+    )]
     impl AppConfigMeta for TypedTestConfig {
         fn secret_fields() -> Vec<SecretField> {
             vec![SecretField {

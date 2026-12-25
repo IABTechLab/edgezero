@@ -128,24 +128,22 @@ impl KvStore for ArtifactStore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn artifact_keys_are_local_and_immutable() {
-        futures::executor::block_on(async {
-            let root = tempfile::tempdir().unwrap();
-            let store = ArtifactStore::new(root.path());
-            let key = "geo/v1/fixture/manifest";
-            assert!(store.get_bytes(key).await.unwrap().is_none());
-            assert!(store.get_bytes("geo/v1/../invalid").await.is_err());
-            let original = Bytes::from_static(b"same");
-            store.put_bytes(key, original.clone()).await.unwrap();
-            store.put_bytes(key, original.clone()).await.unwrap();
-            assert!(
-                store
-                    .put_bytes(key, Bytes::from_static(b"different"))
-                    .await
-                    .is_err()
-            );
-            assert_eq!(store.get_bytes(key).await.unwrap(), Some(original));
-        });
+    #[tokio::test]
+    async fn artifact_keys_are_local_and_immutable() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(root.path());
+        let key = "geo/v1/fixture/manifest";
+        assert!(store.get_bytes(key).await.unwrap().is_none());
+        assert!(store.get_bytes("geo/v1/../invalid").await.is_err());
+        let original = Bytes::from_static(b"same");
+        store.put_bytes(key, original.clone()).await.unwrap();
+        store.put_bytes(key, original.clone()).await.unwrap();
+        assert!(
+            store
+                .put_bytes(key, Bytes::from_static(b"different"))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get_bytes(key).await.unwrap(), Some(original));
     }
 }

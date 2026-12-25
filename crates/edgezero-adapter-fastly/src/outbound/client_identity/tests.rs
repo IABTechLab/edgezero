@@ -13,7 +13,7 @@ use edgezero_core::outbound::{
 
 use super::{
     BindingCache, BindingFailure, ConfigEntryReader, ConfigReadError, MAX_CERTIFICATE_BYTES,
-    MAX_HOSTS_BYTES, binding_error, certificate_key, hosts_key,
+    MAX_HOSTS_BYTES, binding_error,
 };
 
 const MANIFEST: &str = r#"
@@ -95,14 +95,6 @@ fn material(failure: BindingFailure) -> ClientIdentityError {
             panic!("expected a material failure, got {failure:?}")
         }
     }
-}
-
-#[test]
-fn entry_names_follow_the_identity_name() {
-    let policy = policy();
-    let identity = metadata(&policy, "mtls");
-    assert_eq!(certificate_key(&identity), "mtls.certificate");
-    assert_eq!(hosts_key(&identity), "mtls.hosts");
 }
 
 #[test]

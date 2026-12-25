@@ -193,62 +193,60 @@ async fn operation(
     .expect("bounded capture")
 }
 
-#[test]
-fn every_original_policy_and_extended_buffered_upload_contract_has_begin_send_parity() {
-    block_on(async {
-        for case in vectors::all() {
-            if case.cancels_response() {
-                assert!(oracle::error_spec(case, "core").is_some(), "{}", case.name);
-            }
-            let time = TestTime::new(MonotonicInstant::now());
-            let reads = Arc::new(AtomicUsize::new(0));
-            let parts = Arc::new(Mutex::new(Vec::new()));
-            let client = HttpClient::with_client(ScriptClient {
-                parts: Arc::clone(&parts),
-                reads: Arc::clone(&reads),
-                time: time.clone(),
-            })
-            .with_proxy_marker(case.client_marker());
-            let sent = operation(&client, case, &time, &reads, false).await;
-            let begun = operation(&client, case, &time, &reads, true).await;
-            let pair = json!({"send":sent,"begin":begun});
-            if matches!(case.kind, vectors::Kind::Delay { .. }) {
-                for mode in ["send", "begin"] {
-                    assert_eq!(
-                        pair[mode]["terminal_us"], 150_000_u64,
-                        "{} {mode}",
-                        case.name
-                    );
-                }
-            }
-            oracle::validate_pair(case, "core", "core-token", &pair).unwrap_or_else(|error| {
-                panic!(
-                    "{}: {error}; send={}; begin={}",
-                    case.name, pair["send"]["outcome"], pair["begin"]["outcome"]
-                )
-            });
-            let prepared = parts.lock().expect("prepared recorder");
-            assert_eq!(
-                prepared.len(),
-                if case.expects_origin("core") { 2 } else { 0 },
-                "{}",
-                case.name
-            );
-            for request in prepared.iter() {
-                let mut expected = sent["request"].clone();
-                expected["proxy"] = json!(if matches!(
-                    case.kind,
-                    vectors::Kind::Marker(vectors::MarkerCase::On)
-                ) || case.client_marker()
-                    && !matches!(case.kind, vectors::Kind::Marker(vectors::MarkerCase::Off))
-                {
-                    "On"
-                } else {
-                    "Off"
-                });
-                expected["normalized_private"] = json!(false);
-                assert_eq!(*request, expected, "{}", case.name);
+#[tokio::test]
+async fn every_original_policy_and_extended_buffered_upload_contract_has_begin_send_parity() {
+    for case in vectors::all() {
+        if case.cancels_response() {
+            assert!(oracle::error_spec(case, "core").is_some(), "{}", case.name);
+        }
+        let time = TestTime::new(MonotonicInstant::now());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let parts = Arc::new(Mutex::new(Vec::new()));
+        let client = HttpClient::with_client(ScriptClient {
+            parts: Arc::clone(&parts),
+            reads: Arc::clone(&reads),
+            time: time.clone(),
+        })
+        .with_proxy_marker(case.client_marker());
+        let sent = operation(&client, case, &time, &reads, false).await;
+        let begun = operation(&client, case, &time, &reads, true).await;
+        let pair = json!({"send":sent,"begin":begun});
+        if matches!(case.kind, vectors::Kind::Delay { .. }) {
+            for mode in ["send", "begin"] {
+                assert_eq!(
+                    pair[mode]["terminal_us"], 150_000_u64,
+                    "{} {mode}",
+                    case.name
+                );
             }
         }
-    });
+        oracle::validate_pair(case, "core", "core-token", &pair).unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}; send={}; begin={}",
+                case.name, pair["send"]["outcome"], pair["begin"]["outcome"]
+            )
+        });
+        let prepared = parts.lock().expect("prepared recorder");
+        assert_eq!(
+            prepared.len(),
+            if case.expects_origin("core") { 2 } else { 0 },
+            "{}",
+            case.name
+        );
+        for request in prepared.iter() {
+            let mut expected = sent["request"].clone();
+            expected["proxy"] = json!(if matches!(
+                case.kind,
+                vectors::Kind::Marker(vectors::MarkerCase::On)
+            ) || case.client_marker()
+                && !matches!(case.kind, vectors::Kind::Marker(vectors::MarkerCase::Off))
+            {
+                "On"
+            } else {
+                "Off"
+            });
+            expected["normalized_private"] = json!(false);
+            assert_eq!(*request, expected, "{}", case.name);
+        }
+    }
 }

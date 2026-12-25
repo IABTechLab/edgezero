@@ -149,6 +149,7 @@ impl Hooks for FixtureApp {
             .get("/declared-kv/free", declared_kv_free)
             .get("/declared-kv/{store}/{operation}", declared_kv)
             .get("/cookies", cookies)
+            .get("/delivery-compression/{kind}", delivery_compression)
             .get("/rendered-error", rendered_error)
             .get("/stream", backend)
             .get("/stream-error", backend)
@@ -240,6 +241,32 @@ async fn record(ctx: &RequestContext) -> Result<serde_json::Value, EdgeError> {
 #[action]
 async fn probe(ctx: RequestContext) -> Result<String, EdgeError> {
     Ok(record(&ctx).await?.to_string())
+}
+
+#[action]
+async fn delivery_compression(ctx: RequestContext) -> Result<Response, EdgeError> {
+    use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+    let body = match ctx.path_params().get("kind") {
+        Some("buffered") => Body::from("firstsecond"),
+        Some("stream") => Body::stream(futures::stream::iter([
+            bytes::Bytes::from_static(b"first"),
+            bytes::Bytes::from_static(b"second"),
+        ])),
+        _ => return Err(EdgeError::bad_request("unknown delivery fixture")),
+    };
+    let mut response = response_builder()
+        .header("etag", "\"fixture\"")
+        .header("vary", "Origin")
+        .body(body)
+        .map_err(EdgeError::internal)?;
+    DeliveryCompressionSupport::from_extensions(ctx.extensions())
+        .mark_identity_response(&mut response)?;
+    // A stale length must neither reject the buffer nor truncate the stream.
+    response
+        .headers_mut()
+        .insert("content-length", "2".parse().unwrap());
+    Ok(response)
 }
 
 #[action]
@@ -494,7 +521,6 @@ mod tests {
         BodyPayload, BudgetSource, Deadline, IndependentOutboundProgress, OutboundProgressRuntime,
         OutboundScopeOwner,
     };
-    use futures::executor::block_on;
     use std::rc::Rc;
     use std::sync::Mutex;
     use std::task::Poll;
@@ -573,8 +599,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn early_body_batch_attachment_survives_eof_and_closes_on_response_drop() {
+    #[tokio::test]
+    async fn early_body_batch_attachment_survives_eof_and_closes_on_response_drop() {
         for abandon_before_handoff in [false, true] {
             let scripted = NamedClient::new("scripted terminal failure");
             let calls = Arc::clone(&scripted.calls);
@@ -630,7 +656,10 @@ mod tests {
             let BodyPayload::Stream(source) = payload else {
                 panic!("batch report is streamed");
             };
-            let bytes = block_on(Body::from_stream(source).into_bytes_bounded(4096)).unwrap();
+            let bytes = Body::from_stream(source)
+                .into_bytes_bounded(4096)
+                .await
+                .unwrap();
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
                 serde_json::json!({"slots":1})
@@ -644,8 +673,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn attached_body_metadata_is_rejected_before_outbound_dispatch() {
+    #[tokio::test]
+    async fn attached_body_metadata_is_rejected_before_outbound_dispatch() {
         let scripted = NamedClient::new("must not dispatch attached request metadata");
         let calls = Arc::clone(&scripted.calls);
         let client = HttpClient::with_client(scripted);
@@ -657,21 +686,24 @@ mod tests {
         let request = OutboundRequest::post("https://example.com/invalid-attachment")
             .unwrap()
             .body(response.into_body());
-        let error =
-            block_on(client.send(request)).expect_err("response metadata is not a request payload");
+        let error = client
+            .send(request)
+            .await
+            .expect_err("response metadata is not a request payload");
         assert_eq!(error.status(), 500);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(matches!(scope.check(), Err(EdgeError::Internal { .. })));
     }
 
-    #[test]
-    fn supplied_client_scope_reactivates_after_yield_and_releases_unpolled_send() {
+    #[tokio::test]
+    async fn supplied_client_scope_reactivates_after_yield_and_releases_unpolled_send() {
         let scripted = NamedClient::new("manual caller owns this exchange");
         let calls = Arc::clone(&scripted.calls);
         let client = HttpClient::with_client(scripted);
-        let error =
-            block_on(client.send(OutboundRequest::get("https://example.com/manual").unwrap()))
-                .expect_err("manual caller must still reach the supplied client");
+        let error = client
+            .send(OutboundRequest::get("https://example.com/manual").unwrap())
+            .await
+            .expect_err("manual caller must still reach the supplied client");
         assert_eq!(error.message(), "manual caller owns this exchange");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -690,19 +722,21 @@ mod tests {
         let callback = OutboundScopeOwner::callback();
         let mut first_poll = true;
         let mut retained = None;
-        block_on(callback.run(async {
-            futures::future::poll_fn(|cx| {
-                if first_poll {
-                    first_poll = false;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
+        callback
+            .run(async {
+                futures::future::poll_fn(|cx| {
+                    if first_poll {
+                        first_poll = false;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                retained = Some(client.send(request));
             })
             .await;
-            retained = Some(client.send(request));
-        }));
         let retained = retained.expect("send created after the second outer poll");
         assert!(!first_poll);
         assert!(released.upgrade().is_some());
@@ -712,14 +746,16 @@ mod tests {
             released.upgrade().is_none(),
             "scope exit releases an unpolled root"
         );
-        let error = block_on(retained).expect_err("closed invocation cannot dispatch later");
+        let error = retained
+            .await
+            .expect_err("closed invocation cannot dispatch later");
         assert!(matches!(error, EdgeError::Internal { .. }));
         assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn named_batch_exact_cutoff_preserves_preflight_without_io() {
+    #[tokio::test]
+    async fn named_batch_exact_cutoff_preserves_preflight_without_io() {
         for sibling in ["cutoff", "invalid", "own-timeout"] {
             let time = crate::outbound_test_support::TestTime::default();
             let own_deadline = Deadline::at_instant(time.clock().now());
@@ -745,7 +781,10 @@ mod tests {
             };
             let batch =
                 client.start_batch_until(vec![first, second], Deadline::at_instant(entered_at));
-            let results = block_on(batch.collect()).expect("exact cutoff is not driver EOF");
+            let results = batch
+                .collect()
+                .await
+                .expect("exact cutoff is not driver EOF");
             let (collected, termination) = results.into_parts();
             assert_eq!(termination, OutboundBatchTermination::Cutoff);
             assert_eq!(collected.len(), 2);
@@ -776,8 +815,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn capture_keeps_effective_client_for_success_and_rendered_handler_errors() {
+    #[tokio::test]
+    async fn capture_keeps_effective_client_for_success_and_rendered_handler_errors() {
         for state_client in [false, true] {
             let mut router = RouterService::builder()
                 .middleware(ObserveRequest)
@@ -796,7 +835,7 @@ mod tests {
                     .extensions_mut()
                     .insert(HttpClient::with_client(NamedClient::new("request client")));
                 request.extensions_mut().insert(Arc::clone(&captured));
-                let response = block_on(app.router().oneshot(request)).unwrap();
+                let response = app.router().oneshot(request).await.unwrap();
                 assert_eq!(response.status().as_u16(), expected_status);
                 captures.push(captured);
             }
@@ -806,9 +845,10 @@ mod tests {
                     .unwrap()
                     .take()
                     .expect("capture before handler");
-                let error =
-                    block_on(client.send(OutboundRequest::get("https://example.com").unwrap()))
-                        .unwrap_err();
+                let error = client
+                    .send(OutboundRequest::get("https://example.com").unwrap())
+                    .await
+                    .unwrap_err();
                 assert_eq!(
                     error.message(),
                     if state_client {
@@ -825,8 +865,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn capture_does_not_create_a_client_for_absent_or_unrouted_requests() {
+    #[tokio::test]
+    async fn capture_does_not_create_a_client_for_absent_or_unrouted_requests() {
         let app = App::build::<FixtureApp>(edgezero_core::PlatformMetadata::default()).unwrap();
         for (path, status) in [("/cookies", 200), ("/unknown", 404)] {
             let captured: Arc<Mutex<Option<HttpClient>>> = Arc::new(Mutex::new(None));
@@ -837,7 +877,7 @@ mod tests {
                     .extensions_mut()
                     .insert(HttpClient::with_client(NamedClient::new("not routed")));
             }
-            let response = block_on(app.router().oneshot(request)).unwrap();
+            let response = app.router().oneshot(request).await.unwrap();
             assert_eq!(response.status().as_u16(), status);
             assert!(captured.lock().unwrap().take().is_none());
         }
@@ -895,8 +935,8 @@ mod tests {
         assert_eq!(app.name(), "winner");
     }
 
-    #[test]
-    fn probe_accepts_exact_body_bound_and_rejects_overflow() {
+    #[tokio::test]
+    async fn probe_accepts_exact_body_bound_and_rejects_overflow() {
         let app = App::build::<FixtureApp>(edgezero_core::PlatformMetadata::default()).unwrap();
         for (size, status) in [(1024 * 1024, 200), (1024 * 1024 + 1, 413)] {
             let req = request_builder()
@@ -904,13 +944,13 @@ mod tests {
                 .header("x-request-token", "bounded")
                 .body(Body::from(vec![b'x'; size]))
                 .unwrap();
-            let response = block_on(app.router().oneshot(req)).unwrap();
+            let response = app.router().oneshot(req).await.unwrap();
             assert_eq!(response.status().as_u16(), status);
         }
     }
 
-    #[test]
-    fn retained_probe_echoes_each_request_and_preserves_cookies() {
+    #[tokio::test]
+    async fn retained_probe_echoes_each_request_and_preserves_cookies() {
         let app = App::build::<FixtureApp>(edgezero_core::PlatformMetadata::default()).unwrap();
         for (index, token) in ["one", "two"].into_iter().enumerate() {
             let req = request_builder()
@@ -918,7 +958,7 @@ mod tests {
                 .header("x-request-token", token)
                 .body(Body::from(token))
                 .unwrap();
-            let response = block_on(app.router().oneshot(req)).unwrap();
+            let response = app.router().oneshot(req).await.unwrap();
             let value: serde_json::Value =
                 serde_json::from_slice(response.body().as_bytes().unwrap()).unwrap();
             assert_eq!(value["token"], token);
@@ -930,12 +970,12 @@ mod tests {
             .uri("/cookies")
             .body(Body::empty())
             .unwrap();
-        let response = block_on(app.router().oneshot(req)).unwrap();
+        let response = app.router().oneshot(req).await.unwrap();
         assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2);
     }
 
-    #[test]
-    fn rejects_remote_origins_and_keeps_concrete_apps_separate() {
+    #[tokio::test]
+    async fn rejects_remote_origins_and_keeps_concrete_apps_separate() {
         let app = App::build::<FixtureApp>(edgezero_core::PlatformMetadata::default()).unwrap();
         let other = App::build::<OtherApp>(edgezero_core::PlatformMetadata::default()).unwrap();
         let req = request_builder()
@@ -943,10 +983,10 @@ mod tests {
             .header("x-fixture-backend", "https://example.com/")
             .body(Body::empty())
             .unwrap();
-        let response = block_on(app.router().oneshot(req)).unwrap();
+        let response = app.router().oneshot(req).await.unwrap();
         assert_eq!(response.status().as_u16(), 400);
         let req = request_builder().uri("/other").body(Body::empty()).unwrap();
-        let response = block_on(other.router().oneshot(req)).unwrap();
+        let response = other.router().oneshot(req).await.unwrap();
         assert_eq!(response.body().as_bytes().unwrap(), b"other-app");
     }
 }
