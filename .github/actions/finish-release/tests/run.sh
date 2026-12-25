@@ -466,7 +466,7 @@ test_deploy_key() {
   local probe="$TEST_DIR/probe" tool real
   mkdir -p "$probe"
   : >"$TEST_DIR/probe.log"
-  for tool in date mktemp realpath; do
+  for tool in date dirname mktemp realpath; do
     real=$(command -v "$tool")
     # shellcheck disable=SC2016 # the wrapper expands these when it runs
     printf '#!/usr/bin/env bash\nprintf "%%s\\n" %q >>%q\nif [[ -n "${EDGEZERO__GITHUB__DEPLOY_KEY+set}" ]]; then printf "%%s DEPLOY-KEY-ENV\\n" %q >>%q; fi\nexec %q "$@"\n' \
@@ -475,8 +475,9 @@ test_deploy_key() {
   done
   finish clone v1.1.0 PATH="$probe:$BIN:$PATH"
   assert_run_succeeds "the run succeeds"
-  assert_succeeds "mktemp and realpath ran" grep -qx -e mktemp "$TEST_DIR/probe.log"
-  assert_succeeds "realpath ran" grep -qx -e realpath "$TEST_DIR/probe.log"
+  for tool in dirname mktemp realpath; do
+    assert_succeeds "$tool ran" grep -qx -e "$tool" "$TEST_DIR/probe.log"
+  done
   assert_equals "no command the run started before reading the key has it in its environment" "" \
     "$(grep 'DEPLOY-KEY-ENV' "$TEST_DIR/probe.log" || true)"
   local key_path known_path masks="" line

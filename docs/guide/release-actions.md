@@ -293,8 +293,8 @@ the base branch.
 - **Temporary directory.** `finish-release` writes those files to `RUNNER_TEMP`, or `TMPDIR`
   without it, or `/tmp`. That directory must be an absolute path of letters, digits, `.`, `_`, `-`
   and `/`, because ssh expands `%`, `~` and whitespace in the paths it is given, and it must be
-  outside the checkout. Otherwise the action fails before it writes the key. GitHub's runners
-  meet both conditions.
+  outside the checkout and `GITHUB_WORKSPACE`. Otherwise the action fails before it writes the
+  key. GitHub's runners meet both conditions.
 - **A finish job on the base branch.** `finish-release` fails before it touches the remote unless
   `GITHUB_REF` is `refs/heads/<base-branch>`. A job on the tag push, without the key, starts the
   finish job with `workflow_dispatch`, as EdgeZero's workflow does. Events caused by

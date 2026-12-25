@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# No command this script starts may inherit the deploy key, so only builtins
+# run before this line. vc_init_deploy_key reads it from the shell and then
+# unsets it.
+export -n EDGEZERO__GITHUB__DEPLOY_KEY
 
 # finish-release.sh: runs after a release or candidate tag v<V> is created on
 # the base branch. It checks the tag, then pushes one Finish v<V> commit to the
@@ -16,9 +20,6 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../version-core/scripts/version-lib.sh
 source "$SCRIPT_DIR/../../version-core/scripts/version-lib.sh"
-# No command this script starts may inherit the deploy key. vc_init_deploy_key
-# reads it from the shell and then unsets it.
-export -n EDGEZERO__GITHUB__DEPLOY_KEY
 
 tag="${EDGEZERO__VERSION__TAG:-}"
 base="${EDGEZERO__VERSION__BASE_BRANCH:-main}"
