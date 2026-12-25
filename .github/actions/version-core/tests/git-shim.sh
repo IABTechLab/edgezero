@@ -7,7 +7,9 @@ set -euo pipefail
 # GIT_CONFIG_KEY_0=, GIT_SSH_COMMAND= and GIT_SSH_VARIANT= with those variables'
 # values. GIT_CONFIG_VALUE_0 is never logged. When an argument contains
 # EDGEZERO__GITHUB__TOKEN, its base64 header value or a line of
-# EDGEZERO__GITHUB__DEPLOY_KEY, an ARGV-LEAK line follows.
+# $FAKE_DEPLOY_KEY, the test's deploy key, an ARGV-LEAK line follows. When
+# EDGEZERO__GITHUB__DEPLOY_KEY is set in its environment, a DEPLOY-KEY-ENV line
+# follows.
 #
 # Before a push it runs $FAKE_GIT_BEFORE_PUSH, when set, with `bash -c`, so a
 # test can move a remote ref between a lookup and the push. That command runs
@@ -33,12 +35,15 @@ for argument in "$@"; do
   while IFS= read -r line; do
     line=${line%$'\r'}
     if [[ -n "$line" && "$argument" == *"$line"* ]]; then leak=true; fi
-  done <<<"${EDGEZERO__GITHUB__DEPLOY_KEY:-}"
+  done <<<"${FAKE_DEPLOY_KEY:-}"
   if [[ "$leak" == true ]]; then
     printf 'ARGV-LEAK\n' >>"$log"
     break
   fi
 done
+if [[ -n "${EDGEZERO__GITHUB__DEPLOY_KEY+set}" ]]; then
+  printf 'DEPLOY-KEY-ENV\n' >>"$log"
+fi
 
 # The subcommand is the first argument that is neither an option nor the value
 # of -C or -c.

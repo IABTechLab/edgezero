@@ -38,12 +38,25 @@ require_cmd jq
 require_cmd cargo
 require_cmd ssh
 
-# The deploy key and its known_hosts live in RUNNER_TEMP, outside the checkout,
-# and are removed on every exit.
+# The deploy key and its known_hosts live in RUNNER_TEMP, outside the checkout.
+# They are removed on every exit the shell handles; a SIGKILL leaves them in
+# RUNNER_TEMP.
 key_file=""
 known_hosts=""
 trap 'cleanup_sensitive_temps "$key_file" "$known_hosts"' EXIT
 temp_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+# ssh expands %, ~ and whitespace in the paths it is given, so the directory may
+# hold nothing else.
+[[ "$temp_dir" =~ ^/[A-Za-z0-9._/-]+$ ]] ||
+  fail "the temporary directory '$temp_dir' (RUNNER_TEMP, else TMPDIR, else /tmp) must be an absolute path of letters, digits, '.', '_', '-' and '/', because ssh expands other characters in file paths"
+# The checkout is the current directory, as vc_require_clean_root checks below
+# against git rev-parse --show-toplevel. The check runs no git, because no git
+# command may run before the masks.
+checkout=$(canonical_path .) || exit
+real_temp_dir=$(canonical_path "$temp_dir") || exit
+if is_under "$checkout" "$real_temp_dir"; then
+  fail "the temporary directory $real_temp_dir is inside the checkout $checkout; set RUNNER_TEMP to a directory outside it"
+fi
 key_file=$(mktemp "$temp_dir/edgezero-deploy-key.XXXXXX") || fail "could not create a file for the deploy key"
 known_hosts=$(mktemp "$temp_dir/edgezero-known-hosts.XXXXXX") || fail "could not create a file for the known hosts"
 # Before any git command, so git's own messages print neither credential.
@@ -56,7 +69,6 @@ vc_require_clean_root
 head_sha=$(git rev-parse --verify -q HEAD) || fail "could not read the checked-out HEAD"
 [[ "$head_sha" == "${GITHUB_SHA:-}" ]] ||
   fail "the checked-out HEAD $head_sha is not GITHUB_SHA ${GITHUB_SHA:-}; check out the commit the run is for"
-vc_write_known_hosts "$known_hosts"
 
 version=$(vc_check_tag "$tag" "$base") || exit
 next=$(vc_next_dev_version "$version") || exit
@@ -67,6 +79,7 @@ if vc_is_release_version "$version" && [[ -n "$changelog" ]]; then
   # [Unreleased] as the tagged commit had it is what the tag shipped.
   shipped=$(vc_changelog_section_at_ref "refs/tags/$tag" "$changelog" Unreleased) || exit
 fi
+vc_write_known_hosts "$known_hosts"
 
 attempt=0
 while :; do

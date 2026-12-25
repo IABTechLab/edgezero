@@ -384,6 +384,28 @@ test_bad_inputs() {
   BASE_BRANCH='main&per_page=1' finish other v1.1.0
   assert_run_fails "a base-branch outside the branch-name pattern fails" "input 'base-branch' must match"
   assert_no_remote_access "a base-branch of main&per_page=1"
+  finish malformed 'v1.1.0 '
+  assert_run_fails "a malformed tag fails the tag's form check" "'v1.1.0 ' is not a release or candidate tag"
+  assert_no_remote_access "a tag of 'v1.1.0 '"
+}
+
+test_temp_dir() {
+  section "a temporary directory that ssh would misread, or inside the checkout, fails before any remote access"
+  copy_fixture
+  publish v1.1.0
+  local dir clone=0
+  for dir in "$TEST_DIR/with space" "$TEST_DIR/percent%h" "$TEST_DIR/tilde~" relative/tmp; do
+    clone=$((clone + 1))
+    finish "clone$clone" v1.1.0 RUNNER_TEMP="$dir"
+    assert_run_fails "a RUNNER_TEMP of $dir fails" \
+      "must be an absolute path of letters, digits, '.', '_', '-' and '/', because ssh expands other characters"
+    assert_no_remote_access "a RUNNER_TEMP of $dir"
+  done
+  finish inside v1.1.0 RUNNER_TEMP= TMPDIR="$FIXTURE/inside"
+  assert_run_fails "a TMPDIR inside the checkout, without RUNNER_TEMP, fails" \
+    "is inside the checkout" "set RUNNER_TEMP to a directory outside it"
+  assert_no_remote_access "a TMPDIR inside the checkout"
+  assert_equals "nothing is left in the checkout" "" "$(tree_status "$FIXTURE/inside")"
 }
 
 test_bad_tag() {
@@ -428,7 +450,7 @@ test_token() {
 }
 
 test_deploy_key() {
-  section "the deploy key reaches only the push, through a private file in RUNNER_TEMP"
+  section "the deploy key leaves the environment and reaches only the push's ssh, through a private file in RUNNER_TEMP"
   copy_fixture
   publish v1.1.0
   finish clone v1.1.0
@@ -437,7 +459,7 @@ test_deploy_key() {
   key_path=$(key_file_used)
   known_path=$(ssh_option UserKnownHostsFile)
   assert_equals "ssh runs once, with the options, the host and git-receive-pack for the repository" \
-    "ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path -o GlobalKnownHostsFile=/dev/null git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
+    "ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=30 git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
     "$(grep '^ssh ' "$TEST_DIR/ssh.log")"
   assert_equals "the key file was made in RUNNER_TEMP" "$TEST_DIR/edgezero-deploy-key." "${key_path%.*}."
   assert_equals "the known_hosts file was made in RUNNER_TEMP" "$TEST_DIR/edgezero-known-hosts." "${known_path%.*}."
@@ -448,12 +470,15 @@ test_deploy_key() {
   assert_fails "the key file is gone" test -e "$key_path"
   assert_fails "the known_hosts file is gone" test -e "$known_path"
   assert_equals "the push goes to git@<host>:<owner>/<repo>.git with the ssh command and no header" \
-    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path -o GlobalKnownHostsFile=/dev/null GIT_SSH_VARIANT=ssh" \
+    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $key_path -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_path -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=30 GIT_SSH_VARIANT=ssh" \
     "$(pushes)"
   assert_equals "no other git command has GIT_SSH_COMMAND or GIT_SSH_VARIANT" "" \
     "$(grep -v '^push ' "$TEST_DIR/git.log" | grep -v ' GIT_SSH_COMMAND= GIT_SSH_VARIANT=$' || true)"
   assert_equals "no argument of git, ssh or curl holds the key or the token" "" \
     "$(grep -hx ARGV-LEAK "$TEST_DIR/git.log" "$TEST_DIR/ssh.log" "$TEST_DIR/gh.log" || true)"
+  assert_succeeds "git, ssh and curl ran" test -s "$TEST_DIR/git.log" -a -s "$TEST_DIR/ssh.log" -a -s "$TEST_DIR/gh.log"
+  assert_equals "no git, ssh or curl the run started has EDGEZERO__GITHUB__DEPLOY_KEY in its environment" "" \
+    "$(grep -hx DEPLOY-KEY-ENV "$TEST_DIR/git.log" "$TEST_DIR/ssh.log" "$TEST_DIR/gh.log" || true)"
   while IFS= read -r line; do masks+="::add-mask::$line"$'\n'; done <<<"$DEPLOY_KEY"
   masks=${masks%$'\n'}
   assert_equals "run.log starts with a mask for each line of the key" "$masks" "$(head -n 4 "$TEST_DIR/run.log")"
@@ -606,6 +631,7 @@ test_no_changelog
 test_default_release_date
 test_other_ref
 test_bad_inputs
+test_temp_dir
 test_bad_tag
 test_base_not_dev
 test_bad_release_date

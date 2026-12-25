@@ -10,8 +10,9 @@ set -euo pipefail
 #
 # Each request appends "METHOD URL BODY" (no trailing space without a body) to
 # $FAKE_GH_LOG, then ARGV-LEAK when an argument contains EDGEZERO__GITHUB__TOKEN
-# or a line of EDGEZERO__GITHUB__DEPLOY_KEY, and NO-AUTH when standard input is
-# not the token's Authorization header.
+# or a line of $FAKE_DEPLOY_KEY, the test's deploy key, NO-AUTH when standard
+# input is not the token's Authorization header, and DEPLOY-KEY-ENV when
+# EDGEZERO__GITHUB__DEPLOY_KEY is set in its environment.
 
 method=GET
 url=""
@@ -25,7 +26,7 @@ for argument in "$@"; do
   while IFS= read -r line; do
     line=${line%$'\r'}
     if [[ -n "$line" && "$argument" == *"$line"* ]]; then argv_leak=true; fi
-  done <<<"${EDGEZERO__GITHUB__DEPLOY_KEY:-}"
+  done <<<"${FAKE_DEPLOY_KEY:-}"
 done
 while (($#)); do
   case "$1" in
@@ -60,6 +61,9 @@ if [[ "$argv_leak" == true ]]; then
 fi
 if [[ "$auth" != "Authorization: Bearer ${EDGEZERO__GITHUB__TOKEN:-}" ]]; then
   printf 'NO-AUTH\n' >>"$FAKE_GH_LOG"
+fi
+if [[ -n "${EDGEZERO__GITHUB__DEPLOY_KEY+set}" ]]; then
+  printf 'DEPLOY-KEY-ENV\n' >>"$FAKE_GH_LOG"
 fi
 
 resource="${url#*://}"

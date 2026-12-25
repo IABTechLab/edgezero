@@ -65,7 +65,8 @@ set -euo pipefail
 #                               TEST_DIR, which is also RUNNER_TEMP, empty step
 #                               output and summary files at $TEST_DIR/output and
 #                               $TEST_DIR/summary, the GitHub settings above,
-#                               the ssh shim pointed at the copy's remote, and
+#                               the ssh shim pointed at the copy's remote,
+#                               DEPLOY_KEY as the shims' FAKE_DEPLOY_KEY, and
 #                               each NAME=value. BEFORE_PUSH becomes the git
 #                               shim's FAKE_GIT_BEFORE_PUSH. RUN_STATUS is the
 #                               exit status, and $TEST_DIR/run.log has the
@@ -298,6 +299,7 @@ run_script() {
     FAKE_SSH_LOG="$TEST_DIR/ssh.log" \
     FAKE_SSH_REMOTE="$FIXTURE/remote.git" \
     FAKE_SSH_EXPECTED_KEY="$EXPECTED_KEY" \
+    FAKE_DEPLOY_KEY="$DEPLOY_KEY" \
     FAKE_GH_DIR="$TEST_DIR/canned" \
     FAKE_GH_LOG="$TEST_DIR/gh.log" \
     RUNNER_TEMP="$TEST_DIR" \

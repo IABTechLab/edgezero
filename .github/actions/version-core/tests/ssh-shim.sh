@@ -7,7 +7,9 @@ set -euo pipefail
 # Each call appends to $FAKE_SSH_LOG, and never writes the key there:
 #   ssh <arguments>
 #   ARGV-LEAK                when an argument contains EDGEZERO__GITHUB__TOKEN or
-#                            a line of EDGEZERO__GITHUB__DEPLOY_KEY
+#                            a line of $FAKE_DEPLOY_KEY, the test's deploy key
+#   DEPLOY-KEY-ENV           when EDGEZERO__GITHUB__DEPLOY_KEY is set in its
+#                            environment
 #   KEY-FILE <path>          the -i file, or KEY-FILE missing
 #   KEY-MODE <mode>          its permissions as ls -l prints them
 #   KEY-CONTENT same|differs whether it is byte for byte $FAKE_SSH_EXPECTED_KEY
@@ -29,9 +31,10 @@ for argument in "$@"; do
   while IFS= read -r line; do
     line=${line%$'\r'}
     if [[ -n "$line" && "$argument" == *"$line"* ]]; then leak=true; fi
-  done <<<"${EDGEZERO__GITHUB__DEPLOY_KEY:-}"
+  done <<<"${FAKE_DEPLOY_KEY:-}"
 done
 if [[ "$leak" == true ]]; then printf 'ARGV-LEAK\n' >>"$log"; fi
+if [[ -n "${EDGEZERO__GITHUB__DEPLOY_KEY+set}" ]]; then printf 'DEPLOY-KEY-ENV\n' >>"$log"; fi
 
 key_file=""
 known_hosts=""

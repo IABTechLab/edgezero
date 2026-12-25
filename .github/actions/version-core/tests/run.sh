@@ -54,8 +54,7 @@ vc() {
 
 # vc_in <dir> <function> [args...]: vc from <dir>, with the fake curl and the
 # git and ssh shims first on PATH. The ssh shim reaches SSH_REMOTE, by default
-# the copy's remote, and the deploy key is EDGEZERO__GITHUB__DEPLOY_KEY when set,
-# else DEPLOY_KEY.
+# the copy's remote, and the shims flag DEPLOY_KEY in an argument.
 vc_in() {
   local dir="$1"
   shift
@@ -66,6 +65,7 @@ vc_in() {
     FAKE_SSH_LOG="$TEST_DIR/ssh.log" \
     FAKE_SSH_REMOTE="${SSH_REMOTE-$FIXTURE/remote.git}" \
     FAKE_SSH_EXPECTED_KEY="$EXPECTED_KEY" \
+    FAKE_DEPLOY_KEY="$DEPLOY_KEY" \
     FAKE_GH_DIR="$TEST_DIR/canned" \
     FAKE_GH_LOG="$TEST_DIR/gh.log" \
     RUNNER_TEMP="$TEST_DIR" \
@@ -73,7 +73,6 @@ vc_in() {
     EDGEZERO__GITHUB__API_URL='https://api.github.test' \
     EDGEZERO__GITHUB__REPOSITORY="$REPOSITORY" \
     EDGEZERO__GITHUB__TOKEN="$TOKEN" \
-    EDGEZERO__GITHUB__DEPLOY_KEY="${EDGEZERO__GITHUB__DEPLOY_KEY-$DEPLOY_KEY}" \
     bash -c 'source "$1"; shift; "$@"' _ "$LIB" "$@")
 }
 
@@ -476,7 +475,8 @@ test_unreadable_origin() {
     "$(vc_in "$WORK" eval 'if sha=$(vc_remote_ref_sha refs/heads/main); then echo "printed [$sha]"; else echo failed; fi' 2>/dev/null)"
   assert_fails_with "manifest_at_ref fails" "could not fetch main" vc_in "$WORK" vc_manifest_at_ref main
   SSH_REMOTE="$FIXTURE/missing.git" assert_fails_with "push_fast_forward fails on an error other than a moved branch" \
-    "could not push" vc_in "$WORK" vc_push_fast_forward "$KEY_FILE" "$KNOWN_HOSTS" HEAD refs/heads/main
+    "could not push HEAD to refs/heads/main on git@$SSH_HOST:$REPOSITORY.git" \
+    vc_in "$WORK" vc_push_fast_forward "$KEY_FILE" "$KNOWN_HOSTS" HEAD refs/heads/main
 }
 
 test_manifest_at_tag() {
@@ -635,8 +635,9 @@ test_init_deploy_key() {
   local masks="" line crlf
   while IFS= read -r line; do masks+="::add-mask::$line"$'\n'; done <<<"$DEPLOY_KEY"
   crlf="${DEPLOY_KEY//$'\n'/$'\r\n'}"$'\r\n\r\n\n'
-  local -a names=("without a final newline" "with one final newline" "with CRLF and extra final newlines")
-  local -a keys=("$DEPLOY_KEY" "$DEPLOY_KEY"$'\n' "$crlf")
+  local -a names=("without a final newline" "with one final newline" "with CRLF and no final newline"
+    "with CRLF and extra final newlines")
+  local -a keys=("$DEPLOY_KEY" "$DEPLOY_KEY"$'\n' "${DEPLOY_KEY//$'\n'/$'\r\n'}" "$crlf")
   local i
   for ((i = 0; i < ${#keys[@]}; i++)); do
     init_key "${keys[i]}"
@@ -656,6 +657,20 @@ test_init_deploy_key() {
     assert_equals "that value is not written" "" "$(cat "$TEST_DIR/key")"
   done
   assert_equals "no git command or request runs" "" "$(cat "$TEST_DIR/git.log" "$TEST_DIR/gh.log")"
+
+  # A git run before init_deploy_key sees the variable, which shows the shim
+  # would report it; a git run after it, from the same shell, does not.
+  : >"$TEST_DIR/key"
+  local left
+  # shellcheck disable=SC2016  # expands in the child shell
+  left=$(EDGEZERO__GITHUB__DEPLOY_KEY="$DEPLOY_KEY" KEY_PATH="$TEST_DIR/key" vc_in "$WORK" eval \
+    'git --version >/dev/null; vc_init_deploy_key "$KEY_PATH" >/dev/null; git --version >/dev/null
+    printf "%s" "${EDGEZERO__GITHUB__DEPLOY_KEY-unset}"' 2>&1)
+  assert_equals "init_deploy_key takes EDGEZERO__GITHUB__DEPLOY_KEY out of the shell's variables" unset "$left"
+  assert_equals "git sees EDGEZERO__GITHUB__DEPLOY_KEY before init_deploy_key and not after it" \
+    "--version GIT_CONFIG_KEY_0= GIT_SSH_COMMAND= GIT_SSH_VARIANT=
+DEPLOY-KEY-ENV
+--version GIT_CONFIG_KEY_0= GIT_SSH_COMMAND= GIT_SSH_VARIANT=" "$(cat "$TEST_DIR/git.log")"
 }
 
 test_write_known_hosts() {
@@ -689,9 +704,11 @@ test_set_workspace_version_credentials() {
   printf '#!/bin/sh\nenv | sed -n "s/^\\(EDGEZERO__GITHUB__[A-Z_]*\\)=.*/\\1/p" >>"%s"\nexec "%s" "$@"\n' \
     "$TEST_DIR/cargo-env" "$real_cargo" >"$spy/cargo"
   chmod +x "$spy/cargo"
-  PATH="$spy:$PATH" vc_in "$WORK" vc_run_set_workspace_version 0.2.0-dev >/dev/null 2>&1 || status=$?
+  PATH="$spy:$PATH" EDGEZERO__GITHUB__DEPLOY_KEY="$DEPLOY_KEY" \
+    vc_in "$WORK" vc_run_set_workspace_version 0.2.0-dev >/dev/null 2>&1 || status=$?
   assert_equals "the child sets the version" 0 "$status"
-  assert_succeeds "the child ran cargo" test -s "$TEST_DIR/cargo-env"
+  assert_succeeds "cargo saw the other EDGEZERO__GITHUB__ settings" \
+    grep -qx EDGEZERO__GITHUB__REPOSITORY "$TEST_DIR/cargo-env"
   assert_equals "cargo saw neither EDGEZERO__GITHUB__TOKEN nor EDGEZERO__GITHUB__DEPLOY_KEY" "" \
     "$(grep -E '^EDGEZERO__GITHUB__(TOKEN|DEPLOY_KEY)$' "$TEST_DIR/cargo-env" || true)"
 }
@@ -721,17 +738,22 @@ test_push_fast_forward() {
   new_fixture
   local other="$FIXTURE/other" moved hook="$FIXTURE/remote.git/hooks/pre-receive"
   commit_all "$WORK" "First change"
-  push_main
+  # A git command after the push in the same shell shows whether the push left
+  # GIT_SSH_COMMAND or GIT_SSH_VARIANT behind.
+  PUSH_STATUS=0
+  vc_in "$WORK" eval "vc_push_fast_forward $(printf '%q ' "$KEY_FILE" "$KNOWN_HOSTS")HEAD refs/heads/main &&
+    git rev-parse -q --verify HEAD >/dev/null" >"$TEST_DIR/stdout" 2>&1 || PUSH_STATUS=$?
   assert_equals "a push onto an unchanged branch returns 0" 0 "$PUSH_STATUS"
   assert_equals "main is the pushed commit" "$(git -C "$WORK" rev-parse HEAD)" "$(remote_sha refs/heads/main)"
   assert_equals "it pushes to git@<host>:<owner>/<repo>.git with GIT_SSH_VARIANT=ssh" \
-    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o GlobalKnownHostsFile=/dev/null GIT_SSH_VARIANT=ssh" \
+    "push --porcelain git@$SSH_HOST:$REPOSITORY.git HEAD:refs/heads/main GIT_CONFIG_KEY_0= GIT_SSH_COMMAND=ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=30 GIT_SSH_VARIANT=ssh" \
     "$(pushes)"
   assert_equals "ssh gets the options, the host and git-receive-pack for the repository" \
-    "ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o GlobalKnownHostsFile=/dev/null git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
+    "ssh -F /dev/null -i $KEY_FILE -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=30 git@$SSH_HOST git-receive-pack '$REPOSITORY.git'" \
     "$(grep '^ssh ' "$TEST_DIR/ssh.log")"
-  assert_equals "only the push has GIT_SSH_COMMAND or GIT_SSH_VARIANT" "" \
-    "$(grep -v '^push ' "$TEST_DIR/git.log" | grep -v ' GIT_SSH_COMMAND= GIT_SSH_VARIANT=$' || true)"
+  assert_equals "a git command after the push, in the same shell, has neither GIT_SSH_COMMAND nor GIT_SSH_VARIANT" \
+    "rev-parse -q --verify HEAD GIT_CONFIG_KEY_0= GIT_SSH_COMMAND= GIT_SSH_VARIANT=" \
+    "$(grep -v '^push ' "$TEST_DIR/git.log")"
   assert_equals "the push sets nothing in .git/config" "" \
     "$(git -C "$WORK" config --get-regexp '^(core\.sshcommand|ssh\.variant|remote\.)' | grep -v '^remote\.origin\.' || true)"
 
@@ -759,6 +781,8 @@ test_push_fast_forward() {
   push_main
   assert_equals "a push a pre-receive hook declines fails rather than returning 3" 1 "$PUSH_STATUS"
   assert_succeeds "it prints the hook's message" grep -qF "the ruleset declines this push" "$TEST_DIR/stdout"
+  assert_succeeds "it names the SSH URL it pushed to" \
+    grep -qF "could not push HEAD to refs/heads/main on git@$SSH_HOST:$REPOSITORY.git" "$TEST_DIR/stdout"
   assert_equals "main is unchanged" "$moved" "$(remote_sha refs/heads/main)"
 
   # Without the hook, and with the remote's own refusal to delete its HEAD

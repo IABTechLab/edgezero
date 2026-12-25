@@ -437,12 +437,14 @@ vc_ssh_host() {
   printf '%s\n' "$host"
 }
 
-# vc_init_deploy_key <key file>: checks EDGEZERO__GITHUB__DEPLOY_KEY without
-# printing it, masks each of its lines, then writes it to <key file> with mode
-# 600, without carriage returns and with exactly one final newline, which
-# OpenSSH needs. Run it before any git command.
+# vc_init_deploy_key <key file>: takes EDGEZERO__GITHUB__DEPLOY_KEY out of the
+# environment, so no process started after it sees the key, and checks the key
+# without printing it. It masks each of its lines, then writes it to <key file>
+# with mode 600, without carriage returns and with exactly one final newline,
+# which OpenSSH needs. Run it in the script's own shell, before any git command.
 vc_init_deploy_key() {
   local file="$1" key="${EDGEZERO__GITHUB__DEPLOY_KEY:-}" line found=false
+  unset EDGEZERO__GITHUB__DEPLOY_KEY
   key=${key//$'\r'/}
   # Process substitution keeps the key out of here-string temporary files.
   while IFS= read -r line; do
@@ -569,7 +571,7 @@ vc_push_fast_forward() {
   require_cmd ssh
   ssh_command="ssh -F /dev/null -i $(printf %q "$key_file") -o IdentitiesOnly=yes -o IdentityAgent=none"
   ssh_command+=" -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$(printf %q "$known_hosts")"
-  ssh_command+=" -o GlobalKnownHostsFile=/dev/null"
+  ssh_command+=" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=30"
   output=$(GIT_SSH_COMMAND="$ssh_command" GIT_SSH_VARIANT=ssh \
     git push --porcelain "git@$host:$repository.git" "$local_ref:$remote_ref" 2>&1) || status=$?
   if ((status == 0)); then
@@ -579,7 +581,7 @@ vc_push_fast_forward() {
     return 3
   fi
   printf '%s\n' "$output" >&2
-  fail "could not push $local_ref to $remote_ref on origin"
+  fail "could not push $local_ref to $remote_ref on git@$host:$repository.git"
 }
 
 # ── The tag check ─────────────────────────────────────────────────────────────
