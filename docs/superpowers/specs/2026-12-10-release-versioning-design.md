@@ -196,7 +196,7 @@ It leaves the changelog alone. The earlier revision cut the changelog here for a
 `finish-release` and `verify-release-tag` share one check in `version-core`. It takes the tag and the base branch, and fails with a message that names the tag and what is wrong:
 
 1. **Form.** The tag is `v` followed by a release or candidate version.
-2. **On the base branch.** The tag exists on the remote, and its commit is an ancestor of the base branch's tip.
+2. **On the base branch.** The tag exists on the remote as a lightweight tag, and its commit is an ancestor of the base branch's tip. For an annotated tag the remote names a tag object, not a commit, so the check refuses it and says that release and candidate tags must be lightweight. A failed compare request is reported as an API error, not as a tag off the branch.
 3. **Newest.** No remote release or candidate tag sorts above it.
 4. **Follows the previous tag.** With `P` the newest remote release or candidate tag other than this one, the tag's version is one of the next versions after `P`, or a candidate of one of them with the next `N` (see Versions and tags). When there is no `P`, any tag that passes steps 1 to 3 passes.
 
@@ -212,7 +212,7 @@ A tag that fails step 3 or 4 has no place in the sequence. The message says that
    - **Equal:** it adds `## [V] - <release-date>` below `## [Unreleased]`. The entries move into the new section, and `## [Unreleased]` is left empty. When the file has an `[Unreleased]: <base>/compare/<prev>...HEAD` definition, the cut rewrites it to `<base>/compare/vV...HEAD` and adds `[V]: <base>/compare/<prev>...vV` below it.
    - **Different:** a PR changed `[Unreleased]` after the tag was made. Some of its entries are then not in the release, and the action can't tell which. It makes no cut and records the problem for step 7.
 6. **Commit and push.** If steps 4 and 5 changed anything, it commits on the tip as `Finish v<V>`, as `git-user-name` and `git-user-email`, and pushes the commit to `refs/heads/<base-branch>` as a plain fast-forward. It never passes `--force` or `--force-with-lease`, because the App may bypass the rule that blocks non-fast-forward pushes. If the push is rejected because the branch moved, it goes back to step 3, at most three times.
-7. **Report.** It writes its outputs. If step 5 found a difference, the run then fails with a message. The message says to move the entries the tag shipped under `## [V] - <release-date>` in an ordinary PR. After that PR merges, a re-run passes. The version push of step 6 has already landed.
+7. **Report.** It writes its outputs. `commit` is the SHA of the `Finish` commit this run pushed, and is empty when the run pushed nothing. If step 5 found a difference, the run then fails with a message. The message says to move the entries the tag shipped under `## [V] - <release-date>` in an ordinary PR. After that PR merges, a re-run passes. The version push of step 6 has already landed.
 
 A re-run after success finds the version set and the heading present, and pushes nothing.
 
@@ -220,7 +220,7 @@ A re-run after success finds the version set and the heading present, and pushes
 
 ### `verify-release-tag`
 
-A tag-triggered job runs it as its first step. It runs the tag check and fails when the tag doesn't pass. It cannot undo a bad tag, but it stops a release built from one. A project that publishes from tags uses it so that a mistyped or off-branch tag builds nothing. EdgeZero publishes nothing from tags, and its finish run already makes the check, so EdgeZero's own workflow doesn't call it.
+A tag-triggered job runs it right after `actions/checkout` with `persist-credentials: false`, because the check reads tags from `origin`. It reads no `Cargo.toml`. It runs the tag check and fails when the tag doesn't pass. It cannot undo a bad tag, but it stops a release built from one. A project that publishes from tags uses it so that a mistyped or off-branch tag builds nothing. EdgeZero publishes nothing from tags, and its finish run already makes the check, so EdgeZero's own workflow doesn't call it.
 
 ### EdgeZero's workflow
 
@@ -314,7 +314,7 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
 - **Prerelease versions and version requirements.** A requirement like `"1.2"` doesn't match `1.1.1-dev` or `1.2.0-rc.1`. Cargo also checks a `version` key written next to `git` against the dependency's manifest, so `{ git = "...", tag = "v1.2.0", version = "1.2" }` fails to resolve (decision 2). Every internal dependency is a path dependency with no version requirement. The documentation shows pins without a `version` key.
 - **One release at a time.** A concurrency group keeps one pending run and cancels an older pending run when a new one arrives. Two tags published within a minute can lose the first tag's finish run. If the cancelled run was a release's, its changelog section is cut together with the next one's. The release guide says to wait for the Release run to finish before publishing the next tag. GitHub's `queue: max` would keep every pending run, but the pinned actionlint 1.7.7 rejects that key.
 - **`[Unreleased]` changed after the tag.** Step 5 of `finish-release` then makes no cut, and the run fails after the version push. The fix is a PR that moves the tag's entries by hand.
-- **A wrong tag stays until an admin deletes it.** A tag that fails the check moves nothing. While it is the newest tag, though, every later tag fails step 3. The fix is that an admin deletes the wrong tag and its GitHub release, which the ruleset allows only them, and the maintainer publishes the right tag.
+- **A wrong tag stays until an admin deletes it.** A tag that fails the check moves nothing. While it is the newest tag, though, every tag that sorts below it fails step 3, and a tag above it passes only if it is one of the next versions after the wrong tag. The fix is that an admin deletes the wrong tag and its GitHub release, which the ruleset allows only them, and the maintainer publishes the right tag.
 - **Choosing the size is a person's job.** `patch` is right only when `[Unreleased]` lists fixes alone. A patch release comes from `main`, so it ships everything merged since the last tag. The check confirms that a tag is one of the next versions, not that it is the right one (see Follow-ups).
 - **After a candidate, `main` sorts above the coming release.** After `v1.5.0-rc.1`, `main` says `1.5.1-dev`, which semver orders above `1.5.0`. The release of `1.5.0` then changes only the changelog.
 - **`v1.0.0`, `v1.0.1` and `v1.1.0` keep saying `0.1.0`.** No check reads them except as the previous tag in step 4 of the tag check.
@@ -332,7 +332,7 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
 ## Verification
 
 - Action tests run with no network, against a path-only fixture workspace and a bare git remote, with `curl` faked. They reuse the shared assertion helpers, fixtures and fake `curl` that #585 added. They are registered in `.github/actions/deploy-core/tests/run.sh`, in the public-surface test and in the environment-scrub test, like the other actions.
-- The tag check is tested for each rule: a malformed tag, a tag off the base branch, a tag below the newest, a skipped version such as `v1.3.0` after `v1.1.0`, a skipped candidate number, the first tag of a repository, and each accepted next version.
+- The tag check is tested for each rule: a malformed tag, an annotated tag, a tag off the base branch, a failed compare request, a tag below the newest, a skipped version such as `v1.3.0` after `v1.1.0`, a skipped candidate number, the first tag of a repository, and each accepted next version.
 - `finish-release` is tested for a release, a candidate, the release after a candidate, a re-run, a base branch that moved before the push, a changed `[Unreleased]`, and a trigger from another ref. A test checks that no push it makes carries a force flag.
 - Workflows, on a fork with its own test App, a `release` environment, a copy of the `main` ruleset's rules with the App as bypass actor, and the tag ruleset:
   - publishing a release from the Releases page starts `start`, which starts `finish` on `main`. `main` gets one `Finish vX.Y.Z` commit with `X.Y.(Z+1)-dev` and the `[X.Y.Z]` section, pushed by the App, and `main`'s CI runs on it.
