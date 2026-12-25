@@ -574,7 +574,7 @@ test_init_credentials_unreadable_config() {
 }
 
 test_remote_ref_sha_full_name() {
-  section "remote_ref_sha requires a full ref name"
+  section "remote_ref_sha requires a full ref name and prints nothing for an absent ref"
   new_fixture
   assert_fails_with "remote_ref_sha requires a full ref name" "full ref name" \
     vc_in "$WORK" vc_remote_ref_sha main
@@ -709,6 +709,13 @@ test_check_tag_compare_error() {
   tag_remote v1.1.0
   check_tag_fails "a 404 compare fails as an API error" v1.1.0 "GitHub API GET compare/" "returned 404"
   assert_equals "it does not say the tag is off main" "" "$(grep -F 'not on main' <<<"$CHECK_OUTPUT" || true)"
+
+  serve GET "repos/$REPOSITORY/compare/$(remote_sha refs/tags/v1.1.0)...$(remote_sha refs/heads/main)" 422 \
+    '{"message":"Validation Failed","errors":[{"message":"No common ancestor"}]}'
+  check_tag_fails "a 422 compare names GitHub's messages" v1.1.0 \
+    "GitHub API GET compare/" "returned 422: Validation Failed: No common ancestor"
+  assert_equals "a 422 does not say the tag is off main" "" \
+    "$(grep -F 'not on main' <<<"$CHECK_OUTPUT" || true)"
 }
 
 test_check_tag_each_next() {
