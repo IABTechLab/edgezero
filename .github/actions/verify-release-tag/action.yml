@@ -1,19 +1,36 @@
 name: EdgeZero verify release tag
-description: Fail unless a tag is a release or candidate tag and the checked-out workspace version equals it.
+description: Fail unless a tag is a release or candidate tag on the base branch that follows the newest other tag. It needs a checkout of the repository made with persist-credentials false.
 
 inputs:
   tag:
-    description: The pushed tag, v followed by a release or candidate version.
+    description: The pushed tag, v followed by X.Y.Z or X.Y.Z-rc.N.
     required: false
     default: ${{ github.ref_name }}
+  github-token:
+    description: Token that can read the repository.
+    required: false
+    default: ${{ github.token }}
+  base-branch:
+    description: Branch every release and candidate comes from.
+    required: false
+    default: main
+outputs:
+  version:
+    description: The tag's version, without the v.
+    value: ${{ steps.verify.outputs.version }}
 
 runs:
   using: composite
   steps:
     - name: Verify release tag
+      id: verify
       shell: bash
       env:
         EDGEZERO__VERSION__TAG: ${{ inputs.tag }}
+        EDGEZERO__VERSION__BASE_BRANCH: ${{ inputs.base-branch }}
+        EDGEZERO__GITHUB__API_URL: ${{ github.api_url }}
+        EDGEZERO__GITHUB__REPOSITORY: ${{ github.repository }}
+        EDGEZERO__GITHUB__TOKEN: ${{ inputs.github-token }}
         BASH_ENV: ""
         ENV: ""
         FASTLY_API_TOKEN: ""

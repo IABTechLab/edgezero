@@ -2327,7 +2327,10 @@ EOF
 
   assert_equals "verify-release-tag public surface" "$(
     cat <<'EOF'
+in base-branch false main
+in github-token false ${{ github.token }}
 in tag false ${{ github.ref_name }}
+out version
 EOF
   )" "$(parse_action_surface "$ACTIONS_DIR/verify-release-tag/action.yml")"
 }

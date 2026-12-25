@@ -157,13 +157,13 @@ set -euo pipefail
 #                               succeeds when $TEST_DIR/git.log, the git shim's
 #                               log, has a <command> call and each one carries
 #                               http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0
-#   assert_token_hygiene <clone>
+#   assert_token_hygiene <clone> [command...]
 #                               after a run from <clone>, neither log has the
 #                               token in an argument, its .git/config has no
-#                               header or token, ls-remote, fetch and push each
-#                               carried the scoped header, and run.log has the
-#                               token and the header value only on their
-#                               ::add-mask:: lines
+#                               header or token, each git command, by default
+#                               ls-remote, fetch and push, carried the scoped
+#                               header, and run.log has the token and the header
+#                               value only on their ::add-mask:: lines
 #   cap_link <ref>              the last line of a text capped with a link to the
 #                               changelog at <ref>
 #   assert_sent_at_cap <METHOD> <url-path-and-query> <text>
@@ -574,6 +574,8 @@ logged_with_scoped_key() {
 
 assert_token_hygiene() {
   local clone="$1" command
+  shift
+  (($# > 0)) || set -- ls-remote fetch push
   assert_equals "the token stays out of arguments and .git/config: no ARGV-LEAK in the git log" "" \
     "$(grep -x ARGV-LEAK "$TEST_DIR/git.log" || true)"
   assert_equals "the fake curl log has no ARGV-LEAK or NO-AUTH" "" \
@@ -582,7 +584,7 @@ assert_token_hygiene() {
     "$(git -C "$clone" config --get-regexp extraheader || true)"
   assert_fails "the token is not in .git/config" \
     grep -qF -e "$TOKEN" -e "$ENCODED_TOKEN" "$clone/.git/config"
-  for command in ls-remote fetch push; do
+  for command in "$@"; do
     assert_succeeds "$command carries http.$SERVER_URL/.extraheader as GIT_CONFIG_KEY_0" \
       logged_with_scoped_key "$command"
   done
