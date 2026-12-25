@@ -16,6 +16,9 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../version-core/scripts/version-lib.sh
 source "$SCRIPT_DIR/../../version-core/scripts/version-lib.sh"
+# No command this script starts may inherit the deploy key. vc_init_deploy_key
+# reads it from the shell and then unsets it.
+export -n EDGEZERO__GITHUB__DEPLOY_KEY
 
 tag="${EDGEZERO__VERSION__TAG:-}"
 base="${EDGEZERO__VERSION__BASE_BRANCH:-main}"
@@ -56,6 +59,14 @@ checkout=$(canonical_path .) || exit
 real_temp_dir=$(canonical_path "$temp_dir") || exit
 if is_under "$checkout" "$real_temp_dir"; then
   fail "the temporary directory $real_temp_dir is inside the checkout $checkout; set RUNNER_TEMP to a directory outside it"
+fi
+# A run started below the checkout's root fails the clean-root check only after
+# the key is written, so GITHUB_WORKSPACE, which holds the checkout, is checked too.
+if [[ -n "${GITHUB_WORKSPACE:-}" ]]; then
+  workspace=$(canonical_path "$GITHUB_WORKSPACE") || exit
+  if is_under "$workspace" "$real_temp_dir"; then
+    fail "the temporary directory $real_temp_dir is inside the workspace $workspace; set RUNNER_TEMP to a directory outside it"
+  fi
 fi
 key_file=$(mktemp "$temp_dir/edgezero-deploy-key.XXXXXX") || fail "could not create a file for the deploy key"
 known_hosts=$(mktemp "$temp_dir/edgezero-known-hosts.XXXXXX") || fail "could not create a file for the known hosts"

@@ -406,6 +406,15 @@ test_temp_dir() {
     "is inside the checkout" "set RUNNER_TEMP to a directory outside it"
   assert_no_remote_access "a TMPDIR inside the checkout"
   assert_equals "nothing is left in the checkout" "" "$(tree_status "$FIXTURE/inside")"
+  new_clone sub
+  mkdir "$FIXTURE/sub/nested"
+  reset_logs
+  run_finish_release "$FIXTURE/sub/nested" v1.1.0 RUNNER_TEMP= TMPDIR="$FIXTURE/sub" GITHUB_WORKSPACE="$FIXTURE/sub"
+  assert_run_fails "a TMPDIR in GITHUB_WORKSPACE, from a subdirectory of it, fails" \
+    "is inside the workspace" "set RUNNER_TEMP to a directory outside it"
+  assert_no_remote_access "a TMPDIR in GITHUB_WORKSPACE, from a subdirectory of it"
+  assert_equals "no file is left in the workspace" "" \
+    "$(find "$FIXTURE/sub" -name 'edgezero-*' -print)"
 }
 
 test_bad_tag() {
@@ -453,8 +462,23 @@ test_deploy_key() {
   section "the deploy key leaves the environment and reaches only the push's ssh, through a private file in RUNNER_TEMP"
   copy_fixture
   publish v1.1.0
-  finish clone v1.1.0
+  # Logging wrappers for the commands the script starts before it reads the key.
+  local probe="$TEST_DIR/probe" tool real
+  mkdir -p "$probe"
+  : >"$TEST_DIR/probe.log"
+  for tool in date mktemp realpath; do
+    real=$(command -v "$tool")
+    # shellcheck disable=SC2016 # the wrapper expands these when it runs
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" %q >>%q\nif [[ -n "${EDGEZERO__GITHUB__DEPLOY_KEY+set}" ]]; then printf "%%s DEPLOY-KEY-ENV\\n" %q >>%q; fi\nexec %q "$@"\n' \
+      "$tool" "$TEST_DIR/probe.log" "$tool" "$TEST_DIR/probe.log" "$real" >"$probe/$tool"
+    chmod +x "$probe/$tool"
+  done
+  finish clone v1.1.0 PATH="$probe:$BIN:$PATH"
   assert_run_succeeds "the run succeeds"
+  assert_succeeds "mktemp and realpath ran" grep -qx -e mktemp "$TEST_DIR/probe.log"
+  assert_succeeds "realpath ran" grep -qx -e realpath "$TEST_DIR/probe.log"
+  assert_equals "no command the run started before reading the key has it in its environment" "" \
+    "$(grep 'DEPLOY-KEY-ENV' "$TEST_DIR/probe.log" || true)"
   local key_path known_path masks="" line
   key_path=$(key_file_used)
   known_path=$(ssh_option UserKnownHostsFile)
