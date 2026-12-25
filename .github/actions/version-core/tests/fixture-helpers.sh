@@ -7,9 +7,9 @@ set -euo pipefail
 # SCRIPT, the action script under test.
 #
 # Constants: TOKEN and ENCODED_TOKEN, the base64 header value git sends for it;
-# REPOSITORY, SERVER_URL, API_URL, PULLS, RELEASES and PR_URL, the GitHub the
-# fakes stand for; RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the
-# fixture changelog's one [Unreleased] entry; REAL_GIT, the git the shim runs.
+# REPOSITORY, SERVER_URL and API_URL, the GitHub the fakes stand for;
+# RELEASE_DATE, the date of every changelog cut; FIRST_ENTRY, the fixture
+# changelog's one [Unreleased] entry; REAL_GIT, the git the shim runs.
 #
 # The runner
 #   setup_runner <name>         sets WORK_DIR, a scratch directory named after
@@ -35,26 +35,14 @@ set -euo pipefail
 #                               the copy's remote
 #   commit_all <repo> <message> commits every change, even none, with the
 #                               fixture's identity and a fixed date
-#   merge_all <repo> <commit>   merges <commit> into <repo>'s HEAD in a merge
-#                               commit, with commit_all's identity a second later
-#   squash_merge <branch> <message>
-#                               WORK's main moves to the remote's main, takes
-#                               <branch> from the remote as one commit titled
-#                               <message> and is pushed, as a squash merge on
-#                               GitHub; MERGED_FROM is main's tip before it
 #   commit_version <repo> <version> <message>
 #                               sets the workspace version in <repo> with
-#                               SET_VERSION, cuts the changelog on RELEASE_DATE
-#                               for a release version, and commit_all
+#                               SET_VERSION and commit_all
 #   set_main_version <version>  pushes a commit from WORK that sets main's
 #                               workspace version; counts a failure
 #   replace_line <file> <old> <new>
 #                               replaces the first line equal to <old>; a \n in
 #                               <new> starts another line; fails on no match
-#   push_entries <bytes>        replaces FIRST_ENTRY in WORK's changelog with
-#                               ASCII entries that come to <bytes> bytes, at
-#                               least 3, joined by newlines, and pushes that
-#                               commit to main
 #   tree_status <repo>          the porcelain status, untracked files included
 #   shallow_clone <name>        clones the copy's remote into $FIXTURE/<name>
 #                               with --depth 1 and no tags
@@ -95,22 +83,6 @@ set -euo pipefail
 # The fake GitHub, after copy_fixture
 #   serve <METHOD> <url-path-and-query> <status> [body]
 #                               the fake curl's answer
-#   serve_once <METHOD> <url-path-and-query> <status> [body]
-#                               like serve, but for the next such request only
-#   serve_later <METHOD> <url-path-and-query> <status> [body]
-#                               like serve, but the answer only takes effect when
-#                               the command swap_answers prints runs, for
-#                               example as BEFORE_PUSH
-#   swap_answers                prints that command
-#   pr_lookup <branch>          the pulls query that finds an open PR from
-#                               <branch>
-#   serve_new_pr_from <branch>  no PR is open from <branch>, and opening one
-#                               gives PR 9
-#   serve_open_pr_from <branch> <number>
-#                               PR <number> is open from <branch>, and its body
-#                               can be written
-#   serve_release <tag>         no GitHub release exists for <tag>, and creating
-#                               one succeeds
 #   serve_compare <tag> <status> [branch]
 #                               GET compare/<tag's commit>...<branch's tip>,
 #                               with both read from the copy's remote now,
@@ -122,18 +94,6 @@ set -euo pipefail
 #   requests <METHOD> [url-path]
 #                               the logged requests whose URL starts with
 #                               <url-path>
-#   request_json <METHOD> <url-path-and-query>
-#                               the JSON sent with each request to exactly that
-#                               URL
-#   request_bodies <METHOD> <url-path-and-query>
-#                               the .body of each of those
-#   request_body_bytes <METHOD> <url-path-and-query>
-#                               the size in bytes of the .body sent with the
-#                               one request to exactly that URL
-#   pull_json <number> <head ref> [head repository] [base]
-#                               a pull request in the shape GitHub returns, at
-#                               $PR_URL/<number>, from REPOSITORY into main by
-#                               default
 #
 # The copy's remote
 #   remote <git arguments...>   git in the copy's bare remote
@@ -164,16 +124,6 @@ set -euo pipefail
 #                               ls-remote, fetch and push, carried the scoped
 #                               header, and run.log has the token and the header
 #                               value only on their ::add-mask:: lines
-#   cap_link <ref>              the last line of a text capped with a link to the
-#                               changelog at <ref>
-#   assert_sent_at_cap <METHOD> <url-path-and-query> <text>
-#                               the .body sent with the one request to exactly
-#                               that URL is 60000 bytes and equals <text>
-#   assert_sent_capped <METHOD> <url-path-and-query> <text> <ref>
-#                               that .body is at most 60000 bytes and more than
-#                               59000, ends with a blank line and cap_link <ref>,
-#                               and before them is the start of <text>, cut at
-#                               the end of a line
 #   assert_version_wiring <action.yml> <script> <expected>
 #                               the action's EDGEZERO__VERSION__ variables and
 #                               their values, one "NAME value" per line, equal
@@ -192,10 +142,6 @@ readonly ENCODED_TOKEN='eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbi05ZjJj'
 readonly REPOSITORY='example/application'
 readonly SERVER_URL='https://github.example'
 readonly API_URL='https://api.github.test'
-readonly PULLS='repos/example/application/pulls'
-# shellcheck disable=SC2034  # for the runners
-readonly RELEASES='repos/example/application/releases'
-readonly PR_URL='https://github.example/example/application/pull'
 # shellcheck disable=SC2034  # for the runners
 readonly FIRST_ENTRY='- Add the example entry.'
 # Not readonly: a runner can override it for one call.
@@ -204,7 +150,6 @@ TEST_DIR=""
 FIXTURE=""
 WORK=""
 RUN_STATUS=0
-MERGED_FROM=""
 
 # ---------------------------------------------------------------------------
 # The runner
@@ -264,28 +209,8 @@ commit_all() {
     -c commit.gpgsign=false commit -q --allow-empty -m "$2"
 }
 
-merge_all() {
-  GIT_AUTHOR_DATE=2000-01-01T00:00:02Z GIT_COMMITTER_DATE=2000-01-01T00:00:02Z \
-    git -C "$1" -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.com \
-    -c commit.gpgsign=false merge -q --no-ff --no-edit "$2" >/dev/null
-}
-
-squash_merge() {
-  git -C "$WORK" fetch -q origin main
-  git -C "$WORK" checkout -q main
-  git -C "$WORK" reset -q --hard FETCH_HEAD
-  # shellcheck disable=SC2034  # for the runners
-  MERGED_FROM=$(git -C "$WORK" rev-parse HEAD)
-  git -C "$WORK" fetch -q origin "refs/heads/$1"
-  git -C "$WORK" merge -q --squash FETCH_HEAD >/dev/null
-  commit_all "$WORK" "$2"
-  git -C "$WORK" push -q origin main
-}
-
 commit_version() {
-  (cd -- "$1" && "$SET_VERSION" "$2" &&
-    bash -c 'source "$1"; ! vc_is_release_version "$2" || vc_cut_changelog CHANGELOG.md "$2" "$3"' \
-      _ "$LIB" "$2" "$RELEASE_DATE") &&
+  (cd -- "$1" && "$SET_VERSION" "$2") &&
     commit_all "$1" "$3"
 }
 
@@ -303,26 +228,6 @@ replace_line() {
     { print }
     END { exit (done ? 0 : 1) }' "$1" >"$1.edited"
   mv -- "$1.edited" "$1"
-}
-
-# Each entry but the last is 99 bytes, and the last takes the rest, 3 to 102.
-push_entries() {
-  local changelog="$WORK/CHANGELOG.md"
-  awk -v total="$1" -v entry="$FIRST_ENTRY" '
-    !done && $0 == entry {
-      pad = "x"
-      while (length(pad) < 128) pad = pad pad
-      lines = int((total - 3) / 100)
-      for (i = 1; i <= lines; i++) print substr(sprintf("- Entry %06d %s", i, pad), 1, 99)
-      print substr(sprintf("- Entry %06d %s", lines + 1, pad), 1, total - 100 * lines)
-      done = 1
-      next
-    }
-    { print }
-    END { exit (done ? 0 : 1) }' "$changelog" >"$changelog.filled"
-  mv -- "$changelog.filled" "$changelog"
-  commit_all "$WORK" "Add many entries"
-  git -C "$WORK" push -q origin main
 }
 
 tree_status() {
@@ -442,37 +347,6 @@ serve() {
   fake_github_response "$TEST_DIR/canned" "$@"
 }
 
-serve_once() {
-  fake_github_response "$TEST_DIR/canned/once" "$@"
-}
-
-serve_later() {
-  fake_github_response "$TEST_DIR/later" "$@"
-}
-
-swap_answers() {
-  printf "cp -R '%s/later/.' '%s/canned/'" "$TEST_DIR" "$TEST_DIR"
-}
-
-pr_lookup() {
-  printf '%s?state=open&head=%s:%s' "$PULLS" "${REPOSITORY%%/*}" "$1"
-}
-
-serve_new_pr_from() {
-  serve GET "$(pr_lookup "$1")" 200 '[]'
-  serve POST "$PULLS" 201 "$(pull_json 9 "$1")"
-}
-
-serve_open_pr_from() {
-  serve GET "$(pr_lookup "$1")" 200 "[$(pull_json "$2" "$1")]"
-  serve PATCH "$PULLS/$2" 200 "$(pull_json "$2" "$1")"
-}
-
-serve_release() {
-  serve GET "$RELEASES/tags/$1" 404 '{"message":"Not Found"}'
-  serve POST "$RELEASES" 201 '{"id":1}'
-}
-
 serve_compare() {
   local commit tip
   commit=$(remote rev-parse --verify "refs/tags/$1^{commit}")
@@ -491,25 +365,6 @@ publish() {
 
 requests() {
   awk -v prefix="$1 $API_URL/${2-}" 'index($0, prefix) == 1' "$TEST_DIR/gh.log"
-}
-
-request_json() {
-  awk -v prefix="$1 $API_URL/$2 " 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1) }' \
-    "$TEST_DIR/gh.log"
-}
-
-request_bodies() {
-  request_json "$@" | jq -r '.body'
-}
-
-request_body_bytes() {
-  request_json "$@" | jq -j '.body' | LC_ALL=C wc -c | tr -d ' '
-}
-
-pull_json() {
-  jq -nc --argjson number "$1" --arg ref "$2" --arg repository "${3:-$REPOSITORY}" --arg base "${4:-main}" \
-    --arg url "$PR_URL/$1" \
-    '{number: $number, html_url: $url, head: {ref: $ref, repo: {full_name: $repository}}, base: {ref: $base}}'
 }
 
 # ---------------------------------------------------------------------------
@@ -591,28 +446,6 @@ assert_token_hygiene() {
   assert_equals "run.log has the token and its header value only on their ::add-mask:: lines" \
     "::add-mask::$TOKEN"$'\n'"::add-mask::$ENCODED_TOKEN" \
     "$(grep -F -e "$TOKEN" -e "$ENCODED_TOKEN" "$TEST_DIR/run.log" || true)"
-}
-
-cap_link() {
-  printf 'The section continues in the changelog: %s/%s/blob/%s/CHANGELOG.md\n' "$SERVER_URL" "$REPOSITORY" "$1"
-}
-
-assert_sent_at_cap() {
-  assert_equals "the text sent is 60000 bytes" 60000 "$(request_body_bytes "$1" "$2")"
-  assert_equals "the text sent is the whole text" "$3" "$(request_bodies "$1" "$2")"
-}
-
-assert_sent_capped() {
-  local size sent kept link
-  link=$(cap_link "$4")
-  size=$(request_body_bytes "$1" "$2")
-  assert_succeeds "the text sent is at most 60000 bytes ($size)" test "$size" -le 60000
-  assert_succeeds "the text sent is more than 59000 bytes ($size)" test "$size" -gt 59000
-  sent=$(request_bodies "$1" "$2")
-  kept=${sent%$'\n\n'"$link"}
-  assert_equals "it ends with a blank line and the link" "$sent" "$kept"$'\n\n'"$link"
-  assert_succeeds "before them is the start of the full text, cut at the end of a line" \
-    test "${3:0:$((${#kept} + 1))}" == "$kept"$'\n'
 }
 
 assert_version_wiring() {

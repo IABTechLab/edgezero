@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Sourced library for the release version actions: version patterns and order,
 # the workspace version and its lockfiles, the changelog cut, remote git access
-# with a scoped credential header, pull request lookups and the tag check.
+# with a scoped credential header, the tag check and setting the version.
 # Sourcing it only defines functions, sets VERSION_CORE_DIR and sources
 # deploy-core's common.sh; each function checks for the commands it needs.
 #
@@ -19,7 +19,7 @@ source "$VERSION_CORE_DIR/../../deploy-core/scripts/common.sh"
 readonly VC_RELEASE_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 readonly VC_DEV_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev$'
 readonly VC_CANDIDATE_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.([1-9][0-9]*)$'
-# A base branch name also goes into a GitHub API query.
+# The form a base branch name must have.
 # shellcheck disable=SC2034  # the action scripts validate their input with it
 readonly VC_BRANCH_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
 # The default author of the commits the actions make: GitHub's Actions bot.
@@ -27,10 +27,6 @@ readonly VC_BRANCH_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
 readonly VC_DEFAULT_GIT_USER_NAME='github-actions[bot]'
 # shellcheck disable=SC2034  # the action scripts take them as their defaults
 readonly VC_DEFAULT_GIT_USER_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
-# Tool reports, not GitHub's documentation, put GitHub's limits at about 65536
-# characters for a pull request body and about 125000 for release notes, so
-# the actions cap both below the smaller one.
-readonly VC_BODY_LIMIT=60000
 readonly VC_UNRELEASED_LINK_PATTERN='^\[Unreleased\]:[[:space:]]*([^[:space:]]+)/compare/([^[:space:]]+)\.\.\.HEAD[[:space:]]*$'
 
 # ── Versions ──────────────────────────────────────────────────────────────────
@@ -440,45 +436,8 @@ vc_remote_version_tags() {
   done <<<"$refs"
 }
 
-vc_newest_release_tag() {
-  local versions version newest=""
-  versions=$(vc_remote_version_tags) || exit
-  while IFS= read -r version; do
-    vc_is_release_version "$version" || continue
-    if [[ -z "$newest" ]] || vc_version_gt "$version" "$newest"; then
-      newest=$version
-    fi
-  done <<<"$versions"
-  if [[ -n "$newest" ]]; then printf '%s\n' "$newest"; fi
-}
-
-vc_newest_tag() {
-  local versions version newest=""
-  versions=$(vc_remote_version_tags) || exit
-  while IFS= read -r version; do
-    [[ -n "$version" ]] || continue
-    if [[ -z "$newest" ]] || vc_semver_gt "$version" "$newest"; then
-      newest=$version
-    fi
-  done <<<"$versions"
-  if [[ -n "$newest" ]]; then printf '%s\n' "$newest"; fi
-}
-
-vc_next_candidate_number() {
-  local core="$1" versions version number highest=0
-  vc_is_release_version "$core" || fail "'$core' is not a release version"
-  versions=$(vc_remote_version_tags) || exit
-  while IFS= read -r version; do
-    [[ "$version" == "$core"-rc.* ]] || continue
-    number=$((10#${version##*.}))
-    if ((number > highest)); then highest=$number; fi
-  done <<<"$versions"
-  printf '%s\n' "$((highest + 1))"
-}
-
 # vc_remote_ref_sha <ref> takes a full ref name such as refs/heads/main. A short
-# name would match nothing below and read as an absent ref, which a lease treats
-# as "must not exist".
+# name would match nothing below and read as an absent ref.
 vc_remote_ref_sha() {
   local ref="$1" refs
   [[ "$ref" == refs/* ]] || fail "remote_ref_sha needs a full ref name such as refs/heads/main, not '$ref'"
@@ -534,42 +493,6 @@ vc_branch_tip_version() {
   printf '%s %s\n' "$sha" "$version"
 }
 
-# `git rev-list --parents` shows no parent for a commit fetched with --depth 1,
-# but the commit object still names them.
-vc_commit_parents() {
-  local commit
-  commit=$(git cat-file commit "$1") || fail "could not read commit $1"
-  # The header ends at the first blank line; the message may say anything.
-  awk '/^$/ { body = 1 } !body && /^parent / { print $2 }' <<<"$commit"
-}
-
-vc_push_lease() {
-  local local_ref="$1" remote_ref="$2" expected_sha="$3" output status=0
-  output=$(vc_git push --porcelain --force-with-lease="$remote_ref:$expected_sha" \
-    origin "$local_ref:$remote_ref" 2>&1) || status=$?
-  if ((status == 0)); then
-    return 0
-  fi
-  if grep -qE '^!.*\[rejected\] \(stale info\)$' <<<"$output"; then
-    return 3
-  fi
-  printf '%s\n' "$output" >&2
-  fail "could not push $local_ref to $remote_ref on origin"
-}
-
-# vc_push_or_recover <branch> <recorded SHA> <recover>: pushes HEAD to <branch>
-# with the lease on <recorded SHA>. When the lease rejects the push, it runs
-# <recover> with what happened. <recover> runs in this shell and must exit.
-vc_push_or_recover() {
-  local branch="$1" recorded="$2" recover="$3" status=0
-  vc_push_lease HEAD "refs/heads/$branch" "$recorded" || status=$?
-  case "$status" in
-    0) ;;
-    3) "$recover" "the push to $branch was rejected" ;;
-    *) exit "$status" ;;
-  esac
-}
-
 # vc_push_fast_forward <local ref> <remote ref>: pushes without any force, so a
 # token that may bypass the rule against non-fast-forward pushes still cannot
 # rewrite <remote ref>. Returns 3, printing nothing, when <remote ref> moved
@@ -589,7 +512,7 @@ vc_push_fast_forward() {
   fail "could not push $local_ref to $remote_ref on origin"
 }
 
-# ── Pull requests ─────────────────────────────────────────────────────────────
+# ── The tag check ─────────────────────────────────────────────────────────────
 
 # vc_require_api_success <status> <request> [response]: stops unless a
 # github_api status is 0. github_api has already reported every status except 4
@@ -606,142 +529,6 @@ vc_require_api_success() {
     *) exit "$status" ;;
   esac
 }
-
-# vc_find_open_pr <branch> <base>: prints "<number> <url>" of the open PR from
-# <branch> of this repository into <base>, or nothing.
-vc_find_open_pr() {
-  local branch="$1" base="$2" repository="${EDGEZERO__GITHUB__REPOSITORY:-}" response status=0
-  require_cmd jq
-  # GitHub ignores a head filter without the owner and returns every open PR.
-  response=$(github_api GET "pulls?state=open&head=${repository%%/*}:$branch") || status=$?
-  vc_require_api_success "$status" "GET pulls" "$response"
-  jq -r --arg ref "$branch" --arg repository "$repository" --arg base "$base" '
-    map(select(.head.ref == $ref and .head.repo.full_name == $repository and .base.ref == $base))
-    | .[0] // empty
-    | "\(.number) \(.html_url)"' <<<"$response" ||
-    fail "GitHub API GET pulls returned a malformed response"
-}
-
-vc_list_release_prs() {
-  local base="$1" repository="${EDGEZERO__GITHUB__REPOSITORY:-}" page=1 response status count
-  require_cmd jq
-  while :; do
-    status=0
-    response=$(github_api GET "pulls?state=open&base=$base&per_page=100&page=$page") || status=$?
-    vc_require_api_success "$status" "GET pulls" "$response"
-    jq -r --arg repository "$repository" '
-      .[]
-      | select(.head.repo.full_name == $repository and (.head.ref | startswith("release/v")))
-      | "\(.number) \(.head.ref) \(.html_url)"' <<<"$response" ||
-      fail "GitHub API GET pulls returned a malformed response"
-    count=$(jq 'length' <<<"$response") || fail "GitHub API GET pulls returned a malformed response"
-    if ((count < 100)); then
-      return 0
-    fi
-    page=$((page + 1))
-  done
-}
-
-# vc_api_json_request <what> <method> <path> <jq filter> [jq arguments...]:
-# github_api <method> <path> with the JSON that <jq filter> builds from the text
-# on standard input, which the filter reads as `.`. The text reaches jq on
-# standard input, so a long changelog section is never a single oversized
-# argument. <what> names the request in its own failures. It prints the
-# response and returns github_api's status: 0, 4 for 404 or 5 for 422. Any
-# other status means an ::error:: is already printed and the caller must stop
-# with that status, as vc_require_api_success does.
-vc_api_json_request() {
-  local what="$1" method="$2" path="$3" filter="$4" request status=0
-  shift 4
-  require_cmd jq
-  request=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-github-request.XXXXXX") ||
-    fail "could not create a file for $what"
-  if ! jq -Rsc "$@" "$filter" >"$request"; then
-    rm -f -- "$request"
-    fail "could not build $what"
-  fi
-  # A subshell, so github_api's own failure still reaches the cleanup below.
-  (github_api "$method" "$path" "$request") || status=$?
-  rm -f -- "$request"
-  return "$status"
-}
-
-# vc_cap_body <ref> <changelog>: prints the text on standard input unchanged
-# when it is at most VC_BODY_LIMIT bytes. A longer text is cut after the last
-# whole line that leaves room for a blank line and a line that links
-# <changelog> at <ref> on GitHub for the rest, so the result never exceeds the
-# limit and is the same for the same text. Bytes are counted with wc -c under
-# LC_ALL=C, because ${#x} and awk's length count characters in some bash and awk
-# versions and locales and bytes in others. The text goes through a file, never
-# an argument, because a changelog section can be longer than one argument may
-# be.
-vc_cap_body() {
-  local ref="$1" changelog="$2" file size server pointer budget status=0
-  file=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-body.XXXXXX") || fail "could not create a file for the text"
-  # A subshell, so a failure still reaches the cleanup below.
-  (
-    cat >"$file" || fail "could not read the text to cap"
-    size=$(LC_ALL=C wc -c <"$file" | tr -d ' ') || fail "could not measure the text to cap"
-    if ((size <= VC_BODY_LIMIT)); then
-      cat -- "$file" || fail "could not print the text to cap"
-      exit 0
-    fi
-    server="${GITHUB_SERVER_URL:-https://github.com}"
-    pointer="The section continues in the changelog: ${server%/}/${EDGEZERO__GITHUB__REPOSITORY:-}/blob/$ref/${changelog#./}"
-    budget=$((VC_BODY_LIMIT - 2 - $(printf '%s' "$pointer" | LC_ALL=C wc -c)))
-    # head keeps one byte past the budget, so a line that ends exactly at the
-    # budget keeps its newline. The \001 leaves the last line unfinished in
-    # every case, and sed drops it: the part of a line the cut split, or only
-    # the \001.
-    { LC_ALL=C head -c "$((budget + 1))" "$file" && printf '\001'; } | LC_ALL=C sed '$d' ||
-      fail "could not cut the text to cap"
-    printf '\n%s\n' "$pointer"
-  ) || status=$?
-  rm -f -- "$file"
-  return "$status"
-}
-
-vc_open_pr() {
-  local branch="$1" base="$2" title="$3" body="$4" response status=0
-  require_cmd jq
-  # shellcheck disable=SC2016  # a jq filter; jq expands $title, $head and $base
-  response=$(printf '%s' "$body" | vc_api_json_request "the pull request" POST pulls \
-    '{title: $title, head: $head, base: $base, body: .}' \
-    --arg title "$title" --arg head "$branch" --arg base "$base") || status=$?
-  if ((status == 5)); then
-    github_error_text <<<"$response"
-    return 5
-  fi
-  vc_require_api_success "$status" "POST pulls" "$response"
-  jq -r '"\(.number) \(.html_url)"' <<<"$response" ||
-    fail "GitHub API POST pulls returned a malformed response"
-}
-
-# vc_open_pr_or_recover <branch> <base> <title> <body> <recover>: opens the PR
-# and sets the global VC_PR_URL to its URL. When GitHub answers 422, another
-# run may have opened the PR first, so it runs <recover> with what happened and
-# GitHub's messages. <recover> runs in this shell and must exit.
-vc_open_pr_or_recover() {
-  local branch="$1" recover="$5" created status=0
-  created=$(vc_open_pr "$branch" "$2" "$3" "$4") || status=$?
-  case "$status" in
-    0) ;;
-    5) "$recover" "GitHub answered 422 to opening the PR from $branch${created:+ ($created)}" ;;
-    *) exit "$status" ;;
-  esac
-  # shellcheck disable=SC2034  # the action scripts read it
-  read -r _ VC_PR_URL <<<"$created"
-}
-
-vc_update_pr_body() {
-  local number="$1" body="$2" response status=0
-  [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail "'$number' is not a pull request number"
-  response=$(printf '%s' "$body" | vc_api_json_request "the pull request" PATCH "pulls/$number" '{body: .}') ||
-    status=$?
-  vc_require_api_success "$status" "PATCH pulls/$number" "$response"
-}
-
-# ── The tag check ─────────────────────────────────────────────────────────────
 
 # vc_check_tag <tag> <base>: prints the version of <tag> without its v. It fails,
 # naming <tag>, unless:
@@ -824,19 +611,6 @@ vc_check_tag() {
 
 # ── Setting the version ───────────────────────────────────────────────────────
 
-# vc_check_release_run <base>: the checks finish-release makes after its own
-# inputs and before any git command.
-vc_check_release_run() {
-  require_input_matching base-branch "$1" "$VC_BRANCH_PATTERN"
-  require_cmd git
-  require_cmd curl
-  require_cmd jq
-  require_cmd cargo
-  # Before any git command, so git's own messages print neither credential.
-  vc_init_credentials
-  vc_require_clean_root
-}
-
 # Fails unless the current directory is the root of a work tree whose tracked
 # files match HEAD, because a commit made there with `commit -a` takes every
 # change to a tracked file. Only status 1 from git diff means changes; any
@@ -868,15 +642,4 @@ vc_run_set_workspace_version() {
     -u EDGEZERO__GITHUB__TOKEN \
     "$VERSION_CORE_DIR/../../set-workspace-version/scripts/set-workspace-version.sh" "$1" >&2 ||
     fail "could not set the workspace version to $1"
-}
-
-# vc_commit_version <base> <SHA> <version> <message> <author name> <author email>:
-# checks out <SHA>, the tip of <base>, detached, sets the workspace version to
-# <version> and commits every change as <message>. The caller pushes HEAD.
-vc_commit_version() {
-  local base="$1" sha="$2" version="$3" message="$4" name="$5" email="$6"
-  git checkout -q --detach "$sha" || fail "could not check out $base at $sha"
-  vc_run_set_workspace_version "$version"
-  git -c user.name="$name" -c user.email="$email" commit -q -a -m "$message" ||
-    fail "could not commit $message"
 }

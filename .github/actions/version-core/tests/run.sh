@@ -40,7 +40,7 @@ vc() {
 }
 
 # vc_in <dir> <function> [args...]: vc from <dir>, with the fake curl and the
-# git shim first on PATH. BEFORE_PUSH becomes the shim's FAKE_GIT_BEFORE_PUSH.
+# git shim first on PATH.
 vc_in() {
   local dir="$1"
   shift
@@ -48,7 +48,6 @@ vc_in() {
   (cd -- "$dir" && env PATH="$BIN:$PATH" \
     FAKE_GIT_REAL="$REAL_GIT" \
     FAKE_GIT_LOG="$TEST_DIR/git.log" \
-    FAKE_GIT_BEFORE_PUSH="${BEFORE_PUSH-}" \
     FAKE_GH_DIR="$TEST_DIR/canned" \
     FAKE_GH_LOG="$TEST_DIR/gh.log" \
     RUNNER_TEMP="$TEST_DIR" \
@@ -419,30 +418,28 @@ test_changelog_section_first_release() {
 # Remote access
 # ---------------------------------------------------------------------------
 
-test_newest_tags() {
-  section "newest tags read remote tags from a shallow clone"
+test_version_tags() {
+  section "remote_version_tags reads only version tags, from a shallow clone"
   new_fixture
   local tag clone="$FIXTURE/shallow"
   for tag in v0.0.9 v0.0.10 v1.08.0 v0.1.0-rc.1 v0.0.12-rc-axum.202611.1 ts-x; do
     git -C "$WORK" tag "$tag"
   done
+  git -C "$WORK" tag -a -m "Release v0.2.0" v0.2.0
   git -C "$WORK" push -q origin --tags
   shallow_clone shallow
   assert_shallow "$clone"
   assert_equals "the clone has no local tags" "" "$(git -C "$clone" tag --list)"
-  assert_equals "newest_release_tag prints 0.0.10" 0.0.10 "$(vc_in "$clone" vc_newest_release_tag 2>&1)"
-  assert_equals "newest_tag prints 0.1.0-rc.1" 0.1.0-rc.1 "$(vc_in "$clone" vc_newest_tag 2>&1)"
+  assert_equals "it prints release and candidate versions, each once" \
+    $'0.0.10\n0.0.9\n0.1.0-rc.1\n0.2.0' "$(vc_in "$clone" vc_remote_version_tags 2>&1 | LC_ALL=C sort)"
 }
 
 test_no_tags() {
-  section "newest tags print nothing without tags"
+  section "remote_version_tags prints nothing without tags"
   new_fixture
   local status=0 output
-  output=$(vc_in "$WORK" vc_newest_tag 2>&1) || status=$?
-  assert_equals "newest_tag prints nothing and succeeds" "0 " "$status $output"
-  status=0
-  output=$(vc_in "$WORK" vc_newest_release_tag 2>&1) || status=$?
-  assert_equals "newest_release_tag prints nothing and succeeds" "0 " "$status $output"
+  output=$(vc_in "$WORK" vc_remote_version_tags 2>&1) || status=$?
+  assert_equals "it prints nothing and succeeds" "0 " "$status $output"
 }
 
 test_unreadable_origin() {
@@ -451,26 +448,14 @@ test_unreadable_origin() {
   git -C "$WORK" remote set-url origin "file://$FIXTURE/missing.git"
   # In a condition, errexit is off inside the call, as it is for most callers.
   # shellcheck disable=SC2016  # expands in the child shell
-  assert_equals "newest_tag fails rather than printing nothing" failed \
-    "$(vc_in "$WORK" eval 'if tag=$(vc_newest_tag); then echo "printed [$tag]"; else echo failed; fi' 2>/dev/null)"
+  assert_equals "remote_version_tags fails rather than printing nothing" failed \
+    "$(vc_in "$WORK" eval 'if tags=$(vc_remote_version_tags); then echo "printed [$tags]"; else echo failed; fi' 2>/dev/null)"
   # shellcheck disable=SC2016  # expands in the child shell
   assert_equals "remote_ref_sha fails rather than reporting the ref absent" failed \
     "$(vc_in "$WORK" eval 'if sha=$(vc_remote_ref_sha refs/heads/main); then echo "printed [$sha]"; else echo failed; fi' 2>/dev/null)"
   assert_fails_with "manifest_at_ref fails" "could not fetch main" vc_in "$WORK" vc_manifest_at_ref main
-  assert_fails_with "push_lease fails on an error other than the lease" "could not push" \
-    vc_in "$WORK" vc_push_lease HEAD refs/heads/main ''
-}
-
-test_next_candidate_number() {
-  section "next candidate number"
-  new_fixture
-  local tag
-  for tag in v1.5.0-rc.1 v1.5.0-rc.2 v1.5.0-rc.10 v1.4.0-rc.7; do
-    git -C "$WORK" tag "$tag"
-  done
-  git -C "$WORK" push -q origin --tags
-  assert_equals "1.5.0 gives 11" 11 "$(vc_in "$WORK" vc_next_candidate_number 1.5.0 2>&1)"
-  assert_equals "1.6.0 gives 1" 1 "$(vc_in "$WORK" vc_next_candidate_number 1.6.0 2>&1)"
+  assert_fails_with "push_fast_forward fails on an error other than a moved branch" "could not push" \
+    vc_in "$WORK" vc_push_fast_forward HEAD refs/heads/main
 }
 
 test_manifest_at_tag() {
@@ -539,22 +524,6 @@ test_branch_tip_version() {
     vc_in "$FIXTURE/shallow" vc_branch_tip_version absent
 }
 
-test_commit_parents() {
-  section "commit_parents reads the parent of a depth-1 fetch"
-  new_fixture
-  local clone="$FIXTURE/shallow" seed tip
-  seed=$(git -C "$WORK" rev-parse HEAD)
-  push_second_version
-  tip=$(git -C "$WORK" rev-parse HEAD)
-  shallow_clone shallow
-  assert_shallow "$clone"
-  git -C "$clone" fetch -q --depth 1 origin "$tip"
-  assert_equals "rev-list shows no parent after a depth-1 fetch" "$tip" \
-    "$(git -C "$clone" rev-list --parents -n 1 FETCH_HEAD)"
-  assert_equals "commit_parents reads the parent of a depth-1 fetch" "$seed" \
-    "$(vc_in "$clone" vc_commit_parents FETCH_HEAD 2>&1)"
-}
-
 test_scoped_header() {
   section "remote commands carry the scoped header only in the environment"
   new_fixture
@@ -565,7 +534,7 @@ test_scoped_header() {
   assert_shallow "$clone"
   vc_in "$clone" vc_remote_version_tags >/dev/null 2>&1 || status=$?
   vc_in "$clone" vc_manifest_at_ref main >/dev/null 2>&1 || status=$?
-  vc_in "$clone" vc_push_lease HEAD refs/heads/scoped '' >/dev/null 2>&1 || status=$?
+  vc_in "$clone" vc_push_fast_forward HEAD refs/heads/scoped >/dev/null 2>&1 || status=$?
   assert_equals "the three remote commands succeed" 0 "$status"
   local command
   for command in ls-remote fetch push; do
@@ -577,7 +546,7 @@ test_scoped_header() {
     "$(git -C "$clone" config --get-regexp extraheader || true)"
   assert_fails "the token is not in .git/config" \
     grep -qF -e "$TOKEN" -e "$ENCODED_TOKEN" "$clone/.git/config"
-  assert_equals "push_lease with an empty SHA creates the branch" \
+  assert_equals "push_fast_forward creates an absent branch" \
     "$(git -C "$clone" rev-parse HEAD)" "$(git -C "$FIXTURE/remote.git" rev-parse refs/heads/scoped 2>&1)"
 }
 
@@ -611,58 +580,8 @@ test_remote_ref_sha_full_name() {
     vc_in "$WORK" vc_remote_ref_sha main
   assert_equals "a full ref name reads main" "$(git -C "$WORK" rev-parse HEAD)" \
     "$(vc_in "$WORK" vc_remote_ref_sha refs/heads/main 2>&1)"
-}
-
-test_push_lease_moved() {
-  section "push_lease refuses when the remote ref moved"
-  new_fixture
-  local release=refs/heads/release/v1.1.0 first other expected status=0
-  commit_all "$WORK" "Release v1.1.0"
-  first=$(git -C "$WORK" rev-parse HEAD)
-  git -C "$WORK" push -q origin "HEAD:$release"
-  commit_all "$WORK" "Competing release v1.1.0"
-  other=$(git -C "$WORK" rev-parse HEAD)
-  git -C "$WORK" reset -q --hard "$first"
-  commit_all "$WORK" "Rebuilt release v1.1.0"
-  expected=$(vc_in "$WORK" vc_remote_ref_sha "$release" 2>&1) || true
-  assert_equals "remote_ref_sha reads the branch" "$first" "$expected"
   assert_equals "remote_ref_sha prints nothing for an absent ref" "" \
     "$(vc_in "$WORK" vc_remote_ref_sha refs/heads/absent 2>&1)"
-  BEFORE_PUSH="git -C '$WORK' push -q --force origin $other:$release" \
-    vc_in "$WORK" vc_push_lease HEAD "$release" "$expected" >"$TEST_DIR/stdout" 2>&1 || status=$?
-  assert_equals "push_lease refuses when the remote ref moved, returning 3" 3 "$status"
-  assert_equals "the refusal prints nothing" "" "$(cat "$TEST_DIR/stdout")"
-  assert_equals "the remote ref keeps the other commit" "$other" \
-    "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
-}
-
-test_push_lease_empty_sha() {
-  section "push_lease with an empty SHA refuses an existing ref"
-  new_fixture
-  local release=refs/heads/release/v1.1.0 first status=0
-  commit_all "$WORK" "Release v1.1.0"
-  first=$(git -C "$WORK" rev-parse HEAD)
-  git -C "$WORK" push -q origin "HEAD:$release"
-  commit_all "$WORK" "Rebuilt release v1.1.0"
-  vc_in "$WORK" vc_push_lease HEAD "$release" '' >"$TEST_DIR/stdout" 2>&1 || status=$?
-  assert_equals "push_lease with an empty SHA refuses an existing ref, returning 3" 3 "$status"
-  assert_equals "the refusal prints nothing" "" "$(cat "$TEST_DIR/stdout")"
-  assert_equals "the remote ref is unchanged" "$first" "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
-}
-
-test_push_lease_replaces() {
-  section "push_lease replaces a ref that still has the expected SHA"
-  new_fixture
-  local release=refs/heads/release/v1.1.0 first ours status=0
-  commit_all "$WORK" "Release v1.1.0"
-  first=$(git -C "$WORK" rev-parse HEAD)
-  git -C "$WORK" push -q origin "HEAD:$release"
-  git -C "$WORK" reset -q --hard HEAD~1
-  commit_all "$WORK" "Rebuilt release v1.1.0"
-  ours=$(git -C "$WORK" rev-parse HEAD)
-  vc_in "$WORK" vc_push_lease HEAD "$release" "$first" >/dev/null 2>&1 || status=$?
-  assert_equals "push_lease replaces a divergent ref that still has the expected SHA" 0 "$status"
-  assert_equals "the remote ref is the new commit" "$ours" "$(git -C "$FIXTURE/remote.git" rev-parse "$release")"
 }
 
 # push_main: vc_push_fast_forward HEAD refs/heads/main from WORK, with its
@@ -727,136 +646,6 @@ test_clean_root_unresolved() {
   printf '#!/bin/sh\nexit 1\n' >"$fake/realpath"
   PATH="$fake:$PATH" assert_fails_with "a realpath that fails fails the check" \
     "could not resolve path '" vc_in "$WORK" vc_require_clean_root
-}
-
-# ---------------------------------------------------------------------------
-# Pull requests
-# ---------------------------------------------------------------------------
-
-test_find_open_pr() {
-  section "find_open_pr filters by owner and checks the head repository"
-  new_fixture
-  local query="$PULLS?state=open&head=example:release/v1.1.0"
-  fake_github_response "$TEST_DIR/canned" GET "$query" 200 \
-    "[$(pull_json 5 release/v1.1.0 fork/application),$(pull_json 6 release/v1.1.0-extra "$REPOSITORY"),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
-  assert_equals "find_open_pr prints the repository's PR" "7 $PR_URL/7" \
-    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
-  assert_succeeds "the logged URL contains head=example:release/v1.1.0" \
-    grep -qF "GET https://api.github.test/$query" "$TEST_DIR/gh.log"
-  fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 5 release/v1.1.0 fork/application)]"
-  assert_equals "a fork's PR prints nothing" "" "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
-  fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 6 release/v1.1.0-extra "$REPOSITORY")]"
-  assert_equals "the repository's PR from another branch prints nothing" "" \
-    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
-  assert_equals "the token goes only to standard input" "" \
-    "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$TEST_DIR/gh.log" || true)"
-}
-
-test_find_open_pr_base() {
-  section "find_open_pr checks the base"
-  new_fixture
-  local query="$PULLS?state=open&head=example:release/v1.1.0"
-  fake_github_response "$TEST_DIR/canned" GET "$query" 200 \
-    "[$(pull_json 4 release/v1.1.0 "$REPOSITORY" develop),$(pull_json 7 release/v1.1.0 "$REPOSITORY")]"
-  assert_equals "find_open_pr prints the PR into the base it is given" "7 $PR_URL/7" \
-    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
-  fake_github_response "$TEST_DIR/canned" GET "$query" 200 "[$(pull_json 4 release/v1.1.0 "$REPOSITORY" develop)]"
-  assert_equals "the repository's PR into another base prints nothing" "" \
-    "$(vc_in "$WORK" vc_find_open_pr release/v1.1.0 main 2>&1)"
-}
-
-test_list_release_prs() {
-  section "list_release_prs follows pages and filters"
-  new_fixture
-  local query="$PULLS?state=open&base=main&per_page=100" page_one number
-  page_one="$(pull_json 3 release/v1.0.2 fork/application),$(pull_json 4 feature/x "$REPOSITORY")"
-  for ((number = 100; number < 198; number++)); do
-    page_one+=",$(pull_json "$number" "feature/$number" "$REPOSITORY")"
-  done
-  fake_github_response "$TEST_DIR/canned" GET "$query&page=1" 200 "[$page_one]"
-  fake_github_response "$TEST_DIR/canned" GET "$query&page=2" 200 "[$(pull_json 12 release/v1.1.0 "$REPOSITORY")]"
-  assert_equals "page 1 has 100 entries" 100 "$(jq length "$TEST_DIR/canned/$(fake_github_key GET "$query&page=1").json")"
-  assert_equals "list_release_prs follows pages and filters" "12 release/v1.1.0 $PR_URL/12" \
-    "$(vc_in "$WORK" vc_list_release_prs main 2>&1)"
-  assert_equals "it requests page 1 and page 2 only" $'&page=1\n&page=2' \
-    "$(grep -o '&page=[0-9]*' "$TEST_DIR/gh.log" || true)"
-}
-
-test_open_pr() {
-  section "open_pr prints the new PR, and GitHub's messages with 5 on 422"
-  new_fixture
-  fake_github_response "$TEST_DIR/canned" POST "$PULLS" 201 "$(pull_json 9 release/v1.1.0 "$REPOSITORY")"
-  assert_equals "open_pr prints the new PR's number and URL" "9 $PR_URL/9" \
-    "$(vc_in "$WORK" vc_open_pr release/v1.1.0 main 'Release v1.1.0' $'minor: v1.0.1 to 1.1.0\n\n- entry' 2>&1)"
-  assert_equals "the request sends the title, head, base and body" \
-    'POST https://api.github.test/'"$PULLS"' {"title":"Release v1.1.0","head":"release/v1.1.0","base":"main","body":"minor: v1.0.1 to 1.1.0\n\n- entry"}' \
-    "$(cat "$TEST_DIR/gh.log")"
-  fake_github_response "$TEST_DIR/canned" POST "$PULLS" 422 '{"message":"Validation Failed"}'
-  local output status=0
-  output=$(vc_in "$WORK" vc_open_pr release/v1.1.0 main 'Release v1.1.0' body 2>&1) || status=$?
-  assert_equals "a 422 returns 5 and prints GitHub's message" "5 Validation Failed" "$status $output"
-  fake_github_response "$TEST_DIR/canned" POST "$PULLS" 422 \
-    '{"message":"Validation Failed","errors":[{"message":"body is too long (maximum is 65536 characters)"},"A second error."]}'
-  status=0
-  output=$(vc_in "$WORK" vc_open_pr release/v1.1.0 main 'Release v1.1.0' body 2>&1) || status=$?
-  assert_equals "a 422 with an errors array prints each message on one line" \
-    "5 Validation Failed: body is too long (maximum is 65536 characters); A second error." "$status $output"
-}
-
-test_update_pr_body() {
-  section "update_pr_body sends PATCH pulls/<number>"
-  new_fixture
-  fake_github_response "$TEST_DIR/canned" PATCH "$PULLS/9" 200 "$(pull_json 9 release/v1.1.0 "$REPOSITORY")"
-  local output status=0
-  output=$(vc_in "$WORK" vc_update_pr_body 9 $'minor: v1.0.1 to 1.1.0\n\n- entry' 2>&1) || status=$?
-  assert_equals "update_pr_body succeeds and prints nothing" "0 " "$status $output"
-  assert_equals "the request sends only the body" \
-    'PATCH https://api.github.test/'"$PULLS"'/9 {"body":"minor: v1.0.1 to 1.1.0\n\n- entry"}' \
-    "$(cat "$TEST_DIR/gh.log")"
-  fake_github_response "$TEST_DIR/canned" PATCH "$PULLS/9" 422 \
-    '{"message":"Validation Failed","errors":[{"message":"body is too long (maximum is 65536 characters)"}]}'
-  assert_fails_with "a 422 names GitHub's messages" \
-    "::error::GitHub API PATCH pulls/9 returned 422: Validation Failed: body is too long (maximum is 65536 characters)" \
-    vc_in "$WORK" vc_update_pr_body 9 body
-}
-
-# write_lines <file> <count> <line>: <count> copies of <line>, each ending in a
-# newline.
-write_lines() {
-  awk -v count="$2" -v line="$3" 'BEGIN { for (i = 0; i < count; i++) print line }' >"$1"
-}
-
-test_cap_body() {
-  section "cap_body keeps a text at the cap and cuts a longer one after a whole line"
-  new_fixture
-  local text="$TEST_DIR/text" pointer pointer_bytes lines expected
-  pointer=$(cap_link v1.1.0)
-  # 600 lines of 100 bytes, each with 48 two-byte characters.
-  write_lines "$text" 600 "- $(printf '\303\251%.0s' {1..48})x"
-  assert_equals "the text is 60000 bytes" 60000 "$(LC_ALL=C wc -c <"$text" | tr -d ' ')"
-  vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" >"$TEST_DIR/capped" 2>&1 || true
-  assert_succeeds "a text of exactly 60000 bytes comes back unchanged" cmp -s "$text" "$TEST_DIR/capped"
-  # Lines of 103 bytes, each with 50 two-byte characters.
-  write_lines "$text" 1000 "- $(printf '\303\251%.0s' {1..50})"
-  vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" >"$TEST_DIR/capped" 2>&1 || true
-  pointer_bytes=$(printf '%s' "$pointer" | LC_ALL=C wc -c | tr -d ' ')
-  assert_equals "the cut falls inside a two-byte character" 1 \
-    $(((60000 - 1 - pointer_bytes) % 103 % 2))
-  # The most whole lines that fit with a blank line and the pointer.
-  lines=$(((60000 - 1 - pointer_bytes) / 103))
-  expected=$(head -n "$lines" "$text")$'\n\n'"$pointer"
-  assert_equals "a longer text keeps the whole lines that fit, then a blank line and the link" \
-    "$expected" "$(cat "$TEST_DIR/capped")"
-  assert_succeeds "the result is at most 60000 bytes" \
-    test "$(printf '%s' "$expected" | LC_ALL=C wc -c | tr -d ' ')" -le 60000
-  vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" >"$TEST_DIR/capped-again" 2>&1 || true
-  assert_succeeds "the same text gives the same result" cmp -s "$TEST_DIR/capped" "$TEST_DIR/capped-again"
-  write_lines "$text" 1 "$(printf 'x%.0s' {1..60001})"
-  assert_equals "a first line longer than the cap leaves only the link" $'\n'"$pointer" \
-    "$(vc_in "$WORK" vc_cap_body v1.1.0 CHANGELOG.md <"$text" 2>&1)"
-  assert_equals "a leading ./ is left out of the link" \
-    "${pointer%/CHANGELOG.md}/docs/CHANGELOG.md" \
-    "$(vc_in "$WORK" vc_cap_body v1.1.0 ./docs/CHANGELOG.md <"$text" 2>&1 | tail -n 1)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1006,30 +795,19 @@ test_cut_link_backslashes
 test_changelog_section
 test_changelog_section_last
 test_changelog_section_first_release
-test_newest_tags
+test_version_tags
 test_no_tags
 test_unreadable_origin
-test_next_candidate_number
 test_manifest_at_tag
 test_manifest_at_sha
 test_changelog_section_at_ref
 test_branch_tip_version
-test_commit_parents
 test_scoped_header
 test_init_credentials_masks
 test_init_credentials_extraheader
 test_init_credentials_unreadable_config
 test_remote_ref_sha_full_name
-test_push_lease_moved
-test_push_lease_empty_sha
-test_push_lease_replaces
 test_clean_root_unresolved
-test_find_open_pr
-test_find_open_pr_base
-test_list_release_prs
-test_open_pr
-test_update_pr_body
-test_cap_body
 
 # The tests below run on the fixture whose main says 1.0.2-dev.
 rm -rf -- "$WORK_DIR/template"
