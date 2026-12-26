@@ -26,7 +26,8 @@ share one version can call them.
 
 - **Start release** runs on each pushed `v*` tag, such as the one the Releases page creates. It
   holds no secrets. It only starts Release again on `main`, with the tag and the UTC date of the
-  push as inputs.
+  push as inputs. It reads that date from when GitHub created its run, seconds after the push, so
+  a job that waits past midnight UTC, or a re-run, keeps the push's date.
 - **Finish release** runs in that second run, on `main`, in the `release` environment. It runs
   `finish-release` with the release deploy key. That key may push to `main` past its rules, so the
   `Finish` commit needs no PR. `finish-release` reads with the job's `github.token`.
@@ -404,7 +405,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="$(date -u +%Y-%m-%d)"
+        # GitHub creates this run seconds after the push. Its creation date, unlike
+        # the clock, stays the push's date when the job waits past midnight UTC
+        # or is re-run.
+        run: |
+          created=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          if [[ ! "$created" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
+            echo "::error::could not read when run $GITHUB_RUN_ID was created"
+            exit 1
+          fi
+          gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="${created:0:10}"
         shell: bash
 
   finish:
@@ -445,9 +455,10 @@ jobs:
 The finish job keeps `contents: read`. `finish-release` reads with the default `github.token` and
 pushes with the deploy key. The concurrency group is set on the finish job, not on the workflow.
 The timeouts stop a hung job long before GitHub's default of six hours, so a hung finish job
-doesn't hold the `release` group that long. The start job passes the UTC date of the tag push, so
-a re-run of the finish run keeps the release's date. EdgeZero reads its Rust version from
-`.tool-versions`. Set up `cargo` the way your other jobs do.
+doesn't hold the `release` group that long. The start job passes the UTC date of the tag push,
+which it reads from when GitHub created its run. So a start job that waits past midnight UTC, a
+re-run of it and a re-run of the finish run all keep the release's date. EdgeZero reads its Rust
+version from `.tool-versions`. Set up `cargo` the way your other jobs do.
 
 The start job's `gh workflow run` must name the file the workflow lives in. Trusted Server already
 has a `release.yml`, so it puts this workflow in a file of its own and names that file.

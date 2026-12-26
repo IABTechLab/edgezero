@@ -41,7 +41,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="$(date -u +%Y-%m-%d)"
+        # GitHub creates this run seconds after the push. Its creation date, unlike
+        # the clock, stays the push's date when the job waits past midnight UTC
+        # or is re-run.
+        run: |
+          created=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          if [[ ! "$created" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
+            echo "::error::could not read when run $GITHUB_RUN_ID was created"
+            exit 1
+          fi
+          gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="${created:0:10}"
         shell: bash
 
   finish:

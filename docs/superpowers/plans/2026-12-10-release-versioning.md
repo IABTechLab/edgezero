@@ -252,19 +252,21 @@ Done once by an org or repository admin before #585 merges. Nothing in #585 depe
 
 **Files:**
 - Rewrite: `.github/workflows/release.yml`
+- Modify: `.github/actions/finish-release/tests/run.sh`: `test_start_job_date`
 
 **Interfaces:**
 - Consumes: `./.github/actions/finish-release` from Task 4.
 
 The workflow is named `Release`. Its triggers are `push` of tags `v*`, and `workflow_dispatch` with the inputs `tag` (required string) and `release-date` (optional string, default empty). Workflow-level `permissions: {}`.
 
-- `start`: `if: github.event_name == 'push'`, `permissions: actions: write`, no checkout. One step runs `gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="$(date -u +%Y-%m-%d)"` with `GH_TOKEN: ${{ github.token }}`, `GH_REPO: ${{ github.repository }}` and `TAG: ${{ github.ref_name }}` in `env:`.
+- `start`: `if: github.event_name == 'push'`, `permissions: actions: write`, no checkout. One step reads its own run's creation time with `gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at`. Unless that starts with a `YYYY-MM-DDT` date, it prints an `::error::` and exits 1 without dispatching. Then it runs `gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="${created:0:10}"`. `GH_TOKEN: ${{ github.token }}`, `GH_REPO: ${{ github.repository }}` and `TAG: ${{ github.ref_name }}` are in `env:`. A comment says that the run's creation date, unlike the clock, stays the push's date when the job waits past midnight UTC or is re-run.
 - `finish`: `if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'`, `environment: release`, `permissions: contents: read`, and job-level `concurrency: { group: release, cancel-in-progress: false }`, so `start` runs never join the group. The steps are the current file's checkout, Rust version and toolchain steps, with the same SHA pins, and no token step. Then `./.github/actions/finish-release` with `tag: ${{ inputs.tag }}`, `release-date: ${{ inputs.release-date }}` and `deploy-key: ${{ secrets.RELEASE_DEPLOY_KEY }}`, and no `github-token`, so the default `github.token` does the reads under `contents: read`.
 - The header comment says that the deploy key never runs on the tag event, and why. It says that the `release` environment admits only `main` and holds the secret `RELEASE_DEPLOY_KEY`, and that a missing environment is created without policy or key, so `finish-release` fails on the empty `deploy-key` before any write.
 
 - [ ] **Step 1:** Write the workflow.
-- [ ] **Step 2:** Run `actionlint -shellcheck='shellcheck -S warning'` (1.7.7), `.github/actions/deploy-core/tests/check-action-pins.sh` and `zizmor --offline .github` (1.16.3). Expected: all clean.
-- [ ] **Step 3:** Commit: `Finish each release from main after its tag`.
+- [ ] **Step 2:** `test_start_job_date` in `finish-release/tests/run.sh`, skipped without `yq`, runs the start step with `bash --noprofile --norc -eo pipefail`, as GitHub's bash shell does. A `gh` stub answers the run lookup with `2026-12-25T23:59:58Z` and logs its calls, and a `date` stub says `2026-12-26`. The step dispatches `release-date=2026-12-25`. With an empty `created_at` it exits 1 and dispatches nothing. The guide's start job, from the first yaml block after "Finish a release", equals the workflow's as JSON.
+- [ ] **Step 3:** Run `actionlint -shellcheck='shellcheck -S warning'` (1.7.7), `.github/actions/deploy-core/tests/check-action-pins.sh` and `zizmor --offline .github` (1.16.3). Expected: all clean.
+- [ ] **Step 4:** Commit: `Finish each release from main after its tag`.
 
 ### Task 9: Documentation
 

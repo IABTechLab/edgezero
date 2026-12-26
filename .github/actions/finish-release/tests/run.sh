@@ -13,6 +13,8 @@ ACTION_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
 CORE_DIR=$(cd -- "$ACTION_DIR/../version-core" && pwd)
 readonly TESTS_DIR ACTION_DIR CORE_DIR
 readonly SCRIPT="$ACTION_DIR/scripts/finish-release.sh"
+readonly RELEASE_WORKFLOW="$ACTION_DIR/../../workflows/release.yml"
+readonly GUIDE="$ACTION_DIR/../../../docs/guide/release-actions.md"
 
 # shellcheck source=../../deploy-core/tests/harness.sh
 source "$ACTION_DIR/../deploy-core/tests/harness.sh"
@@ -614,6 +616,66 @@ test_nested_outputs() {
     "$(outputs 1.1.0 v1.1.0 1.1.1-dev "$(remote_sha refs/heads/main)")" "$(cat "$TEST_DIR/output")"
 }
 
+# start_job <workflow file>: the start job of a Release workflow, as JSON.
+start_job() {
+  yq -o json '.jobs.start' "$1"
+}
+
+# run_start_step <created_at>: runs the start job's step the way GitHub's bash
+# shell does, with a gh that answers the run lookup with <created_at> and logs
+# its calls, and a date that says the next day, like a job that starts after
+# midnight UTC.
+run_start_step() {
+  local dir="$WORK_DIR/start-job" script
+  rm -rf -- "$dir"
+  mkdir -p "$dir/bin"
+  cat >"$dir/bin/gh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_LOG"
+case "$*" in
+  "api repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID --jq .created_at") printf '%s\n' "$FAKE_CREATED_AT" ;;
+  "workflow run "*) ;;
+  *) exit 1 ;;
+esac
+SH
+  printf '#!/usr/bin/env bash\necho 2026-12-26\n' >"$dir/bin/date"
+  chmod +x "$dir/bin/gh" "$dir/bin/date"
+  : >"$dir/gh.log"
+  script=$(yq -r '.jobs.start.steps[0].run' "$RELEASE_WORKFLOW")
+  env PATH="$dir/bin:$PATH" GH_LOG="$dir/gh.log" FAKE_CREATED_AT="$1" \
+    GH_TOKEN=token GH_REPO=IABTechLab/edgezero TAG=v1.2.0 GITHUB_RUN_ID=4242 \
+    bash --noprofile --norc -eo pipefail -c "$script"
+}
+
+# The guide's copy of the start job, from the first yaml block after its
+# "Finish a release" heading.
+guide_start_job() {
+  awk '/^### Finish a release$/ { heading = 1 }
+    heading && block && /^```$/ { exit }
+    block { print }
+    heading && /^```yaml$/ { block = 1 }' "$GUIDE" | yq -o json '.jobs.start'
+}
+
+test_start_job_date() {
+  section "the start job dates the release by its run's creation"
+  if ! command -v yq >/dev/null 2>&1; then
+    skip "the start job's date (yq not installed)"
+    return
+  fi
+  local status=0
+  run_start_step 2026-12-25T23:59:58Z >/dev/null 2>&1 || status=$?
+  assert_equals "a start step that runs after midnight succeeds" 0 "$status"
+  assert_equals "it dispatches the UTC day the run was created" \
+    'workflow run release.yml --ref main -f tag=v1.2.0 -f release-date=2026-12-25' \
+    "$(grep '^workflow ' "$WORK_DIR/start-job/gh.log")"
+  status=0
+  run_start_step '' >/dev/null 2>&1 || status=$?
+  assert_equals "a run without a creation time fails" 1 "$status"
+  assert_equals "and dispatches nothing" "" "$(grep '^workflow ' "$WORK_DIR/start-job/gh.log" || true)"
+  assert_equals "the guide's start job is release.yml's" \
+    "$(start_job "$RELEASE_WORKFLOW")" "$(guide_start_job)"
+}
+
 test_action_wiring() {
   section "action environment wiring"
   local file="$ACTION_DIR/action.yml"
@@ -669,6 +731,7 @@ test_meta_without_keys
 test_meta_request_fails
 test_git_user
 test_nested_outputs
+test_start_job_date
 test_action_wiring
 test_no_force
 
