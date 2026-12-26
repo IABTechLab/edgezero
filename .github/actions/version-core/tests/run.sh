@@ -295,6 +295,40 @@ test_unsupported_version_strings() {
   done
 }
 
+# TOML allows an indented table header. The version in the table after one must
+# not be taken for [workspace.package]'s.
+test_indented_headers() {
+  local status=0
+  section "an indented header ends [workspace.package]"
+  new_fixture
+  replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' ''
+  replace_line "$WORK/Cargo.toml" '[workspace.metadata.example]' '  [workspace.metadata.example]'
+  cp "$WORK/Cargo.toml" "$TEST_DIR/Cargo.toml.before"
+  vc vc_read_workspace_version <"$WORK/Cargo.toml" >/dev/null 2>&1 || status=$?
+  assert_equals "read returns 1 when only the next table has a version" 1 "$status"
+  assert_fails_with "write fails when only the next table has a version" "[workspace.package]" \
+    vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev
+  assert_succeeds "the failed write leaves Cargo.toml unchanged" \
+    cmp -s "$TEST_DIR/Cargo.toml.before" "$WORK/Cargo.toml"
+
+  section "an indented [workspace.package] header with a comment"
+  new_fixture
+  replace_line "$WORK/Cargo.toml" '[workspace.package]' '  [workspace.package]  # shared'
+  commit_all "$WORK" "indent the header"
+  assert_equals "Cargo reads 0.1.0 under the indented header" 0.1.0 \
+    "$(vc_in "$WORK" vc_workspace_metadata "$WORK" | jq -r '.packages[].version' | sort -u)"
+  assert_equals "read prints 0.1.0 under the indented header" 0.1.0 \
+    "$(vc vc_read_workspace_version <"$WORK/Cargo.toml" 2>&1)"
+  status=0
+  vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev || status=$?
+  assert_equals "the write under the indented header succeeds" 0 "$status"
+  assert_equals "the write under the indented header changes only the version" \
+    $'-version = "0.1.0"\n+version = "1.0.2-dev"' \
+    "$(git -C "$WORK" diff --unified=0 -- Cargo.toml | changed_lines)"
+  assert_succeeds "Cargo reads the version written under the indented header" \
+    vc_in "$WORK" vc_check_members "$WORK" 1.0.2-dev
+}
+
 test_check_members() {
   section "check_members names a member that reports another version"
   new_fixture
@@ -1016,6 +1050,7 @@ test_write_workspace_version
 test_write_without_version
 test_version_spellings
 test_unsupported_version_strings
+test_indented_headers
 test_check_members
 test_check_inheritance_literal
 test_check_inheritance_spellings

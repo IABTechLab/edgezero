@@ -178,11 +178,13 @@ function version_line(line,    rest, end) {
 }'
 
 # Reads a manifest on stdin. It reads to the end rather than exiting at the
-# match, so a writer on the other end of a pipe never gets SIGPIPE.
+# match, so a writer on the other end of a pipe never gets SIGPIPE. Like TOML,
+# the reader and the writer take a line that starts with `[` after any spaces or
+# tabs as a table header.
 vc_read_workspace_version() {
   # shellcheck disable=SC2016  # an awk program; awk expands $0
   awk "$VC_AWK_VERSION_LINE"'
-    /^\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); next }
+    /^[ \t]*\[/ { section = $0; sub(/^[ \t]*/, "", section); sub(/[ \t]*(#.*)?$/, "", section); next }
     !found && section == "[workspace.package]" && version_line($0) {
       value = vl_value
       found = 1
@@ -198,7 +200,7 @@ vc_write_workspace_version() {
   local manifest="$1" version="$2"
   # shellcheck disable=SC2016  # an awk program; awk expands $0
   vc_rewrite_file "$manifest" -v version="$version" "$VC_AWK_VERSION_LINE"'
-    /^\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section) }
+    /^[ \t]*\[/ { section = $0; sub(/^[ \t]*/, "", section); sub(/[ \t]*(#.*)?$/, "", section) }
     !done && section == "[workspace.package]" && version_line($0) {
       $0 = vl_head vl_quote version vl_quote vl_tail
       done = 1
