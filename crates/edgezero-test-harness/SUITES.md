@@ -1368,7 +1368,8 @@ healthy default. `/declared-kv/free`, two `/declared-kv/missing/read` requests, 
 `/declared-kv/free` must produce 200/500/500/200 in one observed instance, with warning
 counts 0/1/1/1. A separate linked-store write/read/list/delete sequence checks continuity.
 Failed write/delete/list requests follow that unchanged four-request prefix. The linked-store
-sequence also reads and lists after delete, requiring `null` and an empty list. All 13 requests
+sequence deletes the key a second time, which must succeed for the now-missing key, then reads
+and lists, requiring `null` and an empty list. All 14 requests
 per serverless adapter require exactly one actual egress terminal. Operation handlers emit one
 entry and one typed-result receipt derived from the actual `KvError`, not the rendered status;
 the KV-free requests must emit neither. Start, entry, result and terminal events must be ordered;
