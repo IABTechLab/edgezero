@@ -16,6 +16,12 @@ jobs:
   format:
     name: cargo fmt
     runs-on: ubuntu-latest
+    # mise-action, unlike setup-rust-toolchain, sets none of these. RUSTFLAGS is
+    # what makes the plain `cargo check` below fail on warnings.
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v6
         with:
@@ -122,6 +128,34 @@ jobs:
         run: >-
           mise run fmt:check:sh ::: fmt:check:js ::: lint:sh ::: lint:js
           ::: lint:gha ::: check:sh ::: check:js
+
+      - name: Generated mise files match their pins
+        run: scripts/render_mise_shared.sh --check
+
+  # The shared edgezero:* tasks apps include, run by mise on a fixture app.
+  mise-app-tasks:
+    name: shared mise app tasks
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Rust (mise)
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.9
+          install_args: rust
+          cache: false
+
+      - name: Build the bundled CLI
+        run: cargo build --locked -p edgezero-cli
+
+      - name: Test the shared tasks
+        run: bash scripts/test_mise_app.sh
 
   adapter-clippy:
     name: ${{ matrix.check_name }}

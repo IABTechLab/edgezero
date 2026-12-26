@@ -39,7 +39,9 @@ mise lock --platform linux-x64,linux-arm64,macos-x64,macos-arm64
 ```
 
 `mise run check` fails (through `render_mise_shared.sh --check`), and so does a
-unit test in `edgezero-adapter`, if the generated files are out of date.
+unit test in `edgezero-adapter`, if the generated files are out of date. The
+same check compares `pins.env` with the copies in
+`.github/workflows/test.yml`, so change both.
 
 ## Gates
 
@@ -109,7 +111,10 @@ scripts/ci_gates.sh --all --job mise-gates format.yml
   differences, each with a reason.
 - Jobs that need the host Docker socket run only with `--with-docker-jobs`,
   which gives them control of your Docker.
-- `GITHUB_TOKEN` comes from `gh auth token`, or from `MISE_GITHUB_TOKEN`.
+- `GITHUB_TOKEN` is `MISE_GITHUB_TOKEN` when you set it, otherwise
+  `gh auth token`. act doesn't apply a workflow's `permissions:`, so the jobs get
+  everything that token can do: set a read-only one before running code you
+  haven't reviewed.
 - Logs are written to `~/.cache/edgezero/act/<workflow>-<job>.log`.
 - Worktrees work: the script mounts the git directory into the job.
 

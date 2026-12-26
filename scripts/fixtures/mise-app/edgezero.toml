@@ -1,7 +1,14 @@
 [app]
 name = "mise-app"
 
-[adapters.axum]
+# The headers `edgezero new` writes: never a bare [adapters.<id>].
+[adapters.axum.adapter]
+crate = "crates/mise-app-adapter-axum"
+manifest = "crates/mise-app-adapter-axum/axum.toml"
+
+[adapters.cloudflare.adapter]
+crate = "crates/mise-app-adapter-cloudflare"
+manifest = "wrangler.toml"
 
 [[environment.variables]]
 name = "GREETING"

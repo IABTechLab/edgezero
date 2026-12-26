@@ -4,11 +4,11 @@
 
 ### mise
 
-- Every development tool is installed through [mise](https://mise.jdx.dev), and every CI gate is a
-  mise task: `fmt`, `fmt:check`, `lint`, `check` and `test`, each per language (`rust`, `sh`, `js`,
-  `md`, `gha`, `docs`), plus `ci`, `full` and `ci-gates`, which runs the pull-request workflows
-  under act. `.tool-versions` stays the single place versions are edited. See
-  `docs/guide/mise.md`.
+- Every development tool is installed through [mise](https://mise.jdx.dev), and the formatting,
+  lint, static-check and test gates are mise tasks: `fmt`, `fmt:check`, `lint`, `check` and `test`,
+  each per language (`rust`, `sh`, `js`, `md`, `gha`, `docs`), plus `ci`, `full` and `ci-gates`,
+  which runs the pull-request workflows under act. `.tool-versions` stays the single place versions
+  are edited. See `docs/guide/mise.md`.
 - Apps can include `mise/edgezero.toml` and the shared `edgezero:*` tasks at the EdgeZero ref their
   `Cargo.toml` uses, so the tool versions, the bundled CLI and the tasks follow an EdgeZero
   upgrade. See `docs/guide/mise-apps.md`.
@@ -16,8 +16,7 @@
   normal commands so `edgezero_cli::args::Command` is unchanged; `edgezero new --mise`.
 - `AdapterBlueprint::tool_pins` accepts a bare tool name, which takes EdgeZero's pinned version.
 - Shell, JavaScript and Markdown files are formatted with shfmt and Prettier (one formatter-only
-  commit, listed in `.git-blame-ignore-revs`). ShellCheck now covers every shell file and ESLint
-  covers `scripts/` and `services/`.
+  commit). ShellCheck now covers every shell file and ESLint covers `scripts/` and `services/`.
 
 ### Toolchain and dependency upgrades
 

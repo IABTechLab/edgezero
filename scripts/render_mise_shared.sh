@@ -86,12 +86,26 @@ EOF
 rendered="$(render)"
 rendered_repo="$(render_repo)"
 rendered_viceroy="$(render_viceroy)"
+# `pin` fails inside the heredocs, where `set -e` does not reach; it has already
+# named the missing tool.
+for text in "$rendered" "$rendered_repo" "$rendered_viceroy"; do
+  [[ "$text" != *'""'* ]] || exit 1
+done
 viceroy_target="$root/mise/edgezero-viceroy.toml"
 if [[ "${1:-}" == "--check" ]]; then
   for pair in "$target:$rendered" "$repo_target:$rendered_repo" "$viceroy_target:$rendered_viceroy"; do
     file="${pair%%:*}"
     if [[ ! -f "$file" ]] || [[ "$(cat "$file")" != "${pair#*:}" ]]; then
       echo "${file#"$root"/} is out of date with .tool-versions; run scripts/render_mise_shared.sh" >&2
+      exit 1
+    fi
+  done
+  # test.yml still passes these to scripts/ci_viceroy.sh itself.
+  # shellcheck source=../patches/viceroy/pins.env
+  source "$root/patches/viceroy/pins.env"
+  for name in VICEROY_REVISION VICEROY_LOCK_SHA256 VICEROY_PATCH_SHA256; do
+    if ! grep -Fq "$name: ${!name}" "$root/.github/workflows/test.yml"; then
+      echo "$name differs between patches/viceroy/pins.env and .github/workflows/test.yml" >&2
       exit 1
     fi
   done

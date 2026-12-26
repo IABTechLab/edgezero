@@ -3,7 +3,10 @@
 # scripts/fixtures/mise-app pointed at this checkout:
 #   - `edgezero tools sync --with-mise` writes the include and task lines,
 #   - a path dependency includes this checkout's mise/edgezero.toml and tasks,
-#   - shared tasks reject undeclared adapters and run edgezero:check,
+#   - shared tasks reject undeclared adapters, run edgezero:check and pass
+#     their arguments through,
+#   - edgezero:preflight gates config changes on the diff's exit code,
+#   - edgezero:upgrade picks a newer tag and never an older one,
 #   - edgezero:link / edgezero:unlink round-trip Cargo.toml and tool files.
 # Needs mise and a built CLI (EDGEZERO_CLI, default target/debug/edgezero).
 set -euo pipefail
@@ -16,7 +19,9 @@ CLI="${EDGEZERO_CLI:-$ROOT/target/debug/edgezero}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/edgezero-mise-app.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
 export EDGEZERO_CLI="$CLI" MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$WORK"
-export MISE_CEILING_PATHS="$WORK" # never read this checkout's own mise.toml
+export MISE_CEILING_PATHS="$WORK"       # never read this checkout's own mise.toml
+export MISE_TASK_RUN_AUTO_INSTALL=false # the tasks here need no adapter tools
+unset CI EDGEZERO_APP_CLI EDGEZERO_DEPLOY_APPROVED EDGEZERO_TRACK
 
 failures=0
 pass() { printf '  ok   %s\n' "$1"; }
@@ -32,16 +37,42 @@ check() { # name, command...
     sed 's/^/       /' "$WORK/out"
   fi
 }
-refuse() { # name, command...
-  local name="$1"
-  shift
-  if "$@" >"$WORK/out" 2>&1; then fail "$name (succeeded)"; else pass "$name"; fi
+refuse() { # name, expected message, command...
+  local name="$1" message="$2"
+  shift 2
+  if "$@" >"$WORK/out" 2>&1; then
+    fail "$name (succeeded)"
+  elif ! grep -F -- "$message" "$WORK/out" >/dev/null; then
+    fail "$name (failed without: $message)"
+    sed 's/^/       /' "$WORK/out"
+  else
+    pass "$name"
+  fi
 }
+commit() { git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm "$1"; }
+last_call() { [[ "$(tail -n 1 "$FAKE_LOG")" == "$1" ]] || { tail -n 1 "$FAKE_LOG" && false; }; }
+
+# Stands in for the CLI: records its arguments, and answers `config diff` with a
+# changed value that reads like an empty diff.
+FAKE="$WORK/fake-cli"
+export FAKE_LOG="$WORK/fake-log"
+cat >"$FAKE" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-} ${2:-}" == "config diff" ]]; then
+  echo '-  "note": "no changes planned"'
+  exit "${FAKE_DIFF_STATUS:-0}"
+fi
+{ printf '<%s>' "$@" && echo; } >>"$FAKE_LOG"
+SH
+chmod +x "$FAKE"
 
 APP="$WORK/app"
 cp -R "$ROOT/scripts/fixtures/mise-app" "$APP"
 cd "$APP"
-git init -q && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm fixture
+git init -q && commit fixture
+
+echo "== tools check"
+check "a stale .tool-versions is out of date, not an override" bash -c "'$CLI' tools check | grep -E '^rust +older '"
 
 echo "== tools sync --with-mise"
 check "sync writes mise.toml" "$CLI" tools sync --with-mise --rust-toolchain
@@ -54,7 +85,7 @@ cp mise.toml "$WORK/mise.toml.first"
 check "a second sync changes nothing" cmp -s mise.toml "$WORK/mise.toml.first"
 # The fixture does not install the bundled CLI from git; EDGEZERO_CLI is used.
 sed -i.bak '/^"cargo:https:\/\/github.com\/IABTechLab\/edgezero"/d' mise.toml && rm mise.toml.bak
-git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm synced
+commit synced
 
 echo "== edgezero:link (path dependency: include and tasks from this checkout)"
 check "link rewrites Cargo.toml" "$CLI" tools link "$ROOT"
@@ -65,10 +96,42 @@ mise trust -q .
 # spin is pinned only by the included mise/edgezero.toml.
 check "the include resolves to this checkout's tools" bash -c "mise ls --current 2>/dev/null | grep -E '^spin +$(awk '$1 == "spin" {print $2}' "$ROOT/.tool-versions")'"
 check "shared tasks are listed" bash -c "mise tasks ls 2>/dev/null | grep -F 'edgezero:check'"
-refuse "tasks reject an undeclared adapter" mise run -q edgezero:build fastly
+refuse "tasks reject an undeclared adapter" "adapter 'fastly' is not declared" mise run -q edgezero:build fastly
 check "edgezero:check runs" mise run -q edgezero:check
 check "edgezero env exports the manifest value" bash -c "[[ \$('$CLI' env --format json) == '{\"GREETING\":\"hello\"}' ]]"
-refuse "preflight refuses while linked" mise run -q edgezero:preflight axum
+refuse "preflight refuses while linked" "edgezero:link is active" mise run -q edgezero:preflight axum
+
+echo "== shared tasks"
+check "build passes arguments through" env EDGEZERO_CLI="$FAKE" mise run -q edgezero:build axum -- --flag 'two words' '*'
+check "  unsplit and unexpanded" last_call '<build><--adapter><axum><--flag><two words><*>'
+check "build runs without arguments" env EDGEZERO_CLI="$FAKE" mise run -q edgezero:build axum
+check "  and adds none" last_call '<build><--adapter><axum>'
+check "config-push uses the app's CLI" env EDGEZERO_APP_CLI="$FAKE" mise run -q edgezero:config-push axum -- --dry-run
+check "  with its arguments" last_call '<config><push><--adapter><axum><--dry-run>'
+
+echo one >first.txt && echo one >second.txt
+tracked_check() { EDGEZERO_CLI="$FAKE" EDGEZERO_TRACK=first.txt,second.txt mise run edgezero:check; }
+check "check runs with tracked files" tracked_check
+calls="$(wc -l <"$FAKE_LOG")"
+check "check is skipped while they are unchanged" tracked_check
+check "  without calling the CLI" test "$(wc -l <"$FAKE_LOG")" -eq "$calls"
+sleep 1.1 && echo two >second.txt
+check "check reruns after the second file changes" tracked_check
+check "  calling the CLI" test "$(wc -l <"$FAKE_LOG")" -gt "$calls"
+
+preflight() { # diff exit code, args...
+  FAKE_DIFF_STATUS="$1" CI=true EDGEZERO_APP_CLI="$FAKE" mise run -q edgezero:preflight cloudflare --allow-linked "${@:2}" </dev/null
+}
+printf 'name = "mise-app-worker"\naccount_id = "acc123"\n[vars]\nname = "not-the-worker"\n' >wrangler.toml
+check "preflight passes without config changes" preflight 0
+identity() { [[ "$(preflight 0 | grep '^  ')" == $'  name = "mise-app-worker"\n  account_id = "acc123"' ]]; }
+check "  and prints the worker's identity" identity
+refuse "preflight needs approval for config changes" "need EDGEZERO_DEPLOY_APPROVED=1" preflight 1
+check "preflight accepts --yes" preflight 1 --yes
+EDGEZERO_DEPLOY_APPROVED=1 check "preflight accepts the CI approval" preflight 1
+refuse "preflight stops when the diff fails, even with --yes" "config diff failed" preflight 2 --yes
+check "preflight says when it skips the diff" bash -c "mise run -q edgezero:preflight axum --allow-linked 2>&1 | grep -F 'config diff skipped'"
+rm -f first.txt second.txt wrangler.toml
 
 echo "== edgezero:unlink"
 check "unlink restores" "$CLI" tools unlink
@@ -76,6 +139,21 @@ check "Cargo.toml is restored" bash -c "git diff --quiet -- Cargo.toml"
 check ".tool-versions is restored" bash -c "git diff --quiet -- .tool-versions"
 check "rust-toolchain.toml is restored" bash -c "git diff --quiet -- rust-toolchain.toml"
 check "the backup is removed" test ! -e .edgezero/link-backup
+
+echo "== edgezero:upgrade"
+# A local remote with the tags v1.0.1 and v1.1.0; the tasks come from this checkout.
+git init -q --bare "$WORK/remote.git"
+git push -q "$WORK/remote.git" HEAD:refs/tags/v1.0.1 HEAD:refs/tags/v1.1.0
+printf '[task_config]\nincludes = ["%s/mise/tasks"]\n' "$ROOT" >mise.toml
+pin_tag() {
+  printf '[workspace]\nmembers = []\n\n[workspace.dependencies]\nedgezero-cli = { git = "%s", tag = "%s" }\n' "$WORK/remote.git" "$1" >Cargo.toml
+  commit "pin $1"
+}
+pin_tag v1.0.1
+check "upgrade finds the newer tag" bash -c "mise run -q edgezero:upgrade --dry-run | grep -F '+edgezero-cli = { git = \"$WORK/remote.git\", tag = \"v1.1.0\" }'"
+pin_tag v1.2.0-rc.1
+check "upgrade never picks an older tag" bash -c "mise run -q edgezero:upgrade | grep -F 'already at v1.2.0-rc.1'"
+check "  and leaves the app alone" bash -c '[[ -z "$(git status --porcelain)" ]]'
 
 printf '\n%d failure(s)\n' "$failures"
 [[ $failures -eq 0 ]]

@@ -70,11 +70,12 @@ paths_changed() { # workflow
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/edgezero/act"
 mkdir -p "$cache/artifacts" "$cache/cache-server"
 secret_args=()
-if token="$(gh auth token 2>/dev/null)" && [[ -n "$token" ]]; then
+# act does not apply the workflows' `permissions:`, so a job can do whatever the
+# token allows. An explicit token therefore wins over the gh login.
+token="${MISE_GITHUB_TOKEN:-}"
+[[ -n "$token" ]] || token="$(gh auth token 2>/dev/null)" || token=""
+if [[ -n "$token" ]]; then
   export GITHUB_TOKEN="$token"
-  secret_args=(-s GITHUB_TOKEN)
-elif [[ -n "${MISE_GITHUB_TOKEN:-}" ]]; then
-  export GITHUB_TOKEN="$MISE_GITHUB_TOKEN"
   secret_args=(-s GITHUB_TOKEN)
 fi
 
@@ -90,6 +91,7 @@ if [[ -f .git ]]; then
 fi
 
 results=()
+matched_jobs=$'\n'
 failed=0
 for workflow in "${workflows[@]}"; do
   if [[ "$all" != true ]] && ! paths_changed "$workflow"; then
@@ -102,6 +104,7 @@ for workflow in "${workflows[@]}"; do
     if [[ ${#only_jobs[@]} -gt 0 ]] && ! printf '%s\n' "${only_jobs[@]}" | grep -Fx -- "$job" >/dev/null; then
       continue
     fi
+    matched_jobs+="$job"$'\n'
     reason="$(skip_reason "$workflow" "$job")"
     socket_args=()
     if [[ -n "$reason" ]]; then
@@ -120,7 +123,8 @@ for workflow in "${workflows[@]}"; do
     echo "ci-gates: $workflow / $job (log: $log)"
     if act pull_request -W ".github/workflows/$workflow" -j "$job" -e .github/act/pull_request.json \
       --cache-server-path "$cache/cache-server" --artifact-server-path "$cache/artifacts" \
-      "${secret_args[@]}" "${socket_args[@]}" "${mount_args[@]}" "${act_args[@]}" >"$log" 2>&1; then
+      ${secret_args[@]+"${secret_args[@]}"} ${socket_args[@]+"${socket_args[@]}"} \
+      ${mount_args[@]+"${mount_args[@]}"} ${act_args[@]+"${act_args[@]}"} >"$log" 2>&1; then
       results+=("$workflow $job pass")
     else
       results+=("$workflow $job FAIL")
@@ -130,8 +134,14 @@ for workflow in "${workflows[@]}"; do
 done
 
 printf '\n%-28s %-34s %s\n' WORKFLOW JOB RESULT
-for row in "${results[@]}"; do
+for row in ${results[@]+"${results[@]}"}; do
   read -r workflow job rest <<<"$row"
   printf '%-28s %-34s %s\n' "$workflow" "$job" "$rest"
+done
+for job in ${only_jobs[@]+"${only_jobs[@]}"}; do
+  if [[ "$matched_jobs" != *$'\n'"$job"$'\n'* ]]; then
+    echo "ci_gates: --job $job matched no job in: ${workflows[*]} (--all includes path-filtered workflows)" >&2
+    failed=$((failed + 1))
+  fi
 done
 [[ $failed -eq 0 ]]

@@ -35,7 +35,14 @@ Revision 16 records the implementation (Phases 1 to 10 on the
   back to `branch:main`, because a mise `cargo:` tool cannot build from a
   local path.
 - `edgezero:upgrade` prints the release-notes URL instead of the changelog
-  text.
+  text, syncs `.tool-versions` before it checks, and never picks an older tag
+  by itself.
+- `edgezero:preflight` has no lock check: `.<adapter>.toml.edgezero-lock` is an
+  empty file that serializes writers, with nothing to compare. Its config diff
+  goes by the app CLI's `config diff --exit-code` status and is skipped, with a
+  message, when `EDGEZERO_APP_CLI` is not set.
+- `.git-blame-ignore-revs` is not committed. Pull requests are squash-merged, so
+  the formatter-only commit's id never reaches `main`.
 - `edgezero --help` does not list `env` and `tools`, because they are parsed
   before the main `Command` enum so that enum stays unchanged.
 - CI migration covers the first group: `format.yml`'s `format` job, a new
@@ -713,7 +720,7 @@ New commands of the bundled CLI (see Compatibility for how they're added).
   reports one of:
   - `ok`.
   - `older`, `newer`, or `unknown` (not SemVer).
-  - `override` (the app pins it on purpose).
+  - `override` (the app pins it on purpose, in `mise.toml`).
   - `missing`.
   - `toolchain-conflict` (`rust-toolchain.toml` against another Rust pin).
   - `floating ref` (a branch or no ref).

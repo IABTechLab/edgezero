@@ -20,6 +20,10 @@ if [[ -z "$target" ]]; then
   latest=("$EDGEZERO_CLI" tools latest --remote "$remote")
   [[ "${usage_pre:-false}" == true ]] && latest+=(--pre)
   target="$("${latest[@]}")"
+  # Never move backwards, such as from a pre-release to an older stable tag.
+  if [[ "$("$EDGEZERO_CLI" tools latest --pre "$target" "$current")" == "$current" ]]; then
+    target="$current"
+  fi
 fi
 if [[ "$target" == "$current" ]]; then
   echo "edgezero: already at $current"
@@ -39,7 +43,8 @@ packages=()
 while read -r name; do packages+=(-p "$name"); done < <(sed -nE "s/^(edgezero-[A-Za-z0-9_-]*) *= *\{.*tag = \"$target\".*/\1/p" Cargo.toml)
 cargo update "${packages[@]}"
 mise install
+# This task's PATH still has the previous CLI; mise exec finds the new one.
+mise exec -- "$EDGEZERO_CLI" tools sync
 mise run edgezero:check
-"$EDGEZERO_CLI" tools sync
 echo "edgezero: changelog: ${remote%.git}/blob/$target/CHANGELOG.md"
 git status --short

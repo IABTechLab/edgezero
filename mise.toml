@@ -86,8 +86,14 @@ outputs = ["node_modules/.package-lock.json"]
 # --- fmt ---------------------------------------------------------------------
 
 [tasks."fmt:rust"]
-description = "Format Rust"
-run = "cargo fmt --all"
+description = "Format Rust (all five workspaces)"
+run = [
+  "cargo fmt --all",
+  "cargo fmt --manifest-path crates/edgezero-test-harness/Cargo.toml --all",
+  "cargo fmt --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml --all",
+  "cargo fmt --manifest-path crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml --all",
+  "cd examples/app-demo && cargo fmt --all",
+]
 
 [tasks."fmt:sh"]
 description = "Format shell scripts with shfmt (options in .editorconfig)"
@@ -109,7 +115,7 @@ description = "Format every language in place"
 depends = ["fmt:rust", "fmt:sh", "fmt:js", "fmt:docs"]
 
 [tasks."fmt:check:rust"]
-description = "Check Rust formatting (all three workspaces)"
+description = "Check Rust formatting (all five workspaces)"
 run = [
   "cargo fmt --all -- --check",
   "cargo fmt --manifest-path crates/edgezero-test-harness/Cargo.toml --all -- --check",
@@ -151,7 +157,7 @@ run = [
   "cargo clippy --locked --manifest-path crates/edgezero-test-harness/Cargo.toml --all-targets -- -D warnings",
   "cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-core -p fixture-axum --all-targets -- -D warnings",
   "cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/reusable-app/Cargo.toml -p fixture-core -p fixture-axum --all-targets --features fixture-core/native-body-witness,fixture-axum/progress -- -D warnings",
-  "cargo check --locked -p edgezero-cli --lib --no-default-features --features cli",
+  "RUSTFLAGS='-D warnings' cargo check --locked -p edgezero-cli --lib --no-default-features --features cli",
   "cd examples/app-demo && cargo clippy --workspace --all-targets --all-features -- -D warnings",
 ]
 

@@ -10,6 +10,11 @@ until you add the lines below.
 
 ## Quick start
 
+Your `edgezero-cli` dependency must point at a tag, branch or commit that
+contains `mise/edgezero.toml`. `v1.1.0` and earlier don't, and mise stops with an
+error in that directory when an include is missing, so move the app to a newer
+tag first.
+
 ```sh
 edgezero tools sync --with-mise   # adds the include, task include and doctor checks to mise.toml
 mise trust && mise install
@@ -29,7 +34,7 @@ It reads the `edgezero-cli` entry in your root `[workspace.dependencies]`:
 
 | `edgezero-cli` entry                       | mise includes                           |
 | ------------------------------------------ | --------------------------------------- |
-| `git = …, tag = "v1.1.0"`                  | `mise/edgezero.toml` from that tag      |
+| `git = …, tag = "v1.2.0"`                  | `mise/edgezero.toml` from that tag      |
 | `git = …, rev = "<sha>"`                   | the same file at that commit            |
 | `git = …, branch = "dev"`                  | the branch (moves; `tools check` warns) |
 | `git = …` only                             | `main` (moves; `tools check` warns)     |
@@ -73,9 +78,9 @@ includes = ["<the same template, ending in //mise/tasks?ref={{ r }}>"]
 | `edgezero:provision <adapter>`            | `edgezero provision`, after `edgezero:check`                                  |
 | `edgezero:config-push <adapter>`          | `$EDGEZERO_APP_CLI config push`, after `edgezero:check`                       |
 | `edgezero:deploy <adapter>`               | `edgezero deploy`, after `edgezero:preflight`                                 |
-| `edgezero:preflight <adapter>`            | link check, lock check, config diff with confirmation, target                 |
+| `edgezero:preflight <adapter>`            | link check, config diff with confirmation, target                             |
 | `edgezero:check`                          | `config validate`, `tools check`, `tools check --ci`, your extras             |
-| `edgezero:upgrade [tag]`                  | moves the `edgezero-*` tags, then `cargo update`, `mise install`, check, sync |
+| `edgezero:upgrade [tag]`                  | moves the `edgezero-*` tags, then `cargo update`, `mise install`, sync, check |
 | `edgezero:link <path>`, `edgezero:unlink` | build against a local EdgeZero checkout, and back                             |
 
 Tasks reject an adapter that `edgezero.toml` doesn't declare. A task with the
@@ -83,13 +88,26 @@ same name in your own `mise.toml` takes precedence.
 
 Settings, in your `[env]`:
 
-| Variable               | Default    | Use                                                        |
-| ---------------------- | ---------- | ---------------------------------------------------------- |
-| `EDGEZERO_APP_CLI`     | `edgezero` | your app's CLI, for `config push` and `config diff`        |
-| `EDGEZERO_TRACK`       |            | extra comma-separated files `edgezero:check` watches       |
-| `EDGEZERO_CHECK_EXTRA` |            | a command `edgezero:check` also runs (your own validators) |
+| Variable               | Default         | Use                                                        |
+| ---------------------- | --------------- | ---------------------------------------------------------- |
+| `EDGEZERO_CLI`         | `edgezero`      | the `edgezero` binary the tasks run                        |
+| `EDGEZERO_APP_CLI`     | `$EDGEZERO_CLI` | your app's CLI, for `config push` and `config diff`        |
+| `EDGEZERO_MANIFEST`    | `edgezero.toml` | the manifest the tasks read the adapters from              |
+| `EDGEZERO_TRACK`       |                 | extra comma-separated files `edgezero:check` watches       |
+| `EDGEZERO_CHECK_EXTRA` |                 | a command `edgezero:check` also runs (your own validators) |
 
 `edgezero:check` is skipped when none of its tracked files changed.
+
+The bundled `edgezero` can't push or diff an app's typed config, so without
+`EDGEZERO_APP_CLI`, `edgezero:config-push` fails and `edgezero:preflight` skips
+the config diff and says so. Preflight runs
+`$EDGEZERO_APP_CLI config diff --adapter <adapter> --exit-code` and reads only
+the exit code: `0` is no changes, `1` is changes to confirm, and anything else
+stops the deploy. The CLI `edgezero new` generates already works this way. In CI
+(`CI=true`), changes need `--yes` or `EDGEZERO_DEPLOY_APPROVED=1`.
+
+`edgezero:upgrade` without a tag never moves to an older version. Name the tag
+to do that.
 
 ## The bundled CLI
 
@@ -136,10 +154,20 @@ mise run edgezero:unlink
 5. Runs `mise install` and `edgezero:check`, then lists the changed files.
 
 The include follows the path dependency, so the tools and tasks come from the
-local checkout too. `edgezero:preflight` refuses to deploy while you're linked,
-unless you pass `--allow-linked`. `edgezero:unlink` restores the original
-`Cargo.toml` lines and tool files exactly, then runs `cargo update` and
-`mise install`.
+local checkout too. The bundled CLI doesn't: mise can't build a `cargo:` tool from
+a path, so while you're linked it comes from EdgeZero's `main`. To use the
+checkout's own CLI, build it and point `EDGEZERO_CLI` at the binary:
+
+```sh
+cargo build --manifest-path ../edgezero/Cargo.toml -p edgezero-cli
+export EDGEZERO_CLI="$PWD/../edgezero/target/debug/edgezero"
+```
+
+`edgezero:preflight` refuses to deploy while you're linked, unless you pass
+`--allow-linked`. `edgezero:unlink` restores the original `Cargo.toml` lines and
+tool files exactly, removes a tool file that linking created, then runs
+`cargo update` and `mise install`. If you edited a tool file while linked, it
+stops and names the file; `--force` discards those edits.
 
 ## Manifest variables in your shell
 
@@ -161,17 +189,21 @@ trusted-server depends on EdgeZero at `tag = "v1.0.0"` in
 `[workspace.dependencies]`, has its own `ts` CLI and pins Rust in
 `rust-toolchain.toml`.
 
-1. Run `edgezero tools sync --with-mise --dry-run` and review the output, then
+1. Move the `edgezero-*` dependencies to a tag that contains
+   `mise/edgezero.toml` (see [Quick start](#quick-start)); `v1.0.0` doesn't.
+2. Run `edgezero tools sync --with-mise --dry-run` and review the output, then
    run it without `--dry-run`.
-2. Keep trusted-server's own tools (`awscli`, `terraform`, `wrangler`) in its
+3. Keep trusted-server's own tools (`awscli`, `terraform`, `wrangler`) in its
    `mise.toml`. Delete its `spin` alias comment: the include maps `spin`.
-3. Add `idiomatic_version_file_enable_tools = ["rust"]` under `[settings]`.
-4. Set `EDGEZERO_APP_CLI = "ts"` in `[env]`.
-5. Keep the tasks that only it has, such as `test-build-digest` and
+4. Add `idiomatic_version_file_enable_tools = ["rust"]` under `[settings]`.
+5. Set `EDGEZERO_APP_CLI = "ts"` in `[env]`. `ts config diff` must follow the
+   [exit codes](#shared-tasks) preflight reads.
+6. Keep the tasks that only it has, such as `test-build-digest` and
    `install-cli`. Replace the build, serve and deploy tasks with
    `edgezero:*`, or keep them: your tasks win.
-6. Run `edgezero tools check` and decide, for each `older` tool, whether to
-   upgrade or to pin it on purpose.
+7. Run `edgezero tools check` and decide, for each `older` tool, whether to
+   upgrade (`edgezero tools sync`) or to pin it on purpose in `mise.toml`, which
+   reports it as `override`.
 
 To move trusted-server to a newer EdgeZero later, run
 `mise run edgezero:upgrade`.

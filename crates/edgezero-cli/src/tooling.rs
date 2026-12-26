@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use toml_edit::{DocumentMut, Item, value};
@@ -169,6 +170,22 @@ pub fn run(cli: ToolingCli) -> Result<(), String> {
 
 fn print(text: &str) -> Result<(), String> {
     stdout_line(text.trim_end()).map_err(|err| err.to_string())
+}
+
+/// The file's bytes, or `None` when it does not exist. Every other failure is
+/// an error, so callers never replace a file they could not read.
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+/// [`read_optional`] as text; a missing file is empty.
+fn read_text_or_empty(path: &Path) -> Result<String, String> {
+    String::from_utf8(read_optional(path)?.unwrap_or_default())
+        .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 // --- env -------------------------------------------------------------------
@@ -323,6 +340,15 @@ fn edgezero_ref(dir: &Path) -> Option<(&'static str, String)> {
     dep.get("git").map(|_| ("none", "main".to_owned()))
 }
 
+/// Whether the app in `dir` pins `tool` on purpose. `.tool-versions` does not
+/// count: `tools sync` writes it, so another version there is only out of date.
+fn is_override(tool: &Resolved, dir: &Path) -> bool {
+    tool.source.as_deref().is_some_and(|source| {
+        let path = Path::new(source);
+        path.starts_with(dir) && !path.ends_with(".tool-versions")
+    })
+}
+
 fn run_check(args: &CheckArgs) -> Result<(), String> {
     let resolved = resolved_tools(&args.dir);
     let dir = fs::canonicalize(&args.dir).unwrap_or_else(|_| args.dir.clone());
@@ -335,11 +361,7 @@ fn run_check(args: &CheckArgs) -> Result<(), String> {
             None => ("missing", String::new()),
             Some(tool) => {
                 let direction = compare(&tool.version, expected);
-                let pinned_here = tool
-                    .source
-                    .as_deref()
-                    .is_some_and(|src| Path::new(src).starts_with(&dir));
-                let status = if direction != "ok" && pinned_here && tool.source.is_some() {
+                let status = if direction != "ok" && is_override(tool, &dir) {
                     "override"
                 } else {
                     direction
@@ -424,12 +446,13 @@ const SETS_UP_TOOLS: [&str; 4] = [
 
 /// Jobs whose steps run a tool before any step sets up pinned tools.
 ///
-/// A line-based scan of the workflow YAML: job keys are indented two
-/// spaces under `jobs:`, and each step's `uses:` and `run:` text is read in
-/// order. Reusable-workflow jobs and composite actions are not followed.
+/// A line-based scan of the workflow YAML: job keys share the indentation of
+/// the first line under `jobs:`, and each step's `uses:` and `run:` text is
+/// read in order. Reusable-workflow jobs and composite actions are not followed.
 fn unpinned_jobs(workflow: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut in_jobs = false;
+    let mut job_indent: Option<usize> = None;
     let mut job: Option<String> = None;
     let mut pinned = false;
     let mut reported = false;
@@ -443,12 +466,16 @@ fn unpinned_jobs(workflow: &str) -> Vec<(String, String)> {
         }
         let indent = line.len().saturating_sub(line.trim_start().len());
         let text = line.trim();
-        if indent == 0 && !text.is_empty() && !text.starts_with('#') {
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if indent == 0 {
             in_jobs = false;
             continue;
         }
-        if indent == 2 && text.ends_with(':') && !text.starts_with('#') {
-            job = Some(text.trim_end_matches(':').to_owned());
+        let key = text.split(" #").next().unwrap_or_default().trim_end();
+        if indent == *job_indent.get_or_insert(indent) && key.ends_with(':') {
+            job = Some(key.trim_end_matches(':').to_owned());
             pinned = false;
             reported = false;
             continue;
@@ -458,7 +485,7 @@ fn unpinned_jobs(workflow: &str) -> Vec<(String, String)> {
             pinned = true;
             continue;
         }
-        if pinned || reported || text.starts_with('#') {
+        if pinned || reported {
             continue;
         }
         let body = text
@@ -688,13 +715,13 @@ fn manifest_adapters(dir: &Path) -> Vec<String> {
 
 fn run_sync(args: &SyncArgs) -> Result<(), String> {
     let versions_path = args.dir.join(".tool-versions");
-    let current = fs::read_to_string(&versions_path).unwrap_or_default();
+    let current = read_text_or_empty(&versions_path)?;
     let synced = synced_tool_versions(&current, &manifest_adapters(&args.dir));
     write_or_show(&versions_path, &current, &synced, args.dry_run)?;
     if args.rust_toolchain {
         let path = args.dir.join("rust-toolchain.toml");
         let rust = tool_versions::pin("rust").ok_or("EdgeZero pins no rust version")?;
-        let old = fs::read_to_string(&path).unwrap_or_default();
+        let old = read_text_or_empty(&path)?;
         let mut doc = old
             .parse::<DocumentMut>()
             .map_err(|err| format!("{}: {err}", path.display()))?;
@@ -704,7 +731,7 @@ fn run_sync(args: &SyncArgs) -> Result<(), String> {
     }
     if args.with_mise {
         let path = args.dir.join("mise.toml");
-        let old = fs::read_to_string(&path).unwrap_or_default();
+        let old = read_text_or_empty(&path)?;
         let (new, kept) = merged_mise_toml(&old)?;
         write_or_show(&path, &old, &new, args.dry_run)?;
         for key in kept {
@@ -754,6 +781,11 @@ fn run_latest(args: &LatestArgs) -> Result<(), String> {
 
 const LINK_MARK: &str = "# edgezero:link was ";
 const BACKUP_DIR: &str = ".edgezero/link-backup";
+/// Inside `BACKUP_DIR`: the tool files as `link` left them, so `unlink` can tell
+/// whether they were edited since.
+const LINKED_DIR: &str = "linked";
+/// The files `tools sync --rust-toolchain` writes.
+const TOOL_FILES: [&str; 2] = [".tool-versions", "rust-toolchain.toml"];
 
 fn git_is_dirty(dir: &Path) -> bool {
     Process::new("git")
@@ -796,7 +828,9 @@ fn linked_cargo_toml(current: &str, checkout: &Path) -> Result<(String, Vec<Stri
             table.remove(git_key);
         }
         table.insert("path", crate_dir.display().to_string().into());
+        let prefix = table.decor().prefix().cloned().unwrap_or_default();
         table.fmt();
+        table.decor_mut().set_prefix(prefix);
         table
             .decor_mut()
             .set_suffix(format!(" {LINK_MARK}{}", old.trim()));
@@ -807,23 +841,28 @@ fn linked_cargo_toml(current: &str, checkout: &Path) -> Result<(String, Vec<Stri
             "no git edgezero-* dependencies to link in [workspace.dependencies]".to_owned(),
         );
     }
-    Ok((doc.to_string(), linked))
+    let mut out = doc.to_string();
+    if !current.ends_with('\n') {
+        // toml_edit ends every document with a newline.
+        out.truncate(out.trim_end_matches('\n').len());
+    }
+    Ok((out, linked))
 }
 
 /// Restore every dependency `linked_cargo_toml` rewrote.
 fn unlinked_cargo_toml(current: &str) -> Result<(String, usize), String> {
     let mut restored = 0_usize;
     let mut out = String::new();
-    for line in current.lines() {
+    for line in current.split_inclusive('\n') {
         match line.split_once(LINK_MARK) {
+            // Everything before the linked table is the original text.
             Some((head, old)) => {
-                let key = head.split('=').next().unwrap_or_default().trim_end();
-                let _infallible = write!(out, "{key} = {old}");
+                out.push_str(head.split('{').next().unwrap_or_default());
+                out.push_str(old);
                 restored = restored.saturating_add(1);
             }
             None => out.push_str(line),
         }
-        out.push('\n');
     }
     if restored == 0 {
         return Err("Cargo.toml has no edgezero:link markers".to_owned());
@@ -831,6 +870,22 @@ fn unlinked_cargo_toml(current: &str) -> Result<(String, usize), String> {
     out.parse::<DocumentMut>()
         .map_err(|err| format!("restored Cargo.toml does not parse: {err}"))?;
     Ok((out, restored))
+}
+
+/// Copy the tool files that exist in `from` into the new directory `to`,
+/// replacing an incomplete copy.
+fn copy_tool_files(from: &Path, to: &Path) -> Result<(), String> {
+    let fail = |err| format!("{}: {err}", to.display());
+    if to.is_dir() {
+        fs::remove_dir_all(to).map_err(fail)?;
+    }
+    fs::create_dir_all(to).map_err(fail)?;
+    for name in TOOL_FILES {
+        if let Some(bytes) = read_optional(&from.join(name))? {
+            fs::write(to.join(name), bytes).map_err(fail)?;
+        }
+    }
+    Ok(())
 }
 
 fn run_link(args: &LinkArgs) -> Result<(), String> {
@@ -852,17 +907,18 @@ fn run_link(args: &LinkArgs) -> Result<(), String> {
     if backup.exists() {
         return Err("edgezero:link is already active; run unlink first".to_owned());
     }
-    fs::create_dir_all(&backup).map_err(|err| format!("{}: {err}", backup.display()))?;
-    for name in [".tool-versions", "rust-toolchain.toml"] {
-        let src = args.dir.join(name);
-        if src.is_file() {
-            fs::copy(&src, backup.join(name)).map_err(|err| format!("{name}: {err}"))?;
-        }
-    }
     let cargo_path = args.dir.join("Cargo.toml");
     let cargo = fs::read_to_string(&cargo_path).map_err(|err| format!("Cargo.toml: {err}"))?;
     let (new_cargo, linked) = linked_cargo_toml(&cargo, &checkout)?;
-    fs::write(&cargo_path, new_cargo).map_err(|err| format!("Cargo.toml: {err}"))?;
+    // The backup directory marks an active link, so it appears only once complete.
+    let staging = args.dir.join(format!("{BACKUP_DIR}.tmp"));
+    copy_tool_files(&args.dir, &staging)?;
+    fs::rename(&staging, &backup).map_err(|err| format!("{}: {err}", backup.display()))?;
+    if let Err(err) = fs::write(&cargo_path, new_cargo) {
+        fs::remove_dir_all(&backup)
+            .map_err(|cleanup| format!("Cargo.toml: {err}; {}: {cleanup}", backup.display()))?;
+        return Err(format!("Cargo.toml: {err}"));
+    }
     print(&format!(
         "linked {} to {}",
         linked.join(", "),
@@ -885,8 +941,10 @@ fn run_link(args: &LinkArgs) -> Result<(), String> {
             "--dir",
         ])
         .arg(fs::canonicalize(&args.dir).unwrap_or_else(|_| args.dir.clone()));
-    let status =
-        process::status(&mut command).map_err(|err| format!("running the linked CLI: {err}"))?;
+    let synced = process::status(&mut command);
+    // Recorded even when the sync failed, so `unlink` still recognizes the files.
+    copy_tool_files(&args.dir, &backup.join(LINKED_DIR))?;
+    let status = synced.map_err(|err| format!("running the linked CLI: {err}"))?;
     if !status.success() {
         return Err("the linked CLI's `tools sync` failed; run unlink to restore".to_owned());
     }
@@ -898,6 +956,24 @@ fn run_unlink(args: &UnlinkArgs) -> Result<(), String> {
     if !backup.is_dir() && !args.force {
         return Err("edgezero:link is not active (no .edgezero/link-backup)".to_owned());
     }
+    let mut restores = Vec::new();
+    if backup.is_dir() {
+        for name in TOOL_FILES {
+            let path = args.dir.join(name);
+            let current = read_optional(&path)?;
+            let saved = read_optional(&backup.join(name))?;
+            let linked = read_optional(&backup.join(LINKED_DIR).join(name))?;
+            if current == saved {
+                continue;
+            }
+            if current != linked && !args.force {
+                return Err(format!(
+                    "{name} changed since linking; keep a copy of your edits, then pass --force to restore the original"
+                ));
+            }
+            restores.push((path, saved));
+        }
+    }
     let cargo_path = args.dir.join("Cargo.toml");
     let cargo = fs::read_to_string(&cargo_path).map_err(|err| format!("Cargo.toml: {err}"))?;
     match unlinked_cargo_toml(&cargo) {
@@ -908,11 +984,13 @@ fn run_unlink(args: &UnlinkArgs) -> Result<(), String> {
         Err(err) if args.force => print(&format!("skipping Cargo.toml: {err}"))?,
         Err(err) => return Err(err),
     }
-    for name in [".tool-versions", "rust-toolchain.toml"] {
-        let saved = backup.join(name);
-        if saved.is_file() {
-            fs::copy(&saved, args.dir.join(name)).map_err(|err| format!("{name}: {err}"))?;
+    for (path, saved) in restores {
+        match saved {
+            Some(bytes) => fs::write(&path, bytes),
+            // `link` created this file.
+            None => fs::remove_file(&path),
         }
+        .map_err(|err| format!("{}: {err}", path.display()))?;
     }
     if backup.is_dir() {
         fs::remove_dir_all(&backup).map_err(|err| format!("{}: {err}", backup.display()))?;
@@ -1030,18 +1108,146 @@ env = "TOKEN"
 members = []
 
 [workspace.dependencies]
-edgezero-core = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.0", default-features = false }
-edgezero-cli = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.0" }
-serde = "1"
-"#;
+edgezero-core    = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.0", default-features = false } # keep
+edgezero-cli ={ git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.0" }
+serde = "1""#;
         let (linked, names) = linked_cargo_toml(original, Path::new("/src/edgezero")).unwrap();
         assert_eq!(names, ["edgezero-core", "edgezero-cli"]);
-        assert!(linked.contains(r#"edgezero-core = { default-features = false, path = "/src/edgezero/crates/edgezero-core" }"#), "{linked}");
+        assert!(linked.contains(r#"edgezero-core    = { default-features = false, path = "/src/edgezero/crates/edgezero-core" }"#), "{linked}");
         assert!(linked.contains(LINK_MARK), "{linked}");
         assert!(linked.contains("serde = \"1\""));
         let (restored, count) = unlinked_cargo_toml(&linked).unwrap();
         assert_eq!(count, 2);
         assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn a_failed_link_does_not_leave_an_active_link() {
+        let app = tempfile::tempdir().unwrap();
+        fs::write(
+            app.path().join("Cargo.toml"),
+            "[workspace.dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+        let err = run_link(&LinkArgs {
+            path: Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            dir: app.path().to_path_buf(),
+            allow_dirty: true,
+        })
+        .unwrap_err();
+        assert!(err.contains("no git edgezero-* dependencies"), "{err}");
+        assert!(!app.path().join(BACKUP_DIR).exists());
+    }
+
+    /// An app linked by hand: `.tool-versions` existed before, and
+    /// `rust-toolchain.toml` was created by the link.
+    fn linked_app() -> tempfile::TempDir {
+        let app = tempfile::tempdir().unwrap();
+        let file = |name: &str| app.path().join(name);
+        fs::write(
+            file("Cargo.toml"),
+            format!(
+                "[workspace.dependencies]\nedgezero-cli = {{ path = \"/e\" }} {LINK_MARK}{{ git = \"https://x/edgezero\", tag = \"v1.0.0\" }}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(file(".tool-versions"), "rust 1.90.0\n").unwrap();
+        copy_tool_files(app.path(), &file(BACKUP_DIR)).unwrap();
+        fs::write(file(".tool-versions"), "rust 1.100.1\n").unwrap();
+        fs::write(file("rust-toolchain.toml"), "[toolchain]\n").unwrap();
+        copy_tool_files(app.path(), &file(BACKUP_DIR).join(LINKED_DIR)).unwrap();
+        app
+    }
+
+    fn unlink(app: &tempfile::TempDir, force: bool) -> Result<(), String> {
+        run_unlink(&UnlinkArgs {
+            dir: app.path().to_path_buf(),
+            force,
+        })
+    }
+
+    #[test]
+    fn unlink_restores_tool_files_and_removes_the_ones_link_created() {
+        let app = linked_app();
+        unlink(&app, false).unwrap();
+        let versions = fs::read_to_string(app.path().join(".tool-versions")).unwrap();
+        assert_eq!(versions, "rust 1.90.0\n");
+        assert!(!app.path().join("rust-toolchain.toml").exists());
+        assert!(!app.path().join(BACKUP_DIR).exists());
+    }
+
+    #[test]
+    fn unlink_keeps_tool_files_edited_while_linked_unless_forced() {
+        let app = linked_app();
+        let versions = app.path().join(".tool-versions");
+        let cargo = fs::read_to_string(app.path().join("Cargo.toml")).unwrap();
+        fs::write(&versions, "rust 1.100.1\nterraform 1.9.0\n").unwrap();
+        let err = unlink(&app, false).unwrap_err();
+        assert!(
+            err.contains(".tool-versions changed since linking"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&versions).unwrap(),
+            "rust 1.100.1\nterraform 1.9.0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(app.path().join("Cargo.toml")).unwrap(),
+            cargo,
+            "a refused unlink changes nothing"
+        );
+        unlink(&app, true).unwrap();
+        assert_eq!(fs::read_to_string(&versions).unwrap(), "rust 1.90.0\n");
+    }
+
+    #[test]
+    fn sync_refuses_a_file_it_cannot_read() {
+        let app = tempfile::tempdir().unwrap();
+        let versions = app.path().join(".tool-versions");
+        let original = b"# caf\xe9\nterraform 1.9.0\n";
+        fs::write(&versions, original).unwrap();
+        run_sync(&SyncArgs {
+            dir: app.path().to_path_buf(),
+            rust_toolchain: false,
+            with_mise: false,
+            dry_run: false,
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&versions).unwrap(), original);
+    }
+
+    #[test]
+    fn only_mise_config_in_the_app_counts_as_an_override() {
+        let pinned_in = |source: Option<&str>| {
+            let tool = Resolved {
+                version: "40.0.0".to_owned(),
+                source: source.map(str::to_owned),
+            };
+            is_override(&tool, Path::new("/app"))
+        };
+        assert!(pinned_in(Some("/app/mise.toml")));
+        assert!(!pinned_in(Some("/app/.tool-versions")));
+        assert!(!pinned_in(Some("/home/me/.config/mise/config.toml")));
+        assert!(!pinned_in(None));
+    }
+
+    #[test]
+    fn ci_check_reads_any_job_indentation_and_ignores_comments() {
+        let workflow = "jobs:
+    # uses: jdx/mise-action@v5
+    good: # pinned
+        steps:
+            - uses: jdx/mise-action@v5
+            - run: cargo test
+    bad: # not pinned
+        steps:
+            # uses: jdx/mise-action@v5
+            - run: cargo build
+";
+        assert_eq!(
+            unpinned_jobs(workflow),
+            [("bad".to_owned(), "cargo".to_owned())]
+        );
     }
 
     #[test]
