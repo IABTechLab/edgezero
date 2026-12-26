@@ -303,6 +303,7 @@ pub fn response_egress_source_error_category(error: &EdgeError) -> &'static str 
             "store_extraction"
         }
         EdgeError::UriTooLong { .. } => "uri_too_long",
+        EdgeError::UnsupportedMediaType { .. } => "unsupported_media_type",
         EdgeError::Validation { .. } => "validation",
     }
 }

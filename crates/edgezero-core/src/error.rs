@@ -231,6 +231,9 @@ pub enum EdgeError {
         message: String,
         field_path: Option<String>,
     },
+    /// The request body's Content-Type is not one the extractor accepts. HTTP 415.
+    #[error("{message}")]
+    UnsupportedMediaType { message: String },
     #[error("{message}")]
     UriTooLong { message: String },
     #[error("validation error: {message}")]
@@ -340,6 +343,7 @@ impl EdgeError {
             | Self::ServiceUnavailable { .. }
             | Self::StoreExtraction { .. }
             | Self::UriTooLong { .. }
+            | Self::UnsupportedMediaType { .. }
             | Self::Validation { .. } => None,
         }
     }
@@ -446,6 +450,7 @@ impl EdgeError {
             | EdgeError::ClientIdentity { .. }
             | EdgeError::StoreExtraction { .. }
             | EdgeError::UriTooLong { .. }
+            | EdgeError::UnsupportedMediaType { .. }
             | EdgeError::Validation { .. }
             | EdgeError::ServiceUnavailable { .. } => None,
         }
@@ -509,6 +514,7 @@ impl EdgeError {
             | EdgeError::ClientIdentity { .. }
             | EdgeError::StoreExtraction { .. }
             | EdgeError::UriTooLong { .. }
+            | EdgeError::UnsupportedMediaType { .. }
             | EdgeError::Validation { .. } => None,
         };
         let status = self.status();
@@ -572,6 +578,7 @@ impl EdgeError {
             EdgeError::StoreExtraction { reason, .. } => reason.wire_kind(),
             EdgeError::ClientIdentity { reason, .. } => reason.wire_kind(),
             EdgeError::UriTooLong { .. } => "uri_too_long",
+            EdgeError::UnsupportedMediaType { .. } => "unsupported_media_type",
             EdgeError::Validation { .. } => "validation",
         }
     }
@@ -589,6 +596,7 @@ impl EdgeError {
             | EdgeError::ResponseTooLarge { message, .. }
             | EdgeError::StoreExtraction { message, .. }
             | EdgeError::UriTooLong { message }
+            | EdgeError::UnsupportedMediaType { message }
             | EdgeError::Validation { message }
             | EdgeError::NotImplemented { message }
             | EdgeError::ServiceUnavailable { message } => message.clone(),
@@ -662,6 +670,7 @@ impl EdgeError {
             | Self::ServiceUnavailable { .. }
             | Self::StoreExtraction { .. }
             | Self::UriTooLong { .. }
+            | Self::UnsupportedMediaType { .. }
             | Self::Validation { .. } => self.message(),
         }
     }
@@ -704,6 +713,7 @@ impl EdgeError {
             | Self::ClientIdentity { .. }
             | Self::StoreExtraction { .. }
             | Self::UriTooLong { .. }
+            | Self::UnsupportedMediaType { .. }
             | Self::Validation { .. } => None,
         }
     }
@@ -820,6 +830,7 @@ impl EdgeError {
             EdgeError::ConfigValidation { .. } => StoreExtractionReason::Validation.wire_status(),
             EdgeError::ClientIdentity { reason, .. } => reason.wire_status(),
             EdgeError::UriTooLong { .. } => StatusCode::URI_TOO_LONG,
+            EdgeError::UnsupportedMediaType { .. } => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             EdgeError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -883,7 +894,18 @@ impl EdgeError {
             | Self::ResponseTooLarge { .. }
             | Self::ServiceUnavailable { .. }
             | Self::UriTooLong { .. }
+            | Self::UnsupportedMediaType { .. }
             | Self::Validation { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn unsupported_media_type<S>(message: S) -> Self
+    where
+        S: Into<String>,
+    {
+        Self::UnsupportedMediaType {
+            message: message.into(),
         }
     }
 
@@ -930,6 +952,7 @@ impl EdgeError {
             | Self::ServiceUnavailable { .. }
             | Self::StoreExtraction { .. }
             | Self::UriTooLong { .. }
+            | Self::UnsupportedMediaType { .. }
             | Self::Validation { .. } => &[],
         }
     }
@@ -962,6 +985,7 @@ impl EdgeError {
             | EdgeError::ServiceUnavailable { .. }
             | EdgeError::StoreExtraction { .. }
             | EdgeError::UriTooLong { .. }
+            | EdgeError::UnsupportedMediaType { .. }
             | EdgeError::Validation { .. } => self.message(),
         }
     }

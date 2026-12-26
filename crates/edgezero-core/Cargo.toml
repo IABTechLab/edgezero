@@ -33,6 +33,7 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
 matchit = { workspace = true }
+mime = { workspace = true }
 ryu = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

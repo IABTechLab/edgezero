@@ -1216,8 +1216,9 @@ mod tests {
             response_json(&json_response)["error"]["message"],
             "invalid JSON payload"
         );
-        assert_upload_status(&upload(&server, "/json", None, exact_json(64), false), 200);
-        assert_upload_status(&upload(&server, "/json", None, exact_json(65), true), 413);
+        let json = Some("application/json");
+        assert_upload_status(&upload(&server, "/json", json, exact_json(64), false), 200);
+        assert_upload_status(&upload(&server, "/json", json, exact_json(65), true), 413);
         let handler_error = server
             .request("/native-handler404")
             .expect("application error");
@@ -1986,13 +1987,14 @@ mod tests {
             let mut server = Server::spawn(launch, addr);
             server.ready();
             for media in [
-                None,
-                Some("text/plain"),
                 Some("APPLICATION/JSON; charset=utf-8"),
                 Some("application/vnd.fixture+json"),
             ] {
                 assert_upload_status(&upload(&server, "/json", media, exact_json(64), false), 200);
                 assert_upload_status(&upload(&server, "/json", media, exact_json(65), true), 413);
+            }
+            for media in [None, Some("text/plain")] {
+                assert_upload_status(&upload(&server, "/json", media, exact_json(64), false), 415);
             }
             assert_upload_status(
                 &upload(&server, "/json-explicit", None, exact_json(65), false),
@@ -2007,7 +2009,13 @@ mod tests {
                 413,
             );
             assert_upload_status(
-                &upload(&server, "/json", None, b"invalid json".to_vec(), false),
+                &upload(
+                    &server,
+                    "/json",
+                    Some("application/json"),
+                    b"invalid json".to_vec(),
+                    false,
+                ),
                 400,
             );
             for media in [
@@ -2043,9 +2051,24 @@ mod tests {
         launch.env("EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES", cap.to_string());
         let mut server = Server::spawn(launch, addr);
         server.ready();
-        assert_upload_status(&upload(&server, "/json", None, exact_json(cap), true), 200);
         assert_upload_status(
-            &upload(&server, "/json", None, exact_json(cap + 1), false),
+            &upload(
+                &server,
+                "/json",
+                Some("application/json"),
+                exact_json(cap),
+                true,
+            ),
+            200,
+        );
+        assert_upload_status(
+            &upload(
+                &server,
+                "/json",
+                Some("application/json"),
+                exact_json(cap + 1),
+                false,
+            ),
             413,
         );
     }

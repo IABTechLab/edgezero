@@ -201,7 +201,9 @@ portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap a
 regardless of Content-Type. Generic buffered helpers clamp their caller cap only when the original
 ingress media type is `application/json` or `application/*+json`. For classification, the adapter
 uses the first Content-Type field value. A missing or malformed value does not classify the body as
-JSON or cause the adapter to reject it. Ordinary Form retains its 1 MiB caller cap, which the
+JSON or cause the adapter to reject it. The `Json`, `ValidatedJson` and `ValidatedJsonWithin`
+extractors do reject any request without a JSON Content-Type, with HTTP 415; see
+[Content-Type](../handlers.md#content-type). Ordinary Form retains its 1 MiB caller cap, which the
 native ceiling can lower on JSON ingress.
 
 Header and extension edits do not change policy, and rebuilding a request with the original
