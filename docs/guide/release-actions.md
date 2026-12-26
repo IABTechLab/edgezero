@@ -300,10 +300,9 @@ the base branch.
   key. GitHub's runners meet both conditions.
 - **A finish job on the base branch.** `finish-release` fails before it touches the remote unless
   `GITHUB_REF` is `refs/heads/<base-branch>`. A job on the tag push, without the key, starts the
-  finish job with `workflow_dispatch`, as EdgeZero's workflow does. Events caused by
-  `GITHUB_TOKEN` start no new workflow runs, except `workflow_dispatch` and `repository_dispatch`,
-  so that job can use `GITHUB_TOKEN` with `actions: write`. Run the finish job in a concurrency
-  group with `cancel-in-progress: false`.
+  finish job with `workflow_dispatch`, as EdgeZero's workflow does. A `workflow_dispatch` event
+  caused by `GITHUB_TOKEN` always starts a run, so that job can use `GITHUB_TOKEN` with
+  `actions: write`. Run the finish job in a concurrency group with `cancel-in-progress: false`.
 - **One base branch.** `base-branch`, `main` by default, is where every release and candidate comes
   from. Maintenance branches aren't supported.
 

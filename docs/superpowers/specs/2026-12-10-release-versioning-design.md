@@ -279,7 +279,7 @@ The actions ship inside EdgeZero's tags. Changes to their inputs or behavior go 
 
 ### Token
 
-GitHub's [workflow trigger docs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) say that events caused by `GITHUB_TOKEN` "will not create a new workflow run". The exceptions are `workflow_dispatch` and `repository_dispatch`. So:
+GitHub's [workflow trigger docs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) say that events caused by `GITHUB_TOKEN` "will not create a new workflow run", with two exceptions. `workflow_dispatch` and `repository_dispatch` events always start runs. A pull request that `GITHUB_TOKEN` opens, reopens or updates starts runs that wait until someone with write access approves them. A push with `GITHUB_TOKEN` starts none. So:
 
 - the tag the Releases page creates is pushed as the maintainer, so it starts `release.yml`'s `start` job.
 - `start` dispatches `finish` with `GITHUB_TOKEN`, which is one of the exceptions.
