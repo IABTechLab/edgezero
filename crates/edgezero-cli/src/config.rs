@@ -6400,7 +6400,7 @@ ids = ["default"]
             .expect_err("absolute adapter manifest path must be rejected");
         assert!(
             err.contains("must be a project-relative path"),
-            "error must name the absolute-path violation: {err}"
+            "error must name the absolute-path violation"
         );
     }
 
