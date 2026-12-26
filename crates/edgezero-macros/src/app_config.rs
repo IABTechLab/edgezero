@@ -8,9 +8,11 @@
 use std::collections::{HashMap, HashSet};
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Group, Span, TokenStream as TokenStream2};
 use quote::quote;
+use syn::meta::ParseNestedMeta;
 use syn::punctuated::Punctuated;
+use syn::token::Paren;
 use syn::{
     Attribute, Data, DeriveInput, Expr, Field, Fields, GenericArgument, Ident, Lit, Meta,
     MetaNameValue, Path, PathArguments, Type, parse_macro_input,
@@ -539,6 +541,21 @@ fn is_scalar_string_type(ty: &Type) -> bool {
     false
 }
 
+/// Consume the value of one `#[serde(...)]` option (`= <expr>` or a
+/// parenthesised list) so `parse_nested_meta` advances to the next option.
+/// Returning without consuming it makes the scan stop at the next comma,
+/// which would let a forbidden option after an allowed one slip through.
+fn skip_serde_option_value(meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+    if meta.input.peek(syn::Token![=]) {
+        meta.value()?.parse::<Expr>()?;
+    } else if meta.input.peek(Paren) {
+        meta.input.parse::<Group>()?;
+    } else {
+        // Bare flag such as `flatten` or `default`: nothing to consume.
+    }
+    Ok(())
+}
+
 /// Walk ALL fields of an `AppConfig`-derived struct and reject
 /// `#[serde(skip_serializing)]`, `#[serde(skip_serializing_if = "...")]`,
 /// and `#[serde(flatten)]`. These attributes desync the canonical-form
@@ -553,7 +570,7 @@ fn enforce_no_disallowed_serde_attrs_on_all_fields(
                 continue;
             }
             let mut offending: Option<String> = None;
-            let _parse_result: syn::Result<()> = attr.parse_nested_meta(|meta| {
+            attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("skip_serializing")
                     || meta.path.is_ident("skip_serializing_if")
                     || meta.path.is_ident("flatten")
@@ -564,8 +581,8 @@ fn enforce_no_disallowed_serde_attrs_on_all_fields(
                             .map_or_else(String::new, ToString::to_string),
                     );
                 }
-                Ok(())
-            });
+                skip_serde_option_value(&meta)
+            })?;
             if let Some(name) = offending {
                 return Err(syn::Error::new_spanned(
                     attr,
@@ -596,12 +613,12 @@ fn enforce_no_container_rename_all(attrs: &[Attribute]) -> Result<(), syn::Error
             continue;
         }
         let mut offending = false;
-        let _parse_result: syn::Result<()> = attr.parse_nested_meta(|meta| {
+        attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("rename_all") {
                 offending = true;
             }
-            Ok(())
-        });
+            skip_serde_option_value(&meta)
+        })?;
         if offending {
             return Err(syn::Error::new_spanned(
                 attr,
@@ -612,7 +629,7 @@ fn enforce_no_container_rename_all(attrs: &[Attribute]) -> Result<(), syn::Error
     Ok(())
 }
 
-/// `#[secret]` cannot coexist with `#[serde(flatten)]` /
+/// `#[secret]` cannot coexist with `#[serde(alias)]` / `#[serde(flatten)]` /
 /// `#[serde(rename)]` / `#[serde(skip*)]` because the derive emits the
 /// Rust field name verbatim and downstream tooling (config validate /
 /// config push) expects that name to round-trip via TOML serde without
@@ -624,12 +641,15 @@ fn enforce_no_disallowed_serde_attrs(field: &Field) -> Result<(), syn::Error> {
         }
         let mut offending: Option<&'static str> = None;
         // `parse_nested_meta` walks each comma-separated entry in the
-        // `#[serde(...)]` list. We swallow its own parse errors — those
-        // belong to the user's serde macros, not ours — and only react
-        // when a disallowed key is observed.
-        let _parse_result: syn::Result<()> = attr.parse_nested_meta(|meta| {
+        // `#[serde(...)]` list; every option's value is consumed so the
+        // scan reaches the end, and a malformed list is a compile error.
+        attr.parse_nested_meta(|meta| {
             if let Some(ident) = meta.path.get_ident() {
                 offending = match ident.to_string().as_str() {
+                    // The runtime secret walk looks up only the Rust
+                    // field name, so a value stored under an alias would
+                    // deserialize unresolved (the store key, not the secret).
+                    "alias" => Some("alias"),
                     "flatten" => Some("flatten"),
                     "rename" => Some("rename"),
                     "skip" => Some("skip"),
@@ -644,8 +664,8 @@ fn enforce_no_disallowed_serde_attrs(field: &Field) -> Result<(), syn::Error> {
                     _ => offending,
                 };
             }
-            Ok(())
-        });
+            skip_serde_option_value(&meta)
+        })?;
         if let Some(name) = offending {
             return Err(syn::Error::new_spanned(
                 attr,

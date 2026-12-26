@@ -474,8 +474,12 @@ truncated. Existing extraction byte/depth/node limits and deadlines are unchange
 `#[secret]` fields must be `String` or `Option<String>` (an absent
 optional secret is skipped at runtime — see
 [Nested and array secrets](#nested-and-array-secrets)); combining the
-annotation with `#[serde(flatten)]`, `#[serde(rename)]`, or
-`#[serde(skip)]` is a compile error. `#[serde(rename_all = ...)]` is
+annotation with `#[serde(alias)]`, `#[serde(flatten)]`, `#[serde(rename)]`,
+or `#[serde(skip)]` is a compile error, and so is putting any of them on an
+`#[app_config(nested)]` field. Secrets are looked up by the Rust field
+name only, so with a value stored under an alias an optional secret would
+keep the store key name and a required one would fail extraction.
+`#[serde(rename_all = ...)]` is
 rejected on any struct that carries a `#[secret]` field or an
 `#[app_config(nested)]` child, because `secret_fields()` emits Rust field
 names verbatim and a container rename would desync `config validate` from
