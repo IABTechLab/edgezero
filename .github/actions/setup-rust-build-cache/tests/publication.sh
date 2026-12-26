@@ -62,4 +62,26 @@ done
 reject_mutation 'seed skips action save path' \
   '(.jobs."cache-restore-seed".steps[] | select(.id == "cache") | .with."save-target") = false' \
   'seed no longer exercises the action save path'
+scope_run='.jobs."cache-smoke-scope".steps[] | select(.id == "paths") | .run'
+reject_mutation 'PR-only cache scope job' \
+  ".jobs.\"cache-smoke-scope\".if = \"github.event_name == 'pull_request'\"" \
+  'cache scope job can be skipped'
+reject_mutation 'push skips cache smoke' \
+  "($scope_run)"' |= sub("cache_changed=true"; "cache_changed=false")' \
+  'push does not run the cache smoke'
+reject_mutation 'lockfile outside cache scope' \
+  "($scope_run)"' |= sub(" Cargo.lock"; "")' \
+  'cache-related PR change does not run the cache smoke'
+reject_mutation 'root Cargo config outside cache scope' \
+  "($scope_run)"' |= sub(" .cargo/config.toml"; "")' \
+  'root Cargo config PR change does not run the cache smoke'
+reject_mutation 'root Cargo config outside PR trigger' \
+  '.on.pull_request.paths |= map(select(. != ".cargo/config.toml"))' \
+  'cache scope path .cargo/config.toml is missing from the pull_request trigger'
+reject_mutation 'root Cargo config outside push trigger' \
+  '.on.push.paths |= map(select(. != ".cargo/config.toml"))' \
+  'cache scope path .cargo/config.toml is missing from the push trigger'
+reject_mutation 'hardcoded scope output' \
+  '.jobs."cache-smoke-scope".outputs."cache-changed" = "false"' \
+  'cache scope job does not forward the scope result'
 printf 'source and target publication workflow mutation contracts passed\n'

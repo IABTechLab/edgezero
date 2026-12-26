@@ -8,9 +8,10 @@ on:
 permissions:
   contents: read
 
+# Only PR runs share a group; GitHub can also replace pending runs in a group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   format:
@@ -88,6 +89,13 @@ jobs:
       - name: Run cargo clippy (fastly adapter, no default features)
         run: cargo clippy -p edgezero-adapter-fastly --no-default-features --lib -- -D warnings
 
+      # Same reason for Axum: lint each supported feature set on its own. Its
+      # lifecycle fixture is covered by the native lifecycle fixture step.
+      - name: Run cargo clippy (axum adapter feature sets)
+        run: |
+          cargo clippy --locked -p edgezero-adapter-axum --no-default-features --features axum --all-targets -- -D warnings
+          cargo clippy --locked -p edgezero-adapter-axum --no-default-features --features axum,test-utils --all-targets -- -D warnings
+
       # Plan task 8.3 corollary: `examples/app-demo` is excluded
       # from the root workspace, so the fmt/clippy steps above
       # don't cover it. Run the same gates against it explicitly
@@ -130,12 +138,6 @@ jobs:
             feature_sets: |-
               spin
               spin,test-utils
-          - adapter: axum
-            target: native
-            check_name: axum native clippy
-            feature_sets: |-
-              axum
-              axum,test-utils
     steps:
       - uses: actions/checkout@v6
         with:
@@ -168,7 +170,6 @@ jobs:
           components: clippy
 
       - name: Add wasm target
-        if: matrix.target != 'native'
         run: rustup target add ${{ matrix.target }}
 
       - name: Fetch dependencies (locked)
@@ -183,18 +184,13 @@ jobs:
           FEATURE_SETS: ${{ matrix.feature_sets }}
           TARGET: ${{ matrix.target }}
         run: |
-          target_args=()
-          if [[ "${TARGET}" != "native" ]]; then
-            target_args=(--target "${TARGET}")
-          fi
-
           while IFS= read -r features; do
             echo "==> edgezero-adapter-${ADAPTER} ${TARGET} features=[${features}]"
             cargo clippy \
               --package "edgezero-adapter-${ADAPTER}" \
               --no-default-features \
               --features "${features}" \
-              "${target_args[@]}" \
+              --target "${TARGET}" \
               --all-targets \
               -- \
               -D warnings
@@ -205,11 +201,8 @@ jobs:
           ADAPTER: ${{ matrix.adapter }}
           TARGET: ${{ matrix.target }}
         run: |
-          target_args=()
+          target_args=(--target "${TARGET}")
           feature_args=()
-          if [[ "${TARGET}" != "native" ]]; then
-            target_args=(--target "${TARGET}")
-          fi
           if [[ "${ADAPTER}" == fastly ]]; then
             feature_args=(--all-features)
           fi
@@ -221,7 +214,6 @@ jobs:
           fi
 
       - name: Clippy ${{ matrix.adapter }} ingress fixture
-        if: matrix.adapter != 'axum'
         run: >-
           cargo clippy --locked --manifest-path crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml
           --features ${{ matrix.adapter }} --target ${{ matrix.target }}
