@@ -9,7 +9,8 @@
 //! cannot forge it. List only proxies the operator runs: shared provider ranges
 //! such as `CloudFront`'s let any of that provider's customers pass the check.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::fmt;
+use std::net::SocketAddr;
 
 use anyhow::{Context as _, bail};
 use edgezero_core::env_config::EnvConfig;
@@ -19,7 +20,8 @@ use edgezero_core::manifest::{BakedManifest, ManifestJa4Source};
 use ipnet::IpNet;
 
 use crate::geo::ProtectedCloudFrontAlb;
-use crate::trusted_proxy::is_forwarding_header;
+use crate::peer_networks::PeerNetworks;
+use crate::trusted_proxy::{ProxyTrustConfigError, is_forwarding_header};
 
 /// The fixed header `CloudFront` writes the viewer's JA4 to when an origin request policy includes it.
 const CLOUDFRONT_JA4_HEADER: &str = "cloudfront-viewer-ja4-fingerprint";
@@ -30,10 +32,20 @@ const HEADER_KEY: [&str; 2] = ["adapter", "ja4_header"];
 const TRUSTED_PROXIES_KEY: [&str; 2] = ["adapter", "ja4_trusted_proxy_cidrs"];
 
 /// Operator configuration for reading JA4 from a trusted proxy header.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TrustedJa4Header {
     header: HeaderName,
-    trusted_proxies: Vec<IpNet>,
+    trusted_proxies: PeerNetworks,
+}
+
+impl fmt::Debug for TrustedJa4Header {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustedJa4Header")
+            .field("header", &self.header)
+            .field("network_count", &self.trusted_proxies.len())
+            .finish()
+    }
 }
 
 impl TrustedJa4Header {
@@ -43,7 +55,7 @@ impl TrustedJa4Header {
     /// `Missing` or `Malformed`). An unknown or untrusted peer yields
     /// `NotExposed`, and the header is ignored.
     pub(crate) fn capture(&self, peer: Option<SocketAddr>, headers: &HeaderMap) -> CapturedJa4 {
-        if peer.is_some_and(|address| self.trusts(address.ip())) {
+        if peer.is_some_and(|address| self.trusted_proxies.trusts(address.ip())) {
             CapturedJa4::from_trusted_proxy_header(headers.get_all(&self.header))
         } else {
             CapturedJa4::Unavailable(Ja4Unavailable::NotExposed)
@@ -56,8 +68,7 @@ impl TrustedJa4Header {
     /// Returns `Ok(None)` when neither variable is set.
     ///
     /// # Errors
-    /// Fails closed when only one variable is set, the header name is invalid,
-    /// or the proxy list is empty, invalid or contains a `/0` network.
+    /// Fails closed when only one variable is set or [`Self::parse`] rejects the settings.
     #[inline]
     pub fn from_env(env: &EnvConfig) -> anyhow::Result<Option<Self>> {
         match (env.get(&HEADER_KEY), env.get(&TRUSTED_PROXIES_KEY)) {
@@ -71,45 +82,44 @@ impl TrustedJa4Header {
     }
 
     /// Trust `header` only from peers inside `trusted_proxies`.
+    ///
+    /// IPv4-mapped IPv6 networks and peers match as IPv4.
+    ///
+    /// # Errors
+    /// Rejects empty lists, more than 256 entries (before deduplication), any
+    /// `/0` network, and networks that individually or together trust all of IPv4,
+    /// including through IPv4-mapped IPv6 addresses.
     #[inline]
-    #[must_use]
-    pub const fn new(header: HeaderName, trusted_proxies: Vec<IpNet>) -> Self {
-        Self {
-            header,
-            trusted_proxies,
+    pub fn new(
+        header: HeaderName,
+        trusted_proxies: Vec<IpNet>,
+    ) -> Result<Self, ProxyTrustConfigError> {
+        if trusted_proxies.is_empty() {
+            return Err(ProxyTrustConfigError);
         }
+        Ok(Self {
+            header,
+            trusted_proxies: PeerNetworks::from_nets(trusted_proxies)?,
+        })
     }
 
     /// Parse a header name and a comma-separated list of CIDRs or bare IPs.
     ///
     /// # Errors
-    /// Fails when the header name is invalid, the list is empty, an entry is
-    /// not a CIDR or IP, or an entry would trust every IPv4 or IPv6 peer (a `/0`
-    /// network, or an IPv6 network covering `::ffff:0:0/96`). IPv4-mapped
-    /// entries match as their IPv4 networks.
+    /// Applies the network rules of [`Self::new`] and rejects invalid header names,
+    /// lists over 16 KiB, empty or invalid entries, and ASCII control characters
+    /// other than horizontal tabs. Only spaces and tabs are trimmed from entries.
+    /// Errors do not include the offending proxy entry.
     #[inline]
     pub fn parse(header_name: &str, proxy_list: &str) -> anyhow::Result<Self> {
         let header = HeaderName::from_bytes(header_name.trim().as_bytes())
             .context("invalid JA4 proxy header name")?;
-        let trusted_proxies = proxy_list
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .map(parse_proxy)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        if trusted_proxies.is_empty() {
-            bail!("JA4 trusted proxy list is empty");
-        }
-        Ok(Self::new(header, trusted_proxies))
-    }
-
-    /// Whether `peer` is a configured proxy. IPv4-mapped IPv6 peers from
-    /// dual-stack listeners match their IPv4 networks.
-    fn trusts(&self, peer: IpAddr) -> bool {
-        let canonical = peer.to_canonical();
-        self.trusted_proxies
-            .iter()
-            .any(|network| network.contains(&canonical))
+        let trusted_proxies =
+            PeerNetworks::new(proxy_list.split(',')).context("invalid JA4 trusted proxy list")?;
+        Ok(Self {
+            header,
+            trusted_proxies,
+        })
     }
 }
 
@@ -193,33 +203,11 @@ impl Ja4Selection {
     }
 }
 
-fn parse_proxy(entry: &str) -> anyhow::Result<IpNet> {
-    let mut network = entry
-        .parse::<IpNet>()
-        .or_else(|_error| entry.parse::<IpAddr>().map(IpNet::from))
-        .with_context(|| format!("invalid JA4 trusted proxy `{entry}`"))?;
-    // Peers are matched in canonical form, so IPv4-mapped entries must be IPv4
-    // too. A network shorter than /96 that spans the mapped range would trust
-    // every IPv4 peer.
-    if let IpNet::V6(v6) = network {
-        if v6.prefix_len() < 96 && v6.contains(&Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()) {
-            bail!("JA4 trusted proxy `{entry}` would trust every IPv4 peer");
-        }
-        if let Some(ipv4) = v6.network().to_ipv4_mapped() {
-            network = IpNet::new(IpAddr::V4(ipv4), v6.prefix_len().saturating_sub(96))?;
-        }
-    }
-    if network.prefix_len() == 0 {
-        bail!("JA4 trusted proxy `{entry}` would trust every peer");
-    }
-    Ok(network)
-}
-
 #[cfg(test)]
 mod tests {
     use super::TrustedJa4Header;
     use edgezero_core::env_config::EnvConfig;
-    use edgezero_core::http::{HeaderMap, HeaderValue};
+    use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue};
     use edgezero_core::ja4::{CapturedJa4, Ja4Source, Ja4Unavailable};
 
     const FINGERPRINT: &str = "t13d1516h2_8daaf6152771_e5627efa2ab1";
@@ -329,6 +317,9 @@ mod tests {
         for (header, proxies) in [
             ("x-ja4", ""),
             ("x-ja4", " , "),
+            ("x-ja4", "10.0.0.1,"),
+            ("x-ja4", "10.0.0.1,,10.0.0.2"),
+            ("x-ja4", "10.0.0.1\n"),
             ("x-ja4", "not-an-ip"),
             ("x-ja4", "10.0.0.0/33"),
             ("x-ja4", "0.0.0.0/0"),
@@ -343,6 +334,50 @@ mod tests {
                 "should reject {header:?} / {proxies:?}"
             );
         }
+    }
+
+    #[test]
+    fn ja4_proxy_rejects_combined_ipv4_coverage() {
+        let proxies = "0.0.0.0/1,128.0.0.0/1";
+        let _parse_error = TrustedJa4Header::parse("x-ja4", proxies).unwrap_err();
+        let env = EnvConfig::from_vars([
+            ("EDGEZERO__ADAPTER__JA4_HEADER", "x-ja4"),
+            ("EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS", proxies),
+        ]);
+        let _env_error = TrustedJa4Header::from_env(&env).unwrap_err();
+    }
+
+    #[test]
+    fn ja4_proxy_list_limits_apply_before_trimming_and_deduplication() {
+        let parse = |list: &str| TrustedJa4Header::parse("x-ja4", list);
+        parse(&["127.0.0.1"; 256].join(",")).unwrap();
+        let _too_many = parse(&["127.0.0.1"; 257].join(",")).unwrap_err();
+        let exact = format!("\t127.0.0.1{}", " ".repeat(0x4000 - 10));
+        parse(&exact).unwrap();
+        let _too_long = parse(&format!("{exact} ")).unwrap_err();
+        let error = parse("bad-entry").unwrap_err();
+        assert!(!format!("{error:#}").contains("bad-entry"));
+    }
+
+    #[test]
+    fn ja4_proxy_typed_networks_are_checked_and_normalized() {
+        let new = |networks| TrustedJa4Header::new(HeaderName::from_static("x-ja4"), networks);
+        let mapped = "::ffff:10.0.0.0/104".parse().unwrap();
+        new(vec![]).unwrap_err();
+        new(vec![mapped; 257]).unwrap_err();
+        new(vec!["::/0".parse().unwrap()]).unwrap_err();
+        let all_ipv4 = vec![
+            "0.0.0.0/1".parse().unwrap(),
+            "::ffff:128.0.0.0/97".parse().unwrap(),
+        ];
+        new(all_ipv4).unwrap_err();
+
+        let config = new(vec![mapped; 256]).expect("should accept mapped networks");
+        let peer = "10.1.2.3:443".parse().unwrap();
+        assert!(matches!(
+            config.capture(Some(peer), &headers(&[FINGERPRINT])),
+            CapturedJa4::Captured { .. }
+        ));
     }
 
     #[test]

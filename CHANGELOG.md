@@ -588,6 +588,13 @@ settings, and request records.
   `with_trusted_ja4_header`, when the header is `Forwarded` or an `X-Forwarded-*` name, because
   the listener removes those before it reads JA4. See
   [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
+- **Breaking (Axum):** `TrustedJa4Header::new` now validates the allowlist and returns
+  `Result<Self, ProxyTrustConfigError>` instead of `Self`. It is no longer `const`.
+  Handle the error with `?` or `match`. Both constructors reject empty lists, more than
+  256 entries, `/0` networks and lists that together trust all of IPv4. `parse` and the
+  environment settings also reject lists over 16 KiB, empty entries (including trailing
+  commas) and ASCII control characters other than horizontal tabs. Proxy list errors no
+  longer include the invalid entry.
 - Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
   `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.
   Startup fails when Geo is off or uses KV, or when `EDGEZERO__ADAPTER__JA4_*` is also set.
