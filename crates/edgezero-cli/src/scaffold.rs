@@ -89,6 +89,14 @@ pub fn register_templates(hbs: &mut Handlebars) -> Result<(), handlebars::Templa
             include_str!("templates/root/tool-versions.hbs"),
         ),
         (
+            "root_Dockerfile",
+            include_str!("templates/root/Dockerfile.hbs"),
+        ),
+        (
+            "root_dockerignore",
+            include_str!("templates/root/dockerignore.hbs"),
+        ),
+        (
             "core_Cargo_toml",
             include_str!("templates/core/Cargo.toml.hbs"),
         ),
@@ -259,6 +267,8 @@ mod tests {
             "root_gitignore",
             "root_clippy_toml",
             "root_tool_versions",
+            "root_Dockerfile",
+            "root_dockerignore",
             "core_Cargo_toml",
             "core_src_lib_rs",
             "core_src_handlers_rs",

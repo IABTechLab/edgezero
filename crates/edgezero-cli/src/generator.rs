@@ -18,6 +18,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 
+// Update the reviewed compiler release and multi-architecture builder digest together.
+const GENERATED_RUST_BUILDER: (&str, &str) = (
+    "1.100.1",
+    "sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d",
+);
+const GENERATED_RUST_VERSION: &str = GENERATED_RUST_BUILDER.0;
+
 /// Errors produced by `edgezero new`.
 #[derive(Debug, Error)]
 pub enum GeneratorError {
@@ -593,6 +600,18 @@ fn build_base_data(
     workspace_dependencies: &BTreeMap<String, String>,
 ) -> Value {
     let mut data = Map::new();
+    data.insert(
+        "has_axum".into(),
+        Value::Bool(artifacts.adapter_ids.iter().any(|id| id == "axum")),
+    );
+    data.insert(
+        "rust_version".into(),
+        Value::String(GENERATED_RUST_VERSION.to_owned()),
+    );
+    data.insert(
+        "rust_builder_digest".into(),
+        Value::String(GENERATED_RUST_BUILDER.1.to_owned()),
+    );
     data.insert("name".into(), Value::String(layout.name.clone()));
     data.insert("proj_core".into(), Value::String(layout.core_name.clone()));
     data.insert("proj_cli".into(), Value::String(layout.cli_name.clone()));
@@ -662,6 +681,10 @@ fn build_base_data(
     ignore_patterns.sort_unstable();
     ignore_patterns.dedup();
     data.insert(
+        "adapter_docker_ignore_patterns".into(),
+        Value::String(docker_ignore_patterns(&ignore_patterns)),
+    );
+    data.insert(
         "adapter_local_ignore_patterns".into(),
         Value::String(ignore_patterns.join("\n")),
     );
@@ -678,15 +701,31 @@ fn build_base_data(
     Value::Object(data)
 }
 
+/// Translate adapter-owned gitignore patterns into `.dockerignore` lines.
+///
+/// A gitignore pattern without an inner slash matches at any depth, while a
+/// `.dockerignore` pattern is anchored to the context root. The same
+/// machine-local files must stay out of local build contexts, matching the
+/// `git archive` contexts used for release builds.
+fn docker_ignore_patterns(patterns: &[&str]) -> String {
+    patterns
+        .iter()
+        .map(|pattern| format!("**/{}", pattern.trim_end_matches('/')))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Render the `.tool-versions` body for a scaffolded project,
 /// adapter-aware.
 ///
 /// `asdf install` reads this file to pin per-tool versions. Every
 /// generated project gets `rust` pinned (it's a Rust workspace).
-/// Per-adapter pins are added ONLY when the operator selected
-/// that adapter at `edgezero new` time.
+/// Per-adapter pins come from the blueprints of adapters registered in this
+/// CLI build, meaning compiled into it: `edgezero new` has no per-project
+/// adapter selection, and `has_axum` reads the same `adapter_ids`.
+/// The Rust pin is the same release the generated Dockerfile builds with.
 fn build_tool_versions(adapter_ids: &[String]) -> String {
-    let mut lines = vec!["rust 1.100.1".to_owned()];
+    let mut lines = vec![format!("rust {GENERATED_RUST_VERSION}")];
     let mut notes = Vec::new();
     for blueprint in scaffold::registered_blueprints() {
         if adapter_ids
@@ -713,8 +752,7 @@ fn build_tool_versions(adapter_ids: &[String]) -> String {
     body
 }
 
-/// Render the six workspace-root files (Cargo.toml, edgezero.toml,
-/// README.md, .gitignore, clippy.toml, .tool-versions).
+/// Render shared workspace-root files and the optional Axum container recipe.
 ///
 /// Split out of `render_templates` so the parent stays under the
 /// project's `too_many_lines` clippy cap; the order of writes is
@@ -733,6 +771,14 @@ fn write_root_files(
         ("root_tool_versions", ".tool-versions"),
     ] {
         write_tmpl(hbs, template, data_value, &layout.out_dir.join(rel))?;
+    }
+    if data_value["has_axum"].as_bool().unwrap_or(false) {
+        for (template, rel) in [
+            ("root_Dockerfile", "Dockerfile"),
+            ("root_dockerignore", ".dockerignore"),
+        ] {
+            write_tmpl(hbs, template, data_value, &layout.out_dir.join(rel))?;
+        }
     }
     Ok(())
 }
@@ -896,6 +942,8 @@ mod tests {
     use edgezero_core::manifest::ManifestLoader;
     use edgezero_core::test_env::{PathPrepend as PathOverride, env_lock};
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::process::Output;
     use tempfile::TempDir;
 
     // `super::*` re-exports `env` and `fs` from outer `use` lines, so they're
@@ -1504,6 +1552,399 @@ git = "https://example.invalid/spin-sdk-test"
     }
 
     #[test]
+    fn root_container_files_are_conditional_on_axum() {
+        let temp = TempDir::new().expect("temporary directory");
+        let mut hbs = Handlebars::new();
+        register_templates(&mut hbs).expect("registered templates");
+        for has_axum in [false, true] {
+            let layout = ProjectLayout::new(&NewArgs {
+                dir: Some(temp.path().to_string_lossy().into_owned()),
+                name: if has_axum { "My App" } else { "no-axum" }.to_owned(),
+            })
+            .expect("project layout");
+            let data = serde_json::json!({
+                "has_axum": has_axum,
+                "name": layout.name,
+                "proj_axum": format!("{}-adapter-axum", layout.name),
+                "rust_version": GENERATED_RUST_BUILDER.0,
+                "rust_builder_digest": GENERATED_RUST_BUILDER.1,
+            });
+            write_root_files(&hbs, &layout, &data).expect("root files");
+            for file in ["Dockerfile", ".dockerignore"] {
+                assert_eq!(layout.out_dir.join(file).is_file(), has_axum, "{file}");
+            }
+            if has_axum {
+                let dockerfile =
+                    fs::read_to_string(layout.out_dir.join("Dockerfile")).expect("Dockerfile");
+                assert!(dockerfile.contains(&format!("ARG RUST_VERSION={GENERATED_RUST_VERSION}")));
+                assert!(dockerfile.contains(&format!(
+                    "FROM rust:${{RUST_VERSION}}-bookworm@{} AS builder",
+                    GENERATED_RUST_BUILDER.1
+                )));
+                assert!(dockerfile.starts_with("# syntax=docker/dockerfile:1.19.0@sha256:"));
+                assert!(dockerfile.contains("-p my-app-adapter-axum --bin my-app-adapter-axum"));
+                assert!(dockerfile.contains("--release --locked"));
+                let runtime = dockerfile
+                    .split(" AS runtime\n")
+                    .nth(1)
+                    .expect("runtime stage");
+                assert!(
+                    dockerfile.contains("FROM gcr.io/distroless/cc-debian13:nonroot AS runtime")
+                );
+                assert!(!runtime.contains("apt-get"));
+                assert!(
+                    dockerfile
+                        .find("--no-install-recommends cmake")
+                        .expect("builder tools")
+                        < dockerfile.find("COPY . .").expect("source copy")
+                );
+                assert!(runtime.contains("STOPSIGNAL SIGINT\nENTRYPOINT [\"/usr/local/bin/app\"]"));
+                assert!(dockerfile.contains("USER 10001:10001"));
+                assert!(dockerfile.contains("ENTRYPOINT [\"/usr/local/bin/app\"]"));
+                assert!(dockerfile.contains("EDGEZERO__ADAPTER__HOST=0.0.0.0"));
+                assert!(dockerfile.contains("EDGEZERO__ADAPTER__PORT=8787"));
+                assert!(!dockerfile.contains("{{"));
+                let ignore =
+                    fs::read_to_string(layout.out_dir.join(".dockerignore")).expect("dockerignore");
+                assert!(ignore.lines().any(|line| line == "my-app.toml"));
+                assert!(
+                    !ignore
+                        .lines()
+                        .any(|line| matches!(line, "*.toml" | "*.json" | "crates"))
+                );
+                assert!(!layout.out_dir.join("Cargo.lock").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn container_build_caches_downloads_but_not_compiled_output() {
+        let template = include_str!("templates/root/Dockerfile.hbs");
+        for target in ["/usr/local/cargo/registry", "/usr/local/cargo/git"] {
+            assert!(template.contains(&format!("--mount=type=cache,target={target}")));
+        }
+        assert!(!template.contains("target=/build/target"));
+    }
+
+    /// Runs the real build heredoc under `root` with stub tools and `manifest`
+    /// as `edgezero.toml`. The stub `cargo` records its arguments in `cargo-args`.
+    #[cfg(unix)]
+    fn run_container_build(root: &Path, manifest: &str) -> Output {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (bin, work, scratch) = (root.join("bin"), root.join("work"), root.join("tmp"));
+        for directory in [&bin, &work, &scratch] {
+            fs::create_dir_all(directory).expect("directory");
+        }
+        fs::write(work.join("edgezero.toml"), manifest).expect("manifest");
+        for (name, body) in [
+            ("rustc", "printf 'host: x86_64-test-linux\\n'\n"),
+            ("strip", "test \"$1\" = --strip-debug && test -f \"$2\"\n"),
+            (
+                "cargo",
+                r#"printf '%s\n' "$*" > "$CARGO_ARGS"
+dir=${CARGO_TARGET_DIR:-target}; triple=; name=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --target-dir) dir=$2; shift ;;
+    --target) triple=$2; shift ;;
+    --bin) name=$2; shift ;;
+  esac
+  shift
+done
+test ! -e "$dir/$triple/release/$name" || { echo 'reused target directory' >&2; exit 1; }
+mkdir -p "$dir/$triple/release"
+printf 'fresh\n' > "$dir/$triple/release/$name"
+"#,
+            ),
+        ] {
+            let tool = bin.join(name);
+            fs::write(&tool, format!("#!/bin/sh\nset -eu\n{body}")).expect("stub tool");
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("executable stub");
+        }
+        let heredoc = include_str!("templates/root/Dockerfile.hbs")
+            .split("target=/usr/local/cargo/git <<'SH'\n")
+            .nth(1)
+            .expect("build heredoc")
+            .split("\nSH")
+            .next()
+            .expect("build heredoc end");
+        let (make_out, shipped) = ("mkdir /out\n", "/out/app");
+        assert!(
+            !heredoc
+                .replace(make_out, "")
+                .replace(shipped, "")
+                .contains("/out"),
+            "unexpected /out path: {heredoc}"
+        );
+        let out = root.join("out");
+        let build = heredoc
+            .replace("{{proj_axum}}", "demo-adapter-axum")
+            .replace(make_out, &format!("mkdir {}\n", out.display()))
+            .replace(shipped, &out.join("app").to_string_lossy());
+        let path = format!("{}:{}", bin.display(), env::var("PATH").expect("PATH"));
+        Command::new("sh")
+            .args(["-c", &build])
+            .current_dir(&work)
+            .env("PATH", &path)
+            .env("TMPDIR", &scratch)
+            .env("CARGO_TARGET_DIR", root.join("configured-target"))
+            .env("CARGO_ARGS", root.join("cargo-args"))
+            .output()
+            .expect("run container build")
+    }
+
+    /// A stale executable sits in `target/`, and `CARGO_TARGET_DIR` points
+    /// elsewhere; only the executable this build produced may ship.
+    #[cfg(unix)]
+    #[test]
+    fn container_build_ships_the_executable_it_just_built() {
+        let temp = TempDir::new().expect("temporary directory");
+        let stale = temp
+            .path()
+            .join("work/target/x86_64-test-linux/release/demo-adapter-axum");
+        fs::create_dir_all(stale.parent().expect("stale parent")).expect("stale directory");
+        fs::write(&stale, "stale\n").expect("stale executable");
+        let output = run_container_build(temp.path(), "[adapters.axum.build]\n");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path().join("out/app")).expect("shipped executable"),
+            "fresh\n"
+        );
+        let args = fs::read_to_string(temp.path().join("cargo-args")).expect("cargo args");
+        for flag in [
+            "--release",
+            "--locked",
+            "--target x86_64-test-linux",
+            "--target-dir ",
+        ] {
+            assert!(args.contains(flag), "{flag}: {args}");
+        }
+        assert!(
+            !temp.path().join("configured-target").exists(),
+            "configured target directory was used"
+        );
+        assert_eq!(
+            fs::read_dir(temp.path().join("tmp"))
+                .expect("scratch")
+                .count(),
+            0,
+            "temporary target directory was not removed"
+        );
+    }
+
+    /// The image must compile the features `edgezero build` would, or stop.
+    #[cfg(unix)]
+    #[test]
+    fn container_build_passes_the_manifest_axum_features() {
+        for (name, manifest, expected) in [
+            (
+                "no list",
+                "[adapters.axum.build]\ntarget = \"native\"\n",
+                Some(""),
+            ),
+            (
+                "empty list",
+                "[adapters.axum.build]\nfeatures = []\n",
+                Some(""),
+            ),
+            (
+                "inline list",
+                "[adapters.axum.build]\nfeatures = [\"aws-stores\", \"aws-dynamodb\"]\n",
+                Some("aws-stores,aws-dynamodb"),
+            ),
+            (
+                "multi-line list with comments",
+                "[adapters.axum.build] # native\nfeatures = [\n  \"a\", # one\n  # \"skipped\",\n  \"b\",\n]\nprofile = \"dev\"\n",
+                Some("a,b"),
+            ),
+            (
+                "CRLF line endings",
+                "[adapters.axum.build]\r\nfeatures = [\r\n  \"a\",\r\n  \"b\"\r\n]\r\n",
+                Some("a,b"),
+            ),
+            (
+                "other adapters' lists",
+                "[adapters.fastly.build]\nfeatures = [\"fastly\"]\n[adapters.axum.build]\nprofile = \"dev\"\n[adapters.spin.build]\nfeatures = [\"spin\"]\n",
+                Some(""),
+            ),
+            (
+                "missing table",
+                "[adapters.axum]\nbuild = { features = [\"a\"] }\n",
+                None,
+            ),
+            (
+                "not a list",
+                "[adapters.axum.build]\nfeatures = \"a\"\n",
+                None,
+            ),
+            (
+                "missing comma",
+                "[adapters.axum.build]\nfeatures = [\"a\" \"b\"]\n",
+                None,
+            ),
+            (
+                "unterminated list",
+                "[adapters.axum.build]\nfeatures = [\"a\",\n",
+                None,
+            ),
+        ] {
+            let temp = TempDir::new().expect("temporary directory");
+            let output = run_container_build(temp.path(), manifest);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{name}: {stderr}"
+            );
+            let recorded = temp.path().join("cargo-args");
+            if let Some(features) = expected {
+                let args = fs::read_to_string(&recorded).expect("cargo args");
+                let passed = args
+                    .split_whitespace()
+                    .skip_while(|arg| *arg != "--features")
+                    .nth(1)
+                    .unwrap_or_default();
+                assert_eq!(passed, features, "{name}: {args}");
+            } else {
+                assert!(
+                    stderr.contains("[adapters.axum.build].features"),
+                    "{name}: {stderr}"
+                );
+                assert!(!recorded.exists(), "{name}: cargo ran");
+            }
+        }
+    }
+
+    #[test]
+    fn container_readme_uses_valid_image_name_for_digit_leading_app() {
+        let mut hbs = Handlebars::new();
+        register_templates(&mut hbs).expect("registered templates");
+        let name = sanitize_crate_name("123app");
+        let readme = hbs
+            .render(
+                "root_README_md",
+                &serde_json::json!({
+                    "has_axum": true,
+                    "name": name,
+                    "proj_axum": format!("{name}-adapter-axum"),
+                }),
+            )
+            .expect("render README");
+        assert!(readme.contains("docker build -t app:local ."));
+        assert!(readme.contains("https://iabtechlab.github.io/edgezero/guide/adapters/axum"));
+        assert!(!readme.contains("stackpop"));
+        assert!(readme.contains("-p 127.0.0.1:8787:8787 app:local"));
+        assert!(readme.contains("`_123app-adapter-axum`"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_toolchain_check_validates_declared_and_installed_versions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = TempDir::new().expect("temporary directory");
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).expect("bin directory");
+        let rustup = bin.join("rustup");
+        fs::write(
+            &rustup,
+            "#!/bin/sh\nprintf 'rustc %s (fixture)\\n' \"$MOCK_RUST_VERSION\"\n",
+        )
+        .expect("mock rustup");
+        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).expect("executable mock");
+        fs::write(temp.path().join("Cargo.lock"), "").expect("application lockfile");
+        let template = include_str!("templates/root/Dockerfile.hbs");
+        let check = template
+            .split("RUN <<'SH'\n")
+            .nth(1)
+            .expect("toolchain check")
+            .split("\nSH")
+            .next()
+            .expect("heredoc end");
+        let path = format!("{}:{}", bin.display(), env::var("PATH").expect("PATH"));
+        for (versions, toolchain, installed, expected_error) in [
+            ("rust 1.95.0\n", None, "1.95.0", ""),
+            ("rust 1.95.0\r\nnodejs 24.20.0\r\n", None, "1.95.0", ""),
+            (
+                "rust 1.95.0\r\n",
+                Some("[toolchain]\r\nchannel = \"1.95.0\"\r\ntargets = []\r\n"),
+                "1.95.0",
+                "",
+            ),
+            (
+                "rust 1.95.0\n",
+                Some("[toolchain]\nchannel = \"1.95.0\" # pin\ntargets = []\n"),
+                "1.95.0",
+                "",
+            ),
+            ("rust stable\n", None, "1.95.0", "exact X.Y.Z"),
+            ("rust stable\r\n", None, "1.95.0", "exact X.Y.Z"),
+            ("rust 1.95.0\r\nrust 1.95.0\r\n", None, "1.95.0", "one rust"),
+            (
+                "rust 1.95.0\r\n",
+                Some("[toolchain]\r\nchannel = \"1.94.0\"\r\n"),
+                "1.95.0",
+                "conflicts",
+            ),
+            ("rust 1.94.0\n", None, "1.95.0", "Docker Rust pin"),
+            ("rust 1.95.0\nrust 1.95.0\n", None, "1.95.0", "one rust"),
+            ("nodejs 24.12.0\n", None, "1.95.0", "one rust"),
+            (
+                "rust 1.95.0\n",
+                Some("[toolchain]\nchannel = \"1.94.0\"\n"),
+                "1.95.0",
+                "conflicts",
+            ),
+            (
+                "rust 1.95.0\n",
+                Some("[toolchain]\nchannel = \"stable\"\n"),
+                "1.95.0",
+                "one quoted",
+            ),
+            (
+                "rust 1.95.0\n",
+                Some("[other]\nchannel = \"1.95.0\"\n"),
+                "1.95.0",
+                "one quoted",
+            ),
+            (
+                "rust 1.95.0\n",
+                None,
+                "1.94.0",
+                "installed builder compiler",
+            ),
+        ] {
+            fs::write(temp.path().join(".tool-versions"), versions).expect("tool versions");
+            let file = temp.path().join("rust-toolchain.toml");
+            match toolchain {
+                Some(contents) => fs::write(&file, contents).expect("toolchain file"),
+                None if file.exists() => fs::remove_file(&file).expect("remove toolchain file"),
+                None => {}
+            }
+            let output = Command::new("sh")
+                .args(["-c", check])
+                .current_dir(temp.path())
+                .env("PATH", &path)
+                .env("RUST_VERSION", "1.95.0") // Synthetic pin used by the cases above.
+                .env("MOCK_RUST_VERSION", installed)
+                .output()
+                .expect("run container check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                expected_error.is_empty(),
+                "{stderr}"
+            );
+            assert!(stderr.contains(expected_error), "{stderr}");
+        }
+    }
+
+    #[test]
     fn generator_error_format_displays_underlying_fmt_error() {
         // `writeln!`-to-`String` cannot actually fail in production, but the
         // variant is part of the public error surface and `From<fmt::Error>`
@@ -1734,6 +2175,20 @@ git = "https://example.invalid/spin-sdk-test"
         assert!(project_dir.join(".gitignore").exists());
         assert!(project_dir.join(".tool-versions").exists());
         assert!(project_dir.join("README.md").exists());
+        assert!(project_dir.join("Dockerfile").exists());
+        assert!(project_dir.join(".dockerignore").exists());
+        let dockerfile = fs::read_to_string(project_dir.join("Dockerfile")).expect("Dockerfile");
+        assert!(dockerfile.contains(&format!(
+            "FROM rust:${{RUST_VERSION}}-bookworm@{} AS builder",
+            GENERATED_RUST_BUILDER.1
+        )));
+        let tools = fs::read_to_string(project_dir.join(".tool-versions")).expect("tool versions");
+        let rust = tools
+            .lines()
+            .find_map(|line| line.strip_prefix("rust "))
+            .expect("generated Rust pin");
+        assert_eq!(rust, GENERATED_RUST_VERSION);
+        assert!(dockerfile.contains(&format!("ARG RUST_VERSION={rust}\n")));
         let readme = fs::read_to_string(project_dir.join("README.md")).expect("read README");
         assert!(
             readme.contains("Fastly uses the logical key")
