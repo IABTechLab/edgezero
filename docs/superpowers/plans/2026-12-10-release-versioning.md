@@ -315,7 +315,7 @@ On a fork with its own deploy key with write access, a `release` environment hol
 
 - [ ] **Step 1:** After #585 merges and Task 7 is done, check that `v1.1.0` is still the newest tag and `main` says `1.1.1-dev`.
 - [ ] **Step 2:** Choose the size from `[Unreleased]`. The actions and `edgezero --version` make it at least `minor`. Publish `v1.2.0`, or `v2.0.0` if a breaking entry is listed, from the Releases page, targeting `main`.
-- [ ] **Step 3:** Check the Release run. `main` says `1.2.1-dev` and `[1.2.0]` is cut. Then close #584.
+- [ ] **Step 3:** Check the Release run. `main` says the published version's next development version, `1.2.1-dev` after `v1.2.0` or `2.0.1-dev` after `v2.0.0`, and that version's section is cut. Then close #584.
 
 ## Final verification
 

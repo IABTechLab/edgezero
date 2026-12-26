@@ -321,7 +321,7 @@ Lockfile drift needs no new check. The existing `--locked` gates already fail a 
 1. This revision of the spec, approved by the owner. Issue #584's title and requirements are then updated to match decisions 1, 2 and 5.
 2. #585, "Part of #584", carries the spec, the plan and the implementation. It keeps what still applies from the earlier revision: `set-workspace-version` without the changelog, `version-core`, the `deploy-core` changes, `main` at `1.1.1-dev`, the changelog split and `edgezero --version`. It reworks `finish-release` and `verify-release-tag`, replaces `release.yml`, removes `open-release-pr`, `release-prepare.yml` and `release-tag-guard.yml`, and rewrites the release guide and the versioning page.
 3. The repository settings above, by an org or repository admin. #585 merges after they exist and after a trial on a fork.
-4. The first release from the Releases page. The actions and `edgezero --version` alone make it at least `minor`, so `v1.2.0`, unless a breaking entry makes it `v2.0.0`. Its finish run moves `main` to `1.2.1-dev` and cuts `[1.2.0]`. #584 closes after it.
+4. The first release from the Releases page. The actions and `edgezero --version` alone make it at least `minor`, so `v1.2.0`, unless a breaking entry makes it `v2.0.0`. Its finish run moves `main` to that version's next development version, `1.2.1-dev` after `v1.2.0` or `2.0.1-dev` after `v2.0.0`, and cuts the release's section. #584 closes after it.
 
 #585's own merge pushes no tag, so nothing runs `finish-release` until the first release.
 
