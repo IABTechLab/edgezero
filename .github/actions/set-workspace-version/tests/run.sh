@@ -73,6 +73,20 @@ test_release_version() {
   assert_equals "second run with the same release version changes nothing" "" "$(tree_status "$WORK")"
 }
 
+# Cargo accepts a version line without spaces, so the setter must too.
+test_compact_version_line() {
+  section "a version line without spaces"
+  new_fixture
+  replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' 'version="0.1.0"'
+  commit_all "$WORK" compact
+  assert_succeeds "sets 1.0.2-dev on version=\"0.1.0\"" set_version 1.0.2-dev
+  assert_equals "the workspace version is 1.0.2-dev" 1.0.2-dev "$(workspace_version)"
+  assert_equals "the line keeps its spelling" 'version="1.0.2-dev"' \
+    "$(grep -F '1.0.2-dev' "$WORK/Cargo.toml")"
+  assert_equals "only the manifest and the workspace lockfiles change" \
+    "$VERSION_FILES" "$(changed_files)"
+}
+
 test_candidate_version() {
   section "candidate version"
   new_fixture
@@ -173,6 +187,7 @@ vc_nested_in_fixture() {
 
 test_dev_version
 test_release_version
+test_compact_version_line
 test_candidate_version
 test_rejected_versions
 test_non_inheriting_member

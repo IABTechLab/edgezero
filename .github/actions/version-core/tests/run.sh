@@ -244,6 +244,57 @@ test_write_without_version() {
   assert_equals "read returns 1 without a version" 1 "$status"
 }
 
+# check_version_spelling <name> <line>: Cargo reads <line> as 0.1.0, and so do
+# the reader and the writer, which keeps its spelling.
+check_version_spelling() {
+  local name="$1" line="$2" status=0
+  section "read and write $name"
+  new_fixture
+  replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' "$line"
+  assert_equals "$name: Cargo reads 0.1.0" 0.1.0 \
+    "$(vc_in "$WORK" vc_workspace_metadata "$WORK" | jq -r '.packages[].version' | sort -u)"
+  assert_equals "$name: read prints 0.1.0" 0.1.0 \
+    "$(vc vc_read_workspace_version <"$WORK/Cargo.toml" 2>&1)"
+  git -C "$WORK" commit -q -am "spell the version $name"
+  vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev || status=$?
+  assert_equals "$name: the write succeeds" 0 "$status"
+  assert_equals "$name: the write changes only the version" \
+    "-$line"$'\n'"+${line/0.1.0/1.0.2-dev}" \
+    "$(git -C "$WORK" diff --unified=0 -- Cargo.toml | changed_lines)"
+  assert_succeeds "$name: Cargo reads the written version" \
+    vc_in "$WORK" vc_check_members "$WORK" 1.0.2-dev
+  assert_equals "$name: read prints the written version" 1.0.2-dev \
+    "$(vc vc_read_workspace_version <"$WORK/Cargo.toml" 2>&1)"
+}
+
+test_version_spellings() {
+  check_version_spelling "without spaces" 'version="0.1.0"'
+  check_version_spelling "as a literal string" "version = '0.1.0'"
+  check_version_spelling "indented, with a comment" $'  version\t=  "0.1.0"  # the version'
+}
+
+# Cargo accepts these too. The reader can't take them apart line by line, so it
+# reports no version instead of a wrong one.
+test_unsupported_version_strings() {
+  local line status
+  for line in 'version = """0.1.0"""' 'version = "0.1.\u0030"'; do
+    section "refuse $line"
+    new_fixture
+    # replace_line passes <new> through awk -v, which turns \\ into one backslash.
+    replace_line "$WORK/Cargo.toml" 'version = "0.1.0"' "${line//\\/\\\\}"
+    assert_equals "Cargo reads 0.1.0 from $line" 0.1.0 \
+      "$(vc_in "$WORK" vc_workspace_metadata "$WORK" | jq -r '.packages[].version' | sort -u)"
+    cp "$WORK/Cargo.toml" "$TEST_DIR/Cargo.toml.before"
+    status=0
+    vc vc_read_workspace_version <"$WORK/Cargo.toml" >/dev/null 2>&1 || status=$?
+    assert_equals "read returns 1 for $line" 1 "$status"
+    assert_fails_with "write refuses $line" "[workspace.package]" \
+      vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev
+    assert_succeeds "the refused write leaves Cargo.toml unchanged" \
+      cmp -s "$TEST_DIR/Cargo.toml.before" "$WORK/Cargo.toml"
+  done
+}
+
 test_check_members() {
   section "check_members names a member that reports another version"
   new_fixture
@@ -963,6 +1014,8 @@ test_next_version
 test_next_dev_version
 test_write_workspace_version
 test_write_without_version
+test_version_spellings
+test_unsupported_version_strings
 test_check_members
 test_check_inheritance_literal
 test_check_inheritance_spellings

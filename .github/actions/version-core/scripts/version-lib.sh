@@ -155,15 +155,36 @@ vc_rewrite_file() {
   fi
 }
 
+# An awk function for the reader and the writer. version_line(line) succeeds
+# when <line> sets `version` to a one-line string in double or single quotes,
+# with any spacing and an optional comment, and splits it into vl_head (up to
+# the opening quote), vl_quote, vl_value and vl_tail (after the closing quote).
+# It refuses the other strings Cargo accepts, such as a multi-line string or one
+# with an escape, so a caller reports no version rather than a wrong one.
+readonly VC_AWK_VERSION_LINE='
+function version_line(line,    rest, end) {
+  if (!match(line, /^[ \t]*version[ \t]*=[ \t]*/)) return 0
+  vl_head = substr(line, 1, RLENGTH)
+  rest = substr(line, RLENGTH + 1)
+  vl_quote = substr(rest, 1, 1)
+  if (vl_quote != "\"" && vl_quote != "\047") return 0
+  rest = substr(rest, 2)
+  end = index(rest, vl_quote)
+  if (end < 2) return 0
+  vl_value = substr(rest, 1, end - 1)
+  vl_tail = substr(rest, end + 1)
+  if (vl_quote == "\"" && index(vl_value, "\\")) return 0
+  return vl_tail ~ /^[ \t]*(#.*)?$/
+}'
+
 # Reads a manifest on stdin. It reads to the end rather than exiting at the
 # match, so a writer on the other end of a pipe never gets SIGPIPE.
 vc_read_workspace_version() {
-  awk '
+  # shellcheck disable=SC2016  # an awk program; awk expands $0
+  awk "$VC_AWK_VERSION_LINE"'
     /^\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section); next }
-    !found && section == "[workspace.package]" && /^version = "/ {
-      value = $0
-      sub(/^version = "/, "", value)
-      sub(/".*$/, "", value)
+    !found && section == "[workspace.package]" && version_line($0) {
+      value = vl_value
       found = 1
     }
     END {
@@ -172,15 +193,14 @@ vc_read_workspace_version() {
     }'
 }
 
+# The write keeps the line's spacing, quotes and comment.
 vc_write_workspace_version() {
   local manifest="$1" version="$2"
   # shellcheck disable=SC2016  # an awk program; awk expands $0
-  vc_rewrite_file "$manifest" -v version="$version" '
+  vc_rewrite_file "$manifest" -v version="$version" "$VC_AWK_VERSION_LINE"'
     /^\[/ { section = $0; sub(/[ \t]*(#.*)?$/, "", section) }
-    !done && section == "[workspace.package]" && /^version = "[^"]*"/ {
-      rest = $0
-      sub(/^version = "[^"]*"/, "", rest)
-      $0 = "version = \"" version "\"" rest
+    !done && section == "[workspace.package]" && version_line($0) {
+      $0 = vl_head vl_quote version vl_quote vl_tail
       done = 1
     }
     { print }

@@ -205,7 +205,9 @@ The actions work in a repository that meets these conditions.
 - **One workspace version.** Every member of the root workspace takes its version from
   `[workspace.package] version`, with `version.workspace = true` or
   `version = { workspace = true }`, the form EdgeZero uses. The actions fail and name each member
-  that doesn't.
+  that doesn't. `[workspace.package]` sets `version` on one line, to a string in double or single
+  quotes, with any spacing and an optional comment. The actions treat a multi-line string, or a
+  string with an escape, as no version.
 - **Every other version string comes from the workspace version at build time**, for example
   through `env!("CARGO_PKG_VERSION")`. The actions write only `[workspace.package] version`, the
   lockfiles and the changelog. The manifest at a tag says the development version before the tag,
