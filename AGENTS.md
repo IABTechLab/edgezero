@@ -20,4 +20,4 @@ If `CLAUDE.md` is unavailable, these are the minimum rules:
 5. Run `cargo check --workspace --all-targets --features "fastly cloudflare"`.
 6. Use matchit `{id}` syntax, never legacy `:id`.
 7. Use `#[action]` macro for handlers, import types from `edgezero_core`.
-8. Don't add Tokio deps to core/adapter crates — WASM compatibility first.
+8. Keep Tokio out of core and adapter production dependencies except in Axum.

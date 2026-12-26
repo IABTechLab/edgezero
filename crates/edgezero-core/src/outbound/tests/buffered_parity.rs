@@ -203,96 +203,92 @@ fn error_value(error: &EdgeError) -> Value {
         "provider":error.provider_failure_detail().map(|detail|format!("{detail:?}"))})
 }
 
-#[test]
-fn buffered_begin_collect_matches_send_defaults_status_headers_bytes_limits_and_causes() {
-    block_on(async {
-        for case in CASES {
-            let time = TestTime::new(MonotonicInstant::now());
-            let dispatches = Arc::new(AtomicUsize::new(0));
-            let client = HttpClient::with_client(Client {
-                time: time.clone(),
-                dispatches: Arc::clone(&dispatches),
-            })
-            .with_proxy_marker(!matches!(*case, "marker-on" | "marker-off"));
-            let sent = outcome(client.send(request(case, &time)).await).await;
-            let begun = match client.begin(request(case, &time)).await {
-                Ok(pending) => pending.collect().await,
-                Err(error) => Err(error),
-            };
-            let collected = outcome(begun).await;
-            assert_eq!(sent, collected, "{case}");
-            let error = match *case {
-                "final-cap" => Some((
-                    "response_too_large",
-                    502_u16,
-                    Some("BufferedBody"),
-                    None,
-                    None,
-                )),
-                "decoded-cap" => Some(("response_too_large", 502, Some("DecodedBody"), None, None)),
-                "encoded-cap" => Some(("response_too_large", 502, Some("EncodedBody"), None, None)),
-                "transport-error" => Some(("bad_gateway", 502, Some("Protocol"), None, None)),
-                "upload-cap" => {
-                    Some(("payload_too_large", 413, None, None, Some("OutboundUpload")))
-                }
-                "get-body" => Some(("internal", 500, None, None, None)),
-                "zero-timeout" => {
-                    Some(("gateway_timeout", 504, None, Some("PerCallTimeout"), None))
-                }
-                "expired" => Some(("gateway_timeout", 504, None, Some("RequestDeadline"), None)),
-                _ => None,
-            };
-            if let Some((kind, status, reason, cause, upload)) = error {
-                assert_eq!(
-                    sent,
-                    json!({"kind":kind,"status":status,"reason":reason,"cause":cause,"upload_origin":upload,"provider":null}),
-                    "{case}"
-                );
-            } else {
-                let status: u16 = match *case {
-                    "204" => 204,
-                    "304" => 304,
-                    "redirect" => 302,
-                    _ => 200,
-                };
-                assert_eq!(sent["status"], status, "{case}");
-                let bytes = match *case {
-                    "head" | "204" | "304" => b"".as_slice(),
-                    "post" => b"abc",
-                    "gzip" => b"aaaaaaaaaa",
-                    "original" => GZIP,
-                    _ => b"ok",
-                };
-                assert_eq!(sent["bytes"], json!(bytes), "{case}");
-                let fields = sent["headers"].as_array().expect("headers");
-                assert!(fields.iter().any(
-                    |field| field[0] == "x-parity" && field[1] == json!(b"retained".as_slice())
-                ));
-                assert!(
-                    !fields
-                        .iter()
-                        .any(|field| matches!(field[0].as_str(), Some("connection" | "x-private")))
-                );
-                assert_eq!(
-                    fields
-                        .iter()
-                        .filter(|field| field[0] == PROXY_HEADER)
-                        .count(),
-                    usize::from(*case != "marker-off")
-                );
-            }
+#[tokio::test]
+async fn buffered_begin_collect_matches_send_defaults_status_headers_bytes_limits_and_causes() {
+    for case in CASES {
+        let time = TestTime::new(MonotonicInstant::now());
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let client = HttpClient::with_client(Client {
+            time: time.clone(),
+            dispatches: Arc::clone(&dispatches),
+        })
+        .with_proxy_marker(!matches!(*case, "marker-on" | "marker-off"));
+        let sent = outcome(client.send(request(case, &time)).await).await;
+        let begun = match client.begin(request(case, &time)).await {
+            Ok(pending) => pending.collect().await,
+            Err(error) => Err(error),
+        };
+        let collected = outcome(begun).await;
+        assert_eq!(sent, collected, "{case}");
+        let error = match *case {
+            "final-cap" => Some((
+                "response_too_large",
+                502_u16,
+                Some("BufferedBody"),
+                None,
+                None,
+            )),
+            "decoded-cap" => Some(("response_too_large", 502, Some("DecodedBody"), None, None)),
+            "encoded-cap" => Some(("response_too_large", 502, Some("EncodedBody"), None, None)),
+            "transport-error" => Some(("bad_gateway", 502, Some("Protocol"), None, None)),
+            "upload-cap" => Some(("payload_too_large", 413, None, None, Some("OutboundUpload"))),
+            "get-body" => Some(("internal", 500, None, None, None)),
+            "zero-timeout" => Some(("gateway_timeout", 504, None, Some("PerCallTimeout"), None)),
+            "expired" => Some(("gateway_timeout", 504, None, Some("RequestDeadline"), None)),
+            _ => None,
+        };
+        if let Some((kind, status, reason, cause, upload)) = error {
             assert_eq!(
-                dispatches.load(Ordering::SeqCst),
-                if matches!(
-                    *case,
-                    "get-body" | "upload-cap" | "zero-timeout" | "expired"
-                ) {
-                    0
-                } else {
-                    2
-                },
+                sent,
+                json!({"kind":kind,"status":status,"reason":reason,"cause":cause,"upload_origin":upload,"provider":null}),
                 "{case}"
             );
+        } else {
+            let status: u16 = match *case {
+                "204" => 204,
+                "304" => 304,
+                "redirect" => 302,
+                _ => 200,
+            };
+            assert_eq!(sent["status"], status, "{case}");
+            let bytes = match *case {
+                "head" | "204" | "304" => b"".as_slice(),
+                "post" => b"abc",
+                "gzip" => b"aaaaaaaaaa",
+                "original" => GZIP,
+                _ => b"ok",
+            };
+            assert_eq!(sent["bytes"], json!(bytes), "{case}");
+            let fields = sent["headers"].as_array().expect("headers");
+            assert!(
+                fields.iter().any(
+                    |field| field[0] == "x-parity" && field[1] == json!(b"retained".as_slice())
+                )
+            );
+            assert!(
+                !fields
+                    .iter()
+                    .any(|field| matches!(field[0].as_str(), Some("connection" | "x-private")))
+            );
+            assert_eq!(
+                fields
+                    .iter()
+                    .filter(|field| field[0] == PROXY_HEADER)
+                    .count(),
+                usize::from(*case != "marker-off")
+            );
         }
-    });
+        assert_eq!(
+            dispatches.load(Ordering::SeqCst),
+            if matches!(
+                *case,
+                "get-body" | "upload-cap" | "zero-timeout" | "expired"
+            ) {
+                0
+            } else {
+                2
+            },
+            "{case}"
+        );
+    }
 }
