@@ -1,0 +1,92 @@
+name: "Refresh nested lockfiles"
+
+# A Dependabot cargo bump in the root workspace (the root manifest or a member
+# crate's) can change a requirement that the nested workspaces inherit through
+# their path dependencies on our crates. Their lockfiles then go stale and every
+# `--locked` job fails. This workflow refreshes the path-dependent lockfiles on
+# Dependabot PRs and pushes the result.
+#
+# It cannot refresh a workspace whose own manifest pins the changed package
+# exactly, as the fixtures and app-demo repeat the SDK pins. It refreshes and
+# pushes the other workspaces, then fails with an error on each such manifest:
+# bump that pin to the new root version, run
+# `cargo update --workspace --manifest-path <dir>/Cargo.toml` and push.
+#
+# A push made with GITHUB_TOKEN does not start new workflow runs, and re-running
+# the old checks tests the old commit. After this job pushes, close and reopen the
+# PR so CI runs on the refreshed commit.
+#
+# Dependabot stops rebasing a PR once another commit is on it. Comment
+# `@dependabot rebase` to rebuild it: that push comes from Dependabot, so this job
+# runs again and re-applies the refresh.
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.sender.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          persist-credentials: true # zizmor: ignore[artipacked] the job pushes the refreshed lockfiles
+
+      - name: Retrieve Rust version
+        id: rust-version
+        run: echo "rust-version=$(grep '^rust ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust tool chain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: "false"
+          toolchain: ${{ steps.rust-version.outputs.rust-version }}
+
+      - name: Refresh path-dependent lockfiles
+        id: refresh
+        run: |
+          failed=false
+          for dir in \
+            crates/edgezero-test-harness/fixtures/reusable-app \
+            crates/edgezero-test-harness/fixtures/request-fidelity \
+            examples/app-demo \
+            examples/geo-kv-prototype \
+            examples/geo-spin-loader; do
+            if ! cargo update --workspace --manifest-path "$dir/Cargo.toml"; then
+              echo "::error file=$dir/Cargo.toml::Could not refresh $dir/Cargo.lock. If this manifest pins a package the root bump changed, bump that pin to match the root and run cargo update --workspace --manifest-path $dir/Cargo.toml."
+              failed=true
+            fi
+          done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+
+      - name: Push refreshed lockfiles
+        run: |
+          if git diff --quiet -- '*Cargo.lock'; then
+            echo "Nested lockfiles are current."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*Cargo.lock'
+          git commit -m "Refresh nested lockfiles after root dependency bump"
+          git push
+
+      - name: Fail when a lockfile needs a manual pin bump
+        if: steps.refresh.outputs.failed == 'true'
+        run: |
+          echo "::error::Some nested lockfiles could not be refreshed. See the errors from the refresh step."
+          exit 1
