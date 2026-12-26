@@ -21,7 +21,9 @@ trap 'rm -rf -- "$WORK"' EXIT
 export EDGEZERO_CLI="$CLI" MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$WORK"
 export MISE_CEILING_PATHS="$WORK"       # never read this checkout's own mise.toml
 export MISE_TASK_RUN_AUTO_INSTALL=false # the tasks here need no adapter tools
-unset CI EDGEZERO_APP_CLI EDGEZERO_DEPLOY_APPROVED EDGEZERO_TRACK
+# Nothing from this machine's own mise setup, in particular no `experimental`.
+export MISE_CONFIG_DIR="$WORK/mise-config" MISE_CACHE_DIR="$WORK/mise-cache"
+unset MISE_EXPERIMENTAL CI EDGEZERO_APP_CLI EDGEZERO_DEPLOY_APPROVED EDGEZERO_TRACK
 
 failures=0
 pass() { printf '  ok   %s\n' "$1"; }
@@ -140,18 +142,17 @@ check ".tool-versions is restored" bash -c "git diff --quiet -- .tool-versions"
 check "rust-toolchain.toml is restored" bash -c "git diff --quiet -- rust-toolchain.toml"
 check "the backup is removed" test ! -e .edgezero/link-backup
 
-echo "== edgezero:upgrade"
-# A local remote with the tags v1.0.1 and v1.1.0; the tasks come from this checkout.
-git init -q --bare "$WORK/remote.git"
-git push -q "$WORK/remote.git" HEAD:refs/tags/v1.0.1 HEAD:refs/tags/v1.1.0
-printf '[task_config]\nincludes = ["%s/mise/tasks"]\n' "$ROOT" >mise.toml
-pin_tag() {
-  printf '[workspace]\nmembers = []\n\n[workspace.dependencies]\nedgezero-cli = { git = "%s", tag = "%s" }\n' "$WORK/remote.git" "$1" >Cargo.toml
-  commit "pin $1"
-}
-pin_tag v1.0.1
-check "upgrade finds the newer tag" bash -c "mise run -q edgezero:upgrade --dry-run | grep -F '+edgezero-cli = { git = \"$WORK/remote.git\", tag = \"v1.1.0\" }'"
-pin_tag v1.2.0-rc.1
+echo "== git include and edgezero:upgrade"
+# A local stand-in for the GitHub repository, holding this checkout's mise files.
+mkdir "$WORK/remote" && cp -R "$ROOT/mise" "$WORK/remote/"
+(cd "$WORK/remote" && git init -q && commit mise && git tag v1.0.1 && git tag v1.1.0 && git tag v1.2.0-rc.1)
+ln -s remote "$WORK/remote.git"
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=https://github.com/IABTechLab/edgezero
+export GIT_CONFIG_KEY_0="url.file://$WORK/remote.insteadOf"
+check "a tag dependency loads the shared tasks" bash -c "mise tasks ls | grep -F 'edgezero:upgrade'"
+check "upgrade finds the newer tag" bash -c "mise run -q edgezero:upgrade --dry-run | grep -Fx '+edgezero-cli = { git = \"$GIT_CONFIG_VALUE_0\", tag = \"v1.1.0\" }'"
+sed -i.bak 's/tag = "v1.0.1"/tag = "v1.2.0-rc.1"/' Cargo.toml && rm Cargo.toml.bak
+commit "a newer pre-release"
 check "upgrade never picks an older tag" bash -c "mise run -q edgezero:upgrade | grep -F 'already at v1.2.0-rc.1'"
 check "  and leaves the app alone" bash -c '[[ -z "$(git status --porcelain)" ]]'
 

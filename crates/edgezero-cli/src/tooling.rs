@@ -640,6 +640,15 @@ pub(crate) fn merged_mise_toml(current: &str) -> Result<(String, Vec<String>), S
         includes.push(task_include());
         task_config["includes"] = value(includes);
     }
+    // mise loads tasks from a `git::` include only with this setting.
+    let settings = doc
+        .entry("settings")
+        .or_insert_with(|| Item::Table(toml_edit::Table::new()));
+    if settings.get("experimental").is_some() {
+        kept.push("settings.experimental".to_owned());
+    } else {
+        settings["experimental"] = value(true);
+    }
     let tools = doc
         .entry("tools")
         .or_insert_with(|| Item::Table(toml_edit::Table::new()));
@@ -1095,11 +1104,12 @@ env = "TOKEN"
         assert_eq!(kept, Vec::<String>::new());
         assert!(out.contains("include = ["), "{out}");
         assert!(out.contains("//mise/tasks?ref="), "{out}");
+        assert!(out.contains("[settings]\nexperimental = true"), "{out}");
         assert!(out.contains("terraform = \"1.9.0\""), "{out}");
         assert!(out.contains("[doctor.checks.edgezero-tools]"), "{out}");
         let (again, kept_again) = merged_mise_toml(&out).unwrap();
         assert_eq!(again, out, "idempotent");
-        assert_eq!(kept_again.len(), 6, "{kept_again:?}");
+        assert_eq!(kept_again.len(), 7, "{kept_again:?}");
     }
 
     #[test]

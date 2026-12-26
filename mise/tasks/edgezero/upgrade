@@ -39,9 +39,8 @@ if [[ "${usage_dry_run:-false}" == true ]]; then
 fi
 printf '%s\n' "$new" >Cargo.toml
 
-packages=()
-while read -r name; do packages+=(-p "$name"); done < <(sed -nE "s/^(edgezero-[A-Za-z0-9_-]*) *= *\{.*tag = \"$target\".*/\1/p" Cargo.toml)
-cargo update "${packages[@]}"
+# Re-resolves the dependencies whose source changed, and only those.
+cargo update --workspace
 mise install
 # This task's PATH still has the previous CLI; mise exec finds the new one.
 mise exec -- "$EDGEZERO_CLI" tools sync

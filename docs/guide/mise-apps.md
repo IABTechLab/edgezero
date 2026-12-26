@@ -16,7 +16,7 @@ error in that directory when an include is missing, so move the app to a newer
 tag first.
 
 ```sh
-edgezero tools sync --with-mise   # adds the include, task include and doctor checks to mise.toml
+edgezero tools sync --with-mise   # adds the includes, the setting they need and doctor checks to mise.toml
 mise trust && mise install
 mise doctor project
 mise run edgezero:check
@@ -67,9 +67,15 @@ EdgeZero's included `rust` (or someone's global one) silently wins.
 ```toml
 [task_config]
 includes = ["<the same template, ending in //mise/tasks?ref={{ r }}>"]
+
+[settings]
+experimental = true
 ```
 
-`edgezero tools sync --with-mise` writes both lines for you.
+`edgezero tools sync --with-mise` writes the include, the task include and the
+setting for you. mise treats loading tasks from a git repository as
+experimental: without the setting, it prints a warning and lists no
+`edgezero:*` tasks.
 
 | Task                                      | Does                                                                          |
 | ----------------------------------------- | ----------------------------------------------------------------------------- |

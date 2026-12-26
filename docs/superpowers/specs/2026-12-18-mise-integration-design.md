@@ -41,6 +41,8 @@ Revision 16 records the implementation (Phases 1 to 10 on the
   empty file that serializes writers, with nothing to compare. Its config diff
   goes by the app CLI's `config diff --exit-code` status and is skipped, with a
   message, when `EDGEZERO_APP_CLI` is not set.
+- `tools sync --with-mise` also sets `experimental = true` in the app's
+  `mise.toml`. mise 2026.12.9 skips a `git::` task include without it.
 - `.git-blame-ignore-revs` is not committed. Pull requests are squash-merged, so
   the formatter-only commit's id never reaches `main`.
 - `edgezero --help` does not list `env` and `tools`, because they are parsed
