@@ -1,0 +1,82 @@
+name: Release
+
+# A maintainer publishes a release with a new v* tag on a main commit.
+# A tag-push run uses the tagged commit's copy of this file, which may not have
+# been reviewed, so the deploy key never runs on the tag event. The push run
+# holds no secrets and only dispatches this workflow on main. The dispatched
+# run finishes the release from main's reviewed copy.
+# The release environment must exist before a release. Its deployment-branch
+# policy admits only main, and it holds the secret RELEASE_DEPLOY_KEY. A missing
+# environment is created without policy or key, so finish-release fails on the
+# empty deploy-key before any write.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release or candidate tag to finish.
+        required: true
+        type: string
+      release-date:
+        description: Date of a release's changelog heading, YYYY-MM-DD, or empty for today in UTC.
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+jobs:
+  start:
+    name: Start release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the finish run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh workflow run release.yml --ref main -f tag="$TAG" -f release-date="$(date -u +%Y-%m-%d)"
+        shell: bash
+
+  finish:
+    name: Finish release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment: release
+    runs-on: ubuntu-latest
+    # A hung step would otherwise hold the release group for six hours.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    # On this job alone, so a tag-push run never joins the group and cancels a
+    # pending finish.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Retrieve Rust version
+        id: rust-version
+        run: echo "rust-version=$(grep '^rust ' .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Set up Rust tool chain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: "false"
+          toolchain: ${{ steps.rust-version.outputs.rust-version }}
+
+      - name: Finish release
+        uses: ./.github/actions/finish-release
+        with:
+          tag: ${{ inputs.tag }}
+          release-date: ${{ inputs.release-date }}
+          deploy-key: ${{ secrets.RELEASE_DEPLOY_KEY }}

@@ -1189,7 +1189,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "edgezero-adapter"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "base16ct",
  "edgezero-core",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-adapter-axum"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-adapter-cloudflare"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-adapter-fastly"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-adapter-spin"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-cli"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "app-demo-core",
  "clap",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-core"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "adler2",
  "alloc-no-stdlib",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-macros"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "async-trait",
  "edgezero-core",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-store-aws"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-store-celld"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "async-trait",
  "base64",

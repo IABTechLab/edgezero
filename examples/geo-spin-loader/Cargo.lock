@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-adapter-spin"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-core"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "adler2",
  "alloc-no-stdlib",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-macros"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "log",
  "proc-macro2",

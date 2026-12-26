@@ -2,74 +2,65 @@
 set -euo pipefail
 
 ACTION_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+CORE_TESTS=$(cd -- "$ACTION_DIR/../deploy-core/tests" && pwd)
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/edgezero-environment-test.XXXXXX")
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
-mkdir -p "$WORK_DIR/bin"
-cat >"$WORK_DIR/bin/curl" <<'CURL'
-#!/usr/bin/env bash
-set -euo pipefail
-output=""
-url=""
-while (($#)); do
-  case "$1" in
-    --output) output="$2"; shift 2 ;;
-    --write-out | --header) shift 2 ;;
-    --silent | --show-error) shift ;;
-    *) url="$1"; shift ;;
-  esac
-done
-cat >/dev/null
-printf '%s' "$url" >"${FAKE_URL_OUT:?}"
-case "${FAKE_RESPONSE:?}" in
-  success) printf '{"name":"staging.app/example.com"}\n' >"$output"; printf 200 ;;
-  missing) printf '{"message":"Not Found"}\n' >"$output"; printf 404 ;;
-  forbidden) printf '{"message":"Forbidden"}\n' >"$output"; printf 403 ;;
-  malformed) printf '[]\n' >"$output"; printf 200 ;;
-  mismatch) printf '{"name":"production"}\n' >"$output"; printf 200 ;;
-  network) exit 7 ;;
-esac
-CURL
-chmod +x "$WORK_DIR/bin/curl"
+# shellcheck source=../../deploy-core/tests/harness.sh
+source "$CORE_TESTS/harness.sh"
 
+link_fake_github_curl "$WORK_DIR/bin"
+
+# Each case is its own response directory, because every case requests one URL.
+readonly RESOURCE='repos/example/application/environments/staging.app%2Fexample.com'
+fake_github_response "$WORK_DIR/success" GET "$RESOURCE" 200 '{"name":"staging.app/example.com"}'
+fake_github_response "$WORK_DIR/missing" GET "$RESOURCE" 404 '{"message":"Not Found"}'
+fake_github_response "$WORK_DIR/forbidden" GET "$RESOURCE" 403 '{"message":"Forbidden"}'
+fake_github_response "$WORK_DIR/rejected" GET "$RESOURCE" 422 \
+  '{"message":"Validation Failed","errors":[{"message":"name is invalid"}]}'
+fake_github_response "$WORK_DIR/malformed" GET "$RESOURCE" 200 '[]'
+fake_github_response "$WORK_DIR/mismatch" GET "$RESOURCE" 200 '{"name":"production"}'
+mkdir -p "$WORK_DIR/network"
+printf '7' >"$WORK_DIR/network/$(fake_github_key GET "$RESOURCE").exit"
+
+# CASE_TOKEN overrides the token for a single case.
 run_case() {
-  local response="$1"
+  local name="$1"
   : >"$WORK_DIR/output"
+  : >"$WORK_DIR/log"
   PATH="$WORK_DIR/bin:$PATH" \
-    FAKE_RESPONSE="$response" \
-    FAKE_URL_OUT="$WORK_DIR/url" \
+    FAKE_GH_DIR="$WORK_DIR/$name" \
+    FAKE_GH_LOG="$WORK_DIR/log" \
     GITHUB_OUTPUT="$WORK_DIR/output" \
     RUNNER_TEMP="$WORK_DIR" \
     EDGEZERO__GITHUB__ENVIRONMENT='staging.app/example.com' \
     EDGEZERO__GITHUB__REPOSITORY='example/application' \
-    EDGEZERO__GITHUB__TOKEN='test-token' \
+    EDGEZERO__GITHUB__TOKEN="${CASE_TOKEN-test-token}" \
     EDGEZERO__GITHUB__API_URL='https://api.github.test' \
-    "$ACTION_DIR/scripts/require-environment.sh" >/dev/null 2>&1
+    "$ACTION_DIR/scripts/require-environment.sh"
 }
 
-run_case success
-grep -qx 'environment-name=staging.app/example.com' "$WORK_DIR/output"
-grep -Fqx 'https://api.github.test/repos/example/application/environments/staging.app%2Fexample.com' "$WORK_DIR/url"
+section "GitHub Environment preflight"
 
-for response in missing forbidden malformed mismatch network; do
-  if run_case "$response"; then
-    printf 'expected %s response to fail\n' "$response" >&2
-    exit 1
-  fi
-done
+assert_succeeds "an existing environment is accepted" run_case success
+assert_equals "the verified name is the output" \
+  'environment-name=staging.app/example.com' "$(cat "$WORK_DIR/output")"
+assert_equals "the URL encodes the name and the token goes only to standard input" \
+  'GET https://api.github.test/repos/example/application/environments/staging.app%2Fexample.com' \
+  "$(cat "$WORK_DIR/log")"
 
-if PATH="$WORK_DIR/bin:$PATH" \
-  FAKE_RESPONSE=success \
-  FAKE_URL_OUT="$WORK_DIR/url" \
-  GITHUB_OUTPUT="$WORK_DIR/output" \
-  RUNNER_TEMP="$WORK_DIR" \
-  EDGEZERO__GITHUB__ENVIRONMENT=production \
-  EDGEZERO__GITHUB__REPOSITORY=example/application \
-  EDGEZERO__GITHUB__TOKEN=$'bad\nInjected: header' \
-  EDGEZERO__GITHUB__API_URL=https://api.github.test \
-  "$ACTION_DIR/scripts/require-environment.sh" >/dev/null 2>&1; then
-  printf 'expected a line-breaking token to fail before curl\n' >&2
-  exit 1
-fi
+assert_fails_with "a missing environment fails" \
+  "does not exist in 'example/application'" run_case missing
+assert_fails_with "a forbidden lookup fails" "failed with HTTP 403: Forbidden" run_case forbidden
+assert_fails_with "a rejected lookup names GitHub's messages" \
+  "GitHub Environment lookup failed with HTTP 422: Validation Failed: name is invalid" run_case rejected
+assert_fails_with "a malformed response fails" "malformed or mismatched" run_case malformed
+assert_fails_with "a mismatched name fails" "malformed or mismatched" run_case mismatch
+assert_fails_with "a network failure fails" "curl exited 7" run_case network
 
+CASE_TOKEN=$'bad\nInjected: header' assert_fails_with "a line-breaking token fails" \
+  "github-token must be non-empty and contain no line breaks" run_case success
+assert_equals "a line-breaking token fails before curl runs" "" "$(cat "$WORK_DIR/log")"
+
+finish_tests || exit 1
 printf 'GitHub Environment preflight tests passed\n'

@@ -13,74 +13,8 @@ readonly ACTIONS_DIR="$REPO_ROOT/.github/actions"
 readonly CORE_SCRIPTS="$ACTIONS_DIR/deploy-core/scripts"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# ---------------------------------------------------------------------------
-# Tiny assertion harness
-# ---------------------------------------------------------------------------
-tests_passed=0
-tests_failed=0
-tests_skipped=0
-
-pass() {
-  tests_passed=$((tests_passed + 1))
-  printf '  \033[32mok\033[0m   %s\n' "$1"
-}
-
-# A test that could NOT run (non-Linux runner, missing yq, a failed `git init`).
-# Counted and reported SEPARATELY from passes, so a green run that silently skipped
-# whole suites is visible rather than masquerading as full coverage.
-skip() {
-  tests_skipped=$((tests_skipped + 1))
-  printf '  \033[33mskip\033[0m %s\n' "$1"
-}
-
-fail() {
-  tests_failed=$((tests_failed + 1))
-  printf '  \033[31mFAIL\033[0m %s\n' "$1" >&2
-}
-
-# assert_succeeds "<description>" <command...>
-assert_succeeds() {
-  local description="$1"
-  shift
-  if "$@" >/dev/null 2>&1; then pass "$description"; else fail "$description"; fi
-}
-
-# assert_fails "<description>" <command...>
-assert_fails() {
-  local description="$1"
-  shift
-  if "$@" >/dev/null 2>&1; then fail "$description (expected non-zero exit)"; else pass "$description"; fi
-}
-
-# assert_fails_with "<description>" "<expected-stderr-substring>" <command...>
-# Asserts the command fails AND fails for the expected REASON. A bare exit-code
-# check can pass by accident when the command would have failed later anyway
-# (e.g. a missing required variable AFTER the scrub check we meant to exercise).
-assert_fails_with() {
-  local description="$1" needle="$2"
-  shift 2
-  local out
-  if out=$("$@" 2>&1); then
-    fail "$description (expected non-zero exit)"
-  elif [[ "$out" == *"$needle"* ]]; then
-    pass "$description"
-  else
-    fail "$description (failed, but not with: $needle)"
-  fi
-}
-
-# assert_equals "<description>" "<expected>" "<actual>"
-assert_equals() {
-  local description="$1" expected="$2" actual="$3"
-  if [[ "$expected" == "$actual" ]]; then
-    pass "$description"
-  else
-    fail "$description"
-    diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
-  fi
-}
-
-section() { printf '\n== %s ==\n' "$1"; }
+# shellcheck source=harness.sh
+source "$ACTIONS_DIR/deploy-core/tests/harness.sh"
 
 # ---------------------------------------------------------------------------
 # validate-inputs.sh — provider-neutral input validation
@@ -815,7 +749,8 @@ test_workspace_step_scrub() {
   # could otherwise run code with a provider token in scope.
   local a p missing
   for a in build-app-cli deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
-    package-application-release-fastly require-github-environment; do
+    package-application-release-fastly require-github-environment set-workspace-version \
+    finish-release verify-release-tag; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_env_scrub "$p")
     assert_equals "$a: every run: step blanks BASH_ENV and ENV" "" "$missing"
@@ -826,7 +761,8 @@ test_workspace_step_scrub() {
   # in every shell step. Typed credentials are installed only in the step that
   # needs them; ambient service IDs, endpoints, profiles, and tokens stay inert.
   for a in deploy-fastly healthcheck-fastly rollback-fastly config-push-fastly \
-    package-application-release-fastly require-github-environment; do
+    package-application-release-fastly require-github-environment set-workspace-version \
+    finish-release verify-release-tag; do
     p="$ACTIONS_DIR/$a/action.yml"
     missing=$(run_steps_missing_fastly_env_boundary "$p")
     assert_equals "$a: every run: step replaces all Fastly environment aliases" "" "$missing"
@@ -957,6 +893,121 @@ test_standalone_loader_ci_tool_exception() {
   assert_equals "action scripts cannot use the exception" "$fixture/action.sh:1:    $approved_command" "$actual"
 }
 
+# ---------------------------------------------------------------------------
+# common.sh github_api and warning
+# ---------------------------------------------------------------------------
+# Calls a common.sh function in a child shell, with the fake curl first on PATH.
+# GH_* variables override the API settings for a single call. The API URL does
+# not resolve, so a call that somehow reached the real curl would go nowhere.
+github_api_env() {
+  # shellcheck disable=SC2016  # "$1" and "$@" expand in the child shell
+  env PATH="$GH_DIR/bin:$PATH" \
+    RUNNER_TEMP="$GH_DIR" \
+    FAKE_GH_DIR="$GH_DIR/canned" \
+    FAKE_GH_LOG="$GH_DIR/log" \
+    EDGEZERO__GITHUB__API_URL="${GH_API_URL-https://api.github.test}" \
+    EDGEZERO__GITHUB__REPOSITORY="${GH_REPOSITORY-o/r}" \
+    EDGEZERO__GITHUB__TOKEN="${GH_TOKEN_VALUE-test-token}" \
+    bash -c 'source "$1"; shift; "$@"' _ "$CORE_SCRIPTS/common.sh" "$@"
+}
+
+# Prints the exit status of a github_api call, then what it wrote to stdout.
+github_api_result() {
+  local status=0 body
+  body=$(github_api_env github_api "$@" 2>/dev/null) || status=$?
+  printf '%s %s' "$status" "$body"
+}
+
+test_github_api() {
+  section "github_api"
+  local GH_DIR
+  GH_DIR=$(mktemp -d "$WORK_DIR/github-api.XXXXXX")
+  link_fake_github_curl "$GH_DIR/bin" || return 0
+  : >"$GH_DIR/log"
+
+  local canned="$GH_DIR/canned"
+  fake_github_response "$canned" GET repos/o/r/found 200 '{"name":"found"}'
+  fake_github_response "$canned" GET repos/o/r/gone 404 '{"message":"Not Found"}'
+  fake_github_response "$canned" GET repos/o/r/rejected 422 '{"message":"Unprocessable"}'
+  fake_github_response "$canned" GET repos/o/r/denied 403 '{"message":"Forbidden"}'
+  fake_github_response "$canned" GET repos/o/r/bad-gateway 502 '<html><body>502 Bad Gateway</body></html>'
+  fake_github_response "$canned" POST repos/o/r/pulls 201 '{"number":1}'
+  printf '7' >"$canned/$(fake_github_key GET repos/o/r/down).exit"
+
+  assert_equals "200 prints the body and returns 0" \
+    '0 {"name":"found"}' "$(github_api_result GET found)"
+  assert_equals "404 returns 4" \
+    '4 {"message":"Not Found"}' "$(github_api_result GET gone)"
+  assert_equals "422 returns 5" \
+    '5 {"message":"Unprocessable"}' "$(github_api_result GET rejected)"
+  assert_fails_with "403 fails naming the status" \
+    "::error::GitHub API GET denied failed with HTTP 403" \
+    github_api_env github_api GET denied
+  assert_fails_with "a curl exit of 7 fails" \
+    "::error::GitHub API GET down failed: curl exited 7" \
+    github_api_env github_api GET down
+  assert_equals "a failure names GitHub's message after the status" \
+    "::error::GitHub API GET denied failed with HTTP 403: Forbidden" \
+    "$(github_api_env github_api GET denied 2>&1 >/dev/null)"
+  assert_equals "a failure with an HTML body names only the status" \
+    "::error::GitHub API GET bad-gateway failed with HTTP 502" \
+    "$(github_api_env github_api GET bad-gateway 2>&1 >/dev/null)"
+  assert_equals "github_error_text joins the message and the errors' messages on one line" \
+    'Validation Failed: body is too long; second line' \
+    "$(github_api_env github_error_text \
+      <<<'{"message":"Validation Failed","errors":[{"message":"body is too long"},"second\nline",{"code":"missing"}]}')"
+  assert_equals "github_error_text prints nothing for a body that is not a JSON object" "" \
+    "$(github_api_env github_error_text <<<'[{"message":"in an array"}]')$(github_api_env github_error_text <<<'Bad Gateway')"
+
+  : >"$GH_DIR/log"
+  printf '{"title":"Release"}' >"$GH_DIR/body.json"
+  local posted
+  posted=$(github_api_result POST pulls "$GH_DIR/body.json")
+  assert_equals "POST sends the body file" \
+    $'0 {"number":1}\nPOST https://api.github.test/repos/o/r/pulls {"title":"Release"}' \
+    "$posted"$'\n'"$(grep '^POST ' "$GH_DIR/log")"
+  assert_equals "the token goes only to standard input" \
+    "" "$(grep -E '^(ARGV-LEAK|NO-AUTH)$' "$GH_DIR/log" || true)"
+
+  : >"$GH_DIR/log"
+  GH_TOKEN_VALUE=$'bad\nInjected: header' assert_fails_with \
+    "a line-breaking token fails" "github-token must be non-empty and contain no line breaks" \
+    github_api_env github_api GET found
+  GH_REPOSITORY='o/r/extra' assert_fails_with \
+    "a bad repository fails" "repository must use owner/name form" \
+    github_api_env github_api GET found
+  GH_API_URL='http://api.github.test' assert_fails_with \
+    "a non-https API URL fails" "api-url must be an https URL" \
+    github_api_env github_api GET found
+  assert_equals "a line-breaking token, a bad repository or a non-https API URL fails before curl runs" \
+    "" "$(cat "$GH_DIR/log")"
+
+  : >"$GH_DIR/log"
+  GH_API_URL='' github_api_result GET found >/dev/null
+  assert_equals "default API URL is https://api.github.com" \
+    'GET https://api.github.com/repos/o/r/found' "$(cat "$GH_DIR/log")"
+
+  : >"$GH_DIR/log"
+  fake_github_response "$canned" GET meta 200 '{"ssh_keys":[]}'
+  assert_equals "a path that starts with / is requested under the API root, not the repository" \
+    $'0 {"ssh_keys":[]}\nGET https://api.github.test/meta' \
+    "$(github_api_result GET /meta)"$'\n'"$(cat "$GH_DIR/log")"
+
+  assert_equals "warning escapes like notice" \
+    '::warning::a%0Ab' "$(github_api_env warning $'a\nb' 2>&1 >/dev/null)"
+}
+
+# A step's command may open its list item (`- run:`) or follow another key.
+readonly RUN_LINE_PATTERN='^[[:space:]]*(-[[:space:]]+)?run:'
+
+run_lines_without_script() {
+  grep -nE "$RUN_LINE_PATTERN" "$@" | grep -vF '.sh' || true
+}
+
+run_lines_with_expression() {
+  grep -nE "$RUN_LINE_PATTERN"'.*\$\{\{' "$@" || true
+}
+
 test_no_inline_action_scripts() {
   section "actions use script files, never inline run:"
   # Every composite `run:` must invoke a `.sh` file — no inline shell in YAML, which
@@ -964,9 +1015,20 @@ test_no_inline_action_scripts() {
   # `run:` line without a `.sh`) fails this.
   local p bad
   for p in "$ACTIONS_DIR"/*/action.yml; do
-    bad=$(grep -nE '^[[:space:]]*run:' "$p" | grep -vF '.sh' || true)
+    bad=$(run_lines_without_script "$p")
     assert_equals "$(basename "$(dirname "$p")"): every run: invokes a .sh script" "" "$bad"
   done
+
+  bad=$(run_lines_with_expression "$ACTIONS_DIR"/*/action.yml)
+  # shellcheck disable=SC2016  # a literal expression opener, never expanded
+  assert_equals 'no action run: line contains ${{' "" "$bad"
+
+  local sample="$WORK_DIR/dash-run-action.yml"
+  # shellcheck disable=SC2016
+  printf '%s\n' 'runs:' '  steps:' '    - run: echo ${{ inputs.name }}' >"$sample"
+  # shellcheck disable=SC2016
+  assert_equals 'a dash-prefixed run: line with ${{ is caught' \
+    '3:    - run: echo ${{ inputs.name }}' "$(run_lines_with_expression "$sample")"
 
   local embedded_language=py"thon" heredoc_marker=P"Y"
   local embedded_python_pattern="${embedded_language}3 .*<<|${embedded_language} .*<<|<<'?${heredoc_marker}'?"
@@ -2121,7 +2183,7 @@ parse_action_surface() {
     }
     sec == "out" && /^  [a-z][a-z0-9-]*:/ { m = $1; sub(/:$/, "", m); print "out " m }
     END { flush() }
-  ' "$1" | sort
+  ' "$1" | LC_ALL=C sort
 }
 
 test_action_public_surface() {
@@ -2245,6 +2307,39 @@ in repository true none
 out environment-name
 EOF
   )" "$(parse_action_surface "$ACTIONS_DIR/require-github-environment/action.yml")"
+
+  assert_equals "set-workspace-version public surface" "$(
+    cat <<'EOF'
+in version true none
+out version
+EOF
+  )" "$(parse_action_surface "$ACTIONS_DIR/set-workspace-version/action.yml")"
+
+  assert_equals "finish-release public surface" "$(
+    cat <<'EOF'
+in base-branch false main
+in changelog false CHANGELOG.md
+in deploy-key true none
+in git-user-email false 41898282+github-actions[bot]@users.noreply.github.com
+in git-user-name false github-actions[bot]
+in github-token false ${{ github.token }}
+in release-date false ""
+in tag true none
+out commit
+out next-version
+out tag
+out version
+EOF
+  )" "$(parse_action_surface "$ACTIONS_DIR/finish-release/action.yml")"
+
+  assert_equals "verify-release-tag public surface" "$(
+    cat <<'EOF'
+in base-branch false main
+in github-token false ${{ github.token }}
+in tag false ${{ github.ref_name }}
+out version
+EOF
+  )" "$(parse_action_surface "$ACTIONS_DIR/verify-release-tag/action.yml")"
 }
 
 test_fastly_release_action_wiring() {
@@ -2316,6 +2411,33 @@ test_release_producer_and_environment_preflight() {
     bash "$ACTIONS_DIR/release-core/tests/run.sh"
   assert_succeeds "Fastly application release packager verifies its lifecycle protocol" \
     bash "$ACTIONS_DIR/package-application-release-fastly/tests/run.sh"
+}
+
+# run_version_runners <actions dir>: the release version runners under <actions
+# dir> pass. A runner that is missing fails like one that fails.
+run_version_runners() {
+  local dir="$1" action
+  assert_succeeds "the version-core library tests pass" bash "$dir/version-core/tests/run.sh"
+  for action in set-workspace-version finish-release verify-release-tag; do
+    assert_succeeds "the $action action tests pass" bash "$dir/$action/tests/run.sh"
+  done
+}
+
+test_version_release_actions() {
+  section "release version actions"
+  run_version_runners "$ACTIONS_DIR"
+  local stub action failed
+  stub=$(mktemp -d "$WORK_DIR/version-runners.XXXXXX")
+  for action in version-core set-workspace-version finish-release; do
+    mkdir -p "$stub/$action/tests"
+    printf 'exit 0\n' >"$stub/$action/tests/run.sh"
+  done
+  failed=$(
+    tests_failed=0
+    run_version_runners "$stub" >/dev/null 2>&1
+    printf '%s' "$tests_failed"
+  )
+  assert_equals "a missing release version runner counts as a failure" 1 "$failed"
 }
 
 test_fastly_smoke_release_contract() {
@@ -3861,6 +3983,7 @@ main() {
   test_standalone_loader_ci_tool_exception
   test_deploy_args_prepend
   test_lifecycle_helpers
+  test_github_api
   test_capture_previous
   test_versions_json_pins_official_release
   test_install_fastly_checksum
@@ -3884,13 +4007,13 @@ main() {
   test_action_public_surface
   test_fastly_release_action_wiring
   test_release_producer_and_environment_preflight
+  test_version_release_actions
   test_fastly_smoke_release_contract
   test_fastly_logical_link_documentation
   test_workflow_duplicate_env_keys
   test_action_pin_gate
 
-  printf '\nPassed: %d  Failed: %d  Skipped: %d\n' "$tests_passed" "$tests_failed" "$tests_skipped"
-  [[ "$tests_failed" -eq 0 ]]
+  finish_tests
 }
 
 main "$@"
