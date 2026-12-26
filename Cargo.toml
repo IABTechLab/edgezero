@@ -51,7 +51,7 @@ aws-types = "=1.8.0"
 axum = { version = "0.8", default-features = true }
 base16ct = { version = "1", features = ["alloc"] }
 base64 = "=0.23.1"
-brotli = "=9.1.5"
+brotli = "=9.1.6"
 brotli-decompressor = "=6.4.2"
 bytes = "=1.12.2"
 compression-codecs = { version = "=0.4.49", default-features = false, features = ["brotli", "gzip", "zlib"] }
