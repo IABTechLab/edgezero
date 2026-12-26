@@ -7,15 +7,17 @@ use edgezero_adapter::registry::{
     AdapterDeployedState, ProvisionAction, ProvisionEntry, ProvisionOutcome, ProvisionStores,
     ResolvedStoreId, StoreKind,
 };
+use edgezero_core::manifest::CLOUDFLARE_KV_SHARDS as SHARD_BINDING;
 
 use super::WRANGLER_INSTALL_HINT;
 use super::provision_local::{
-    check_kv_namespaces_writeback_shape, existing_real_namespace_id, read_namespace_id,
-    upsert_kv_namespace,
+    RECORD_SHARD_CLASS_NAME, check_kv_namespaces_writeback_shape, existing_real_namespace_id,
+    prepare_application_kv, read_namespace_id, read_wrangler, upsert_kv_namespace,
+    upsert_record_durable_object_file,
 };
 
 /// Cloud-mode `provision` arm: shells out to `wrangler kv namespace
-/// create <binding>` for every declared KV / config store that isn't
+/// create <binding>` for each config store that isn't
 /// already provisioned, then writes the returned id back into
 /// `wrangler.toml` via [`upsert_kv_namespace`]. Secret stores are
 /// runtime-managed via `wrangler secret put` — the Cloud arm reports
@@ -27,9 +29,6 @@ pub(super) fn provision(
     deployed: Option<&AdapterDeployedState>,
     dry_run: bool,
 ) -> Result<ProvisionOutcome, String> {
-    //: KV ids and config ids both back to Cloudflare KV
-    // namespaces. Secrets are runtime-managed via
-    // `wrangler secret put` — provision is a no-op for them.
     let Some(rel) = adapter_manifest_path else {
         return Err(
             "[adapters.cloudflare.adapter].manifest must point at wrangler.toml for provision"
@@ -56,7 +55,6 @@ pub(super) fn provision(
         ));
     }
 
-    let mut entries = Vec::new();
     // Track logical -> namespace_id for freshly-created namespaces
     // so the CLI's writeback can persist them under
     // `[adapters.cloudflare.deployed].kv_namespaces.<logical>`.
@@ -67,25 +65,28 @@ pub(super) fn provision(
     // contribute nothing (no real wrangler invocation, no id to
     // record).
     let mut created_kv_ns: BTreeMap<String, String> = BTreeMap::new();
+
     // Preflight EVERY store's deterministic preconditions (local/tracked id
     // conflicts, writeback-shape validity) BEFORE the first `wrangler`
     // call. Without this an earlier store could create a namespace remotely
     // and only then a later store's knowable-up-front conflict aborts the
     // run, orphaning the freshly-created namespace. All checks are pure
     // local reads, so a bad manifest fails before any account mutation.
-    for store in stores.kv.iter().chain(stores.config.iter()) {
+    let mut doc = read_wrangler(&wrangler_path)?;
+    let original = doc.to_string();
+    let mut entries: Vec<_> = prepare_application_kv(&mut doc, &wrangler_path, stores, deployed)?
+        .into_iter()
+        .map(ProvisionEntry::note)
+        .collect();
+    let kv_pending = doc.to_string() != original;
+    for store in stores.config {
         preflight_one_kv_store(store, &wrangler_path, deployed)?;
     }
     let mut pending_error: Option<String> = None;
-    for (kind, store) in stores
-        .kv
-        .iter()
-        .map(|store| (StoreKind::Kv, store))
-        .chain(stores.config.iter().map(|store| (StoreKind::Config, store)))
-    {
+    for store in stores.config {
         if let Err(err) = provision_one_kv_store(
             store,
-            kind,
+            StoreKind::Config,
             &wrangler_path,
             deployed,
             dry_run,
@@ -100,6 +101,12 @@ pub(super) fn provision(
             pending_error = Some(err);
             break;
         }
+    }
+    if pending_error.is_none()
+        && let Err(err) =
+            provision_application_kv(stores, &wrangler_path, kv_pending, dry_run, &mut entries)
+    {
+        pending_error = Some(err);
     }
     if pending_error.is_none() {
         for store in stores.secrets {
@@ -135,7 +142,33 @@ pub(super) fn provision(
     })
 }
 
-/// Provision a single KV/config store's Cloudflare namespace. Split out
+/// Report each application KV store. They share one Durable Object binding and
+/// migration, so `pending` (either is missing from the manifest) applies to all.
+fn provision_application_kv(
+    stores: &ProvisionStores<'_>,
+    wrangler_path: &Path,
+    pending: bool,
+    dry_run: bool,
+    out: &mut Vec<ProvisionEntry>,
+) -> Result<(), String> {
+    let (action, status) = match (pending, dry_run) {
+        (false, _) => (ProvisionAction::AlreadyPresent, "already present in"),
+        (true, true) => (ProvisionAction::WouldCreate, "would be added to"),
+        (true, false) => {
+            upsert_record_durable_object_file(wrangler_path, stores)?;
+            (ProvisionAction::Created, "added to")
+        }
+    };
+    for store in stores.kv {
+        out.push(ProvisionEntry::for_store(action, StoreKind::Kv, store, format!(
+            "cloudflare KV `{}` (logical id `{}`): durable object binding `{SHARD_BINDING}` and SQLite migration for `{RECORD_SHARD_CLASS_NAME}` {status} {}",
+            store.platform, store.logical, wrangler_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Provision a single config store's Cloudflare namespace. Split out
 /// of the store loop so the caller can catch a mid-loop failure and still
 /// surface the durable ids earlier stores created (see
 /// [`ProvisionOutcome::error`]). A successful skip/restore/create returns
@@ -743,15 +776,12 @@ id = "00112233445566778899aabbccddeeff"
                 true,
             )
             .expect("dry-run succeeds");
-        // 2 KV + 1 config + 1 secret = 4 status lines.
         assert_eq!(out.status_lines().len(), 4);
         assert!(
-            out.status_lines()[0].contains("would run `wrangler kv namespace create sessions`")
+            out.status_lines()[0].contains("would run `wrangler kv namespace create app_config`")
         );
-        assert!(out.status_lines()[1].contains("would run `wrangler kv namespace create cache`"));
-        assert!(
-            out.status_lines()[2].contains("would run `wrangler kv namespace create app_config`")
-        );
+        assert!(out.status_lines()[1].contains("EDGEZERO_RECORD_SHARDS"));
+        assert!(out.status_lines()[2].contains(TEST_KV_ID_ALT));
         assert!(out.status_lines()[3].contains("runtime-managed via `wrangler secret put`"));
         // Manifest untouched.
         let after = fs::read_to_string(dir.path().join("wrangler.toml")).expect("read");
@@ -871,10 +901,10 @@ id = "00112233445566778899aabbccddeeff"
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"00112233445566778899aabbccddeeff\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         // The committed id matches the local one, so this is genuinely
@@ -917,10 +947,10 @@ id = "00112233445566778899aabbccddeeff"
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"00112233445566778899aabbccddeeff\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let out = CloudflareCliAdapter
@@ -969,10 +999,10 @@ id = "00112233445566778899aabbccddeeff"
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"00112233445566778899aabbccddeeff\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let tracked = tracked_kv(TEST_KV_ID, "ffffffffffffffffffffffffffffffff");
@@ -1012,11 +1042,11 @@ id = "00112233445566778899aabbccddeeff"
         );
         // Provisioned in order: `sessions` (clean, would create) then
         // `cache` (tracked id disagrees with the local id -> conflict).
-        let kv_ids: Vec<ResolvedStoreId> =
+        let config_ids: Vec<ResolvedStoreId> =
             ResolvedStoreId::from_logicals(&[TEST_KV_ID, TEST_KV_ID_ALT]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let tracked = tracked_kv(TEST_KV_ID_ALT, "ffffffffffffffffffffffffffffffff");
@@ -1048,10 +1078,10 @@ id = "00112233445566778899aabbccddeeff"
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let tracked = tracked_kv(TEST_KV_ID, "abcdefabcdefabcdefabcdefabcdef00");
@@ -1095,10 +1125,10 @@ id = "00112233445566778899aabbccddeeff"
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let tracked = tracked_kv(TEST_KV_ID, "abc");
@@ -1142,10 +1172,10 @@ id = "00112233445566778899aabbccddeeff"
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"local-dev-placeholder\"\n",
         );
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let out = CloudflareCliAdapter
@@ -1228,11 +1258,11 @@ id = "00112233445566778899aabbccddeeff"
 
         // `sessions` first (creates), then `cache` (create fails -> the
         // durable id from `sessions` must survive).
-        let kv_ids: Vec<ResolvedStoreId> =
+        let config_ids: Vec<ResolvedStoreId> =
             ResolvedStoreId::from_logicals(&[TEST_KV_ID, TEST_KV_ID_ALT]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let out = CloudflareCliAdapter
@@ -1290,10 +1320,10 @@ id = "00112233445566778899aabbccddeeff"
         let fake = fake_wrangler_returning(stdout, "", 0);
         let _path = PathPrepend::new(fake.path());
 
-        let kv_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids: Vec<ResolvedStoreId> = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let out = CloudflareCliAdapter
@@ -1428,6 +1458,310 @@ id = "00112233445566778899aabbccddeeff"
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn application_kv_warns_before_reusing_existing_namespaces() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let fake = fake_wrangler_returning("", "unexpected namespace creation", 1);
+        let _path = PathPrepend::new(fake.path());
+        let id = "00112233445566778899aabbccddeeff";
+        let kv = [ResolvedStoreId::new("sessions", "legacy_binding")];
+        for (local, tracked, config_names) in [
+            (true, false, Some(("settings", "legacy_binding"))),
+            (false, true, Some(("sessions", "new_binding"))),
+            (true, true, Some(("sessions", "legacy_binding"))),
+            (true, false, None),
+            (false, true, None),
+        ] {
+            let config =
+                config_names.map(|(logical, platform)| ResolvedStoreId::new(logical, platform));
+            let stores = ProvisionStores {
+                kv: &kv,
+                config: config.as_slice(),
+                secrets: &[],
+            };
+            let deployed = tracked.then(|| tracked_kv("sessions", id));
+            let input = if local {
+                format!("[[kv_namespaces]]\nbinding = 'legacy_binding'\nid = '{id}' # keep\n")
+            } else {
+                String::new()
+            };
+            for mode in [ProvisionMode::Local, ProvisionMode::Cloud] {
+                let dir = tempdir().unwrap();
+                let path = write_wrangler(dir.path(), &input);
+                for dry_run in [true, false, false] {
+                    let out = CloudflareCliAdapter
+                        .provision(
+                            dir.path(),
+                            Some("wrangler.toml"),
+                            None,
+                            &stores,
+                            deployed.as_ref(),
+                            mode,
+                            dry_run,
+                        )
+                        .unwrap();
+                    assert!(out.error.is_none());
+                    let messages = out.status_lines().join("\n");
+                    assert_eq!(messages.matches("not migrated").count(), 1, "{messages}");
+                    assert!(messages.contains("sessions"));
+                    assert_eq!(messages.contains("before `config push`"), config.is_some());
+                    let rendered = fs::read_to_string(&path).unwrap();
+                    if dry_run {
+                        assert_eq!(rendered, input);
+                    } else {
+                        assert_eq!(rendered.matches("[[migrations]]").count(), 1);
+                        if local {
+                            assert!(rendered.contains("# keep"));
+                        }
+                        if local || config.is_some() {
+                            assert!(rendered.contains(id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cutover_checks_preview_ids_and_inline_bindings_but_not_new_config_entries() {
+        let kv = ResolvedStoreId::from_logicals(&["preview", "inline", "new"]);
+        let stores = ProvisionStores {
+            kv: &kv,
+            config: &ResolvedStoreId::from_logicals(&["new"]),
+            secrets: &[],
+        };
+        let mut deployed = AdapterDeployedState::default();
+        deployed.sub_tables.insert(
+            "preview_kv_namespaces".to_owned(),
+            BTreeMap::from([("preview".to_owned(), "old".to_owned())]),
+        );
+        let mut doc = "kv_namespaces = [{ binding = 'inline', id = 'local' }]\n"
+            .parse()
+            .unwrap();
+        let warnings = prepare_application_kv(
+            &mut doc,
+            Path::new("wrangler.toml"),
+            &stores,
+            Some(&deployed),
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("`preview`"));
+        assert!(warnings[1].contains("`inline`"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_shard_binding_still_rejects_collisions_after_kv_removal() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let fake = fake_wrangler_returning("", "must not provision", 1);
+        let _path = PathPrepend::new(fake.path());
+        let dir = tempdir().unwrap();
+        let path = write_wrangler(dir.path(), "");
+        let kv = ResolvedStoreId::from_logicals(&["sessions"]);
+        let initial = ProvisionStores {
+            kv: &kv,
+            config: &[],
+            secrets: &[],
+        };
+        provision(dir.path(), Some("wrangler.toml"), &initial, None, false).unwrap();
+        let retained = fs::read_to_string(&path).unwrap();
+        for (extra, config) in [
+            ("[vars]\nEDGEZERO_RECORD_SHARDS = 'conflict'\n", vec![]),
+            ("", vec![ResolvedStoreId::new("settings", SHARD_BINDING)]),
+        ] {
+            let input = format!("{retained}\n{extra}");
+            fs::write(&path, &input).unwrap();
+            let stores = ProvisionStores {
+                kv: &[],
+                config: &config,
+                secrets: &[],
+            };
+            for mode in [ProvisionMode::Local, ProvisionMode::Cloud] {
+                for dry_run in [true, false] {
+                    let err = CloudflareCliAdapter
+                        .provision(
+                            dir.path(),
+                            Some("wrangler.toml"),
+                            None,
+                            &stores,
+                            None,
+                            mode,
+                            dry_run,
+                        )
+                        .expect_err("retained binding must not be shadowed");
+                    assert!(err.contains(SHARD_BINDING));
+                    assert_eq!(fs::read_to_string(&path).unwrap(), input);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_preflight_rejects_collisions_without_writing_in_either_mode() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let fake = fake_wrangler_returning("", "must not provision", 1);
+        let _path = PathPrepend::new(fake.path());
+        let dir = tempdir().expect("tempdir");
+        let kv = ResolvedStoreId::from_logicals(&["identity"]);
+        for (input, config) in [
+            (
+                "[[migrations]]\ntag = 'edgezero-records-v1'\nnew_sqlite_classes = ['Other']\n",
+                vec![],
+            ),
+            (
+                "[[migrations]]\ntag = 'operator'\nnew_classes = ['EdgeZeroRecordShard']\n",
+                vec![],
+            ),
+            (
+                "[[migrations]]\ntag = 'v1'\nnew_sqlite_classes = ['Old']\n[[migrations]]\ntag = 'v2'\n[[migrations.renamed_classes]]\nfrom = 'Old'\nto = 'EdgeZeroRecordShard'\n",
+                vec![],
+            ),
+            (
+                "[[migrations]]\ntag = 'v1'\nnew_sqlite_classes = ['EdgeZeroRecordShard']\n[[migrations]]\ntag = 'v2'\nrenamed_classes = [{from = 'EdgeZeroRecordShard', to = 'Moved'}]\n",
+                vec![],
+            ),
+            (
+                "[[migrations]]\ntag = 'v1'\ntransferred_classes = [{from = 'Old', from_script = 'other', to = 'EdgeZeroRecordShard'}]\n",
+                vec![],
+            ),
+            (
+                "[[durable_objects.bindings]]\nname = 'EDGEZERO_RECORD_SHARDS'\nclass_name = 'Other'\n",
+                vec![],
+            ),
+            (
+                "[[durable_objects.bindings]]\nname = 'EDGEZERO_RECORD_SHARDS'\nclass_name = 'EdgeZeroRecordShard'\nscript_name = 'other-worker'\n",
+                vec![],
+            ),
+            (
+                "[[kv_namespaces]]\nbinding = 'EDGEZERO_RECORD_SHARDS'\nid = 'existing'\n",
+                vec![],
+            ),
+            ("[vars]\nEDGEZERO_RECORD_SHARDS = 'other'\n", vec![]),
+            (
+                "",
+                vec![ResolvedStoreId::new(
+                    "settings".to_owned(),
+                    "EDGEZERO_RECORD_SHARDS".to_owned(),
+                )],
+            ),
+        ] {
+            let path = write_wrangler(dir.path(), input);
+            let stores = ProvisionStores {
+                kv: &kv,
+                config: &config,
+                secrets: &[],
+            };
+            for mode in [ProvisionMode::Local, ProvisionMode::Cloud] {
+                for dry_run in [true, false] {
+                    CloudflareCliAdapter
+                        .provision(
+                            dir.path(),
+                            Some("wrangler.toml"),
+                            None,
+                            &stores,
+                            None,
+                            mode,
+                            dry_run,
+                        )
+                        .expect_err("conflict must fail preflight");
+                    assert_eq!(fs::read_to_string(&path).expect("read").as_str(), input);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_record_cloud_provision_previews_then_tracks_only_workers_kv() {
+        let _lock = path_mutation_guard().lock().expect("guard");
+        let dir = tempdir().expect("tempdir");
+        let original =
+            "[[migrations]]\ntag = 'operator' # preserved\nnew_sqlite_classes = ['Other']\n";
+        let path = write_wrangler(dir.path(), original);
+        let kv = ResolvedStoreId::from_logicals(&["identity", "sessions"]);
+        let stores = ProvisionStores {
+            kv: &kv,
+            config: &ResolvedStoreId::from_logicals(&["cache"]),
+            secrets: &[],
+        };
+        let run = |dry_run| {
+            provision(dir.path(), Some("wrangler.toml"), &stores, None, dry_run).expect("valid")
+        };
+        let assert_kv = |outcome: &ProvisionOutcome, action| {
+            let reported: Vec<_> = outcome
+                .entries
+                .iter()
+                .filter_map(|entry| Some((entry.action, entry.store.as_ref()?)))
+                .filter(|(_, store)| store.kind == StoreKind::Kv)
+                .map(|(reported_action, store)| (reported_action, store.logical.as_str()))
+                .collect();
+            assert_eq!(reported, [(action, "identity"), (action, "sessions")]);
+        };
+        let preview = run(true);
+        assert_kv(&preview, ProvisionAction::WouldCreate);
+        assert!(preview.deployed.is_none());
+        assert_eq!(fs::read_to_string(&path).expect("read"), original);
+        let fake = fake_wrangler_returning(
+            "[[kv_namespaces]]\nbinding = \"cache\"\nid = \"00112233445566778899aabbccddeeff\"\n",
+            "",
+            0,
+        );
+        let _path = PathPrepend::new(fake.path());
+        let outcome = run(false);
+        assert!(outcome.error.is_none());
+        assert_kv(&outcome, ProvisionAction::Created);
+        let state = outcome.deployed.expect("created");
+        let namespaces = state.sub_tables.get("kv_namespaces").expect("kv");
+        assert_eq!(namespaces.len(), 1);
+        assert!(namespaces.contains_key("cache"));
+        let rendered = fs::read_to_string(&path).expect("read");
+        assert!(rendered.contains(original));
+        assert_eq!(rendered.matches("[[migrations]]").count(), 2);
+        assert!(!rendered.contains("identity"));
+        for dry_run in [true, false] {
+            let repeated = run(dry_run);
+            assert!(repeated.error.is_none());
+            assert_kv(&repeated, ProvisionAction::AlreadyPresent);
+            assert_eq!(fs::read_to_string(&path).expect("read"), rendered);
+        }
+    }
+
+    #[test]
+    fn cloud_provision_record_only_kv_skips_wrangler_and_upserts_durable_object() {
+        let dir = tempdir().expect("tempdir");
+        let history = "[[migrations]]\ntag = 'v1'\nrenamed_classes = [{from = 'Old', to = 'New'}]\ntransferred_classes = [{from = 'EdgeZeroRecordShard', from_script = 'other', to = 'Imported'}]\n";
+        let path = write_wrangler(dir.path(), history);
+        let kv_ids = ResolvedStoreId::from_logicals(&["identity"]);
+        let stores = ProvisionStores {
+            config: &[],
+            kv: &kv_ids,
+            secrets: &[],
+        };
+
+        let outcome = provision(dir.path(), Some("wrangler.toml"), &stores, None, false)
+            .expect("record-only cloud provision should succeed without wrangler");
+        assert!(outcome.error.is_none());
+        assert!(outcome.deployed.is_none());
+        let rendered = fs::read_to_string(&path).expect("read wrangler.toml");
+        assert!(rendered.contains(history));
+        assert!(!rendered.contains("[[kv_namespaces]]"), "{rendered}");
+        assert!(
+            rendered.contains("[[durable_objects.bindings]]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("name = \"EDGEZERO_RECORD_SHARDS\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("new_sqlite_classes = [\"EdgeZeroRecordShard\"]"),
+            "{rendered}"
+        );
+    }
+
     #[test]
     fn provision_report_classifies_each_store() {
         let dir = tempdir().expect("tempdir");
@@ -1435,12 +1769,14 @@ id = "00112233445566778899aabbccddeeff"
             dir.path(),
             "name = \"demo\"\n[[kv_namespaces]]\nbinding = \"sessions\"\nid = \"00112233445566778899aabbccddeeff\"\n",
         );
-        let kv_ids = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
-        let config_ids = vec![ResolvedStoreId::new(TEST_CONFIG_ID, "prod_config")];
+        let config_ids = vec![
+            ResolvedStoreId::new(TEST_KV_ID, TEST_KV_ID),
+            ResolvedStoreId::new(TEST_CONFIG_ID, "prod_config"),
+        ];
         let secret_ids = ResolvedStoreId::from_logicals(&[TEST_SECRET_ID]);
         let stores = ProvisionStores {
             config: &config_ids,
-            kv: &kv_ids,
+            kv: &[],
             secrets: &secret_ids,
         };
         let outcome = CloudflareCliAdapter
@@ -1472,7 +1808,7 @@ id = "00112233445566778899aabbccddeeff"
             vec![
                 (
                     ProvisionAction::AlreadyPresent,
-                    StoreKind::Kv,
+                    StoreKind::Config,
                     TEST_KV_ID,
                     TEST_KV_ID
                 ),
@@ -1496,10 +1832,10 @@ id = "00112233445566778899aabbccddeeff"
     fn restoring_a_tracked_namespace_is_already_present() {
         let dir = tempdir().expect("tempdir");
         write_wrangler(dir.path(), "name = \"demo\"\n");
-        let kv_ids = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let config_ids = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
         let stores = ProvisionStores {
-            config: &[],
-            kv: &kv_ids,
+            config: &config_ids,
+            kv: &[],
             secrets: &[],
         };
         let mut deployed = AdapterDeployedState::default();

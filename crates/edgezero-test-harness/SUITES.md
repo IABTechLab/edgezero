@@ -32,6 +32,30 @@ still must match; missing/conflicting identity remains unverified/no-credit. Sta
 canonical-response assertions and cleanup are unchanged; production and hosted guarantees are
 not promoted by this instrumented-fixture evidence.
 
+### Cloudflare record store
+
+The Cloudflare CI suite builds and runs this fixture after ingress. To run
+it alone from the repository root with Node and worker-build 0.9.0 on PATH,
+use the request-fidelity fixture's pinned Wrangler 4.172.1:
+
+```sh
+fixtures="$PWD/crates/edgezero-test-harness/fixtures"
+npm ci --prefix "$fixtures/request-fidelity"
+cd "$fixtures/reusable-app/crates/fixture-cloudflare"
+worker-build --dev . -- --locked --features records
+node records.test.mjs "$fixtures/request-fidelity/node_modules/.bin/wrangler"
+```
+
+The runner uses Wrangler's local `unstable_dev` API with persistence disabled.
+No Cloudflare account or deployed service is needed. The two intentional
+undeclared record requirements log assembly errors and must return HTTP 500.
+
+The unwrapped SQLite Durable Object runs ordinary full-key CRUD and pagination, the shared record contract, binary
+and metadata round trips, cross-shard listing and concurrent Add/CAS. Separate
+fixture namespaces exercise foreign responses, rollback, lost alarms, backlog
+draining and allocator boundaries. This does not measure hosted latency or
+capacity.
+
 ### Cloudflare Native Module Loading
 
 The existing `serve.cjs` designates one native user-worker socket through the selected

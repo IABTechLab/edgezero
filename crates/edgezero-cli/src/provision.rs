@@ -1038,7 +1038,8 @@ pub(crate) fn merge_deployed_into_manifest(
         set_str_preserving_decor(deployed_tbl, key, val);
     }
     // Add or update only: a cloud ID is never dropped silently. Adapters read
-    // IDs for declared stores only, so an entry for a removed store is inert.
+    // IDs by logical key. A retained entry can become active again when a
+    // store reuses that key, even across Cloudflare's KV-to-config cutover.
     for (sub_name, sub_map) in &state.sub_tables {
         let sub_tbl = get_or_insert_table_like(
             deployed_tbl,
@@ -2408,6 +2409,43 @@ ids = ["default"]
             manifest: manifest_path.clone(),
         })
         .expect("multi-config dispatch must succeed under KV-backed config");
+    }
+
+    #[cfg(feature = "edgezero-adapter-cloudflare")]
+    #[test]
+    fn cloudflare_only_config_ids_share_the_workers_kv_binding_space() {
+        let _lock = manifest_guard().lock().expect("manifest guard");
+        let temp = TempDir::new().unwrap();
+        let args = ProvisionArgs {
+            format: OutputFormat::Text,
+            adapter: "cloudflare".to_owned(),
+            dry_run: true,
+            local: false,
+            manifest: temp.path().join("edgezero.toml"),
+        };
+        fs::write(
+            &args.manifest,
+            r#"
+[app]
+name = "demo-app"
+[adapters.cloudflare.adapter]
+crate = "crates/demo-cloudflare"
+manifest = "wrangler.toml"
+[stores.kv]
+ids = ["shared"]
+[stores.config]
+ids = ["shared", "other"]
+default = "shared"
+"#,
+        )
+        .unwrap();
+        fs::write(temp.path().join("wrangler.toml"), "name = 'demo'\n").unwrap();
+        run_provision(&args).expect("application and config names are independent");
+        let _alias = EnvOverride::set("EDGEZERO__STORES__CONFIG__OTHER__NAME", "shared");
+        let error = run_provision(&args).expect_err("two config bindings would collide");
+        assert!(
+            error.contains("[stores.config].other") && error.contains("[stores.config].shared")
+        );
     }
 
     #[test]

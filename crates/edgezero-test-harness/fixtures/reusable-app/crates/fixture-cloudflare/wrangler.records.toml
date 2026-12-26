@@ -1,0 +1,24 @@
+name = "cloudflare-record-contract"
+main = "records.mjs"
+compatibility_date = "2026-04-15"
+compatibility_flags = ["enable_request_signal"]
+
+[[kv_namespaces]]
+binding = "fixture_config"
+id = "00000000000000000000000000000001"
+
+[[durable_objects.bindings]]
+name = "EDGEZERO_RECORD_SHARDS"
+class_name = "EdgeZeroRecordShard"
+
+[[durable_objects.bindings]]
+name = "FAULTS"
+class_name = "FaultShard"
+
+[[durable_objects.bindings]]
+name = "FOREIGN"
+class_name = "ForeignShard"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["EdgeZeroRecordShard", "FaultShard", "ForeignShard"]

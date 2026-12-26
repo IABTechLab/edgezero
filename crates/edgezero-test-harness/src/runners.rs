@@ -2692,7 +2692,8 @@ mod tests {
         let config = wrangler_runtime_config(&package, staged).unwrap();
         assert!(!config.contains("[build]") && !config.contains("worker-build"));
         assert!(config.contains(&format!("main = {staged:?}")));
-        assert!(config.contains("binding = \"fixture_kv\""));
+        assert!(config.contains("name = \"EDGEZERO_RECORD_SHARDS\""));
+        assert!(!config.contains("binding = \"fixture_kv\""));
         let document: toml::Value = toml::from_str(&config).unwrap();
         assert_eq!(document["compatibility_date"].as_str(), Some("2026-04-22"));
         assert_eq!(
@@ -2896,7 +2897,8 @@ exports.unstable_getMiniflareWorkerOptions = (config) => {
       rootPath:failure === 'omit-root' ? undefined : failure === 'foreign-root' ? '/outside/private-fixture-token' : failure === 'relative-root' ? 'fixture/staged' : root,
       modulesRules:[{type:'CompiledWasm',include:['**/*.wasm']}],
       bindings:{fixture_marker:'fixture-only-value',FIXTURE_MODE:'old',EDGEZERO_FIXTURE_LAUNCH_NONCE:'old'},
-      kvNamespaces:{fixture_config:failure === 'remote-kv' ? {id:'config-id',remoteProxyConnectionString:'private-fixture-token'} : {id:'config-id'},fixture_kv:{id:'kv-id'}},
+      kvNamespaces:{fixture_config:failure === 'remote-kv' ? {id:'config-id',remoteProxyConnectionString:'private-fixture-token'} : {id:'config-id'}},
+      durableObjects:{EDGEZERO_RECORD_SHARDS:{className:'EdgeZeroRecordShard',useSQLite:true}},
       email:{send_email:failure === 'email' ? ['private-fixture-token'] : []},
       ...(failure === 'service' ? {serviceBindings:{outside:'private-fixture-token'}} : {})},
     define:failure === 'define' ? {UNSUPPORTED:'true'} : {}, externalWorkers:failure === 'external' ? [{}] : [] };
@@ -3104,7 +3106,8 @@ exports.Miniflare = class {
             let mut expected_options = json!({"compatibilityDate":"2026-04-22","compatibilityFlags":["enable_request_signal"],"rootPath":staged,
                     "modules":[{"type":"ESModule","path":modules.join("worker/shim.mjs")},{"type":"ESModule","path":modules.join("index.js")},{"type":"CompiledWasm","path":modules.join("index_bg.wasm")}],
                     "bindings":{"fixture_marker":"fixture-only-value","FIXTURE_MODE":"retained",startup::NONCE:"owned-launch"},
-                    "kvNamespaces":{"fixture_config":{"id":"config-id"},"fixture_kv":{"id":"kv-id"}},
+                    "kvNamespaces":{"fixture_config":{"id":"config-id"}},
+                    "durableObjects":{"EDGEZERO_RECORD_SHARDS":{"className":"EdgeZeroRecordShard","useSQLite":true}},
                     "email":{"send_email":[]},
                     "modulesRoot":modules,
                     "host":"127.0.0.1","port":0,"resourcePersistencePath":"/fixture/persist/v3",

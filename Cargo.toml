@@ -139,6 +139,7 @@ validator = { version = "0.21", features = ["derive"] }
 walkdir = { version = "3" }
 web-time = "1"
 worker = { version = "=0.9.0", default-features = false, features = ["http"] }
+wasm-bindgen = "=0.2.130"
 wasm-streams = "=0.7.1"
 
 # `unused_dependencies` stays at Cargo's default warning: it flags `worker` and `spin-sdk`,
