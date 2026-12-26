@@ -255,7 +255,7 @@ check_version_spelling() {
     "$(vc_in "$WORK" vc_workspace_metadata "$WORK" | jq -r '.packages[].version' | sort -u)"
   assert_equals "$name: read prints 0.1.0" 0.1.0 \
     "$(vc vc_read_workspace_version <"$WORK/Cargo.toml" 2>&1)"
-  git -C "$WORK" commit -q -am "spell the version $name"
+  commit_all "$WORK" "spell the version $name"
   vc_in "$WORK" vc_write_workspace_version Cargo.toml 1.0.2-dev || status=$?
   assert_equals "$name: the write succeeds" 0 "$status"
   assert_equals "$name: the write changes only the version" \
