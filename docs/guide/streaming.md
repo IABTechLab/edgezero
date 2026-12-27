@@ -191,6 +191,8 @@ Host transformations take precedence over source length. For Fastly host compres
 with `x-compress-hint`, Automatic framing may recompute or omit client-visible `Content-Length`.
 Any such hint also disables manual framing for declared streams; EdgeZero still validates their
 untransformed source length. It deliberately does not interpret ambiguous hint values in the guest.
+This describes manual hints. With [explicit delivery compression](./adapters/fastly.md#delivery-compression),
+the adapter removes stale source lengths before framing and weakens strong entity tags.
 Hosted compression and HTTP/1.1/HTTP/2 SDK parity remain qualification gates, not claims inferred
 from Viceroy. See the [response egress capability matrix](/guide/capabilities#response-egress-matrix).
 

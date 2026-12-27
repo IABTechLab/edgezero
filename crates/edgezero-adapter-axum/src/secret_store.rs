@@ -166,7 +166,6 @@ mod tests {
     use edgezero_core::secret_store_contract_tests;
     use edgezero_core::test_env::EnvOverride;
     use edgezero_core::{Deadline, MonotonicClock, MonotonicInstant};
-    use futures::executor::block_on;
     #[cfg(unix)]
     use std::ffi::OsString;
     use std::sync::Arc;
@@ -305,10 +304,6 @@ mod tests {
         assert_eq!(read.value, Some(Bytes::from_static(b"hello")));
     }
 
-    fn read(key: &str) -> Result<Option<Bytes>, SecretError> {
-        block_on(EnvSecretStore::new().get_bytes("env", key))
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn bounded_and_unbounded_reads_share_prefixed_secret_mapping() {
         let _guard = env_guard().lock().await;
@@ -355,59 +350,38 @@ mod tests {
             .await
             .unwrap();
         assert!(missing.value.is_none());
+        assert!(
+            store
+                .get_bytes("env", "EDGEZERO_TEST_BOUNDED_MAPPING")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
-    #[test]
-    fn get_bytes_preserves_non_utf8_secret_values() {
+    #[tokio::test]
+    async fn get_bytes_preserves_non_utf8_secret_values() {
         use std::os::unix::ffi::OsStringExt as _;
 
-        let _guard = block_on(env_guard().lock());
+        let _guard = env_guard().lock().await;
         let _env = EnvOverride::set(
             "EDGEZERO__SECRETS__EDGEZERO_TEST_BINARY_SECRET",
             OsString::from_vec(vec![0xff, 0x61]),
         );
-        let result = read("EDGEZERO_TEST_BINARY_SECRET").unwrap();
+        let result = EnvSecretStore::new()
+            .get_bytes("env", "EDGEZERO_TEST_BINARY_SECRET")
+            .await
+            .unwrap();
         assert_eq!(result, Some(Bytes::from_static(&[0xff, 0x61])));
     }
 
-    #[test]
-    fn get_bytes_returns_none_when_var_not_set() {
-        let _guard = block_on(env_guard().lock());
-        let _env = EnvOverride::remove("EDGEZERO__SECRETS__EDGEZERO_TEST_MISSING_SECRET");
-        assert!(read("EDGEZERO_TEST_MISSING_SECRET").unwrap().is_none());
-    }
-
-    #[test]
-    fn get_bytes_returns_value_when_var_set() {
-        let _guard = block_on(env_guard().lock());
-        let _env = EnvOverride::set("EDGEZERO__SECRETS__EDGEZERO_TEST_SECRET", "test_value_123");
-        let result = read("EDGEZERO_TEST_SECRET").unwrap();
-        assert_eq!(result, Some(Bytes::from("test_value_123")));
-    }
-
-    #[test]
-    fn get_bytes_reads_uppercased_prefixed_var_for_lowercase_key() {
-        let _guard = block_on(env_guard().lock());
-        let _env = EnvOverride::set(
-            "EDGEZERO__SECRETS__EDGEZERO_TEST_LOWER_SECRET",
-            "lower_value",
-        );
-        let result = read("edgezero_test_lower_secret").unwrap();
-        assert_eq!(result, Some(Bytes::from("lower_value")));
-    }
-
-    #[test]
-    fn get_bytes_does_not_read_var_named_exactly_like_key() {
-        let _guard = block_on(env_guard().lock());
-        let _bare = EnvOverride::set("EDGEZERO_TEST_BARE_SECRET", "bare_value");
-        let _prefixed = EnvOverride::remove("EDGEZERO__SECRETS__EDGEZERO_TEST_BARE_SECRET");
-        assert!(read("EDGEZERO_TEST_BARE_SECRET").unwrap().is_none());
-    }
-
-    #[test]
-    fn get_bytes_rejects_key_that_cannot_name_a_var() {
-        let err = read("api-token").unwrap_err();
+    #[tokio::test]
+    async fn get_bytes_rejects_key_that_cannot_name_a_var() {
+        let err = EnvSecretStore::new()
+            .get_bytes("env", "api-token")
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, SecretError::Validation(msg) if msg.contains("api-token")),
             "{err:?}"

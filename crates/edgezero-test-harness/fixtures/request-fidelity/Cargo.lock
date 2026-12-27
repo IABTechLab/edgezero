@@ -383,10 +383,8 @@ dependencies = [
  "futures-util",
  "log",
  "serde",
- "serde_json",
  "spin-sdk",
  "subtle",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -413,7 +411,6 @@ dependencies = [
  "futures",
  "futures-util",
  "http",
- "http-body",
  "log",
  "matchit 0.9.2",
  "miniz_oxide",

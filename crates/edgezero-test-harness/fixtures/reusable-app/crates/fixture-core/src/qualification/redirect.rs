@@ -184,7 +184,7 @@ mod tests {
     use bytes::Bytes;
     use edgezero_core::http::{HeaderValue, StatusCode, request_builder};
     use edgezero_core::{ContentTypeProvenance, ResponseMode};
-    use futures::{StreamExt, executor::block_on};
+    use futures::StreamExt;
     use std::{cell::Cell, rc::Rc, time::Duration};
 
     fn headers() -> HeaderMap {
@@ -282,52 +282,77 @@ mod tests {
         assert!(Probe::parse(&oversized).is_err());
     }
 
-    #[test]
-    fn redirect_report_preserves_raw_bytes_metadata_and_explicit_null_stop() {
-        let mut headers = HeaderMap::new();
-        headers.append("x-value", HeaderValue::from_bytes(&[255, 128]).unwrap());
-        headers.append("x-value", HeaderValue::from_static("second"));
-        let report = block_on(response_report(
-            response(headers, Body::from(vec![0, 255, 128])),
-            Uri::from_static("http://127.0.0.1:1234/p5/final"),
-            2,
-            None,
-            2,
-        ));
-        assert_eq!(report["outcome"]["bytes"], json!([0, 255, 128]));
-        assert_eq!(
-            report["outcome"]["headers"],
-            json!([["x-value", b"second"], ["x-value", [255, 128]]])
-        );
-        assert_eq!(report["hop"], 2);
-        assert_eq!(report["policies"], 2);
-        assert_eq!(report["redirects"], 2);
-        assert_eq!(report["final_uri"], "http://127.0.0.1:1234/p5/final");
-        assert_eq!(report.get("stop"), Some(&Value::Null));
-        assert_eq!(report["streamed"], false);
-    }
-
-    #[test]
-    fn redirect_report_bounds_stream_consumption_and_keeps_final_metadata() {
+    #[tokio::test]
+    async fn redirect_report_preserves_metadata_and_bounds_stream_consumption() {
         let polls = Rc::new(Cell::new(0));
         let counted = Rc::clone(&polls);
         let source = futures::stream::repeat(Bytes::from_static(&[b'x'; 512])).map(move |chunk| {
             counted.set(counted.get() + 1);
             Ok(chunk)
         });
-        let report = block_on(response_report(
-            response(HeaderMap::new(), Body::from_stream(source)),
-            Uri::from_static("http://127.0.0.1:1234/p5/final"),
-            1,
-            Some(OutboundRedirectStopReason::LimitReached),
-            1,
-        ));
-        assert_eq!(report["outcome"]["error"]["kind"], "response_too_large");
-        assert!(report["outcome"].get("bytes").is_none());
-        assert_eq!(report["stop"], "LimitReached");
-        assert_eq!(report["hop"], 1);
-        assert_eq!(report["streamed"], true);
-        assert!(polls.get() <= 3, "unbounded report consumption");
+        let mut headers = HeaderMap::new();
+        headers.append("x-value", HeaderValue::from_bytes(&[255, 128]).unwrap());
+        headers.append("x-value", HeaderValue::from_static("second"));
+        let final_uri = Uri::from_static("http://127.0.0.1:1234/p5/final");
+
+        for (case, body, headers, hops, stop, streamed) in [
+            (
+                "buffered",
+                Body::from(vec![0, 255, 128]),
+                headers,
+                2,
+                None,
+                false,
+            ),
+            (
+                "bounded stream",
+                Body::from_stream(source),
+                HeaderMap::new(),
+                1,
+                Some(OutboundRedirectStopReason::LimitReached),
+                true,
+            ),
+        ] {
+            let report =
+                response_report(response(headers, body), final_uri.clone(), hops, stop, hops).await;
+            assert_eq!(report["hop"], hops, "{case}: hop");
+            assert_eq!(
+                report["final_uri"],
+                final_uri.to_string(),
+                "{case}: final URI"
+            );
+            assert_eq!(report["streamed"], streamed, "{case}: streamed");
+            if streamed {
+                assert_eq!(
+                    report["outcome"]["error"]["kind"], "response_too_large",
+                    "{case}: error kind"
+                );
+                assert!(
+                    report["outcome"].get("bytes").is_none(),
+                    "{case}: no partial bytes"
+                );
+                assert_eq!(report["stop"], "LimitReached", "{case}: stop");
+                assert!(polls.get() <= 3, "{case}: bounded consumption");
+            } else {
+                assert_eq!(
+                    report["outcome"]["bytes"],
+                    json!([0, 255, 128]),
+                    "{case}: bytes"
+                );
+                assert_eq!(
+                    report["outcome"]["headers"],
+                    json!([["x-value", b"second"], ["x-value", [255, 128]]]),
+                    "{case}: raw headers"
+                );
+                assert_eq!(report["policies"], hops, "{case}: policies");
+                assert_eq!(report["redirects"], hops, "{case}: redirects");
+                assert_eq!(
+                    report.get("stop"),
+                    Some(&Value::Null),
+                    "{case}: explicit null stop"
+                );
+            }
+        }
     }
 
     #[test]
@@ -339,8 +364,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn redirect_probe_requires_the_context_client() {
+    #[tokio::test]
+    async fn redirect_probe_requires_the_context_client() {
         let router = edgezero_core::router::RouterService::builder()
             .get("/progress/redirect", probe)
             .build();
@@ -349,7 +374,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         *request.headers_mut() = headers();
-        let response = block_on(router.oneshot(request)).unwrap();
+        let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

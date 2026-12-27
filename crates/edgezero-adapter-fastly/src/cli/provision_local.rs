@@ -679,11 +679,11 @@ mod tests {
                 assert_eq!(after, raw);
                 assert!(
                     outcome
-                        .status_lines
+                        .status_lines()
                         .iter()
                         .all(|line| line.contains("externally managed")),
                     "{:?}",
-                    outcome.status_lines
+                    outcome.status_lines()
                 );
             } else {
                 assert!(after.contains("OPERATOR_ENV"));
@@ -809,6 +809,10 @@ mod tests {
             if typed {
                 command.env("EDGEZERO_LOCAL_PROVISION_TYPED", "1");
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "stdout is null, so the child never writes to our stdout"
+            )]
             let mut child = command.spawn().unwrap();
             let started = Instant::now();
             while !dir.path().join("ready").exists() {
