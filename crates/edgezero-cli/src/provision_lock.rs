@@ -4,8 +4,7 @@
 //! acquires the same real OS lock, with no inherited lock advertisement.
 use crate::path_safety::reject_symlink_components;
 use crate::stream;
-use fs4::fs_std::FileExt as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -29,16 +28,17 @@ impl ProvisionLock {
         // A `.edgezero/` swapped for a link after the first check is refused
         // before the lock is used. Closing that window fully needs `openat`.
         reject_symlink_components(root, &path, "the provision lock")?;
-        if !file
-            .try_lock_exclusive()
-            .map_err(|err| format!("lock {}: {err}", path.display()))?
-        {
-            stream::info_line(&format!(
-                "[edgezero] waiting for provision lock {}",
-                path.display()
-            ));
-            file.lock_exclusive()
-                .map_err(|err| format!("lock {}: {err}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                stream::info_line(&format!(
+                    "[edgezero] waiting for provision lock {}",
+                    path.display()
+                ));
+                file.lock()
+                    .map_err(|err| format!("lock {}: {err}", path.display()))?;
+            }
+            Err(TryLockError::Error(err)) => return Err(format!("lock {}: {err}", path.display())),
         }
         Ok(Self {
             _file: file,
