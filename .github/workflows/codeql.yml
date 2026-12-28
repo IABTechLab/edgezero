@@ -18,6 +18,11 @@ on:
   schedule:
     - cron: "40 17 * * 3"
 
+# Only PR runs share a group; GitHub can also replace pending runs in a group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
