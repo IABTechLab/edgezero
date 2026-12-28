@@ -309,12 +309,14 @@ This is independent of the AppConfig Agent's required loopback endpoint. Explici
 `AxumRunOptions` isolates EdgeZero hosting and bindings selection, not the AWS SDK's credential
 or endpoint chain.
 
-EdgeZero pins these clients as a compatible cohort: `aws-config` 1.14.0, the Secrets Manager SDK
-1.132.0, the DynamoDB SDK 1.143.0, `aws-smithy-runtime-api` 1.22.3, and `aws-types` 1.8.0. The SDK
-clients use behavior version `v2026_11_17`: retries follow Retry Behavior 2.1 (50 ms base backoff
+EdgeZero pins these clients as a compatible cohort: `aws-config` 1.15.0, the Secrets Manager SDK
+1.134.0, the DynamoDB SDK 1.145.0, `aws-smithy-runtime-api` 1.23.1, and `aws-types` 1.8.0. The SDK
+clients use behavior version `v2026_12_14`: retries follow Retry Behavior 2.1 (50 ms base backoff
 for non-throttling errors, and HTTP 5xx no longer poisons the connection), and each request has a
 default read timeout, 5 minutes for these services, from dispatch until response headers arrive.
-Keep those pins compatible when resolving a consumer graph. Runtime API 1.22 deprecates every
+Credentials are cached with static stability: when a refresh fails, the client keeps signing with
+the last credentials it resolved, past their expiry, and retries the refresh with backoff.
+Keep those pins compatible when resolving a consumer graph. Runtime API 1.23 deprecates every
 earlier behavior version, so a warnings-denied consumer that names one must move with it.
 
 Grant the Agent role only the AppConfig Data read actions it needs:
