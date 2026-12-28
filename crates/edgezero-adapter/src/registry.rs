@@ -1294,6 +1294,8 @@ pub trait Adapter: Sync + Send {
     /// overlap. Default: `&[]` (kinds are independent for all
     /// backends).
     ///
+    /// A single kind requires distinct resolved names within that kind (Cloudflare config).
+    ///
     /// Spin overrides this to `&["kv", "config"]` because both kinds
     /// back to `spin_sdk::key_value::Store` via the same `provision`
     /// path that writes labels into `[component.<id>].key_value_stores`.
