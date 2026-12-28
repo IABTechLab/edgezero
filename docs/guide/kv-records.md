@@ -204,7 +204,9 @@ TTL uses native provider behavior. There is no portable exact visibility/deletio
 deadline or added expiry envelope. In particular, DynamoDB record values remain
 visible and block Add while their expired TTL attribute awaits native deletion.
 redb and celld can hide expired rows before physical cleanup. The existing portable
-TTL input bounds remain 60 seconds through one year.
+TTL input bounds remain 60 seconds through 365 days, inclusive. As with ordinary KV
+writes, a longer TTL fails `insert` or `update` with `KvError::TtlLimitExceeded`
+before anything is written.
 
 ## Complete pagination
 

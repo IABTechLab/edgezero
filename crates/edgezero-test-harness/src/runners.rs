@@ -565,6 +565,37 @@ fn fastly_variant(
             custom_stream_checks(port, &backend, &log, variant, repetition, records)?;
         }
         if args.suite == "smoke" {
+            for kind in ["buffered", "stream"] {
+                let reply = req(port, &format!("/delivery-compression/{kind}"))?;
+                let fields = reply["headers"]
+                    .as_array()
+                    .ok_or("missing delivery headers")?;
+                let values = |name: &str| {
+                    fields
+                        .iter()
+                        .filter(|field| {
+                            field[0]
+                                .as_str()
+                                .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                        })
+                        .filter_map(|field| field[1].as_str())
+                        .collect::<Vec<_>>()
+                };
+                require(
+                    reply["status"] == 200
+                        && reply["body"] == "firstsecond"
+                        && values("x-compress-hint") == ["on"]
+                        && values("etag") == ["W/\"fixture\""]
+                        && values("vary") == ["Origin", "Accept-Encoding"]
+                        && values("content-encoding").is_empty(),
+                    format!("{variant} {kind} delivery compression: {reply}"),
+                )?;
+                records.push(annotate(
+                    reply,
+                    json!({"variant":variant,"repetition":repetition,
+                    "assertion":"delivery_compression","kind":kind}),
+                ))?;
+            }
             smoke_origin_checks(port, &backend, &log, variant, repetition, records)?;
         }
         if variant.starts_with("limit-") {

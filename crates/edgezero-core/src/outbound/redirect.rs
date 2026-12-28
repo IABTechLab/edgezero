@@ -498,6 +498,7 @@ fn replay_request(request: &OutboundRequest) -> (OutboundRequest, bool) {
         #[cfg(feature = "test-utils")]
         native_body_witness,
         proxy_marker,
+        require_public_destination,
         response_decoding,
         response_mode,
         timeout,
@@ -530,6 +531,7 @@ fn replay_request(request: &OutboundRequest) -> (OutboundRequest, bool) {
             #[cfg(feature = "test-utils")]
             native_body_witness: native_body_witness.clone(),
             proxy_marker: *proxy_marker,
+            require_public_destination: *require_public_destination,
             response_decoding: *response_decoding,
             response_mode: *response_mode,
             timeout: *timeout,

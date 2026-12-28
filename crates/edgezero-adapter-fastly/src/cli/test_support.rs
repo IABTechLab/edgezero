@@ -15,7 +15,7 @@ use super::FastlyCliAdapter;
 #[cfg(unix)]
 use crate::chunked_config::prepare_fastly_config_entries;
 #[cfg(unix)]
-use edgezero_adapter::registry::{Adapter as _, AdapterPushContext, ResolvedStoreId};
+use edgezero_adapter::registry::{Adapter as _, AdapterPushContext, GcReport, ResolvedStoreId};
 #[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
@@ -23,11 +23,11 @@ use tempfile::tempdir;
 
 /// Invoke `config gc` on the config store at `dir` via the adapter boundary.
 #[cfg(unix)]
-pub(crate) fn run_gc(
+pub(crate) fn gc_report(
     dir: &Path,
     older_than_secs: u64,
     dry_run: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<GcReport, String> {
     FastlyCliAdapter.gc_config_entries(
         dir,
         None,
@@ -37,6 +37,21 @@ pub(crate) fn run_gc(
         older_than_secs,
         dry_run,
     )
+}
+
+/// [`gc_report`]'s text lines, mirroring the CLI: a report carrying a failure
+/// is an error.
+#[cfg(unix)]
+pub(crate) fn run_gc(
+    dir: &Path,
+    older_than_secs: u64,
+    dry_run: bool,
+) -> Result<Vec<String>, String> {
+    let report = gc_report(dir, older_than_secs, dry_run)?;
+    match report.failure {
+        Some(failure) => Err(failure.diagnostic),
+        None => Ok(report.text_lines),
+    }
 }
 
 // Shared fixture names. Pinning these as consts keeps the setup-vs-assertion

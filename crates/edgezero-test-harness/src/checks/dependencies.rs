@@ -193,27 +193,32 @@ mod tests {
     #[test]
     fn dependency_audit_rejects_missing_duplicate_and_drifted_lock_packages() {
         let (lock, graph, expected) = fixture();
-        for bad in [
-            "not valid TOML = [".into(),
-            "version = 4".into(),
-            format!(
-                "{lock}\n[[package]]{}",
-                lock.split_once("[[package]]").unwrap().1
+        for (case, bad) in [
+            ("malformed lock", "not valid TOML = [".into()),
+            ("missing package", "version = 4".into()),
+            (
+                "duplicate package",
+                format!(
+                    "{lock}\n[[package]]{}",
+                    lock.split_once("[[package]]").unwrap().1
+                ),
             ),
-            lock.replace("1.2.3", "1.2.4"),
-            lock.replace(
-                "registry+https://github.com/rust-lang/crates.io-index",
-                "git+elsewhere",
+            ("wrong version", lock.replace("1.2.3", "1.2.4")),
+            (
+                "wrong source",
+                lock.replace(
+                    "registry+https://github.com/rust-lang/crates.io-index",
+                    "git+elsewhere",
+                ),
             ),
-            lock.replace("audited-checksum", "different-checksum"),
+            (
+                "wrong checksum",
+                lock.replace("audited-checksum", "different-checksum"),
+            ),
         ] {
-            assert!(audit(&bad, &graph, &expected).is_err(), "{bad}");
+            assert!(audit(&bad, &graph, &expected).is_err(), "{case}: {bad}");
         }
-    }
 
-    #[test]
-    fn dependency_audit_rejects_missing_duplicate_and_drifted_graph_packages() {
-        let (lock, graph, expected) = fixture();
         for index in 0..8 {
             let mut bad = graph.clone();
             match index {

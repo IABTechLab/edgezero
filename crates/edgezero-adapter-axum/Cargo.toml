@@ -66,7 +66,7 @@ getrandom = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true, features = ["client-legacy"] }
 ipnet = { workspace = true, optional = true }
 log = { workspace = true }
 mime = { workspace = true, optional = true }
@@ -78,7 +78,7 @@ validator = { workspace = true, optional = true }
 simple_logger = { workspace = true }
 thiserror = { workspace = true }
 toml_edit = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 tracing = { workspace = true }
@@ -132,5 +132,5 @@ hyper-util = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
 tokio-rustls = { workspace = true }
