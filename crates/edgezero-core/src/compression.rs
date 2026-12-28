@@ -986,6 +986,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decode_gzip_rejects_reserved_header_flags() {
+        for flag in [0x20_u8, 0x40, 0x80] {
+            let mut encoded = gzip(b"one");
+            *encoded.get_mut(3).expect("gzip FLG byte") |= flag;
+            let result = decode_gzip_stream(
+                source(vec![Ok(Bytes::from(encoded))]),
+                FLATE_DECODER_FIXED_CHARGE_BYTES,
+            )
+            .try_collect::<Vec<_>>()
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(EdgeError::BadGateway {
+                        reason: BadGatewayReason::Decode(BadGatewayDecodeReason::Gzip),
+                        ..
+                    })
+                ),
+                "reserved FLG bit {flag:#04x}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn decode_deflate_requires_native_eof_and_preserves_late_source_errors() {
         let mut with_trailing = zlib(b"one");
         with_trailing.extend_from_slice(b"trailing");
