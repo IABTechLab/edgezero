@@ -954,7 +954,7 @@ All three sampled states are representable: Pending is inconclusive, and early O
 neither client delivery nor cancellation. This SDK-level observation does not replace the
 ordinary-close/reset lifecycle cases or earn additional acceptance credit.
 
-Cloudflare builds require explicit absolute `WASM_BINDGEN_BIN`, `ESBUILD_BIN` and `WASM_OPT_BIN`
+Cloudflare builds require explicit absolute `WASM_BINDGEN_BIN` and `WASM_OPT_BIN`
 executable overrides. The wasm-bindgen version must match the locked crate. Preflight refuses
 implicit tool downloads or dependency repins; missing tools produce unverified exit 2, not pass.
 Actual failed cases produce exit 1, including when another adapter also has unavailable tooling.

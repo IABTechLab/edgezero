@@ -504,7 +504,7 @@ fn worker_build_requires_locked_local_tools() {
     std::fs::create_dir_all(esbuild.parent().expect("parent")).expect("bin directory");
     std::fs::write(&esbuild, "#!/bin/sh\necho '0.27.3'\n").expect("binary");
     std::fs::set_permissions(&esbuild, std::fs::Permissions::from_mode(0o755)).expect("executable");
-    super::configure_worker_build(&mut command, fixture, &bindgen, &cancelled)
+    let selected = super::configure_worker_build(&mut command, fixture, &bindgen, &cancelled)
         .expect("pinned tools");
     let envs: std::collections::BTreeMap<_, _> = command.get_envs().collect();
     assert_eq!(
@@ -516,15 +516,8 @@ fn worker_build_requires_locked_local_tools() {
                 .as_os_str()
         )
     );
-    assert_eq!(
-        envs[std::ffi::OsStr::new("ESBUILD_BIN")],
-        Some(
-            esbuild
-                .canonicalize()
-                .expect("canonical binary")
-                .as_os_str()
-        )
-    );
+    assert_eq!(selected, esbuild.canonicalize().expect("canonical binary"));
+    assert!(!envs.contains_key(std::ffi::OsStr::new("ESBUILD_BIN")));
     std::fs::write(&esbuild, "#!/bin/sh\necho '0.28.1'\n").expect("wrong esbuild");
     let error = super::configure_worker_build(&mut command, fixture, &bindgen, &cancelled)
         .expect_err("reject unlocked esbuild");

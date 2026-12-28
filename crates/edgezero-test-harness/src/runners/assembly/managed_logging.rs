@@ -467,10 +467,10 @@ fn command(
     // Logging qualification uses the supported Wrangler launcher, not the native
     // boundary launcher used to isolate upload/egress transport assertions.
     let config = run.join("managed-logging-wrangler.toml");
-    fs::write(
-        &config,
-        wrangler_runtime_config(package, &staged.join("index.js"))?,
-    )?;
+    // `--no-bundle` uploads modules as they are, and worker-build's output is a module graph.
+    let mut runtime = wrangler_runtime_config(package, &staged.join("index.js"))?;
+    runtime.push_str("\n[[rules]]\ntype = \"ESModule\"\nglobs = [\"**/*.js\"]\n");
+    fs::write(&config, runtime)?;
     let mut command = Command::new(exe);
     let nonce = startup::command(
         &mut command,

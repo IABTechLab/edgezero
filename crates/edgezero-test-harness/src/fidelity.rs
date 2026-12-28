@@ -48,7 +48,7 @@ fn configure_worker_build(
     fixture: &Path,
     bindgen: &Path,
     cancelled: &Cancelled,
-) -> io::Result<()> {
+) -> io::Result<PathBuf> {
     let lock: toml::Value = toml::from_str(&fs::read_to_string(fixture.join("Cargo.lock"))?)
         .map_err(io::Error::other)?;
     let versions: Vec<_> = lock
@@ -100,10 +100,8 @@ fn configure_worker_build(
             actual.trim()
         )));
     }
-    command
-        .env("WASM_BINDGEN_BIN", bindgen)
-        .env("ESBUILD_BIN", esbuild);
-    Ok(())
+    command.env("WASM_BINDGEN_BIN", bindgen);
+    Ok(esbuild)
 }
 
 fn run_command(
@@ -281,13 +279,29 @@ fn build(platform: &str, fixture: &Path, cancelled: &Cancelled) -> io::Result<()
             env::var_os("WASM_BINDGEN_BIN"),
             &env::var_os("PATH").unwrap_or_default(),
         )?;
-        configure_worker_build(&mut command, fixture, &bindgen, cancelled)?;
+        let esbuild = configure_worker_build(&mut command, fixture, &bindgen, cancelled)?;
         run_prepared_command(&mut command, cancelled, false)?;
         if fs::read(fixture.join("Cargo.lock"))? != lock {
             return Err(io::Error::other(
                 "worker-build changes the locked fixture dependencies",
             ));
         }
+        // worker-build leaves a module graph; the direct workerd launch embeds one module.
+        run_command(
+            &fixture.join("build/cloudflare"),
+            &esbuild.to_string_lossy(),
+            &[
+                "--external:./index_bg.wasm",
+                "--external:cloudflare:*",
+                "--format=esm",
+                "--bundle",
+                "./index.js",
+                "--outfile=index.js",
+                "--allow-overwrite",
+            ],
+            cancelled,
+            false,
+        )?;
     } else {
         let mut arguments = vec![
             "build",
