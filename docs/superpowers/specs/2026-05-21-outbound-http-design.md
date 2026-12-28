@@ -3486,8 +3486,8 @@ These are per-response controls, not aggregate batch limits.
    the pinned Rust decoder's state beyond its final ring, including the previous ring kept
    during regrowth; `2^WBITS` charges its maximum ring window. The
    normal dependency graph is pinned exactly to `alloc-no-stdlib 3.0.0`, `alloc-stdlib 0.3.0`,
-   `async-compression 0.4.54`, `brotli 9.1.5`, `brotli-decompressor 6.4.2`,
-   `compression-codecs 0.4.49`, and `compression-core 0.4.34`. Core constructs
+   `async-compression 0.4.55`, `brotli 9.1.6`, `brotli-decompressor 6.4.2`,
+   `compression-codecs 0.4.50`, and `compression-core 0.4.34`. Core constructs
    `async_compression`'s reader with the explicitly
    pinned `compression_codecs::BrotliDecoder`, and CI runs
    `scripts/test_integration.sh check dependencies` against root, demo and reusable-fixture
@@ -7160,9 +7160,9 @@ Required gates for implementation changes:
    and blocks only a proposed promotion to Native.
 
 Version-specific behavior is a manifest contract, not merely a property of whichever lockfile
-was inspected. The implementation phases pin `async-compression = "=0.4.54"`,
-`compression-codecs = "=0.4.49"`, `compression-core = "=0.4.34"`,
-`flate2 = "=1.1.11"`, `miniz_oxide = "=0.9.1"`, `adler2 = "=2.0.1"`,
+was inspected. The implementation phases pin `async-compression = "=0.4.55"`,
+`compression-codecs = "=0.4.50"`, `compression-core = "=0.4.34"`,
+`flate2 = "=1.2.0"`, `miniz_oxide = "=0.9.1"`, `adler2 = "=2.0.1"`,
 `crc32fast = "=1.5.6"`, and `simd-adler32 = "=0.3.10"` for the shared
 gzip/deflate decoder graph. The fixed flate decoder charge and checksum/source contract are
 recorded in `docs/audits/2026-09-29-flate-decoder-memory-accounting.md` and enforced by the

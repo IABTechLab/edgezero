@@ -3,10 +3,10 @@
 This audit pins the flate decoder graph used by `edgezero-core` for HTTP
 `deflate` and gzip response decoding. The audited graph is locked to:
 
-- `async-compression 0.4.54`
-- `compression-codecs 0.4.49`
+- `async-compression 0.4.55`
+- `compression-codecs 0.4.50`
 - `compression-core 0.4.34`
-- `flate2 1.1.11` with the Rust backend
+- `flate2 1.2.0` with the Rust backend
 - `miniz_oxide 0.9.1`
 - `adler2 2.0.1`, `crc32fast 1.5.6`, and `simd-adler32 0.3.10`
 
@@ -24,6 +24,15 @@ gzip header parser only rejects a bad magic prefix earlier, without allocating. 
 zlib codec wrappers are 96 and 32 bytes. `flate2`'s default `runtime_detection` feature names
 `zlib-rs?/std`, so the lockfiles record `zlib-rs 0.6.9`, but no workspace enables
 `flate2/zlib-rs` and `cargo tree -i zlib-rs` is empty. The backend is still `miniz_oxide`.
+
+It was repeated again on 2026-12-27 for the move to `async-compression 0.4.55`,
+`compression-codecs 0.4.50` and `flate2 1.2.0`. The audited values are unchanged, because
+`miniz_oxide` and `compression-core` did not move. `flate2` 1.2.0 adds an opt-in `sirocco`
+backend and an input-drain path that only a backend reporting `can_read_without_input` takes;
+the `miniz_oxide` backend keeps the default `false`. The gzip header parser now also rejects
+reserved FLG bits, still without allocating. `runtime_detection` now also names
+`sirocco?/std`, so the lockfiles record `sirocco 0.4.3` and `adler32furious 0.1.2`, but no
+workspace enables `flate2/sirocco` and `cargo tree -i sirocco` is empty on every target.
 
 ## Charge
 
