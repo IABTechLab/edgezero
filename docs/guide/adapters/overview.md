@@ -199,14 +199,16 @@ Adapters that fulfil these steps can be dropped into the EdgeZero CLI without re
 
 ### Store Capabilities
 
-`single_store_kinds` lists the kinds that allow only one declared id; `merged_id_kinds`
-lists the kinds that share one underlying platform resource, so declaring the same
-logical id under both is a collision that `config validate` rejects.
+`single_store_kinds` lists the kinds that allow only one declared id. `merged_id_kinds`
+lists the kinds that share one underlying platform resource: `config validate` rejects
+two stores of those kinds that use the same logical id or resolve to the same platform
+name. On Cloudflare that covers only `config`, because application KV uses Durable
+Objects, so one id can be declared under both `kv` and `config`.
 
 | Adapter    | Single-store kinds | Merged kinds   | Config GC | Staging lifecycle |
 | ---------- | ------------------ | -------------- | --------- | ----------------- |
 | Fastly     | none               | none           | Yes       | Yes               |
-| Cloudflare | `secrets`          | `kv`, `config` | No        | No                |
+| Cloudflare | `secrets`          | `config`       | No        | No                |
 | Spin       | `secrets`          | `kv`, `config` | No        | No                |
 | Axum       | none               | none           | No        | No                |
 
