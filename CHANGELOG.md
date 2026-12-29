@@ -13,6 +13,22 @@
   `/fanout` handler, which uses it, now makes the same check. The RFC 9110
   media-type parser moved from the Axum adapter to `edgezero_core::media_type`.
 
+### Cloudflare application KV
+
+- **Breaking:** All `[stores.kv]` IDs now use SQLite Durable Objects, not Workers KV.
+  Existing application data is **not migrated**. Back it up and plan the
+  [cutover](docs/guide/adapters/cloudflare.md#upgrading-from-workers-kv) before
+  provisioning and deploying: Cloudflare can't roll a Worker back past this migration.
+  Verify that config bindings and tracked namespace IDs do not refer to old application
+  data before running `config push`.
+- **Breaking:** The Cloudflare body limit is now **1 MiB**, including ordinary KV.
+  Larger writes within the portable 25 MiB limit return `KvError::LimitExceeded`
+  (503 when converted to `EdgeError`). Follow listing cursors even through empty pages.
+- **Breaking:** The Cloudflare adapter's `key_value_store` module and `CloudflareKvStore`
+  are removed. Use `run_app` or `dispatch_app` for manifest stores. Manual
+  `CloudflareService::with_kv` requires a Durable Object namespace and uses the
+  literal ordinary store name `default`, not the manifest's default selection.
+
 ### Toolchain and dependency upgrades
 
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
@@ -126,7 +142,7 @@
   project root's `.edgezero/`, rather than the launch directory. Stop the old
   runtime, back up its databases, and copy their existing filenames into the
   project's `.edgezero/` before restarting.
-- **Cloudflare namespace adoption.** Cloud provision skips unverified IDs
+- **Cloudflare config namespace adoption.** Cloud provision skips unverified IDs
   held only in local Wrangler state. Verify the account, binding and primary/
   preview IDs, then record them in the corresponding tracked deployed maps.
   Commit verified IDs before removing manifests or asking teammates to pull.
@@ -400,7 +416,8 @@ settings, and request records.
   binding scope, never the scope itself. Continue through short or empty pages until the
   cursor is absent.
 - Fastly KV and Axum's local redb support records natively; existing redb ordinary tables are
-  not converted. Cloudflare and Spin reject record requirements during assembly.
+  not converted. Cloudflare supports records on SQLite Durable Objects. Spin rejects record
+  requirements during assembly.
 - Opt into native Axum record providers with the `aws-dynamodb-records` or `celld-records`
   feature and the matching bindings `provider` tag. Both are off by default; `aws-dynamodb`
   and `celld-kv` stay ordinary-only and their rows are not migrated. The standalone provider
@@ -599,6 +616,13 @@ settings, and request records.
   `with_trusted_ja4_header`, when the header is `Forwarded` or an `X-Forwarded-*` name, because
   the listener removes those before it reads JA4. See
   [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
+- **Breaking (Axum):** `TrustedJa4Header::new` now validates the allowlist and returns
+  `Result<Self, ProxyTrustConfigError>` instead of `Self`. It is no longer `const`.
+  Handle the error with `?` or `match`. Both constructors reject empty lists, more than
+  256 entries, `/0` networks and lists that together trust all of IPv4. `parse` and the
+  environment settings also reject lists over 16 KiB, empty entries (including trailing
+  commas) and ASCII control characters other than horizontal tabs. Proxy list errors no
+  longer include the invalid entry.
 - Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
   `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.
   Startup fails when Geo is off or uses KV, or when `EDGEZERO__ADAPTER__JA4_*` is also set.
