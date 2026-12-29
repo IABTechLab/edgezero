@@ -202,6 +202,7 @@ enum StoredError {
     ResponseTooLarge(String, ResponseLimitReason),
     ServiceUnavailable(String),
     StoreExtraction(StoreExtractionReason, String, Option<String>),
+    UnsupportedMediaType(String),
     UriTooLong(String),
     Validation(String),
 }
@@ -260,6 +261,9 @@ impl StoredError {
                 Self::ClientIdentity(name.clone(), reason.clone())
             }
             EdgeError::UriTooLong { message } => Self::UriTooLong(message.clone()),
+            EdgeError::UnsupportedMediaType { message } => {
+                Self::UnsupportedMediaType(message.clone())
+            }
             EdgeError::Validation { message } => Self::Validation(message.clone()),
         }
     }
@@ -318,6 +322,9 @@ impl StoredError {
                 reason: reason.clone(),
             },
             Self::UriTooLong(message) => EdgeError::uri_too_long(message.clone()),
+            Self::UnsupportedMediaType(message) => {
+                EdgeError::unsupported_media_type(message.clone())
+            }
             Self::Validation(message) => EdgeError::validation(message.clone()),
         }
     }
@@ -1502,7 +1509,6 @@ mod tests {
         #[tokio::test]
         async fn managed_routed_reconstruction_restores_initial_and_cache_after_head_mutation() {
             use crate::app::App;
-            use crate::extractor::{FromRequest as _, Json};
             use crate::ingress::{
                 IngressBeginOutcome, IngressFraming, IngressHeadAccounting, IngressHeadParts,
             };
@@ -1526,7 +1532,7 @@ mod tests {
                 assert!(policy.ingress_is_json());
                 assert_eq!(policy.ceiling().get(), expected.bytes.len());
 
-                let Json(value) = Json::<String>::from_request(&routed).await?;
+                let value: String = routed.json_within(routed.json_body_default()).await?;
                 assert_eq!(value.len(), DEFAULT_INBOUND_JSON_BYTES);
                 assert_eq!(
                     routed
