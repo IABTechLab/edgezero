@@ -4,6 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use edgezero_adapter::cli_support::{ManifestLock, atomically_replace_file};
 use edgezero_adapter::env_file::{
     EDGEZERO_PROVISION_HEADER, append_lines_dedup_with_header, preserved_name_conflicts,
 };
@@ -158,23 +159,6 @@ fn item_kind(item: &toml_edit::Item) -> &'static str {
     }
 }
 
-/// Insert OR update the `[[kv_namespaces]]` entry for `binding`,
-/// rewriting `id` if the binding already exists (e.g. provision
-/// is replacing a `local-dev-placeholder`). Used by provision so
-/// re-running on a scaffolded wrangler.toml replaces the placeholder
-/// with the real id instead of silently skipping.
-///
-/// The `id` value is updated IN PLACE, preserving its decor (a
-/// trailing inline comment such as `id = "old"  # note` survives the
-/// rewrite) per the spec's byte-preserving merge contract. Sibling
-/// fields under the same `[[kv_namespaces]]` table are untouched.
-///
-/// Concurrency: provision is NOT safe to run concurrently against
-/// the same `wrangler.toml`. Two concurrent runs may both miss the
-/// idempotency check, both call `wrangler kv namespace create`
-/// remotely, then race the file write -- the loser's namespace
-/// becomes an orphan in the Cloudflare account. `EdgeZero` does not
-/// take a lockfile; operators must serialise provision themselves.
 /// Set `table[key] = new` while PRESERVING the existing value's decor
 /// (a trailing inline comment on the line survives). `Table::insert`
 /// replaces the whole `Item`, dropping that decor; for an in-place
@@ -190,6 +174,23 @@ fn set_str_preserving_decor(table: &mut toml_edit::Table, key: &str, new: &str) 
     }
 }
 
+/// Insert OR update the `[[kv_namespaces]]` entry for `binding`,
+/// rewriting `id` if the binding already exists (e.g. provision
+/// is replacing a `local-dev-placeholder`). Used by provision so
+/// re-running on a scaffolded wrangler.toml replaces the placeholder
+/// with the real id instead of silently skipping.
+///
+/// The `id` value is updated IN PLACE, preserving its decor (a
+/// trailing inline comment such as `id = "old"  # note` survives the
+/// rewrite) per the spec's byte-preserving merge contract. Sibling
+/// fields under the same `[[kv_namespaces]]` table are untouched.
+///
+/// Concurrency: `path` is a [`ManifestLock::target`] and the caller
+/// holds that lock. Cloud provision takes it before the idempotency
+/// check and keeps it across `wrangler kv namespace create`, so a
+/// concurrent run waits, then sees the recorded id instead of creating
+/// a duplicate namespace. The lock covers this one file: runs from other
+/// checkouts can still each create one.
 pub(super) fn upsert_kv_namespace(path: &Path, binding: &str, id: &str) -> Result<(), String> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
@@ -235,9 +236,7 @@ pub(super) fn upsert_kv_namespace(path: &Path, binding: &str, id: &str) -> Resul
         arr_of_tables.push(new_table);
     }
 
-    fs::write(path, doc.to_string())
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
-    Ok(())
+    atomically_replace_file(path, &raw, &doc.to_string())
 }
 
 // Wrangler accepts both arrays of tables and arrays of inline tables.
@@ -455,26 +454,31 @@ fn upsert_record_durable_object_in_doc(
     Ok(())
 }
 
-pub(super) fn read_wrangler(wrangler_path: &Path) -> Result<toml_edit::DocumentMut, String> {
+/// Read `wrangler.toml`, returning its raw text (what
+/// [`atomically_replace_file`] compares against) and the parsed document.
+pub(super) fn read_wrangler(
+    wrangler_path: &Path,
+) -> Result<(String, toml_edit::DocumentMut), String> {
     let raw = fs::read_to_string(wrangler_path)
         .map_err(|err| format!("failed to read {}: {err}", wrangler_path.display()))?;
-    raw.parse().map_err(|_err| {
+    let doc = raw.parse().map_err(|_err| {
         format!(
             "failed to parse {} (parse details redacted)",
             wrangler_path.display()
         )
-    })
+    })?;
+    Ok((raw, doc))
 }
 
+/// As with [`upsert_kv_namespace`], the caller holds the manifest lock.
 pub(super) fn upsert_record_durable_object_file(
     wrangler_path: &Path,
     stores: &ProvisionStores<'_>,
 ) -> Result<(), String> {
     // Re-read after cloud provision has written any newly created config bindings.
-    let mut doc = read_wrangler(wrangler_path)?;
+    let (raw, mut doc) = read_wrangler(wrangler_path)?;
     upsert_record_durable_object_in_doc(&mut doc, wrangler_path, stores)?;
-    fs::write(wrangler_path, doc.to_string())
-        .map_err(|err| format!("failed to write {}: {err}", wrangler_path.display()))
+    atomically_replace_file(wrangler_path, &raw, &doc.to_string())
 }
 
 /// Local-mode provision arm: rewrite `[[kv_namespaces]]` entries in
@@ -525,13 +529,18 @@ pub(super) fn provision(
             wrangler_path.display()
         ));
     }
-    let mut doc = read_wrangler(&wrangler_path)?;
+    let lock = (!dry_run)
+        .then(|| ManifestLock::acquire(&wrangler_path))
+        .transpose()?;
+    let target = lock
+        .as_ref()
+        .map_or(wrangler_path.as_path(), ManifestLock::target);
+    let (raw, mut doc) = read_wrangler(target)?;
     let mut status_lines =
         provision_local_wrangler_entries(&mut doc, &wrangler_path, stores, deployed)?;
 
     if !dry_run {
-        fs::write(&wrangler_path, doc.to_string())
-            .map_err(|err| format!("failed to write {}: {err}", wrangler_path.display()))?;
+        atomically_replace_file(target, &raw, &doc.to_string())?;
     }
 
     // `.dev.vars` lives NEXT TO the resolved wrangler.toml so
@@ -766,6 +775,9 @@ mod tests {
     use edgezero_core::test_env::PathPrepend;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     const TEST_KV_ID: &str = "sessions";
@@ -843,6 +855,55 @@ mod tests {
         let mut state = AdapterDeployedState::default();
         state.sub_tables.insert("kv_namespaces".to_owned(), kv);
         state
+    }
+
+    /// Provision must take the manifest lock before it reads, so an edit another
+    /// writer lands while holding the lock survives.
+    #[test]
+    fn local_provision_waits_for_manifest_lock_before_reading() {
+        let dir = tempdir().unwrap();
+        let path = write_wrangler(dir.path(), "name = \"demo\"\n");
+        let guard = ManifestLock::acquire(&path).unwrap();
+        let root = dir.path().to_owned();
+        let (send, receive) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let config = ResolvedStoreId::from_logicals(&[TEST_CONFIG_ID]);
+            let stores = ProvisionStores {
+                config: &config,
+                kv: &[],
+                secrets: &[],
+            };
+            let result = provision(&root, Some("wrangler.toml"), &stores, None, false);
+            let _sent = send.send(());
+            result
+        });
+        let early = receive.recv_timeout(Duration::from_millis(200));
+        atomically_replace_file(
+            guard.target(),
+            "name = \"demo\"\n",
+            "name = \"demo\"\nmain = \"sibling\"\n",
+        )
+        .unwrap();
+        drop(guard);
+        worker.join().unwrap().unwrap();
+        assert!(early.is_err(), "provision bypassed the manifest lock");
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains("main = \"sibling\""), "{after}");
+        assert!(after.contains(TEST_CONFIG_ID), "{after}");
+    }
+
+    #[test]
+    fn local_provision_dry_run_creates_no_files() {
+        let dir = tempdir().unwrap();
+        write_wrangler(dir.path(), "name = \"demo\"\n");
+        let config = ResolvedStoreId::from_logicals(&[TEST_CONFIG_ID]);
+        let stores = ProvisionStores {
+            config: &config,
+            kv: &[],
+            secrets: &[],
+        };
+        provision(dir.path(), Some("wrangler.toml"), &stores, None, true).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     // ---------- read_namespace_id ----------

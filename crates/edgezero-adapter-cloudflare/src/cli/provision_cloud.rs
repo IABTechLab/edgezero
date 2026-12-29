@@ -3,6 +3,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
+use edgezero_adapter::cli_support::ManifestLock;
 use edgezero_adapter::registry::{
     AdapterDeployedState, ProvisionAction, ProvisionEntry, ProvisionOutcome, ProvisionStores,
     ResolvedStoreId, StoreKind,
@@ -15,6 +16,14 @@ use super::provision_local::{
     prepare_application_kv, read_namespace_id, read_wrangler, upsert_kv_namespace,
     upsert_record_durable_object_file,
 };
+
+/// `wrangler.toml` as the operator named it (`path`, for messages and `wrangler
+/// --config`) and the locked real file behind it (`target`, for reads and writes).
+#[derive(Clone, Copy)]
+struct WranglerManifest<'path> {
+    path: &'path Path,
+    target: &'path Path,
+}
 
 /// Cloud-mode `provision` arm: shells out to `wrangler kv namespace
 /// create <binding>` for each config store that isn't
@@ -55,6 +64,19 @@ pub(super) fn provision(
         ));
     }
 
+    // Held from the idempotency checks through `wrangler kv namespace create`
+    // to the last writeback, so a concurrent provision cannot also miss the
+    // check and orphan a duplicate namespace.
+    let lock = (!dry_run)
+        .then(|| ManifestLock::acquire(&wrangler_path))
+        .transpose()?;
+    let manifest = WranglerManifest {
+        path: &wrangler_path,
+        target: lock
+            .as_ref()
+            .map_or(wrangler_path.as_path(), ManifestLock::target),
+    };
+
     // Track logical -> namespace_id for freshly-created namespaces
     // so the CLI's writeback can persist them under
     // `[adapters.cloudflare.deployed].kv_namespaces.<logical>`.
@@ -72,7 +94,7 @@ pub(super) fn provision(
     // and only then a later store's knowable-up-front conflict aborts the
     // run, orphaning the freshly-created namespace. All checks are pure
     // local reads, so a bad manifest fails before any account mutation.
-    let mut doc = read_wrangler(&wrangler_path)?;
+    let (_, mut doc) = read_wrangler(manifest.target)?;
     let original = doc.to_string();
     let mut entries: Vec<_> = prepare_application_kv(&mut doc, &wrangler_path, stores, deployed)?
         .into_iter()
@@ -80,14 +102,14 @@ pub(super) fn provision(
         .collect();
     let kv_pending = doc.to_string() != original;
     for store in stores.config {
-        preflight_one_kv_store(store, &wrangler_path, deployed)?;
+        preflight_one_kv_store(store, manifest, deployed)?;
     }
     let mut pending_error: Option<String> = None;
     for store in stores.config {
         if let Err(err) = provision_one_kv_store(
             store,
             StoreKind::Config,
-            &wrangler_path,
+            manifest,
             deployed,
             dry_run,
             &mut created_kv_ns,
@@ -104,7 +126,7 @@ pub(super) fn provision(
     }
     if pending_error.is_none()
         && let Err(err) =
-            provision_application_kv(stores, &wrangler_path, kv_pending, dry_run, &mut entries)
+            provision_application_kv(stores, manifest, kv_pending, dry_run, &mut entries)
     {
         pending_error = Some(err);
     }
@@ -146,7 +168,7 @@ pub(super) fn provision(
 /// migration, so `pending` (either is missing from the manifest) applies to all.
 fn provision_application_kv(
     stores: &ProvisionStores<'_>,
-    wrangler_path: &Path,
+    manifest: WranglerManifest<'_>,
     pending: bool,
     dry_run: bool,
     out: &mut Vec<ProvisionEntry>,
@@ -155,14 +177,14 @@ fn provision_application_kv(
         (false, _) => (ProvisionAction::AlreadyPresent, "already present in"),
         (true, true) => (ProvisionAction::WouldCreate, "would be added to"),
         (true, false) => {
-            upsert_record_durable_object_file(wrangler_path, stores)?;
+            upsert_record_durable_object_file(manifest.target, stores)?;
             (ProvisionAction::Created, "added to")
         }
     };
     for store in stores.kv {
         out.push(ProvisionEntry::for_store(action, StoreKind::Kv, store, format!(
             "cloudflare KV `{}` (logical id `{}`): durable object binding `{SHARD_BINDING}` and SQLite migration for `{RECORD_SHARD_CLASS_NAME}` {status} {}",
-            store.platform, store.logical, wrangler_path.display()
+            store.platform, store.logical, manifest.path.display()
         )));
     }
     Ok(())
@@ -176,7 +198,7 @@ fn provision_application_kv(
 fn provision_one_kv_store(
     store: &ResolvedStoreId,
     kind: StoreKind,
-    wrangler_path: &Path,
+    manifest: WranglerManifest<'_>,
     deployed: Option<&AdapterDeployedState>,
     dry_run: bool,
     created_kv_ns: &mut BTreeMap<String, String>,
@@ -224,7 +246,7 @@ fn provision_one_kv_store(
     // committed id conflict and surface the local real id (if any). The
     // caller preflights this for EVERY store before the first `wrangler`
     // call, so a knowable conflict aborts before any remote mutation.
-    let existing = reconcile_kv_namespace_id(store, wrangler_path, deployed)?;
+    let existing = reconcile_kv_namespace_id(store, manifest, deployed)?;
     if let Some(existing_id) = existing {
         match tracked_id {
             // Local matches the committed id: already the team's
@@ -245,7 +267,7 @@ fn provision_one_kv_store(
             None => {
                 out.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, kind, store, format!(
                     "binding `{binding}` (logical id `{logical}`) has a local namespace id (id={existing_id} in {}) but no tracked id; NOT promoting an unverified gitignored id. If it is correct, set `[adapters.cloudflare.deployed].kv_namespaces.{logical}` in edgezero.toml by hand; to recreate, delete the [[kv_namespaces]] entry for binding `{binding}` and re-run provision.",
-                    wrangler_path.display()
+                    manifest.path.display()
                 )));
             }
         }
@@ -266,20 +288,20 @@ fn provision_one_kv_store(
                 "tracked KV namespace id `{tracked}` for binding `{binding}` (logical id `{logical}`) is not a valid Cloudflare namespace id (32-char lowercase hex). Fix or remove `[adapters.cloudflare.deployed].kv_namespaces.{logical}` in edgezero.toml; delete it to recreate the namespace on the next provision."
             ));
         }
-        check_kv_namespaces_writeback_shape(wrangler_path)?;
+        check_kv_namespaces_writeback_shape(manifest.target)?;
         // The namespace already exists (the team tracks its id), so a
         // restore reports `AlreadyPresent`: nothing is or would be created.
         if dry_run {
             out.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, kind, store, format!(
                 "would restore tracked namespace id {tracked} for binding `{binding}` (logical id `{logical}`) into {}; no new namespace created",
-                wrangler_path.display()
+                manifest.path.display()
             )));
             return Ok(());
         }
-        upsert_kv_namespace(wrangler_path, binding, tracked)?;
+        upsert_kv_namespace(manifest.target, binding, tracked)?;
         out.push(ProvisionEntry::for_store(ProvisionAction::AlreadyPresent, kind, store, format!(
             "restored tracked KV namespace id {tracked} for binding `{binding}` (logical id `{logical}`) into {}; no new namespace created",
-            wrangler_path.display()
+            manifest.path.display()
         )));
         created_kv_ns.insert(logical.clone(), tracked.clone());
         return Ok(());
@@ -299,15 +321,15 @@ fn provision_one_kv_store(
     //
     // Refuse early so the operator fixes the manifest shape
     // BEFORE any account-side mutation.
-    check_kv_namespaces_writeback_shape(wrangler_path)?;
+    check_kv_namespaces_writeback_shape(manifest.target)?;
     if dry_run {
         out.push(ProvisionEntry::for_store(ProvisionAction::WouldCreate, kind, store, format!(
             "would run `wrangler kv namespace create {binding}` and append [[kv_namespaces]] binding = \"{binding}\" to {} (logical id `{logical}`)",
-            wrangler_path.display()
+            manifest.path.display()
         )));
         return Ok(());
     }
-    let namespace_id = create_kv_namespace(binding, wrangler_path)?;
+    let namespace_id = create_kv_namespace(binding, manifest.path)?;
     // Record under the LOGICAL id (not the platform binding) BEFORE the
     // writeback. Teammates' `provision --local` re-resolves logical ->
     // platform via THEIR env overlay and reads the namespace id back via
@@ -317,10 +339,15 @@ fn provision_one_kv_store(
     // durable id, so the caller can persist it into tracked deployed
     // state instead of orphaning the namespace on Cloudflare.
     created_kv_ns.insert(logical.clone(), namespace_id.clone());
-    upsert_kv_namespace(wrangler_path, binding, &namespace_id)?;
+    upsert_kv_namespace(manifest.target, binding, &namespace_id).map_err(|err| {
+        format!(
+            "created KV namespace `{binding}` (logical id `{logical}`, namespace id={namespace_id}) but could not record it in {}: {err}",
+            manifest.path.display()
+        )
+    })?;
     out.push(ProvisionEntry::for_store(ProvisionAction::Created, kind, store, format!(
         "created KV namespace `{binding}` (logical id `{logical}`, namespace id={namespace_id}); written to {}",
-        wrangler_path.display()
+        manifest.path.display()
     )));
     Ok(())
 }
@@ -334,7 +361,7 @@ fn provision_one_kv_store(
 /// mutation runs.
 fn reconcile_kv_namespace_id(
     store: &ResolvedStoreId,
-    wrangler_path: &Path,
+    manifest: WranglerManifest<'_>,
     deployed: Option<&AdapterDeployedState>,
 ) -> Result<Option<String>, String> {
     let logical = &store.logical;
@@ -342,7 +369,7 @@ fn reconcile_kv_namespace_id(
     let tracked_id = deployed
         .and_then(|state| state.sub_tables.get("kv_namespaces"))
         .and_then(|namespaces| namespaces.get(logical.as_str()));
-    let existing = existing_real_namespace_id(wrangler_path, binding)?;
+    let existing = existing_real_namespace_id(manifest.target, binding)?;
     if let (Some(existing_id), Some(tracked)) = (&existing, tracked_id) {
         // Local disagrees with the committed id: the gitignored file is
         // stale or hand-edited. Refuse rather than let the writeback
@@ -355,7 +382,7 @@ fn reconcile_kv_namespace_id(
                  committed id with it. Resolve by hand: delete the stale [[kv_namespaces]] entry for \
                  binding `{binding}` (the committed id is restored on the next run), or update the \
                  tracked value in edgezero.toml.",
-                wrangler_path.display()
+                manifest.path.display()
             ));
         }
     }
@@ -369,15 +396,15 @@ fn reconcile_kv_namespace_id(
 /// any earlier store has mutated remote account state.
 fn preflight_one_kv_store(
     store: &ResolvedStoreId,
-    wrangler_path: &Path,
+    manifest: WranglerManifest<'_>,
     deployed: Option<&AdapterDeployedState>,
 ) -> Result<(), String> {
     // A present local real id means a skip (no writeback); reconcile still
     // catches the local/tracked conflict. An absent id means either the
     // restore or the create path runs, and both write back -- so the shape
     // must be valid up front.
-    if reconcile_kv_namespace_id(store, wrangler_path, deployed)?.is_none() {
-        check_kv_namespaces_writeback_shape(wrangler_path)?;
+    if reconcile_kv_namespace_id(store, manifest, deployed)?.is_none() {
+        check_kv_namespaces_writeback_shape(manifest.target)?;
     }
     Ok(())
 }
@@ -562,6 +589,12 @@ mod tests {
     use edgezero_core::test_env::PathPrepend;
     use std::fs;
     use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::sync::mpsc;
+    #[cfg(unix)]
+    use std::thread;
+    #[cfg(unix)]
+    use std::time::Duration;
     use tempfile::tempdir;
 
     const TEST_KV_ID: &str = "sessions";
@@ -786,6 +819,11 @@ id = "00112233445566778899aabbccddeeff"
         // Manifest untouched.
         let after = fs::read_to_string(dir.path().join("wrangler.toml")).expect("read");
         assert_eq!(after, "name = \"demo\"\n", "dry-run mutated wrangler.toml");
+        assert_eq!(
+            fs::read_dir(dir.path()).expect("read_dir").count(),
+            1,
+            "dry-run created a file"
+        );
     }
 
     #[test]
@@ -1027,6 +1065,81 @@ id = "00112233445566778899aabbccddeeff"
                 && err.contains("conflict"),
             "error must name both ids: {err}"
         );
+    }
+
+    /// The lock covers the idempotency check too: a provision that waited out
+    /// another one must see its namespace instead of creating a duplicate.
+    #[cfg(unix)]
+    #[test]
+    fn cloud_provision_waits_for_manifest_lock_before_idempotency_check() {
+        let _guard = path_mutation_guard().lock().expect("path guard");
+        let shim = fake_wrangler_returning("", "wrangler must not be called", 42);
+        let _path = PathPrepend::new(shim.path());
+        let dir = tempdir().unwrap();
+        let path = write_wrangler(dir.path(), "name = \"demo\"\n");
+        let lock = ManifestLock::acquire(&path).unwrap();
+        let root = dir.path().to_owned();
+        let (send, receive) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let config = ResolvedStoreId::from_logicals(&[TEST_CONFIG_ID]);
+            let stores = ProvisionStores {
+                config: &config,
+                kv: &[],
+                secrets: &[],
+            };
+            let result = provision(&root, Some("wrangler.toml"), &stores, None, false);
+            let _sent = send.send(());
+            result
+        });
+        let early = receive.recv_timeout(Duration::from_millis(200));
+        upsert_kv_namespace(
+            lock.target(),
+            TEST_CONFIG_ID,
+            "00112233445566778899aabbccddeeff",
+        )
+        .unwrap();
+        drop(lock);
+        let outcome = worker.join().unwrap().unwrap();
+        assert!(early.is_err(), "provision bypassed the manifest lock");
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(
+            outcome.status_lines()[0].contains("00112233445566778899aabbccddeeff"),
+            "{outcome:?}"
+        );
+    }
+
+    /// Once the namespace exists remotely, a failed manifest write must name it.
+    #[cfg(unix)]
+    #[test]
+    fn cloud_provision_write_error_names_the_created_namespace() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = path_mutation_guard().lock().expect("path guard");
+        let shim = tempdir().unwrap();
+        let script = shim.path().join("wrangler");
+        // `$6` is the `--config` value; the extra hard link makes the replace refuse.
+        fs::write(
+            &script,
+            "#!/bin/sh\nln \"$6\" \"$6.link\"\nprintf '[[kv_namespaces]]\\nid = \"00112233445566778899aabbccddeeff\"\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = PathPrepend::new(shim.path());
+        let dir = tempdir().unwrap();
+        let path = write_wrangler(dir.path(), "name = \"demo\"\n");
+        let config = ResolvedStoreId::from_logicals(&[TEST_CONFIG_ID]);
+        let stores = ProvisionStores {
+            config: &config,
+            kv: &[],
+            secrets: &[],
+        };
+        let outcome = provision(dir.path(), Some("wrangler.toml"), &stores, None, false).unwrap();
+        let error = outcome.error.expect("the write must fail");
+        assert!(error.contains("hard link"), "{error}");
+        assert!(
+            error.contains("00112233445566778899aabbccddeeff"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "name = \"demo\"\n");
     }
 
     /// A conflict on a LATER store must abort the whole run in the
