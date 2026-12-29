@@ -157,9 +157,11 @@ pub struct TypedConfigSourceContext<'context> {
     pub strict: bool,
 }
 
-/// The effective typed value that this command will validate and serialize.
+/// The effective typed value, after the built-in checks.
+///
+/// Diff and push serialize this same value.
 pub struct TypedConfigCommandContext<'context, C> {
-    /// Overlay-applied value, borrowed without rebuilding or reopening source.
+    /// Effective value, with the environment overlay applied unless `source.no_env` is set.
     pub config: &'context C,
     /// Exact source and resolved command metadata.
     pub source: TypedConfigSourceContext<'context>,

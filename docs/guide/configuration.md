@@ -477,13 +477,6 @@ use edgezero_cli::{TypedConfigCommandContext, TypedConfigHooks, TypedConfigSourc
 struct DeployRules;
 
 impl TypedConfigHooks<MyAppConfig> for DeployRules {
-    fn validate_source(&self, source: &TypedConfigSourceContext<'_>) -> Result<(), String> {
-        if source.raw_bytes.len() > 64 * 1024 {
-            return Err("the app config must not exceed 64 KiB".to_owned());
-        }
-        Ok(())
-    }
-
     fn validate_command(
         &self,
         context: &TypedConfigCommandContext<'_, MyAppConfig>,
@@ -491,6 +484,13 @@ impl TypedConfigHooks<MyAppConfig> for DeployRules {
         let on_fastly = context.source.adapters.iter().any(|name| name == "fastly");
         if on_fastly && context.config.service.timeout_ms > 15_000 {
             return Err("service.timeout_ms must not exceed 15000 on Fastly".to_owned());
+        }
+        Ok(())
+    }
+
+    fn validate_source(&self, source: &TypedConfigSourceContext<'_>) -> Result<(), String> {
+        if source.raw_bytes.len() > 64 * 1024 {
+            return Err("the app config must not exceed 64 KiB".to_owned());
         }
         Ok(())
     }
@@ -515,14 +515,16 @@ that is diffed or pushed, even if the file changes in the meantime.
 
 - **Keep secrets out of hook errors.** The CLI prints the returned text as is, after
   `application source validation failed:` or `application command validation failed:`. With
-  `--format json` it is also the envelope's error message. The redaction described above
-  does not apply to it, so never include source text, config values, or secret key names.
+  `config validate --format json` it is also the envelope's error message. The redaction
+  described above does not apply to it, so never include source text, config values, or
+  secret key names.
 - `#[secret]` fields still hold key names. Hooks must not resolve secrets, reopen the
-  file, or write anything. Don't print to stdout either: under `--format json` it carries
-  the envelope.
+  file, or write anything. Don't print to stdout either: `config validate --format json`
+  writes its envelope there, and `config diff` writes the diff.
 - For validate, `adapters` is the list your CLI passes in, and may be empty. EdgeZero still
-  checks every declared adapter. For push and diff, it is the one selected adapter by its
-  registered name, such as `fastly`, whatever case the operator typed.
+  checks every declared adapter that is compiled into the CLI. For push and diff, it is the
+  one selected adapter by its registered name, such as `fastly`, whatever case the operator
+  typed.
 - `config validate --adapter axum --store-bindings <path>` does not read the app config, so
   it runs neither hook.
 - The last argument of the push function is the optional

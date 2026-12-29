@@ -482,8 +482,9 @@ settings, and request records.
   checks. See [Application validation hooks](docs/guide/configuration.md#application-validation-hooks).
 - Typed validate, push and diff now read the app-config file once. Replacing the file while a
   command runs can no longer publish or diff a config other than the one validated.
-- `config push` and `config diff` report an undeclared adapter or an unsafe adapter path before
-  problems in the app-config file. `config push` does the same for an unknown `--store`.
+- `config push` and `config diff` now check the selected adapter and its paths before reading the
+  app-config file. `config push` also resolves the config store and key first. Errors from those
+  checks are reported before problems in the file.
 - `edgezero_core::app_config` adds `read_app_config_source` and
   `parse_app_config_raw_with_options`, the read and parse halves of
   `load_app_config_raw_with_options`.
