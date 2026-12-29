@@ -15,21 +15,21 @@ if linked && [[ "${usage_allow_linked:-false}" != true ]]; then
   die "edgezero:link is active; run edgezero:unlink, or pass --allow-linked"
 fi
 
-if [[ "$EDGEZERO_APP_CLI" == "$EDGEZERO_CLI" ]]; then
-  echo "edgezero: config diff skipped; set EDGEZERO_APP_CLI to your app's CLI to enable it" >&2
+if [[ "$EDGEZERO__TASKS__APP_CLI" == "$EDGEZERO__TASKS__CLI" ]]; then
+  echo "edgezero: config diff skipped; set EDGEZERO__TASKS__APP_CLI to your app's CLI to enable it" >&2
 else
   # The exit code decides, never the output, which contains config values:
   # 0 no changes, 1 changes, anything else could not compare.
   status=0
-  diff_out="$("$EDGEZERO_APP_CLI" config diff --adapter "$adapter" --exit-code 2>&1)" || status=$?
+  diff_out="$("$EDGEZERO__TASKS__APP_CLI" config diff --adapter "$adapter" --exit-code 2>&1)" || status=$?
   [[ $status -le 1 ]] || die "config diff failed: $diff_out"
   if [[ $status -eq 1 ]]; then
     printf '%s\n' "$diff_out"
     if [[ "${usage_yes:-false}" == true ]]; then
       :
     elif [[ "${CI:-}" == true ]]; then
-      [[ "${EDGEZERO_DEPLOY_APPROVED:-}" == 1 ]] ||
-        die "config changes need EDGEZERO_DEPLOY_APPROVED=1 in CI"
+      [[ "${EDGEZERO__TASKS__DEPLOY_APPROVED:-}" == 1 ]] ||
+        die "config changes need EDGEZERO__TASKS__DEPLOY_APPROVED=1 in CI"
     else
       read -r -p "Deploy with these config changes? [y/N] " answer || true
       [[ "$answer" == [yY]* ]] || die "deploy cancelled"

@@ -17,11 +17,11 @@ current="$(sed -nE 's/.*tag *= *"([^"]+)".*/\1/p' <<<"$line")"
 
 target="${usage_tag:-}"
 if [[ -z "$target" ]]; then
-  latest=("$EDGEZERO_CLI" tools latest --remote "$remote")
+  latest=("$EDGEZERO__TASKS__CLI" tools latest --remote "$remote")
   [[ "${usage_pre:-false}" == true ]] && latest+=(--pre)
   target="$("${latest[@]}")"
   # Never move backwards, such as from a pre-release to an older stable tag.
-  if [[ "$("$EDGEZERO_CLI" tools latest --pre "$target" "$current")" == "$current" ]]; then
+  if [[ "$("$EDGEZERO__TASKS__CLI" tools latest --pre "$target" "$current")" == "$current" ]]; then
     target="$current"
   fi
 fi
@@ -43,7 +43,7 @@ printf '%s\n' "$new" >Cargo.toml
 cargo update --workspace
 mise install
 # This task's PATH still has the previous CLI; mise exec finds the new one.
-mise exec -- "$EDGEZERO_CLI" tools sync
+mise exec -- "$EDGEZERO__TASKS__CLI" tools sync
 mise run edgezero:check
 echo "edgezero: changelog: ${remote%.git}/blob/$target/CHANGELOG.md"
 git status --short

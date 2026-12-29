@@ -40,7 +40,7 @@ Revision 16 records the implementation (Phases 1 to 10 on the
 - `edgezero:preflight` has no lock check: `.<adapter>.toml.edgezero-lock` is an
   empty file that serializes writers, with nothing to compare. Its config diff
   goes by the app CLI's `config diff --exit-code` status and is skipped, with a
-  message, when `EDGEZERO_APP_CLI` is not set.
+  message, when `EDGEZERO__TASKS__APP_CLI` is not set.
 - `tools sync --with-mise` also sets `experimental = true` in the app's
   `mise.toml`. mise 2026.12.9 skips a `git::` task include without it.
 - `.git-blame-ignore-revs` is not committed. Pull requests are squash-merged, so
@@ -660,7 +660,7 @@ with `usage` specs, so they need no generation step:
   lists `[adapters.*]` from `edgezero.toml`, and a task given an adapter the
   manifest doesn't declare fails with the declared list.
 - **Which CLI:** tasks that need the app's typed config (`config-push`,
-  preflight's diff) call `$EDGEZERO_APP_CLI`, set in the app's `[env]`
+  preflight's diff) call `$EDGEZERO__TASKS__APP_CLI`, set in the app's `[env]`
   (`ts` for trusted-server). Everything else calls the bundled `edgezero`.
 - **App tasks win:** a task with the same name in the app's own config takes
   precedence. trusted-server keeps `test-build-digest`, `clippy-codegen`,
@@ -674,14 +674,14 @@ changed:
 - **Sources:** `edgezero.toml`, the typed `<name>.toml`, the adapter
   manifests (`fastly.toml`, `wrangler.toml`, `spin.toml`, `axum.toml`),
   `.tool-versions`, `rust-toolchain.toml`, `Cargo.toml`, plus
-  `$EDGEZERO_TRACK`: extra globs the app lists in its `[env]` as a
+  `$EDGEZERO__TASKS__TRACK`: extra globs the app lists in its `[env]` as a
   comma-separated value.
 - **Output:** `outputs = { auto = true }`. mise keeps the stamp, so nothing
   is written into the app's tree.
 - **Runs:**
   - `edgezero config validate`.
   - `edgezero tools check`.
-  - Any commands in `$EDGEZERO_CHECK_EXTRA` (the app's own validators).
+  - Any commands in `$EDGEZERO__TASKS__CHECK_EXTRA` (the app's own validators).
 - **Who depends on it:** `build`, `serve`, `deploy`, `provision` and
   `config-push`.
 
@@ -779,9 +779,9 @@ mise loads `mise.<env>.toml` when `MISE_ENV=<env>` is set.
 runs, in order:
 
 1. `edgezero:check`.
-2. `$EDGEZERO_APP_CLI config diff --adapter <id>` against the live store,
+2. `$EDGEZERO__TASKS__APP_CLI config diff --adapter <id>` against the live store,
    with credentials masked. If anything changed, the `confirm` prompt runs,
-   unless `--yes` is passed or `CI=true` with `EDGEZERO_DEPLOY_APPROVED=1`.
+   unless `--yes` is passed or `CI=true` with `EDGEZERO__TASKS__DEPLOY_APPROVED=1`.
 3. A check that the adapter's `.<adapter>.toml.edgezero-lock` matches the
    manifest.
 4. Printing the target: service, account, environment.

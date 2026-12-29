@@ -82,7 +82,7 @@ experimental: without the setting, it prints a warning and lists no
 | `edgezero:build <adapter>`                | `edgezero build`, after `edgezero:check`                                      |
 | `edgezero:serve <adapter>`                | `edgezero serve`, after `edgezero:check`                                      |
 | `edgezero:provision <adapter>`            | `edgezero provision`, after `edgezero:check`                                  |
-| `edgezero:config-push <adapter>`          | `$EDGEZERO_APP_CLI config push`, after `edgezero:check`                       |
+| `edgezero:config-push <adapter>`          | `$EDGEZERO__TASKS__APP_CLI config push`, after `edgezero:check`               |
 | `edgezero:deploy <adapter>`               | `edgezero deploy`, after `edgezero:preflight`                                 |
 | `edgezero:preflight <adapter>`            | link check, config diff with confirmation, target                             |
 | `edgezero:check`                          | `config validate`, `tools check`, `tools check --ci`, your extras             |
@@ -94,23 +94,26 @@ same name in your own `mise.toml` takes precedence.
 
 Settings, in your `[env]`:
 
-| Variable               | Default         | Use                                                        |
-| ---------------------- | --------------- | ---------------------------------------------------------- |
-| `EDGEZERO_CLI`         | `edgezero`      | the `edgezero` binary the tasks run                        |
-| `EDGEZERO_APP_CLI`     | `$EDGEZERO_CLI` | your app's CLI, for `config push` and `config diff`        |
-| `EDGEZERO_MANIFEST`    | `edgezero.toml` | the manifest the tasks read the adapters from              |
-| `EDGEZERO_TRACK`       |                 | extra comma-separated files `edgezero:check` watches       |
-| `EDGEZERO_CHECK_EXTRA` |                 | a command `edgezero:check` also runs (your own validators) |
+| Variable                       | Default                 | Use                                                        |
+| ------------------------------ | ----------------------- | ---------------------------------------------------------- |
+| `EDGEZERO__TASKS__CLI`         | `edgezero`              | the `edgezero` binary the tasks run                        |
+| `EDGEZERO__TASKS__APP_CLI`     | `$EDGEZERO__TASKS__CLI` | your app's CLI, for `config push` and `config diff`        |
+| `EDGEZERO_MANIFEST`            | `edgezero.toml`         | the manifest the tasks read the adapters from              |
+| `EDGEZERO__TASKS__TRACK`       |                         | extra comma-separated files `edgezero:check` watches       |
+| `EDGEZERO__TASKS__CHECK_EXTRA` |                         | a command `edgezero:check` also runs (your own validators) |
+
+The tasks remove the `EDGEZERO__TASKS__*` settings before they build, serve,
+provision, push config or deploy, so your app never sees them.
 
 `edgezero:check` is skipped when none of its tracked files changed.
 
 The bundled `edgezero` can't push or diff an app's typed config, so without
-`EDGEZERO_APP_CLI`, `edgezero:config-push` fails and `edgezero:preflight` skips
-the config diff and says so. Preflight runs
-`$EDGEZERO_APP_CLI config diff --adapter <adapter> --exit-code` and reads only
-the exit code: `0` is no changes, `1` is changes to confirm, and anything else
-stops the deploy. The CLI `edgezero new` generates already works this way. In CI
-(`CI=true`), changes need `--yes` or `EDGEZERO_DEPLOY_APPROVED=1`.
+`EDGEZERO__TASKS__APP_CLI`, `edgezero:config-push` fails and
+`edgezero:preflight` skips the config diff and says so. Preflight runs
+`$EDGEZERO__TASKS__APP_CLI config diff --adapter <adapter> --exit-code` and
+reads only the exit code: `0` is no changes, `1` is changes to confirm, and
+anything else stops the deploy. The CLI `edgezero new` generates already works this way. In CI
+(`CI=true`), changes need `--yes` or `EDGEZERO__TASKS__DEPLOY_APPROVED=1`.
 
 `edgezero:upgrade` without a tag never moves to an older version. Name the tag
 to do that.
@@ -162,11 +165,11 @@ mise run edgezero:unlink
 The include follows the path dependency, so the tools and tasks come from the
 local checkout too. The bundled CLI doesn't: mise can't build a `cargo:` tool from
 a path, so while you're linked it comes from EdgeZero's `main`. To use the
-checkout's own CLI, build it and point `EDGEZERO_CLI` at the binary:
+checkout's own CLI, build it and point `EDGEZERO__TASKS__CLI` at the binary:
 
 ```sh
 cargo build --manifest-path ../edgezero/Cargo.toml -p edgezero-cli
-export EDGEZERO_CLI="$PWD/../edgezero/target/debug/edgezero"
+export EDGEZERO__TASKS__CLI="$PWD/../edgezero/target/debug/edgezero"
 ```
 
 `edgezero:preflight` refuses to deploy while you're linked, unless you pass
@@ -202,7 +205,7 @@ trusted-server depends on EdgeZero at `tag = "v1.0.0"` in
 3. Keep trusted-server's own tools (`awscli`, `terraform`, `wrangler`) in its
    `mise.toml`. Delete its `spin` alias comment: the include maps `spin`.
 4. Add `idiomatic_version_file_enable_tools = ["rust"]` under `[settings]`.
-5. Set `EDGEZERO_APP_CLI = "ts"` in `[env]`. `ts config diff` must follow the
+5. Set `EDGEZERO__TASKS__APP_CLI = "ts"` in `[env]`. `ts config diff` must follow the
    [exit codes](#shared-tasks) preflight reads.
 6. Keep the tasks that only it has, such as `test-build-digest` and
    `install-cli`. Replace the build, serve and deploy tasks with

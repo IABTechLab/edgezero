@@ -4,8 +4,8 @@
 # tools, so no GNU-only sed or awk, and no bare expansion of an empty array.
 
 # The CLI that owns the app's typed config (config push/diff), or the bundled one.
-EDGEZERO_CLI="${EDGEZERO_CLI:-edgezero}"
-EDGEZERO_APP_CLI="${EDGEZERO_APP_CLI:-$EDGEZERO_CLI}"
+EDGEZERO__TASKS__CLI="${EDGEZERO__TASKS__CLI:-edgezero}"
+EDGEZERO__TASKS__APP_CLI="${EDGEZERO__TASKS__APP_CLI:-$EDGEZERO__TASKS__CLI}"
 EDGEZERO_MANIFEST="${EDGEZERO_MANIFEST:-edgezero.toml}"
 
 die() {
@@ -29,6 +29,13 @@ require_adapter() {
   fi
 }
 
+# Replace this task with a command, without the tasks' own settings: the CLI
+# passes EDGEZERO__* variables on to the app (`edgezero serve` for Spin does).
+exec_without_settings() {
+  unset "${!EDGEZERO__TASKS__@}"
+  exec "$@"
+}
+
 # Replace this task with: <cli> <subcommand...> --adapter <adapter> [args...]
 run_for_adapter() {
   local cli="$1" extra=()
@@ -38,7 +45,7 @@ run_for_adapter() {
   # mise passes a variadic argument as one shell-quoted string and documents
   # eval as the way to unpack it.
   eval "extra=(${usage_args:-})"
-  exec "$cli" "$@" --adapter "$usage_adapter" ${extra[@]+"${extra[@]}"}
+  exec_without_settings "$cli" "$@" --adapter "$usage_adapter" ${extra[@]+"${extra[@]}"}
 }
 
 # The adapter's own manifest, from [adapters.<id>.adapter]; empty when unset.

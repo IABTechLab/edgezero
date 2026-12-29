@@ -7,7 +7,7 @@ set -euo pipefail
 source "$(dirname "$0")/../edgezero-lib.sh"
 args=(tools unlink)
 [[ "${usage_force:-false}" == true ]] && args+=(--force)
-"$EDGEZERO_CLI" "${args[@]}"
+"$EDGEZERO__TASKS__CLI" "${args[@]}"
 # Re-resolves the dependencies whose source changed, and only those.
 cargo update --workspace
 mise install

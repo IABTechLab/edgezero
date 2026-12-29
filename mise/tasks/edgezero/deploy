@@ -11,4 +11,4 @@ preflight=(mise run edgezero:preflight "$usage_adapter")
 [[ "${usage_yes:-false}" == true ]] && preflight+=(--yes)
 [[ "${usage_allow_linked:-false}" == true ]] && preflight+=(--allow-linked)
 "${preflight[@]}"
-exec "$EDGEZERO_CLI" deploy --adapter "$usage_adapter"
+exec_without_settings "$EDGEZERO__TASKS__CLI" deploy --adapter "$usage_adapter"

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #MISE description="Validate tracked config: manifest, tool versions, CI pins"
-#MISE sources=["edgezero.toml", "*.toml", ".tool-versions", "rust-toolchain.toml", "Cargo.toml", "mise.toml", ".github/workflows/*.yml", "{% set track = env.EDGEZERO_TRACK | default(value='edgezero.toml') %}{{ '{edgezero.toml,' ~ track ~ '}' }}"]
+#MISE sources=["edgezero.toml", "*.toml", ".tool-versions", "rust-toolchain.toml", "Cargo.toml", "mise.toml", ".github/workflows/*.yml", "{% set track = env.EDGEZERO__TASKS__TRACK | default(value='edgezero.toml') %}{{ '{edgezero.toml,' ~ track ~ '}' }}"]
 #MISE outputs={ auto = true }
 set -euo pipefail
 # shellcheck source=../edgezero-lib.sh
 source "$(dirname "$0")/../edgezero-lib.sh"
-"$EDGEZERO_CLI" config validate --manifest "$EDGEZERO_MANIFEST"
-"$EDGEZERO_CLI" tools check
+"$EDGEZERO__TASKS__CLI" config validate --manifest "$EDGEZERO_MANIFEST"
+"$EDGEZERO__TASKS__CLI" tools check
 if [[ -d .github/workflows ]]; then
-  "$EDGEZERO_CLI" tools check --ci
+  "$EDGEZERO__TASKS__CLI" tools check --ci
 fi
-if [[ -n "${EDGEZERO_CHECK_EXTRA:-}" ]]; then
-  bash -c "$EDGEZERO_CHECK_EXTRA"
+if [[ -n "${EDGEZERO__TASKS__CHECK_EXTRA:-}" ]]; then
+  bash -c "$EDGEZERO__TASKS__CHECK_EXTRA"
 fi
