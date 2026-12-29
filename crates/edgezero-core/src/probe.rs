@@ -108,14 +108,12 @@ fn response(status: StatusCode, text: &'static str) -> Result<Response, EdgeErro
 mod tests {
     use std::sync::Mutex;
 
-    use futures::executor::block_on;
-
     use super::*;
     use crate::http::request_builder;
     use crate::router::RouterService;
 
-    #[test]
-    fn ordinary_routes_observe_live_phase_and_missing_state() {
+    #[tokio::test]
+    async fn ordinary_routes_observe_live_phase_and_missing_state() {
         #[action]
         async fn health() -> Result<&'static str, EdgeError> {
             Ok("app health")
@@ -142,7 +140,7 @@ mod tests {
                     .body(Body::empty())
                     .expect("request");
                 request.extensions_mut().insert(reader.clone());
-                let result = block_on(router.oneshot(request)).expect("probe");
+                let result = router.oneshot(request).await.expect("probe");
                 assert_eq!(result.status().as_u16(), expected);
                 assert_eq!(result.headers()["cache-control"], "no-store");
                 assert_eq!(
@@ -156,7 +154,7 @@ mod tests {
                 .uri(path)
                 .body(Body::empty())
                 .expect("request");
-            let result = block_on(router.oneshot(request)).expect("response");
+            let result = router.oneshot(request).await.expect("response");
             assert_eq!(result.status().as_u16(), expected);
         }
     }

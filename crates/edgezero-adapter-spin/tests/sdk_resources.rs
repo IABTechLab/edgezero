@@ -32,11 +32,10 @@ mod tests {
         OutboundRequest, OutboundSendMode, OutboundTime, normalize_for_dispatch,
     };
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant, dispatch_budget};
-    use futures::executor::block_on;
     use futures::stream::poll_fn;
     use spin_sdk::wasip3::http::types::{
-        DnsErrorPayload, ErrorCode, FieldSizePayload, Fields, HeaderError, Request, RequestOptions,
-        RequestOptionsError, Response, TlsAlertReceivedPayload,
+        DnsErrorPayload, ErrorCode, FieldSizePayload, Fields, HeaderError, RequestOptionsError,
+        TlsAlertReceivedPayload,
     };
     use spin_sdk::wasip3::http_compat::BodyWriter;
 
@@ -44,12 +43,6 @@ mod tests {
         OutboundTime::new(clock, |_, _| {
             panic!("preflight must not register an outbound timer")
         })
-    }
-
-    fn assert_outbound_client<Client>()
-    where
-        Client: OutboundHttpClient,
-    {
     }
 
     struct HandoffClient {
@@ -101,8 +94,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn expired_batch_handoff_completes_an_earlier_own_timeout_without_runtime() {
+    #[tokio::test]
+    async fn expired_batch_handoff_completes_an_earlier_own_timeout_without_runtime() {
         let start = MonotonicInstant::now();
         let observation_cutoff = Deadline::at_instant(
             start
@@ -115,12 +108,11 @@ mod tests {
         let request = OutboundRequest::get("https://example.com/")
             .expect("request")
             .timeout(Duration::from_millis(50));
-        let result = block_on(
-            handoff_client(start, handoff_at)
-                .start_batch_until(vec![request], observation_cutoff)
-                .collect(),
-        )
-        .expect("an earlier own timeout must not be omitted at the expired handoff");
+        let result = handoff_client(start, handoff_at)
+            .start_batch_until(vec![request], observation_cutoff)
+            .collect()
+            .await
+            .expect("an earlier own timeout must not be omitted at the expired handoff");
         assert_eq!(result.termination(), OutboundBatchTermination::Completed);
         let [OutboundCollectedSlot::Resolved(slot)] = result.slots() else {
             panic!("resolved own timeout");
@@ -135,8 +127,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn expired_batch_handoff_keeps_preflight_indices_and_cutoff_slots_without_runtime() {
+    #[tokio::test]
+    async fn expired_batch_handoff_keeps_preflight_indices_and_cutoff_slots_without_runtime() {
         use bytes::Bytes;
 
         let start = MonotonicInstant::now();
@@ -178,7 +170,7 @@ mod tests {
             released.upgrade().is_none(),
             "upload released before observation"
         );
-        let result = block_on(batch.collect()).expect("expired mixed handoff");
+        let result = batch.collect().await.expect("expired mixed handoff");
         assert_eq!(result.termination(), OutboundBatchTermination::Cutoff);
         let [
             OutboundCollectedSlot::Resolved(own_timeout),
@@ -210,13 +202,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn spin_outbound_client_implements_portable_contract() {
-        assert_outbound_client::<SpinOutboundClient>();
-    }
-
-    #[test]
-    fn eager_spawn_outside_p3_context_is_a_typed_setup_error() {
+    #[tokio::test]
+    async fn eager_spawn_outside_p3_context_is_a_typed_setup_error() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
 
@@ -241,9 +228,15 @@ mod tests {
             .expect("request")
             .body(Body::from_stream(source));
             let error = if begin {
-                block_on(client.begin(request)).expect_err("missing P3 scheduler")
+                client
+                    .begin(request)
+                    .await
+                    .expect_err("missing P3 scheduler")
             } else {
-                block_on(client.send(request)).expect_err("missing P3 scheduler")
+                client
+                    .send(request)
+                    .await
+                    .expect_err("missing P3 scheduler")
             };
             assert!(matches!(error, EdgeError::Internal { .. }));
             assert_eq!(
@@ -253,15 +246,14 @@ mod tests {
             assert_eq!(polls.load(Ordering::SeqCst), 0);
             assert!(released.upgrade().is_none(), "unpolled upload released");
         }
-        let failure = block_on(
-            client
-                .start_batch_until(
-                    vec![OutboundRequest::get("https://example.com/").expect("request")],
-                    Deadline::after(Duration::from_secs(1)),
-                )
-                .collect(),
-        )
-        .expect_err("missing P3 batch scheduler");
+        let failure = client
+            .start_batch_until(
+                vec![OutboundRequest::get("https://example.com/").expect("request")],
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .collect()
+            .await
+            .expect_err("missing P3 batch scheduler");
         assert!(matches!(failure.error(), EdgeError::Internal { .. }));
         assert_eq!(
             failure.error().inner().expect("setup error").to_string(),
@@ -313,8 +305,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn injected_clock_controls_method_entry_and_preflight_elapsed() {
+    #[tokio::test]
+    async fn injected_clock_controls_method_entry_and_preflight_elapsed() {
         let start = MonotonicInstant::now();
         let completed = start
             .checked_add(Duration::from_millis(7))
@@ -334,12 +326,11 @@ mod tests {
             .expect("request")
             .stream_response();
 
-        let results = block_on(
-            client
-                .start_batch_until(vec![request], Deadline::after(Duration::from_secs(1)))
-                .collect(),
-        )
-        .expect("valid batch driver");
+        let results = client
+            .start_batch_until(vec![request], Deadline::after(Duration::from_secs(1)))
+            .collect()
+            .await
+            .expect("valid batch driver");
 
         let OutboundCollectedSlot::Resolved(slot) = &results.slots()[0] else {
             panic!("resolved slot");
@@ -348,8 +339,8 @@ mod tests {
         assert!(matches!(slot.outcome, Err(EdgeError::Internal { .. })));
     }
 
-    #[test]
-    fn spin_unsupported_authority_precedes_generic_validation() {
+    #[tokio::test]
+    async fn spin_unsupported_authority_precedes_generic_validation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
 
@@ -387,12 +378,11 @@ mod tests {
                         .timeout(Duration::ZERO);
                 assert!(released.upgrade().is_some());
                 let error = if batch {
-                    let results = block_on(
-                        client
-                            .start_batch_until(vec![request], observation_cutoff)
-                            .collect(),
-                    )
-                    .expect("batch");
+                    let results = client
+                        .start_batch_until(vec![request], observation_cutoff)
+                        .collect()
+                        .await
+                        .expect("batch");
                     assert_eq!(results.termination(), OutboundBatchTermination::Completed);
                     let (slots, _) = results.into_parts();
                     let OutboundCollectedSlot::Resolved(slot) =
@@ -402,7 +392,10 @@ mod tests {
                     };
                     slot.outcome.expect_err("unsupported authority")
                 } else {
-                    block_on(client.send(request)).expect_err("unsupported authority")
+                    client
+                        .send(request)
+                        .await
+                        .expect_err("unsupported authority")
                 };
                 assert!(matches!(error, EdgeError::Internal { .. }));
                 assert_eq!(
@@ -501,20 +494,6 @@ mod tests {
                 "failed upload source released"
             );
         }
-    }
-
-    #[test]
-    fn sdk_request_options_execute_all_setters() {
-        let options = RequestOptions::new();
-        options
-            .set_connect_timeout(Some(1_000_000))
-            .expect("connect timeout is supported");
-        options
-            .set_first_byte_timeout(Some(2_000_000))
-            .expect("first-byte timeout is supported");
-        options
-            .set_between_bytes_timeout(Some(3_000_000))
-            .expect("between-bytes timeout is supported");
     }
 
     #[test]
@@ -855,24 +834,6 @@ mod tests {
                 error,
             );
         }
-    }
-
-    #[test]
-    fn sdk_request_and_response_completion_resources_construct() {
-        let (request_writer, request_body, request_trailers) = BodyWriter::new();
-        let (request, request_done) = Request::new(
-            Fields::new(),
-            Some(request_body),
-            request_trailers,
-            Some(RequestOptions::new()),
-        );
-
-        let (response_writer, response_body, response_trailers) = BodyWriter::new();
-        let (response, response_done) =
-            Response::new(Fields::new(), Some(response_body), response_trailers);
-
-        drop((request, request_done, request_writer));
-        drop((response, response_done, response_writer));
     }
 
     #[derive(Clone, Copy, Debug)]

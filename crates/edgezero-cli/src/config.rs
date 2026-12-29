@@ -47,6 +47,7 @@ use edgezero_core::app_config::{
     SecretPathSegment,
 };
 use edgezero_core::blob_envelope::{BlobEnvelope, BlobEnvelopeError, ENVELOPE_VERSION_V1};
+use edgezero_core::config_diagnostics::ValidationReport;
 use edgezero_core::env_config::{EnvConfig, merge_env_defaults};
 use edgezero_core::manifest::{Manifest, ManifestAdapter, ManifestLoader, StoreDeclaration};
 use serde::Serialize;
@@ -307,11 +308,14 @@ impl ValidationSource {
                 source: Box::new(source),
             })
         })?;
-        app_config::validate_excluding_secrets(&typed).map_err(|err| match command {
-            TypedConfigCommand::Diff => format!("local validation failed: {err}"),
-            TypedConfigCommand::Push | TypedConfigCommand::Validate => {
-                format!("typed app-config failed validation: {err}")
-            }
+        app_config::validate_excluding_secrets(&typed).map_err(|err| {
+            let prefix = match command {
+                TypedConfigCommand::Diff => "local validation failed",
+                TypedConfigCommand::Push | TypedConfigCommand::Validate => {
+                    "typed app-config failed validation"
+                }
+            };
+            format_validation_error::<C>(prefix, &err)
         })?;
         typed_secret_checks(&typed, &ctx)?;
         run_adapter_typed_checks::<C>(&ctx, scope)?;
@@ -807,17 +811,57 @@ pub fn run_config_push_typed<C>(args: &ConfigPushArgs) -> Result<(), String>
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
 {
-    run_config_push_typed_with_hooks::<C>(args, &NoopTypedConfigHooks)
+    run_config_push_typed_with_hooks::<C>(args, &NoopTypedConfigHooks, None)
+}
+
+fn project_event_endpoints(
+    events: Option<edgezero_adapter::EventConfigProjection>,
+    data: &serde_json::Value,
+    logical_store: &str,
+) -> Result<Vec<String>, String> {
+    let Some(projection) = events else {
+        return Ok(Vec::new());
+    };
+    let selected = (projection.project)(data)?;
+    if !selected.is_empty() && logical_store != projection.store_alias {
+        return Err(format!(
+            "active events require the application's config store alias `{}`, not `{logical_store}`",
+            projection.store_alias
+        ));
+    }
+    Ok(selected)
+}
+
+/// Push typed configuration with the application's opt-in event requirements.
+/// Resolve against the final document after environment overlays and serialization.
+///
+/// # Errors
+/// Returns a validation or publication error before writing an unverified target.
+#[inline]
+pub fn run_config_push_with_events<C>(
+    args: &ConfigPushArgs,
+    events: Option<edgezero_adapter::EventConfigProjection>,
+) -> Result<(), String>
+where
+    C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
+{
+    run_config_push_typed_with_hooks::<C>(args, &NoopTypedConfigHooks, events)
 }
 
 /// Run typed config push with application validation before destination I/O.
 ///
+/// `events` is the same opt-in projection as [`run_config_push_with_events`].
+/// It runs after both hooks, on the value they accepted. `None` skips the
+/// event endpoint checks.
+///
 /// # Errors
-/// Returns the normal command errors or the application's hook error.
+/// Returns the normal command errors, the application's hook error, or an
+/// event validation error before writing an unverified target.
 #[inline]
 pub fn run_config_push_typed_with_hooks<C>(
     args: &ConfigPushArgs,
     hooks: &dyn TypedConfigHooks<C>,
+    events: Option<edgezero_adapter::EventConfigProjection>,
 ) -> Result<(), String>
 where
     C: DeserializeOwned + Serialize + Validate + AppConfigMeta,
@@ -866,21 +910,22 @@ where
         manifest_root,
         adapter_manifest_path,
         component_selector,
-        push_ctx,
+        push_ctx: base_ctx,
     } = resolve_push_paths(&ctx)?;
-    let paths = PushPathRefs {
-        manifest_root,
-        adapter_manifest_path: adapter_manifest_path.as_deref(),
-        component_selector: component_selector.as_deref(),
-        push_ctx: &push_ctx,
-    };
-
     // Build the envelope only after selector and adapter key-policy validation.
     let key = ctx.key.clone();
     let body = build_config_envelope::<C>(&typed)?;
     let local_envelope: BlobEnvelope =
         serde_json::from_str(&body).map_err(|err| format!("local envelope parse failed: {err}"))?;
     let local_sha = local_envelope.sha256.clone();
+    let endpoints = project_event_endpoints(events, &local_envelope.data, &ctx.store.logical)?;
+    let push_ctx = base_ctx.with_event_endpoints(&endpoints, args.staging);
+    let paths = PushPathRefs {
+        manifest_root,
+        adapter_manifest_path: adapter_manifest_path.as_deref(),
+        component_selector: component_selector.as_deref(),
+        push_ctx: &push_ctx,
+    };
 
     // Reject an infeasible push (bad/over-limit key, over-limit derived chunk
     // keys, oversized pointer) BEFORE any provider I/O — otherwise it would
@@ -2323,7 +2368,7 @@ pub(crate) fn reject_merged_id_collisions(
     env_config: &EnvConfig,
 ) -> Result<(), String> {
     let merged = adapter.merged_id_kinds();
-    if merged.len() < 2 {
+    if merged.is_empty() {
         return Ok(());
     }
     // (id -> first-seen-kind) tracks logical-id collisions.
@@ -2360,7 +2405,7 @@ pub(crate) fn reject_merged_id_collisions(
                 && (prior_kind != *kind || prior_id != *id)
             {
                 return Err(format!(
-                    "stores `[stores.{prior_kind}].{prior_id}` and `[stores.{kind}].{id}` both resolve to platform label `{platform}` (via the `EDGEZERO__STORES__<KIND>__<ID>__NAME` overlay or matching logical-id default), but adapter `{adapter_name}` backs those kinds with the same runtime store. Renaming one of the env overrides (or removing them so the logical ids stay distinct) fixes this -- both writes currently land on the same `key_value_stores` label.",
+                    "stores `[stores.{prior_kind}].{prior_id}` and `[stores.{kind}].{id}` both resolve to platform label `{platform}` (via the `EDGEZERO__STORES__<KIND>__<ID>__NAME` overlay or matching logical-id default), but adapter `{adapter_name}` backs those kinds with the same runtime store. Renaming one of the env overrides (or removing them so the logical ids stay distinct) fixes this -- both writes currently land on the same storage binding.",
                 ));
             }
         }
@@ -2770,6 +2815,20 @@ fn is_rust_ident(segment: &str) -> bool {
 // Error formatting
 // -------------------------------------------------------------------
 
+fn format_validation_error<C>(prefix: &str, errors: &validator::ValidationErrors) -> String
+where
+    C: AppConfigMeta,
+{
+    let report = ValidationReport::from_errors(errors, C::validation_diagnostics());
+    let mut message = format!("{prefix}: {}", report.operator_message());
+    if report.diagnostics().is_empty() {
+        message.push_str(
+            "; register matching diagnostics with #[app_config(diagnostics = ...)] to see field locations",
+        );
+    }
+    message
+}
+
 fn format_app_config_error(err: &AppConfigError) -> String {
     err.to_string()
 }
@@ -2778,6 +2837,10 @@ fn format_app_config_error(err: &AppConfigError) -> String {
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "keep test-only types and adapters beside their behavior cases"
+)]
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "fixtures exercise the default-empty diagnostic metadata contract"
 )]
 mod tests {
     use super::*;
@@ -2859,18 +2922,22 @@ mod tests {
     /// requires an explicit `--older-than`. The check runs before any manifest
     /// or store access, so it is testable in isolation.
     #[test]
-    fn config_gc_yes_requires_explicit_older_than() {
-        let args = ConfigGcArgs {
-            adapter: "fastly".to_owned(),
-            yes: true,
-            older_than: None,
-            ..ConfigGcArgs::default()
-        };
-        let err = run_config_gc(&args).expect_err("--yes without --older-than must be rejected");
-        assert!(
-            err.contains("requires an explicit"),
-            "must explain the requirement: {err}"
-        );
+    fn config_gc_yes_requires_explicit_nonzero_age() {
+        for (older_than, expected) in [
+            (None, "requires an explicit"),
+            (Some("0"), "resolves to 0 seconds"),
+            (Some("0s"), "resolves to 0 seconds"),
+            (Some("0d"), "resolves to 0 seconds"),
+        ] {
+            let args = ConfigGcArgs {
+                adapter: "fastly".to_owned(),
+                yes: true,
+                older_than: older_than.map(str::to_owned),
+                ..ConfigGcArgs::default()
+            };
+            let err = run_config_gc(&args).expect_err("destructive GC needs a nonzero age");
+            assert!(err.contains(expected), "older_than={older_than:?}: {err}");
+        }
     }
 
     /// The PUBLIC runner rejects `dry_run` + `yes` together, not only clap: a
@@ -2905,28 +2972,6 @@ mod tests {
             assert!(
                 err.contains("mutually exclusive"),
                 "conflict must win over the threshold for older_than={older_than:?}: {err}"
-            );
-        }
-    }
-
-    /// `--older-than 0 --yes` parses, but asserts NOTHING --
-    /// it makes every orphan eligible, including one superseded a second ago whose
-    /// pointer POPs still serve. A destructive run must reject it (a dry-run may
-    /// still preview at zero — see `config_gc_dry_run_allows_missing_older_than`).
-    #[test]
-    fn config_gc_yes_rejects_zero_older_than() {
-        for raw in ["0", "0s", "0d"] {
-            let args = ConfigGcArgs {
-                adapter: "fastly".to_owned(),
-                yes: true,
-                older_than: Some(raw.to_owned()),
-                ..ConfigGcArgs::default()
-            };
-            let err = run_config_gc(&args)
-                .expect_err("a zero window on a destructive run must be rejected");
-            assert!(
-                err.contains("resolves to 0 seconds"),
-                "`--older-than {raw}` must be rejected as a no-op assertion, got: {err}"
             );
         }
     }
@@ -3522,7 +3567,7 @@ source = "target/wasm32-wasip2/release/demo.wasm"
                 run_config_diff_typed::<FixtureConfig>(&diff).expect_err("reject diff");
             assert_runtime_config_validation(&diff_error, adapter, true);
             assert_eq!(
-                run_config_push_typed_with_hooks(&push, &RejectHook::Source).unwrap_err(),
+                run_config_push_typed_with_hooks(&push, &RejectHook::Source, None).unwrap_err(),
                 error
             );
             assert_eq!(
@@ -4434,14 +4479,31 @@ serve = "echo"
             strict: true,
             seen: RefCell::default(),
         };
-        let mut push = push_args(&manifest, "axum");
+        // Hooks must get the canonical adapter name, not the operator's spelling.
+        let mut push = push_args(&manifest, "AxUm");
         push.local = true;
         push.yes = true;
         push.no_env = false;
-        run_config_push_typed_with_hooks(&push, &hook).unwrap();
-        assert_eq!(*hook.seen.borrow(), ["source", "command"]);
-
         let store = dir.path().join(".edgezero/local-config-app_config.json");
+        let mut events = edgezero_adapter::EventConfigProjection {
+            store_alias: "app_config",
+            project: |data| Err(format!("projected {}", data["greeting"])),
+        };
+        assert_eq!(
+            run_config_push_typed_with_hooks(&push, &hook, Some(events)).unwrap_err(),
+            "projected \"overlaid\""
+        );
+        assert_eq!(*hook.seen.borrow(), ["source", "command"]);
+        assert!(!store.exists());
+
+        fs::write(&path, FIXTURE_APP_CONFIG).unwrap();
+        events.project = |_| Ok(Vec::new());
+        run_config_push_typed_with_hooks(&push, &hook, Some(events)).unwrap();
+        assert_eq!(
+            *hook.seen.borrow(),
+            ["source", "command", "source", "command"]
+        );
+
         let saved = fs::read(&store).unwrap();
         let entries: BTreeMap<String, String> = serde_json::from_slice(&saved).unwrap();
         let envelope: BlobEnvelope = serde_json::from_str(&entries["app_config"]).unwrap();
@@ -4451,7 +4513,7 @@ serve = "echo"
 
         fs::write(&path, FIXTURE_APP_CONFIG).unwrap();
         let diff = ConfigDiffArgs {
-            adapter: "axum".to_owned(),
+            adapter: "AXUM".to_owned(),
             exit_code: true,
             local: true,
             manifest,
@@ -4512,6 +4574,7 @@ serve = "echo"
             return;
         }
 
+        let _lock = manifest_guard().lock().unwrap();
         for (case, rejection) in [
             #[cfg(feature = "edgezero-adapter-axum")]
             ("bindings", None),
@@ -4587,7 +4650,7 @@ serve = "echo"
         let store = dir.path().join(".edgezero/local-config-app_config.json");
         let reject = |hook: &RejectHook, expected: &str| {
             assert_eq!(
-                run_config_push_typed_with_hooks(&push, hook).unwrap_err(),
+                run_config_push_typed_with_hooks(&push, hook, None).unwrap_err(),
                 expected
             );
             assert!(!store.exists());
@@ -4611,7 +4674,8 @@ serve = "echo"
         drop(bad_overlay);
 
         let bad_store = EnvOverride::set("DEMO_APP__VAULT", "undeclared");
-        let error = run_config_push_typed_with_hooks(&push, &RejectHook::Command).unwrap_err();
+        let error =
+            run_config_push_typed_with_hooks(&push, &RejectHook::Command, None).unwrap_err();
         assert!(error.contains("not in [stores.secrets].ids"));
         assert!(!store.exists());
         drop(bad_store);
@@ -4635,6 +4699,10 @@ serve = "echo"
             no_env: true,
             ..ConfigDiffArgs::default()
         };
+        let events = edgezero_adapter::EventConfigProjection {
+            store_alias: "app_config",
+            project: |_| Err("projection must not run".to_owned()),
+        };
         for (hook, error) in [
             (RejectHook::Source, SOURCE_REJECTED),
             (RejectHook::Command, COMMAND_REJECTED),
@@ -4644,7 +4712,7 @@ serve = "echo"
                 error
             );
             assert_eq!(
-                run_config_push_typed_with_hooks(&push, &hook).unwrap_err(),
+                run_config_push_typed_with_hooks(&push, &hook, Some(events)).unwrap_err(),
                 error
             );
             assert!(!oplog.exists(), "rejection must precede provider I/O");
@@ -4662,27 +4730,119 @@ serve = "echo"
     }
 
     #[test]
-    fn typed_errors_on_unknown_field() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "default"
-extra_unknown = "rejected"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("unknown field must error");
-        assert!(
-            err.contains("extra_unknown") || err.to_lowercase().contains("unknown"),
-            "error mentions the unknown field: {err}"
-        );
+    fn typed_commands_share_approved_diagnostics_and_redact_validator_values() {
+        use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        use std::borrow::Cow;
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[ValidationPathSegment::Field("implementation")],
+            code: "implementation_unavailable",
+            explanation: "Enable feature bidder-x and rebuild both CLI and serving guest.",
+        }];
+        #[derive(Deserialize, Serialize, edgezero_core::AppConfig)]
+        #[app_config(diagnostics = RULES)]
+        struct RefusedConfig {
+            implementation: String,
+        }
+        impl Validate for RefusedConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                let code = if self.implementation == "unapproved" {
+                    "unknown"
+                } else {
+                    "implementation_unavailable"
+                };
+                let mut error = validator::ValidationError::new(code);
+                error.message = Some(Cow::Borrowed("UNTRUSTED_CUSTOM_MESSAGE_CANARY"));
+                error.add_param(Cow::Borrowed("value"), &"REJECTED_URL_SECRET_CANARY");
+                let mut errors = validator::ValidationErrors::new();
+                errors.add("implementation", error);
+                Err(errors)
+            }
+        }
+        for selection in ["bidder-x", "unapproved"] {
+            let (dir, manifest, _) =
+                setup_project(PUSH_MANIFEST, &format!("implementation = {selection:?}\n"));
+            let diff = ConfigDiffArgs {
+                adapter: "axum".to_owned(),
+                app_config: None,
+                exit_code: false,
+                format: DiffFormat::Unified,
+                key: None,
+                local: false,
+                manifest: manifest.clone(),
+                no_env: true,
+                runtime_config: None,
+                store: None,
+                staging: false,
+            };
+            let errors = [
+                run_config_validate_typed::<RefusedConfig>(&args_for(&manifest))
+                    .expect_err("refused validate"),
+                run_config_push_typed::<RefusedConfig>(&push_args(&manifest, "axum"))
+                    .expect_err("refused push"),
+                run_config_diff_typed::<RefusedConfig>(&diff).expect_err("refused diff"),
+            ];
+            for error in errors {
+                assert!(error.contains("validation"));
+                assert_eq!(
+                    error.contains(
+                        "register matching diagnostics with #[app_config(diagnostics = ...)]"
+                    ),
+                    selection == "unapproved",
+                    "matching-registration hint must reflect diagnostic registration"
+                );
+                assert_eq!(
+                    error.contains(RULES[0].explanation),
+                    selection == "bidder-x"
+                );
+                for canary in [
+                    "UNTRUSTED_CUSTOM_MESSAGE_CANARY",
+                    "REJECTED_URL_SECRET_CANARY",
+                ] {
+                    assert!(
+                        !error.contains(canary),
+                        "validator output must omit untrusted messages and rejected values"
+                    );
+                }
+            }
+            let state_files: Vec<_> = fs::read_dir(dir.path().join(".edgezero"))
+                .expect("read project state")
+                .map(|entry| entry.expect("read project state entry").file_name())
+                .collect();
+            assert_eq!(
+                state_files,
+                ["provision.lock"],
+                "failed validation must leave only the provision lock"
+            );
+        }
     }
 
     #[test]
     fn typed_errors_on_validator_rule_failure() {
+        use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+        const RULES: &[ApprovedDiagnostic] = &[ApprovedDiagnostic {
+            path: &[
+                ValidationPathSegment::Field("service"),
+                ValidationPathSegment::Field("timeout_ms"),
+            ],
+            code: "range",
+            explanation: "Set timeout_ms between 100 and 60000.",
+        }];
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct RegisteredConfig(FixtureConfig);
+        impl Validate for RegisteredConfig {
+            fn validate(&self) -> Result<(), validator::ValidationErrors> {
+                self.0.validate()
+            }
+        }
+        impl AppConfigMeta for RegisteredConfig {
+            fn secret_fields() -> Vec<SecretField> {
+                FixtureConfig::secret_fields()
+            }
+            fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+                RULES
+            }
+        }
         let app_config = r#"
 api_token = "x"
 greeting = "hi"
@@ -4695,51 +4855,39 @@ timeout_ms = 50
         let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
             .expect_err("validator rule must error");
         assert!(
-            err.to_lowercase().contains("validation"),
-            "error mentions validation: {err}"
+            err.contains("register matching diagnostics with #[app_config(diagnostics = ...)]"),
+            "unregistered validator failures must explain diagnostic registration"
         );
-    }
-
-    #[test]
-    fn typed_errors_on_empty_secret_field() {
-        let app_config = r#"
-api_token = ""
-greeting = "hi"
-vault = "default"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("empty secret must error");
         assert!(
-            err.contains("api_token") && err.contains("non-empty"),
-            "error names the empty secret field: {err}"
+            !err.contains("service.timeout_ms"),
+            "unregistered validator paths must remain private"
         );
-    }
 
-    #[test]
-    fn typed_errors_when_store_ref_value_not_in_ids() {
-        let app_config = r#"
-api_token = "x"
-greeting = "hi"
-vault = "missing-id"
-
-[service]
-timeout_ms = 1500
-"#;
-        let (_dir, manifest, _) = setup_project(VALID_MANIFEST, app_config);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("store_ref miss must error");
+        let approved = run_config_validate_typed::<RegisteredConfig>(&args_for(&manifest))
+            .expect_err("registered rule still rejects invalid config");
         assert!(
-            err.contains("vault") && err.contains("missing-id"),
-            "error names both the field and the bad value: {err}"
+            approved.contains("service.timeout_ms [range]: Set timeout_ms between 100 and 60000."),
+            "registered validator failures must include the approved diagnostic"
+        );
+        assert!(
+            !approved.contains("<redacted>"),
+            "approved diagnostics must preserve their registered paths"
+        );
+        assert!(
+            !approved.contains("register matching diagnostics"),
+            "registered validator failures must omit the registration hint"
         );
     }
 
     #[test]
-    fn typed_errors_when_secret_in_default_lacks_stores_secrets() {
+    fn typed_validation_error_cases() {
+        struct Case {
+            label: &'static str,
+            manifest: &'static str,
+            app_config: String,
+            matches_error: fn(&str) -> bool,
+        }
+
         let manifest_without_secrets = r#"
 [app]
 name = "demo-app"
@@ -4751,13 +4899,51 @@ build = "echo"
 deploy = "echo"
 serve = "echo"
 "#;
-        let (_dir, manifest, _) = setup_project(manifest_without_secrets, FIXTURE_APP_CONFIG);
-        let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
-            .expect_err("missing [stores.secrets] must error");
-        assert!(
-            err.contains("[stores.secrets]"),
-            "error names the missing manifest section: {err}"
-        );
+        for case in [
+            Case {
+                label: "unknown field",
+                manifest: VALID_MANIFEST,
+                app_config: format!("extra_unknown = \"rejected\"\n{FIXTURE_APP_CONFIG}"),
+                matches_error: |err| {
+                    err.contains("extra_unknown") || err.to_lowercase().contains("unknown")
+                },
+            },
+            Case {
+                label: "validator rule failure",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("timeout_ms = 1500", "timeout_ms = 50"),
+                matches_error: |err| err.to_lowercase().contains("validation"),
+            },
+            Case {
+                label: "empty secret field",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG.replace("demo_api_token", ""),
+                matches_error: |err| err.contains("api_token") && err.contains("non-empty"),
+            },
+            Case {
+                label: "store ref not in ids",
+                manifest: VALID_MANIFEST,
+                app_config: FIXTURE_APP_CONFIG
+                    .replace("vault = \"default\"", "vault = \"missing-id\""),
+                matches_error: |err| err.contains("vault") && err.contains("missing-id"),
+            },
+            Case {
+                label: "default secret lacks [stores.secrets]",
+                manifest: manifest_without_secrets,
+                app_config: FIXTURE_APP_CONFIG.to_owned(),
+                matches_error: |err| err.contains("[stores.secrets]"),
+            },
+        ] {
+            let (_dir, manifest, _) = setup_project(case.manifest, &case.app_config);
+            let err = run_config_validate_typed::<FixtureConfig>(&args_for(&manifest))
+                .expect_err(&format!("{}: typed validation must fail", case.label));
+            // Report the case, not the error text: validation errors can carry secret values.
+            assert!(
+                (case.matches_error)(&err),
+                "{}: unexpected typed validation error",
+                case.label
+            );
+        }
     }
 
     /// Typed validate uses `validate_excluding_secrets`,
@@ -6251,6 +6437,34 @@ ids = ["default"]
     }
 
     #[test]
+    fn typed_push_rejects_event_projection_errors_and_wrong_store_before_writing() {
+        let _guard = manifest_guard().lock().unwrap();
+        let (dir, manifest, _) = setup_project(PUSH_MANIFEST, FIXTURE_APP_CONFIG);
+        let mut args = push_args(&manifest, "axum");
+        args.app_config = Some(dir.path().join("demo-app.toml"));
+        args.yes = true;
+        let mut projection = edgezero_adapter::EventConfigProjection {
+            store_alias: "different_store",
+            project: |data| {
+                assert_eq!(data["greeting"], "hello");
+                assert_eq!(data["api_token"], "demo_api_token");
+                Ok(vec!["warehouse".to_owned()])
+            },
+        };
+        let push = |events| run_config_push_with_events::<FixtureConfig>(&args, Some(events));
+        assert!(push(projection).unwrap_err().contains("different_store"));
+        projection.project = |_| Err("invalid selection".to_owned());
+        assert_eq!(push(projection).unwrap_err(), "invalid selection");
+        assert!(
+            !dir.path()
+                .join(".edgezero/local-config-app_config.json")
+                .exists()
+        );
+        projection.project = |_| Ok(Vec::new());
+        push(projection).expect("inactive requirements do not restrict store selection");
+    }
+
+    #[test]
     fn typed_push_writes_blob_envelope_to_local_config_file() {
         use edgezero_core::blob_envelope::{BlobEnvelope, ENVELOPE_VERSION_V1};
         let _guard = manifest_guard().lock().unwrap();
@@ -6668,7 +6882,7 @@ ids = ["default"]
             err
         );
         assert_eq!(
-            run_config_push_typed_with_hooks(&args, &RejectHook::Source).unwrap_err(),
+            run_config_push_typed_with_hooks(&args, &RejectHook::Source, None).unwrap_err(),
             err
         );
     }

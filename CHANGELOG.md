@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Cloudflare application KV
+
+- **Breaking:** All `[stores.kv]` IDs now use SQLite Durable Objects, not Workers KV.
+  Existing application data is **not migrated**. Back it up and plan the
+  [cutover](docs/guide/adapters/cloudflare.md#upgrading-from-workers-kv) before
+  provisioning and deploying: Cloudflare can't roll a Worker back past this migration.
+  Verify that config bindings and tracked namespace IDs do not refer to old application
+  data before running `config push`.
+- **Breaking:** The Cloudflare body limit is now **1 MiB**, including ordinary KV.
+  Larger writes within the portable 25 MiB limit return `KvError::LimitExceeded`
+  (503 when converted to `EdgeError`). Follow listing cursors even through empty pages.
+- **Breaking:** The Cloudflare adapter's `key_value_store` module and `CloudflareKvStore`
+  are removed. Use `run_app` or `dispatch_app` for manifest stores. Manual
+  `CloudflareService::with_kv` requires a Durable Object namespace and uses the
+  literal ordinary store name `default`, not the manifest's default selection.
+
 ### Toolchain and dependency upgrades
 
 - The workspace, app-demo and scaffolded projects build on Rust `1.100.1`. Clippy 1.100's new
@@ -115,7 +131,7 @@
   project root's `.edgezero/`, rather than the launch directory. Stop the old
   runtime, back up its databases, and copy their existing filenames into the
   project's `.edgezero/` before restarting.
-- **Cloudflare namespace adoption.** Cloud provision skips unverified IDs
+- **Cloudflare config namespace adoption.** Cloud provision skips unverified IDs
   held only in local Wrangler state. Verify the account, binding and primary/
   preview IDs, then record them in the corresponding tracked deployed maps.
   Commit verified IDs before removing manifests or asking teammates to pull.
@@ -331,8 +347,8 @@ settings, and request records.
 - Declare a TLS client identity with `[capabilities.outbound.client-identities.<name>]`. Names are
   1 to 64 characters of `[a-z0-9-]` and cannot start or end with `-`. The optional `config-store`
   and `secret-store` fields default to the declared store defaults. The new
-  `outbound-client-identity` capability is `Native` on Fastly and `Unsupported` on Cloudflare,
-  Spin and Axum. Select an identity per request with
+  `outbound-client-identity` capability is `Native` on Fastly, `BestEffort` on Cloudflare, and
+  `Unsupported` on Spin and Axum. Select an identity per request with
   `OutboundRequest::client_identity(ClientIdentityName)`. Redirect hops keep the identity and are
   checked again, and identity responses bypass the provider's response cache. See
   [Client Certificates (mTLS)](docs/guide/proxying.md#client-certificates-mtls).
@@ -343,8 +359,11 @@ settings, and request records.
 - `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
-- Only Fastly presents identities; Cloudflare, Spin and Axum reject them as `Unsupported`. On
-  Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
+- Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
+  variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
+  registered as router state rejects identities as `Unsupported`. See
+  [Cloudflare client certificates](docs/guide/adapters/cloudflare.md#client-certificates).
+- On Fastly, provision `<name>.certificate` and `<name>.hosts` in the identity's Config Store and
   `<name>.private-key` in its Secret Store. `edgezero build`, `serve` and `deploy` reject an
   identity whose stores cannot be resolved, through the new `Adapter::validate_client_identities`
   hook, which the CLI capability gate calls for the selected adapter. Rotate by writing the key
@@ -352,6 +371,20 @@ settings, and request records.
   [Fastly client certificates](docs/guide/adapters/fastly.md#client-certificates).
 - Fastly dynamic backend names now use the `ez_b31v2_` prefix instead of `ez_b31v1_`. Hashes for
   backends without an identity are otherwise unchanged.
+
+### Outbound public destinations
+
+- `OutboundRequest::require_public_destination()` opts one request in to refusing destinations in
+  the `edgezero_core::is_non_public_ip` address set; `requires_public_destination()` reads it back.
+  The option is off by default, survives request parts and is copied to prepared redirect hops.
+  The new `outbound-public-destination` capability (`Capability::OutboundPublicDestination`) is
+  `Native` on Axum and `Unsupported` on Fastly, Cloudflare and Spin, which reject an opted-in
+  request with `not_implemented` (501) before dispatch.
+- On Axum, opted-in requests use a separate proxy-free client that checks IP literals and filters
+  resolved addresses before connecting. A refusal returns the new
+  `EdgeError::OutboundDestinationRefused` (403, kind `outbound_destination_refused`), which
+  carries no URL or address. See
+  [Public Outbound Destinations](docs/guide/proxying.md#public-outbound-destinations).
 
 ### Portable conditional KV records
 
@@ -372,7 +405,8 @@ settings, and request records.
   binding scope, never the scope itself. Continue through short or empty pages until the
   cursor is absent.
 - Fastly KV and Axum's local redb support records natively; existing redb ordinary tables are
-  not converted. Cloudflare and Spin reject record requirements during assembly.
+  not converted. Cloudflare supports records on SQLite Durable Objects. Spin rejects record
+  requirements during assembly.
 - Opt into native Axum record providers with the `aws-dynamodb-records` or `celld-records`
   feature and the matching bindings `provider` tag. Both are off by default; `aws-dynamodb`
   and `celld-kv` stay ordinary-only and their rows are not migrated. The standalone provider
@@ -394,6 +428,38 @@ settings, and request records.
   See the [KV migration guidance](docs/guide/kv.md#retention-longer-than-one-year)
   for explicit retention-policy handling.
 
+### Surrogate-key size limits
+
+- **Behavior change:** `OutboundCachePolicy::PlatformDefaultWithSurrogateKey` now rejects a
+  key longer than 1,024 bytes, or a supplied value longer than 16,384 bytes including spaces,
+  with `BadRequest` before body polling or provider I/O. These are Fastly's documented
+  `Surrogate-Key` limits, past which Fastly ignores the overflowing key and every later one.
+  The check is shared preflight, so Send, Begin, Follow and Batch reject the same lists on
+  every adapter that accepts tags, Axum and Spin included. Lists within both limits are
+  unchanged, with spacing and duplicate keys preserved. Preflight cannot see keys the origin
+  adds; see [Request-local cache metadata](docs/guide/proxying.md#request-local-cache-metadata).
+
+### Application event writers
+
+- `edgezero_core::events` adds a portable writer for application records: `EventBindings` for
+  logical destinations in the app's runtime config, `EventRegistry` and `EventWriter` to submit
+  one opaque UTF-8 record, payload-free `EventError` categories, and `RequestContext::events()`.
+  Adapters without event writing report `UnsupportedTarget`; records never fall back to
+  diagnostic logging. The `test-utils` feature adds `events::testing::RecordingEventWriter`.
+- `edgezero_adapter_fastly::events::event_registry` submits each record to a Fastly named
+  logging endpoint with one host write. It rejects a literal LF and reports short writes and
+  host size rejections.
+- Typed CLIs can opt in to endpoint checks by passing an `EventConfigProjection` to
+  `run_config_push_with_events`, `run_deploy_with_events` and `run_rollback_with_events`. On
+  Fastly, selected endpoints must exist on every deployed version that consumes the pushed
+  store, on the managed draft before publication, and on the rollback target. Missing
+  endpoints, unavailable verification and visible Config Store sharing with another service
+  stop the command before any write or activation. A deploy that is not adapter-managed
+  refuses a projection. See [Application events](docs/guide/application-events.md).
+- **Behavior change:** managed Fastly deploys also preserve and revalidate Fastly Object Storage
+  logging endpoints (`/logging/fos`), one more logging API read per version snapshot. Fastly
+  API responses must be valid UTF-8; a non-UTF-8 body is refused instead of decoded lossily.
+
 ### Spin-only runtime config for config commands
 
 - **Behavior change:** `config push` and `config diff` accept `--runtime-config` only with
@@ -404,6 +470,23 @@ settings, and request records.
   `run_config_diff_typed` get the same error. Drop the option from non-Spin invocations.
   `--app-config` still works with every adapter, and Spin's explicit and default runtime-config
   paths are unchanged.
+
+### Typed config validation hooks
+
+- Typed CLIs can add application checks to `config validate`, `config push` and `config diff`:
+  implement `TypedConfigHooks` and call `run_config_validate_typed_with_hooks`,
+  `run_config_push_typed_with_hooks` or `run_config_diff_typed_with_hooks`. `validate_source`
+  gets the exact file bytes before decoding and env overlays; `validate_command` gets the
+  effective typed value after the built-in validation, before any config store is read or written.
+  The push function also takes the optional `EventConfigProjection`, so one push can run both
+  checks. See [Application validation hooks](docs/guide/configuration.md#application-validation-hooks).
+- Typed validate, push and diff now read the app-config file once. Replacing the file while a
+  command runs can no longer publish or diff a config other than the one validated.
+- `config push` and `config diff` report an undeclared adapter or an unsafe adapter path before
+  problems in the app-config file. `config push` does the same for an unknown `--store`.
+- `edgezero_core::app_config` adds `read_app_config_source` and
+  `parse_app_config_raw_with_options`, the read and parse halves of
+  `load_app_config_raw_with_options`.
 
 ### KV-backed Geo
 
@@ -539,6 +622,13 @@ settings, and request records.
   `with_trusted_ja4_header`, when the header is `Forwarded` or an `X-Forwarded-*` name, because
   the listener removes those before it reads JA4. See
   [JA4 from a trusted proxy](docs/guide/adapters/axum.md#ja4-from-a-trusted-proxy).
+- **Breaking (Axum):** `TrustedJa4Header::new` now validates the allowlist and returns
+  `Result<Self, ProxyTrustConfigError>` instead of `Self`. It is no longer `const`.
+  Handle the error with `?` or `match`. Both constructors reject empty lists, more than
+  256 entries, `/0` networks and lists that together trust all of IPv4. `parse` and the
+  environment settings also reject lists over 16 KiB, empty entries (including trailing
+  commas) and ASCII control characters other than horizontal tabs. Proxy list errors no
+  longer include the invalid entry.
 - Behind CloudFront and an ALB, `[adapters.axum.ja4] source = "protected-cloudfront"` reads
   `CloudFront-Viewer-JA4-Fingerprint` only from peers the CloudFront Geo selection admits.
   Startup fails when Geo is off or uses KV, or when `EDGEZERO__ADAPTER__JA4_*` is also set.
@@ -2000,6 +2090,25 @@ checkpoints and unverified qualification gates rather than presenting them as ne
 - Race asynchronous Cloudflare/Spin reads with platform timers and recheck injected-clock expiry
   around ready results. Synchronous Axum/Fastly provider calls remain non-preemptible; byte and
   timeout controls do not certify provider allocation or finite cancellation latency.
+
+### Safe app-config validation diagnostics (#496)
+
+- **Breaking:** Typed app-config validator failures no longer publish the violating field.
+  The response stays HTTP 503 with kind `config_out_of_date` and `Retry-After: 60`, but the
+  message is always `app config failed validation` and `field_path` is omitted. Validator
+  keys can come from configuration data, such as map keys, so they are redacted.
+  Deserialization and missing-secret failures keep their field paths.
+- Applications can declare static approved diagnostics with
+  `#[app_config(diagnostics = RULES)]`. A failure matching an approved path and code returns
+  `EdgeError::ConfigValidation`, which renders publicly like the generic failure.
+  `validation_diagnostics()` and `operator_message()` expose the approved explanation to
+  operators, and `RequestLogger` and the CLI include it. Validator messages and parameters
+  are never retained.
+- `store_extraction_reason()` returns `Some(StoreExtractionReason::Validation)` for both
+  generic and approved validation failures. `is_config_out_of_date()` matches every failure
+  with the `config_out_of_date` kind.
+
+See [safe operator validation diagnostics](docs/guide/configuration.md#safe-operator-validation-diagnostics).
 
 ### Platform resource metadata
 

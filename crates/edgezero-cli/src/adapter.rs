@@ -227,7 +227,14 @@ pub fn execute(
     manifest_loader: Option<&ManifestLoader>,
     adapter_args: &[String],
 ) -> Result<ActionOutcome, String> {
-    execute_with_env_overlay(adapter_name, action, manifest_loader, adapter_args, &[])
+    execute_with_env_overlay(
+        adapter_name,
+        action,
+        manifest_loader,
+        adapter_args,
+        &[],
+        None,
+    )
 }
 
 /// Same as [`execute`] but additionally applies an owned
@@ -246,6 +253,7 @@ pub(crate) fn execute_with_env_overlay(
     manifest_loader: Option<&ManifestLoader>,
     adapter_args: &[String],
     env_overlay: &[(String, String)],
+    events: Option<edgezero_adapter::EventConfigProjection>,
 ) -> Result<ActionOutcome, String> {
     if let Some(loader) = manifest_loader
         && let Some(command) = manifest_command(loader.manifest(), adapter_name, action)
@@ -292,7 +300,12 @@ pub(crate) fn execute_with_env_overlay(
     // here starts with none of the `.env` secrets and resolves its
     // manifest from the process cwd.
     with_exec_context(action, adapter_name, manifest_loader, env_overlay, |ctx| {
-        adapter.execute(AdapterAction::from(action), adapter_args, ctx)
+        let context = events.map(|projection| ctx.clone().with_event_config(projection));
+        adapter.execute(
+            AdapterAction::from(action),
+            adapter_args,
+            context.as_ref().unwrap_or(ctx),
+        )
     })
 }
 
@@ -458,9 +471,13 @@ pub fn deploy(
     manifest_loader: Option<&ManifestLoader>,
     adapter_args: &[String],
     env_overlay: &[(String, String)],
+    events: Option<edgezero_adapter::EventConfigProjection>,
 ) -> Result<ActionOutcome, DeployFailure> {
     if let Some(target) = context.execution_target.as_ref() {
-        let exec = AdapterExecContext::from_target(target);
+        let mut exec = AdapterExecContext::from_target(target);
+        if let Some(projection) = events {
+            exec = exec.with_event_config(projection);
+        }
         return deploy_with_exec(
             adapter_name,
             context,
@@ -470,6 +487,11 @@ pub fn deploy(
             env_overlay,
             &exec,
         );
+    }
+    if events.is_some() {
+        return Err(DeployFailure::Deploy(
+            "event validation requires a pinned execution target".to_owned(),
+        ));
     }
     // Resolving the child environment fails before any deploy work starts.
     with_exec_context(
@@ -506,6 +528,13 @@ fn deploy_with_exec(
         .map_or(Ok(DeployOwnership::ManifestCommand), |registered| {
             registered.preflight_deploy(context, adapter_args, lifecycle_exec)
         })?;
+
+    // Only the adapter-managed path reads the projection; never publish unchecked.
+    if ownership != DeployOwnership::AdapterManaged && lifecycle_exec.event_config().is_some() {
+        return Err("event validation requires an adapter-managed deployment"
+            .to_owned()
+            .into());
+    }
 
     if ownership != DeployOwnership::AdapterManaged && context.application_release_root.is_some() {
         return Err(format!(
@@ -1363,6 +1392,7 @@ pub(crate) fn deploy_runtime(
     context: &AdapterDeployContext,
     manifest_path_error: Option<&str>,
     args: &[String],
+    events: Option<edgezero_adapter::EventConfigProjection>,
 ) -> Result<ActionOutcome, DeployFailure> {
     ensure_action_capabilities(runtime).map_err(DeployFailure::Deploy)?;
     let target = context
@@ -1378,6 +1408,7 @@ pub(crate) fn deploy_runtime(
         runtime.manifest_loader(),
         args,
         &[],
+        events,
     )
 }
 
@@ -1414,7 +1445,7 @@ mod tests {
             ..AdapterDeployContext::default()
         };
 
-        let error = deploy("unregistered", &context, None, None, &[], &[])
+        let error = deploy("unregistered", &context, None, None, &[], &[], None)
             .expect_err("a manifest-owned adapter must not ignore the release contract");
         assert!(
             matches!(
@@ -2125,7 +2156,7 @@ mod integrated_runtime_tests {
             ..AdapterDeployContext::default()
         };
 
-        let error = deploy("unregistered", &context, None, None, &[], &[])
+        let error = deploy("unregistered", &context, None, None, &[], &[], None)
             .expect_err("a manifest-owned adapter must not ignore the release contract");
         assert!(
             matches!(
@@ -2418,7 +2449,7 @@ mod integrated_runtime_tests {
             .expect("resolve runtime");
             // Production sends deploy through `deploy_runtime`, never `execute_runtime`.
             let result = if matches!(action, Action::Deploy) {
-                deploy_runtime(&runtime, &AdapterDeployContext::default(), None, &[]).map_err(
+                deploy_runtime(&runtime, &AdapterDeployContext::default(), None, &[], None).map_err(
                     |failure| match failure {
                         DeployFailure::Deploy(message) | DeployFailure::Finalize(message) => {
                             message
@@ -2485,7 +2516,8 @@ mod integrated_runtime_tests {
                     )),
                     ..AdapterDeployContext::default()
                 };
-                deploy_runtime(&runtime, &context, None, &[]).map_err(|failure| match failure {
+                deploy_runtime(&runtime, &context, None, &[], None).map_err(|failure| match failure
+                {
                     DeployFailure::Deploy(message) | DeployFailure::Finalize(message) => message,
                 })
             } else {

@@ -20,6 +20,7 @@ pub(super) fn write_entries(
     store: &ResolvedStoreId,
     entries: &[(String, String)],
     dry_run: bool,
+    validate: impl FnOnce(&str) -> Result<Option<String>, String>,
 ) -> Result<Vec<String>, String> {
     // Resolve the platform config-store id on demand via
     // `fastly config-store list --json` (matched by name =
@@ -87,14 +88,19 @@ pub(super) fn write_entries(
     reject_generated_key_collisions(&physical_entries, &remote_keys, |chunk_key| {
         fetch_remote_config_store_entry(&resolved_id, chunk_key).map(Some)
     })?;
+    // Validate the exact ID passed to every subsequent write, not a second
+    // name lookup that could resolve to another store.
+    let verification = validate(&resolved_id)?;
     push_entries_with_committer(&physical_entries, |key, value| {
         create_config_store_entry(&resolved_id, key, value)
     })?;
-    Ok(vec![format!(
+    let mut report = Vec::from_iter(verification);
+    report.push(format!(
         "pushed {} physical entries ({} logical) to fastly config-store `{name}` (logical id `{logical}`, id={resolved_id})",
         physical_entries.len(),
         entries.len()
-    )])
+    ));
+    Ok(report)
 }
 
 /// Cloud-mode `read_config_entry`: shell out to `fastly

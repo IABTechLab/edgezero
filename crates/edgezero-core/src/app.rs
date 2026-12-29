@@ -1143,18 +1143,23 @@ mod tests {
             )
         }
 
-        fn dispatch(app: &App, detail: FrameworkErrorDetail, path: &str, body: Body) -> Response {
+        async fn dispatch(
+            app: &App,
+            detail: FrameworkErrorDetail,
+            path: &str,
+            body: Body,
+        ) -> Response {
             let request = request_builder()
                 .method(Method::POST)
                 .uri(path)
                 .body(body)
                 .expect("request");
-            let envelope = managed_dispatch_request(app, request, detail);
+            let envelope = managed_dispatch_request(app, request, detail).await;
             complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)))
         }
 
-        #[test]
-        fn managed_extractor_errors_discard_input_before_rendering() {
+        #[tokio::test]
+        async fn managed_extractor_errors_discard_input_before_rendering() {
             let app = extraction_app();
             let mut custom = extraction_app();
             let seen = Arc::new(Mutex::new(None));
@@ -1214,7 +1219,8 @@ mod tests {
                         SENTINEL,
                     )])
                 {
-                    let response = dispatch(&custom, detail, path, Body::from(body.to_owned()));
+                    let response =
+                        dispatch(&custom, detail, path, Body::from(body.to_owned())).await;
                     assert_eq!(response.status(), status, "{path}");
                     assert_eq!(response.headers()["x-renderer"], "custom");
                     assert_eq!(
@@ -1224,7 +1230,7 @@ mod tests {
                     let renderer_input = seen.lock().expect("seen").take().expect("rendered error");
 
                     let default_response =
-                        dispatch(&app, detail, path, Body::from(body.to_owned()));
+                        dispatch(&app, detail, path, Body::from(body.to_owned())).await;
                     assert_eq!(default_response.status(), status, "{path}");
                     for message in [renderer_input, error_message(&default_response)] {
                         if detail == FrameworkErrorDetail::CategoryOnly
@@ -1250,8 +1256,8 @@ mod tests {
                 .to_owned()
         }
 
-        #[test]
-        fn managed_detail_keeps_body_caps_and_json_parse_policy() {
+        #[tokio::test]
+        async fn managed_detail_keeps_body_caps_and_json_parse_policy() {
             let app = extraction_app();
             let json = json!({"value": SENTINEL}).to_string();
             for detail in [
@@ -1268,7 +1274,7 @@ mod tests {
                     } else {
                         raw_body
                     };
-                    let response = dispatch(&app, detail, "/parse-json", body);
+                    let response = dispatch(&app, detail, "/parse-json", body).await;
                     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                     let message = error_message(&response);
                     if buffered {
@@ -1289,7 +1295,7 @@ mod tests {
                         ),
                     ),
                 ] {
-                    let response = dispatch(&app, detail, path, body);
+                    let response = dispatch(&app, detail, path, body).await;
                     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
                 }
             }
@@ -1337,7 +1343,6 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use futures::StreamExt as _;
-    use futures::executor::block_on;
     use futures::stream::{iter, poll_fn};
     use futures::task::noop_waker_ref;
     use tower_service::Service as _;
@@ -1587,19 +1592,21 @@ mod tests {
         });
     }
 
-    fn dispatch_fallback(app: &App, body: Body) -> Response {
+    async fn dispatch_fallback(app: &App, body: Body) -> Response {
         let request = request_builder()
             .method(Method::POST)
             .uri("/known")
             .body(body)
             .expect("request");
-        let outcome = block_on(app.dispatch_ingress(
-            request,
-            MonotonicInstant::now(),
-            IngressHeadAccounting::HostManaged,
-            IngressFraming::HostManaged,
-        ))
-        .expect("response");
+        let outcome = app
+            .dispatch_ingress(
+                request,
+                MonotonicInstant::now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+            .expect("response");
         complete_dispatch(outcome)
     }
 
@@ -1621,20 +1628,19 @@ mod tests {
         complete_envelope(*envelope)
     }
 
-    fn dispatch_request(app: &App, method: Method, target: &str, body: Body) -> Response {
+    async fn dispatch_request(app: &App, method: Method, target: &str, body: Body) -> Response {
         complete_dispatch(
-            block_on(
-                app.dispatch_ingress(
-                    request_builder()
-                        .method(method)
-                        .uri(target)
-                        .body(body)
-                        .expect("request"),
-                    app.monotonic_now(),
-                    IngressHeadAccounting::HostManaged,
-                    IngressFraming::HostManaged,
-                ),
+            app.dispatch_ingress(
+                request_builder()
+                    .method(method)
+                    .uri(target)
+                    .body(body)
+                    .expect("request"),
+                app.monotonic_now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
             )
+            .await
             .expect("dispatch"),
         )
     }
@@ -1667,8 +1673,8 @@ mod tests {
         (App::new(router), handler_calls, middleware_calls)
     }
 
-    #[test]
-    fn assembly_error_egress_preserves_status_redaction_and_clock() {
+    #[tokio::test]
+    async fn assembly_error_egress_preserves_status_redaction_and_clock() {
         let request_start = MonotonicInstant::now();
         let started_at = request_start
             .checked_add(Duration::from_secs(1))
@@ -1708,7 +1714,7 @@ mod tests {
                     .checked_add(DEFAULT_RESPONSE_WRITE_BUDGET)
                     .unwrap()
             );
-            let bytes = block_on(response.into_body().into_bytes_bounded(2048)).unwrap();
+            let bytes = response.into_body().into_bytes_bounded(2048).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
                 body,
@@ -1728,8 +1734,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn assembly_error_egress_suppresses_head_body_without_an_app() {
+    #[tokio::test]
+    async fn assembly_error_egress_suppresses_head_body_without_an_app() {
         let clock = MonotonicClock::default();
         let envelope = App::assembly_error_egress(
             EdgeError::service_unavailable("configuration unavailable"),
@@ -1745,7 +1751,10 @@ mod tests {
         let response = prepared.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            block_on(response.into_body().into_bytes_bounded(0))
+            response
+                .into_body()
+                .into_bytes_bounded(0)
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -1763,8 +1772,8 @@ mod tests {
         assert_send_sync::<App>();
     }
 
-    #[test]
-    fn build_app_invokes_hooks_for_routes_and_configuration() {
+    #[tokio::test]
+    async fn build_app_invokes_hooks_for_routes_and_configuration() {
         let app = App::build::<TestHooks>(PlatformMetadata::default()).expect("configured app");
         assert_eq!(app.name(), "configured");
         let stores = TestHooks::stores();
@@ -1782,7 +1791,7 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let response = block_on(app.router().clone().call(request)).expect("response");
+        let response = app.router().clone().call(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.body().as_bytes().expect("buffered"), b"ok");
     }
@@ -1869,8 +1878,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn assembled_state_is_shared_with_configuration_and_canonical_dispatch() {
+    #[tokio::test]
+    async fn assembled_state_is_shared_with_configuration_and_canonical_dispatch() {
         use crate::extractor::State;
         struct StateHooks;
         #[expect(
@@ -1924,12 +1933,15 @@ mod tests {
         assert!(app.state::<String>().is_none());
         assert_eq!(registered.load(Ordering::SeqCst), 1);
         let request = request_builder().uri("/state").body(Body::empty()).unwrap();
-        let Ok(IngressDispatchOutcome::Response(envelope)) = block_on(app.dispatch_ingress(
-            request,
-            app.monotonic_now(),
-            IngressHeadAccounting::HostManaged,
-            IngressFraming::HostManaged,
-        )) else {
+        let Ok(IngressDispatchOutcome::Response(envelope)) = app
+            .dispatch_ingress(
+                request,
+                app.monotonic_now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+        else {
             panic!("state route must produce a response");
         };
         let Ok((prepared, _, mut attempt, clock)) =
@@ -2058,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn build_app_rejects_replaced_platform_metadata() {
+    fn build_app_preserves_selected_platform_facts_and_hook_errors() {
         let platform = PlatformMetadata::new(
             PlatformFact::known(
                 MemoryCeiling::new(128_000_000, MemoryCeilingScope::PerInstance, None),
@@ -2069,50 +2081,46 @@ mod tests {
             PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
             PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
         );
-        let Err(error) = App::build::<ReplacingHooks>(platform) else {
-            panic!("replaced platform metadata must stop application assembly");
-        };
-        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            error.to_string(),
-            "internal error: application configuration changed adapter-selected platform metadata"
-        );
-    }
-
-    #[test]
-    fn build_app_preserves_hook_failure_after_platform_replacement() {
-        let platform = PlatformMetadata::new(
+        let operator = PlatformMetadata::new(
             PlatformFact::unknown(PlatformUnknownReason::OperatorConfigured),
             PlatformFact::unknown(PlatformUnknownReason::OperatorConfigured),
             PlatformFact::unknown(PlatformUnknownReason::OperatorConfigured),
         );
-        let Err(error) = App::build::<ReplacingFailingHooks>(platform) else {
-            panic!("configuration failure must stop application assembly");
-        };
-        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(error.message(), "replacement configuration failed");
-    }
-
-    #[test]
-    fn build_app_compares_platform_facts_beyond_the_memory_ceiling() {
-        let platform = PlatformMetadata::new(
-            PlatformFact::known(
-                MemoryCeiling::new(128_000_000, MemoryCeilingScope::PerInstance, None),
-                PlatformResourceSource::PlatformLimit {
-                    provider: "test-platform",
-                },
+        for (case, result, status, message) in [
+            (
+                "replaced platform",
+                App::build::<ReplacingHooks>(platform),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(
+                    "internal error: application configuration changed adapter-selected platform metadata",
+                ),
             ),
-            PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
-            PlatformFact::unknown(PlatformUnknownReason::ProviderUnpublished),
-        );
-        let Err(error) = App::build::<MemoryPreservingReplacingHooks>(platform) else {
-            panic!("changing only population metadata must stop assembly");
-        };
-        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
+            (
+                "replaced non-memory fact",
+                App::build::<MemoryPreservingReplacingHooks>(platform),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+            ),
+            (
+                "replacement and hook failure",
+                App::build::<ReplacingFailingHooks>(operator),
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("replacement configuration failed"),
+            ),
+        ] {
+            let Err(error) = result else {
+                panic!("{case}: assembly unexpectedly succeeded")
+            };
+            assert_eq!(error.status(), status, "{case}: status");
+            if let Some(expected) = message {
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    assert_eq!(error.message(), expected, "{case}: original hook failure");
+                } else {
+                    assert_eq!(error.to_string(), expected, "{case}: replacement error");
+                }
+            }
+        }
 
-    #[test]
-    fn build_app_accepts_unknown_platform_metadata() {
         let app = App::build::<DefaultHooks>(PlatformMetadata::default()).expect("default app");
 
         assert_eq!(app.platform(), PlatformMetadata::default());
@@ -2251,8 +2259,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_extraction_limits_are_validated_and_reach_routed_context() {
+    #[tokio::test]
+    async fn config_extraction_limits_are_validated_and_reach_routed_context() {
         let limits = ConfigExtractionLimits {
             max_backend_bytes: 64,
             max_blob_bytes: 32,
@@ -2278,19 +2286,20 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 MonotonicInstant::now(),
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("response"),
         );
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    #[test]
-    fn dispatch_ingress_enforces_head_limits_and_framing() {
+    #[tokio::test]
+    async fn dispatch_ingress_enforces_head_limits_and_framing() {
         use crate::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
         let calls = Arc::new(AtomicUsize::new(0));
         let handler_calls = Arc::clone(&calls);
@@ -2334,12 +2343,13 @@ mod tests {
             (ambiguous("/x".to_owned()), StatusCode::BAD_REQUEST),
         ] {
             let response = complete_dispatch(
-                block_on(app.dispatch_ingress(
+                app.dispatch_ingress(
                     request,
                     app.monotonic_now(),
                     IngressHeadAccounting::HostManaged,
                     IngressFraming::HostManaged,
-                ))
+                )
+                .await
                 .expect("dispatch"),
             );
             assert_eq!(response.status(), status);
@@ -2382,8 +2392,8 @@ mod tests {
         grant.downcast::<()>().expect_err("empty grant");
     }
 
-    #[test]
-    fn ingress_refusal_skips_handler_and_body_poll() {
+    #[tokio::test]
+    async fn ingress_refusal_skips_handler_and_body_poll() {
         let handler_calls = Arc::new(AtomicUsize::new(0));
         let handler_counter = Arc::clone(&handler_calls);
         let middleware_calls = Arc::new(AtomicUsize::new(0));
@@ -2424,12 +2434,13 @@ mod tests {
             .expect("request");
 
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 MonotonicInstant::now(),
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("response"),
         );
 
@@ -2445,8 +2456,8 @@ mod tests {
         assert_eq!(body_polls.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn admitted_response_retains_completion_until_terminal_egress() {
+    #[tokio::test]
+    async fn admitted_response_retains_completion_until_terminal_egress() {
         let completions = Arc::new(AtomicUsize::new(0));
         let observed_completions = Arc::clone(&completions);
         let mut app = App::new(
@@ -2467,13 +2478,15 @@ mod tests {
             .body(Body::empty())
             .expect("request");
 
-        let outcome = block_on(app.dispatch_ingress(
-            request,
-            MonotonicInstant::now(),
-            IngressHeadAccounting::HostManaged,
-            IngressFraming::HostManaged,
-        ))
-        .expect("dispatch");
+        let outcome = app
+            .dispatch_ingress(
+                request,
+                MonotonicInstant::now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+            .expect("dispatch");
         assert_eq!(completions.load(Ordering::SeqCst), 0);
         let IngressDispatchOutcome::Response(envelope) = outcome else {
             panic!("expected response");
@@ -2515,8 +2528,8 @@ mod tests {
         assert_eq!(completions.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn fallback_terminal_response_retains_completion_until_terminal_egress() {
+    #[tokio::test]
+    async fn fallback_terminal_response_retains_completion_until_terminal_egress() {
         let completions = Arc::new(AtomicUsize::new(0));
         let observed_completions = Arc::clone(&completions);
         let mut app = App::new(empty_router());
@@ -2534,13 +2547,15 @@ mod tests {
             .body(Body::from("ab"))
             .expect("request");
 
-        let outcome = block_on(app.dispatch_ingress(
-            request,
-            MonotonicInstant::now(),
-            IngressHeadAccounting::HostManaged,
-            IngressFraming::HostManaged,
-        ))
-        .expect("dispatch");
+        let outcome = app
+            .dispatch_ingress(
+                request,
+                MonotonicInstant::now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+            .expect("dispatch");
         assert_eq!(completions.load(Ordering::SeqCst), 0);
         let IngressDispatchOutcome::Response(envelope) = outcome else {
             panic!("expected response");
@@ -2552,8 +2567,8 @@ mod tests {
         assert_eq!(completions.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn admission_abort_has_no_body_or_response_lifecycle() {
+    #[tokio::test]
+    async fn admission_abort_has_no_body_or_response_lifecycle() {
         let body_polls = Arc::new(AtomicUsize::new(0));
         let observed_polls = Arc::clone(&body_polls);
         let mut app = App::new(empty_router());
@@ -2567,13 +2582,15 @@ mod tests {
             })))
             .expect("request");
 
-        let outcome = block_on(app.dispatch_ingress(
-            request,
-            MonotonicInstant::now(),
-            IngressHeadAccounting::HostManaged,
-            IngressFraming::HostManaged,
-        ))
-        .expect("dispatch");
+        let outcome = app
+            .dispatch_ingress(
+                request,
+                MonotonicInstant::now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+            .expect("dispatch");
         assert!(matches!(outcome, IngressDispatchOutcome::Aborted));
         assert_eq!(body_polls.load(Ordering::SeqCst), 0);
     }
@@ -3001,41 +3018,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn fallback_body_exact_cap_preserves_not_found() {
-        let mut app = App::new(empty_router());
-        app.set_ingress_admission_policy(|head| AdmissionDecision::ReadBodyBeforeFallback {
-            completion: ResponseEgressCompletion::empty(),
-            grant: IngressGrant::empty(),
-            max_body_bytes: 4,
-            read_deadline: head.read_deadline_after(Duration::from_secs(1)),
-            on_exceeded: BufferedIngressResponse::text(StatusCode::PAYLOAD_TOO_LARGE, "too large"),
-            on_timeout: BufferedIngressResponse::text(StatusCode::REQUEST_TIMEOUT, "timeout"),
-        });
-        let request = request_builder()
-            .method(Method::POST)
-            .uri("/missing")
-            .body(Body::stream(iter([
-                Bytes::from_static(b"ab"),
-                Bytes::from_static(b"cd"),
-            ])))
-            .expect("request");
-
-        let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
-                request,
-                MonotonicInstant::now(),
-                IngressHeadAccounting::HostManaged,
-                IngressFraming::HostManaged,
-            ))
-            .expect("response"),
-        );
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn fallback_body_exact_cap_preserves_method_not_allowed_allow_header() {
+    #[tokio::test]
+    async fn fallback_body_at_the_cap_preserves_routing_error() {
         let router = RouterService::builder()
             .get("/known", |_ctx: RequestContext| async move {
                 Ok::<_, EdgeError>("unexpected")
@@ -3050,34 +3034,42 @@ mod tests {
             on_exceeded: BufferedIngressResponse::text(StatusCode::PAYLOAD_TOO_LARGE, "too large"),
             on_timeout: BufferedIngressResponse::text(StatusCode::REQUEST_TIMEOUT, "timeout"),
         });
-        let request = request_builder()
-            .method(Method::POST)
-            .uri("/known")
-            .body(Body::stream(iter([
-                Bytes::from_static(b"ab"),
-                Bytes::from_static(b"cd"),
-            ])))
-            .expect("request");
-
-        let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
-                request,
-                MonotonicInstant::now(),
-                IngressHeadAccounting::HostManaged,
-                IngressFraming::HostManaged,
-            ))
-            .expect("response"),
-        );
-
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(
-            response.headers().get("allow").expect("Allow header"),
-            "GET"
-        );
+        for (path, status, allow) in [
+            ("/missing", StatusCode::NOT_FOUND, None),
+            ("/known", StatusCode::METHOD_NOT_ALLOWED, Some("GET")),
+        ] {
+            let request = request_builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(Body::stream(iter([
+                    Bytes::from_static(b"ab"),
+                    Bytes::from_static(b"cd"),
+                ])))
+                .expect(path);
+            let response = complete_dispatch(
+                app.dispatch_ingress(
+                    request,
+                    MonotonicInstant::now(),
+                    IngressHeadAccounting::HostManaged,
+                    IngressFraming::HostManaged,
+                )
+                .await
+                .expect(path),
+            );
+            assert_eq!(response.status(), status, "{path}: fallback status");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("allow")
+                    .and_then(|value| value.to_str().ok()),
+                allow,
+                "{path}: Allow"
+            );
+        }
     }
 
-    #[test]
-    fn geo_owned_outcome_survives_public_request_mutation() {
+    #[tokio::test]
+    async fn geo_owned_outcome_survives_public_request_mutation() {
         use crate::geo::{GeoOutcome, GeoProviderId, GeoStatus, GeoUnavailableReason};
         use crate::params::PathParams;
         fn selected() -> GeoOutcome {
@@ -3129,18 +3121,21 @@ mod tests {
         else {
             panic!("admission")
         };
-        let response = complete_envelope(block_on(app.dispatch_admitted_with_geo(
-            prepared,
-            request,
-            FrameworkErrorDetail::CategoryOnly,
-            selected(),
-        )));
+        let response = complete_envelope(
+            app.dispatch_admitted_with_geo(
+                prepared,
+                request,
+                FrameworkErrorDetail::CategoryOnly,
+                selected(),
+            )
+            .await,
+        );
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.body().as_bytes().unwrap(), b"owned");
     }
 
-    #[test]
-    fn default_dispatch_preserves_serde_json_error_detail() {
+    #[tokio::test]
+    async fn default_dispatch_preserves_serde_json_error_detail() {
         let app = App::new(
             RouterService::builder()
                 .post("/json", |ctx: RequestContext| async move {
@@ -3157,12 +3152,13 @@ mod tests {
             .body(Body::from(invalid))
             .unwrap();
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 app.monotonic_now(),
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("dispatch invalid JSON"),
         );
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -3175,8 +3171,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn admitted_error_finalizer_retains_geo_without_resolving_again() {
+    #[tokio::test]
+    async fn admitted_error_finalizer_retains_geo_without_resolving_again() {
         use crate::geo::{
             CountryCode, GeoAssertion, GeoLocation, GeoProviderId, GeoSource, GeoStatus,
             GeoTrustBasis, GeoUnavailableReason,
@@ -3258,12 +3254,10 @@ mod tests {
             else {
                 panic!("admission");
             };
-            let envelope = block_on(app.dispatch_admitted_with_geo(
-                prepared,
-                request,
-                FrameworkErrorDetail::CategoryOnly,
-                geo,
-            ));
+            let detail = FrameworkErrorDetail::CategoryOnly;
+            let envelope = app
+                .dispatch_admitted_with_geo(prepared, request, detail, geo)
+                .await;
             assert_eq!(
                 envelope.failure_classification(),
                 Some(ResponseEgressFailureClassification::error(
@@ -3280,8 +3274,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn admitted_error_finalizer_preserves_category_only_routing_errors() {
+    #[tokio::test]
+    async fn admitted_error_finalizer_preserves_category_only_routing_errors() {
         let mut app = App::new(
             RouterService::builder()
                 .get("/known", |_ctx: RequestContext| async {
@@ -3319,7 +3313,8 @@ mod tests {
                 "method not allowed",
             ),
         ] {
-            let envelope = managed_dispatch(&app, method, path, FrameworkErrorDetail::CategoryOnly);
+            let envelope =
+                managed_dispatch(&app, method, path, FrameworkErrorDetail::CategoryOnly).await;
             assert_eq!(
                 envelope.failure_classification(),
                 Some(ResponseEgressFailureClassification::routing(
@@ -3343,8 +3338,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn admitted_error_finalizer_preserves_body_overflow_retry_policy() {
+    #[tokio::test]
+    async fn admitted_error_finalizer_preserves_body_overflow_retry_policy() {
         let mut app = App::new(
             RouterService::builder()
                 .get("/overflow", |_ctx: RequestContext| async {
@@ -3361,19 +3356,22 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
         });
-        let response = complete_envelope(managed_dispatch(
-            &app,
-            Method::GET,
-            "/overflow",
-            FrameworkErrorDetail::CategoryOnly,
-        ));
+        let response = complete_envelope(
+            managed_dispatch(
+                &app,
+                Method::GET,
+                "/overflow",
+                FrameworkErrorDetail::CategoryOnly,
+            )
+            .await,
+        );
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(response.headers()["x-finalized"], "yes");
         assert!(!response.headers().contains_key("retry-after"));
     }
 
-    #[test]
-    fn admitted_error_finalizer_bypasses_ok_and_errors_without_geo_outcomes() {
+    #[tokio::test]
+    async fn admitted_error_finalizer_bypasses_ok_and_errors_without_geo_outcomes() {
         let mut app = App::new(
             RouterService::builder()
                 .get("/{status}", |ctx: RequestContext| async move {
@@ -3398,7 +3396,7 @@ mod tests {
             ("/404", StatusCode::NOT_FOUND),
         ] {
             let envelope =
-                managed_dispatch(&app, Method::GET, path, FrameworkErrorDetail::CategoryOnly);
+                managed_dispatch(&app, Method::GET, path, FrameworkErrorDetail::CategoryOnly).await;
             assert!(envelope.failure_classification().is_none());
             assert_eq!(complete_envelope(envelope).status(), status);
         }
@@ -3437,18 +3435,20 @@ mod tests {
                 .unwrap(),
         });
         let request = request_builder().uri("/200").body(Body::empty()).unwrap();
-        let refused = block_on(app.dispatch_ingress(
-            request,
-            app.monotonic_now(),
-            IngressHeadAccounting::HostManaged,
-            IngressFraming::HostManaged,
-        ))
-        .unwrap();
+        let refused = app
+            .dispatch_ingress(
+                request,
+                app.monotonic_now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+            .unwrap();
         assert_eq!(complete_dispatch(refused).status(), StatusCode::FORBIDDEN);
     }
 
-    #[test]
-    fn geo_legacy_dispatch_ignores_forged_extensions() {
+    #[tokio::test]
+    async fn geo_legacy_dispatch_ignores_forged_extensions() {
         use crate::geo::{GeoError, GeoOutcome, GeoProviderId, GeoStatus};
         use crate::params::PathParams;
         let forged = GeoOutcome::Selected {
@@ -3485,14 +3485,16 @@ mod tests {
         else {
             panic!("admission")
         };
-        let legacy_response = complete_envelope(block_on(
-            legacy.dispatch_admitted(legacy_prepared, legacy_request),
-        ));
+        let legacy_response = complete_envelope(
+            legacy
+                .dispatch_admitted(legacy_prepared, legacy_request)
+                .await,
+        );
         assert_eq!(legacy_response.status(), StatusCode::OK);
     }
 
-    #[test]
-    fn client_info_snapshot_survives_hook_middleware_and_handler_mutation() {
+    #[tokio::test]
+    async fn client_info_snapshot_survives_hook_middleware_and_handler_mutation() {
         use crate::client_info::{
             Capture, ClientAddress, ClientInfo, ClientIpSource, UnavailableReason,
         };
@@ -3578,19 +3580,22 @@ mod tests {
         else {
             panic!("admission")
         };
-        let response = complete_envelope(block_on(app.dispatch_admitted_with_client_info(
-            prepared,
-            request,
-            FrameworkErrorDetail::Default,
-            GeoOutcome::NoSelection,
-            owned(),
-        )));
+        let response = complete_envelope(
+            app.dispatch_admitted_with_client_info(
+                prepared,
+                request,
+                FrameworkErrorDetail::Default,
+                GeoOutcome::NoSelection,
+                owned(),
+            )
+            .await,
+        );
         assert_eq!(response.status(), StatusCode::OK);
         assert!(handled.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn client_info_is_absent_without_an_adapter_snapshot() {
+    #[tokio::test]
+    async fn client_info_is_absent_without_an_adapter_snapshot() {
         use crate::client_info::ClientInfo;
         use crate::params::PathParams;
         let mut unmanaged = request_builder().body(Body::empty()).unwrap();
@@ -3622,16 +3627,19 @@ mod tests {
         else {
             panic!("admission")
         };
-        let response = complete_envelope(block_on(app.dispatch_admitted_with_geo(
-            prepared,
-            request,
-            FrameworkErrorDetail::Default,
-            GeoOutcome::NoSelection,
-        )));
+        let response = complete_envelope(
+            app.dispatch_admitted_with_geo(
+                prepared,
+                request,
+                FrameworkErrorDetail::Default,
+                GeoOutcome::NoSelection,
+            )
+            .await,
+        );
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    fn managed_dispatch(
+    async fn managed_dispatch(
         app: &App,
         method: Method,
         path: &str,
@@ -3642,10 +3650,10 @@ mod tests {
             .uri(path)
             .body(Body::empty())
             .expect("request");
-        managed_dispatch_request(app, request, detail)
+        managed_dispatch_request(app, request, detail).await
     }
 
-    fn managed_dispatch_request(
+    async fn managed_dispatch_request(
         app: &App,
         request: Request,
         detail: FrameworkErrorDetail,
@@ -3661,11 +3669,12 @@ mod tests {
         else {
             panic!("admission");
         };
-        block_on(app.dispatch_admitted_with_framework_error_detail(prepared, request, detail))
+        app.dispatch_admitted_with_framework_error_detail(prepared, request, detail)
+            .await
     }
 
-    #[test]
-    fn native_default_routing_errors_do_not_reflect_path_or_custom_method() {
+    #[tokio::test]
+    async fn native_default_routing_errors_do_not_reflect_path_or_custom_method() {
         let app = App::new(
             RouterService::builder()
                 .get("/known", |_ctx: RequestContext| async {
@@ -3687,7 +3696,8 @@ mod tests {
                 "method not allowed",
             ),
         ] {
-            let envelope = managed_dispatch(&app, method, path, FrameworkErrorDetail::CategoryOnly);
+            let envelope =
+                managed_dispatch(&app, method, path, FrameworkErrorDetail::CategoryOnly).await;
             let failure = envelope.failure_classification().expect("routing category");
             assert!(failure.is_framework_route_error());
             let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)));
@@ -3710,7 +3720,8 @@ mod tests {
             Method::GET,
             "/private-sentinel",
             FrameworkErrorDetail::Default,
-        );
+        )
+        .await;
         let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(legacy)));
         assert!(
             str::from_utf8(response.body().as_bytes().expect("body"))
@@ -3719,8 +3730,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn native_routing_detail_preserves_custom_renderer_input_and_handler_errors() {
+    #[tokio::test]
+    async fn native_routing_detail_preserves_custom_renderer_input_and_handler_errors() {
         let mut app = App::new(
             RouterService::builder()
                 .get("/handler", |_ctx: RequestContext| async {
@@ -3733,7 +3744,8 @@ mod tests {
             Method::GET,
             "/handler",
             FrameworkErrorDetail::CategoryOnly,
-        );
+        )
+        .await;
         assert!(
             !handler
                 .failure_classification()
@@ -3758,7 +3770,8 @@ mod tests {
             Method::GET,
             "/route-sentinel",
             FrameworkErrorDetail::CategoryOnly,
-        );
+        )
+        .await;
         assert!(
             envelope
                 .failure_classification()
@@ -3774,8 +3787,8 @@ mod tests {
         assert!(seen.lock().expect("seen").contains("route-sentinel"));
     }
 
-    #[test]
-    fn custom_error_response_renderer_handles_admitted_dispatch_errors() {
+    #[tokio::test]
+    async fn custom_error_response_renderer_handles_admitted_dispatch_errors() {
         let router = RouterService::builder()
             .get("/fails", |_ctx: RequestContext| async move {
                 Err::<&'static str, _>(EdgeError::bad_request("private diagnostic"))
@@ -3796,12 +3809,13 @@ mod tests {
             .expect("request");
 
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 MonotonicInstant::now(),
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("response"),
         );
 
@@ -3838,8 +3852,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn custom_error_response_renderer_cannot_remove_required_allow_header() {
+    #[tokio::test]
+    async fn custom_error_response_renderer_cannot_remove_required_allow_header() {
         let router = RouterService::builder()
             .get("/known", |_ctx: RequestContext| async move {
                 Ok::<_, EdgeError>("unexpected")
@@ -3854,12 +3868,13 @@ mod tests {
             .expect("request");
 
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 MonotonicInstant::now(),
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("response"),
         );
 
@@ -3934,8 +3949,8 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn synthesized_headers_do_not_decorate_routed_errors_or_refusals() {
+    #[tokio::test]
+    async fn synthesized_headers_do_not_decorate_routed_errors_or_refusals() {
         let calls = Arc::new(AtomicUsize::new(0));
         let handled = Arc::clone(&calls);
         let mut app = App::new(
@@ -3950,22 +3965,22 @@ mod tests {
         headers.insert("x-build", HeaderValue::from_static("configured"));
         app.set_synthesized_response_headers(headers)
             .expect("configured");
-        let routed = dispatch_request(&app, Method::GET, "/", Body::empty());
+        let routed = dispatch_request(&app, Method::GET, "/", Body::empty()).await;
         assert_eq!(routed.status(), StatusCode::BAD_REQUEST);
         assert!(!routed.headers().contains_key("x-build"));
         app.set_ingress_admission_policy(|_| AdmissionDecision::Refuse {
             completion: ResponseEgressCompletion::empty(),
             response: Response::new(Body::from("refused")),
         });
-        let refused = dispatch_request(&app, Method::GET, "/", Body::empty());
+        let refused = dispatch_request(&app, Method::GET, "/", Body::empty()).await;
         assert_eq!(refused.status(), StatusCode::OK);
         assert_eq!(refused.body().as_bytes().expect("refusal body"), b"refused");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!refused.headers().contains_key("x-build"));
     }
 
-    #[test]
-    fn generated_overflow_retry_after_precedes_synthesized_headers() {
+    #[tokio::test]
+    async fn generated_overflow_retry_after_precedes_synthesized_headers() {
         fn source_error(app: &App, error: EdgeError) -> Response {
             let request = Request::new(Body::empty());
             let head = IngressHeadParts::from_request(
@@ -4020,18 +4035,18 @@ mod tests {
         assert_eq!(config.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(config.headers()["x-build"], "configured");
         assert_eq!(config.headers().get_all("retry-after").iter().count(), 1);
-        let wrong_method = dispatch_request(&app, Method::POST, "/", Body::empty());
+        let wrong_method = dispatch_request(&app, Method::POST, "/", Body::empty()).await;
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(wrong_method.headers()["x-build"], "configured");
         assert_eq!(wrong_method.headers()["allow"], "GET");
         assert_eq!(wrong_method.headers().get_all("allow").iter().count(), 1);
-        let upstream = dispatch_request(&app, Method::GET, "/", Body::empty());
+        let upstream = dispatch_request(&app, Method::GET, "/", Body::empty()).await;
         assert_eq!(upstream.headers()["retry-after"], "120");
         assert!(!upstream.headers().contains_key("x-build"));
     }
 
-    #[test]
-    fn synthesized_headers_survive_begin_failure_without_reentering_application_code() {
+    #[tokio::test]
+    async fn synthesized_headers_survive_begin_failure_without_reentering_application_code() {
         let drops = Arc::new(AtomicUsize::new(0));
         let retained = Arc::clone(&drops);
         let mut app = App::new(
@@ -4068,13 +4083,16 @@ mod tests {
                 read_deadline: head.read_deadline_after(Duration::from_secs(1)),
             }
         });
-        let IngressDispatchOutcome::Response(envelope) = block_on(app.dispatch_ingress(
-            Request::new(Body::empty()),
-            app.monotonic_now(),
-            IngressHeadAccounting::HostManaged,
-            IngressFraming::HostManaged,
-        ))
-        .expect("dispatch") else {
+        let IngressDispatchOutcome::Response(envelope) = app
+            .dispatch_ingress(
+                Request::new(Body::empty()),
+                app.monotonic_now(),
+                IngressHeadAccounting::HostManaged,
+                IngressFraming::HostManaged,
+            )
+            .await
+            .expect("dispatch")
+        else {
             panic!("response");
         };
         let Err(failure) = envelope.begin(ResponseEgressFramingMode::ExplicitBufferedLength) else {
@@ -4104,8 +4122,8 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn custom_renderer_cannot_add_retry_after_to_body_overflow() {
+    #[tokio::test]
+    async fn custom_renderer_cannot_add_retry_after_to_body_overflow() {
         let mut app = App::new(empty_router());
         app.set_error_response_renderer(|error| {
             assert_eq!(error.kind(), "payload_too_large");
@@ -4115,7 +4133,10 @@ mod tests {
                 .body(Body::from("bounded error"))
                 .expect("response")
         });
-        let error = block_on(Body::from("over cap").into_bytes_bounded(1)).expect_err("overflow");
+        let error = Body::from("over cap")
+            .into_bytes_bounded(1)
+            .await
+            .expect_err("overflow");
         let response = app.render_error_response(error);
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(response.headers().get("retry-after").is_none());
@@ -4281,8 +4302,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fallback_drain_renderer_nominations_cannot_remove_required_allow() {
+    #[tokio::test]
+    async fn fallback_drain_renderer_nominations_cannot_remove_required_allow() {
         let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
         let grant_drops = Arc::new(AtomicUsize::new(0));
         configure_fallback_policy(
@@ -4314,7 +4335,7 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
             Poll::Ready(chunks.next())
         }));
-        let response = dispatch_fallback(&app, body);
+        let response = dispatch_fallback(&app, body).await;
         assert_eq!(polls.load(Ordering::SeqCst), 3);
         assert_eq!(grant_drops.load(Ordering::SeqCst), 1);
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -4344,8 +4365,8 @@ mod tests {
         assert!(response.headers().get("retry-after").is_none());
     }
 
-    #[test]
-    fn fallback_body_overflow_precedes_method_not_allowed() {
+    #[tokio::test]
+    async fn fallback_body_overflow_precedes_method_not_allowed() {
         let router = RouterService::builder()
             .get("/known", |_ctx: RequestContext| async move {
                 Ok::<_, EdgeError>("unexpected")
@@ -4370,20 +4391,21 @@ mod tests {
             .expect("request");
 
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 MonotonicInstant::now(),
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("response"),
         );
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    #[test]
-    fn fallback_body_zero_cap_accepts_only_empty_body() {
+    #[tokio::test]
+    async fn fallback_body_zero_cap_accepts_only_empty_body() {
         let mut app = App::new(empty_router());
         app.set_ingress_admission_policy(|head| AdmissionDecision::ReadBodyBeforeFallback {
             completion: ResponseEgressCompletion::empty(),
@@ -4404,12 +4426,13 @@ mod tests {
                 .body(body)
                 .expect("request");
             let response = complete_dispatch(
-                block_on(app.dispatch_ingress(
+                app.dispatch_ingress(
                     request,
                     MonotonicInstant::now(),
                     IngressHeadAccounting::HostManaged,
                     IngressFraming::HostManaged,
-                ))
+                )
+                .await
                 .expect("response"),
             );
 
@@ -4417,8 +4440,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fallback_body_deadline_precedes_body_poll_and_not_found() {
+    #[tokio::test]
+    async fn fallback_body_deadline_precedes_body_poll_and_not_found() {
         let start = MonotonicInstant::now();
         let body_polls = Arc::new(AtomicUsize::new(0));
         let observed_polls = Arc::clone(&body_polls);
@@ -4446,12 +4469,13 @@ mod tests {
             .expect("request");
 
         let response = complete_dispatch(
-            block_on(app.dispatch_ingress(
+            app.dispatch_ingress(
                 request,
                 start,
                 IngressHeadAccounting::HostManaged,
                 IngressFraming::HostManaged,
-            ))
+            )
+            .await
             .expect("response"),
         );
 
@@ -4463,8 +4487,8 @@ mod tests {
         assert_eq!(body_polls.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn fallback_grant_is_live_during_exact_cap_eof_and_drops_before_egress() {
+    #[tokio::test]
+    async fn fallback_grant_is_live_during_exact_cap_eof_and_drops_before_egress() {
         let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
         let grant_drops = Arc::new(AtomicUsize::new(0));
         configure_fallback_policy(
@@ -4506,7 +4530,7 @@ mod tests {
             .body(body)
             .expect("request");
 
-        let egress = block_on(app.dispatch_admitted(prepared, request));
+        let egress = app.dispatch_admitted(prepared, request).await;
 
         assert_eq!(grant_drops.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -4516,8 +4540,8 @@ mod tests {
         assert_no_fallback_dispatch(&handler_calls, &middleware_calls);
     }
 
-    #[test]
-    fn fallback_overflow_returns_exact_application_response_and_drops_grant_once() {
+    #[tokio::test]
+    async fn fallback_overflow_returns_exact_application_response_and_drops_grant_once() {
         let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
         let grant_drops = Arc::new(AtomicUsize::new(0));
         configure_fallback_policy(
@@ -4539,7 +4563,7 @@ mod tests {
             }),
         );
 
-        let response = dispatch_fallback(&app, body);
+        let response = dispatch_fallback(&app, body).await;
 
         assert_buffered_terminal_response(
             &response,
@@ -4551,8 +4575,8 @@ mod tests {
         assert_no_fallback_dispatch(&handler_calls, &middleware_calls);
     }
 
-    #[test]
-    fn fallback_deadline_expiry_returns_exact_application_response_and_drops_grant_once() {
+    #[tokio::test]
+    async fn fallback_deadline_expiry_returns_exact_application_response_and_drops_grant_once() {
         let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
         let start = MonotonicInstant::now();
         let deadline = start.checked_add(Duration::from_secs(1)).expect("deadline");
@@ -4577,7 +4601,7 @@ mod tests {
             Poll::Ready(Some(Bytes::from_static(b"a")))
         }));
 
-        let response = dispatch_fallback(&app, body);
+        let response = dispatch_fallback(&app, body).await;
 
         assert_buffered_terminal_response(
             &response,
@@ -4589,8 +4613,8 @@ mod tests {
         assert_no_fallback_dispatch(&handler_calls, &middleware_calls);
     }
 
-    #[test]
-    fn fallback_adapter_request_timeout_uses_application_timeout_response() {
+    #[tokio::test]
+    async fn fallback_adapter_request_timeout_uses_application_timeout_response() {
         let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
         let grant_drops = Arc::new(AtomicUsize::new(0));
         configure_fallback_policy(
@@ -4609,7 +4633,7 @@ mod tests {
             ))))
         }));
 
-        let response = dispatch_fallback(&app, body);
+        let response = dispatch_fallback(&app, body).await;
 
         assert_buffered_terminal_response(
             &response,
@@ -4621,8 +4645,8 @@ mod tests {
         assert_no_fallback_dispatch(&handler_calls, &middleware_calls);
     }
 
-    #[test]
-    fn fallback_non_timeout_source_error_is_preserved_and_drops_grant_once() {
+    #[tokio::test]
+    async fn fallback_non_timeout_source_error_is_preserved_and_drops_grant_once() {
         let (mut app, handler_calls, middleware_calls) = guarded_fallback_app();
         let grant_drops = Arc::new(AtomicUsize::new(0));
         configure_fallback_policy(
@@ -4641,7 +4665,7 @@ mod tests {
             ))))
         }));
 
-        let response = dispatch_fallback(&app, body);
+        let response = dispatch_fallback(&app, body).await;
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().get("x-fallback-terminal").is_none());
@@ -4704,8 +4728,8 @@ mod tests {
         assert_no_fallback_dispatch(&handler_calls, &middleware_calls);
     }
 
-    #[test]
-    fn ordinary_admit_does_not_poll_fallback_bodies() {
+    #[tokio::test]
+    async fn ordinary_admit_does_not_poll_fallback_bodies() {
         let router = RouterService::builder()
             .get("/known", |_ctx: RequestContext| async move {
                 Ok::<_, EdgeError>("unexpected")
@@ -4730,12 +4754,13 @@ mod tests {
                 .expect("request");
 
             let response = complete_dispatch(
-                block_on(app.dispatch_ingress(
+                app.dispatch_ingress(
                     request,
                     MonotonicInstant::now(),
                     IngressHeadAccounting::HostManaged,
                     IngressFraming::HostManaged,
-                ))
+                )
+                .await
                 .expect("response"),
             );
 
@@ -4744,8 +4769,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ingress_two_phase_admission_precedes_body_construction() {
+    #[tokio::test]
+    async fn ingress_two_phase_admission_precedes_body_construction() {
         let router = RouterService::builder()
             .post("/upload", |_ctx: RequestContext| async move {
                 Ok::<_, EdgeError>("accepted")
@@ -4783,12 +4808,12 @@ mod tests {
             .uri("/upload")
             .body(Body::from("payload"))
             .expect("request");
-        let response = block_on(app.dispatch_admitted(prepared, request));
+        let response = app.dispatch_admitted(prepared, request).await;
         assert_eq!(complete_envelope(response).status(), StatusCode::OK);
     }
 
-    #[test]
-    fn startup_state_forks_router_and_invalidates_old_admission() {
+    #[tokio::test]
+    async fn startup_state_forks_router_and_invalidates_old_admission() {
         use crate::extractor::State;
 
         #[crate::action]
@@ -4825,7 +4850,7 @@ mod tests {
         app.insert_state(Arc::<str>::from("first"));
         app.insert_state(Arc::<str>::from("startup"));
         assert_eq!(app.router().routes(), peer.router().routes());
-        let rejected = complete_envelope(block_on(app.dispatch_admitted(old, request())));
+        let rejected = complete_envelope(app.dispatch_admitted(old, request()).await);
         assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
         for _ in 0..2_u8 {
             let IngressBeginOutcome::Admitted(new) = app
@@ -4834,15 +4859,19 @@ mod tests {
             else {
                 panic!("expected admission")
             };
-            let response = complete_envelope(block_on(app.dispatch_admitted(new, request())));
+            let response = complete_envelope(app.dispatch_admitted(new, request()).await);
             assert_eq!(response.body().as_bytes().expect("body"), b"startup");
         }
-        let response = block_on(peer.router().oneshot(request())).expect("peer response");
+        let response = peer
+            .router()
+            .oneshot(request())
+            .await
+            .expect("peer response");
         assert_eq!(response.body().as_bytes().expect("body"), b"builder");
     }
 
-    #[test]
-    fn startup_router_replacement_rejects_admission_for_a_different_router() {
+    #[tokio::test]
+    async fn startup_router_replacement_rejects_admission_for_a_different_router() {
         #[crate::action]
         async fn route() -> &'static str {
             "replacement"
@@ -4872,29 +4901,23 @@ mod tests {
         };
         let old = admit(&app);
         app.set_router(router());
-        let rejected = complete_envelope(block_on(app.dispatch_admitted(old, request())));
+        let rejected = complete_envelope(app.dispatch_admitted(old, request()).await);
         assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-        let current = complete_envelope(block_on(app.dispatch_admitted(admit(&app), request())));
+        let current = complete_envelope(app.dispatch_admitted(admit(&app), request()).await);
         assert_eq!(current.status(), StatusCode::OK);
         assert_eq!(current.body().as_bytes().expect("body"), b"replacement");
     }
 
     #[test]
-    fn default_hooks_do_not_own_logging() {
-        assert!(!DefaultHooks::owns_logging());
-    }
-
-    #[test]
-    fn default_hooks_use_default_logging_for_every_adapter() {
-        let logging = DefaultHooks::logging_for("fastly");
-        assert_eq!(logging.level, LogLevel::Info);
-        assert!(logging.endpoint.is_none());
-        assert!(logging.echo_stdout.is_none());
-    }
-
-    #[test]
     fn default_hooks_use_default_name_and_into_router() {
+        assert!(!DefaultHooks::owns_logging());
+        for adapter in ["fastly", "custom"] {
+            let logging = DefaultHooks::logging_for(adapter);
+            assert_eq!(logging.level, LogLevel::Info, "{adapter}: level");
+            assert!(logging.endpoint.is_none(), "{adapter}: no endpoint");
+            assert!(logging.echo_stdout.is_none(), "{adapter}: default echo");
+        }
         let app = App::build::<DefaultHooks>(PlatformMetadata::default()).expect("default app");
         assert_eq!(app.name(), App::default_name());
         assert!(matches!(DefaultHooks::manifest(), BakedManifest::Absent));

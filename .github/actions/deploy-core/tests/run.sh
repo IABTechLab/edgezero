@@ -2334,11 +2334,14 @@ test_fastly_smoke_release_contract() {
   local lifecycle_filter
   lifecycle_filter='select(tag == "!!map" and (.uses == "./.github/actions/deploy-fastly" or .uses == "./.github/actions/config-push-fastly" or .uses == "./.github/actions/healthcheck-fastly" or .uses == "./.github/actions/rollback-fastly"))'
 
-  # shellcheck disable=SC2016 # GitHub expressions are the literal workflow contract.
-  assert_equals "deploy-action CI serializes duplicate branch runs" \
-    '${{ github.workflow }}-${{ github.ref }}' "$(yq eval -r '.concurrency.group' "$workflow")"
-  assert_equals "deploy-action CI cancels superseded branch runs" \
-    true "$(yq eval -r '.concurrency."cancel-in-progress"' "$workflow")"
+  local pr_only
+  pr_only="'pull_request'"
+  assert_equals "deploy-action CI groups pull request runs by ref and every other run by itself" \
+    "\${{ github.workflow }}-\${{ github.event_name == $pr_only && github.ref || github.run_id }}" \
+    "$(yq eval -r '.concurrency.group' "$workflow")"
+  assert_equals "deploy-action CI cancels superseded pull request runs only" \
+    "\${{ github.event_name == $pr_only }}" \
+    "$(yq eval -r '.concurrency."cancel-in-progress"' "$workflow")"
 
   local zizmor_scan
   zizmor_scan=$(yq eval -r \
