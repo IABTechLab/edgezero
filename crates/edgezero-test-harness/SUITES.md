@@ -35,8 +35,8 @@ not promoted by this instrumented-fixture evidence.
 ### Cloudflare record store
 
 The Cloudflare CI suite builds and runs this fixture after ingress. To run
-it alone from the repository root with Node and worker-build 0.9.0 on PATH,
-use the request-fidelity fixture's pinned Wrangler 4.172.1:
+it alone from the repository root with Node and worker-build 0.10.0 on PATH,
+use the request-fidelity fixture's pinned Wrangler 4.177.0:
 
 ```sh
 fixtures="$PWD/crates/edgezero-test-harness/fixtures"
