@@ -472,6 +472,7 @@ jobs:
           app-release-sha256: ${{ needs.preflight.outputs.sha256 }}
           expected-source-revision: ${{ needs.preflight.outputs.source-revision }}
           fastly-api-token: ${{ secrets.FASTLY_API_TOKEN }}
+          fastly-service-id: ${{ vars.FASTLY_SERVICE_ID }}
           working-directory: publisher-config
           app-config: app.toml
           store: app_config

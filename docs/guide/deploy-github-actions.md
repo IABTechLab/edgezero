@@ -263,11 +263,17 @@ config source:
     app-release-sha256: ${{ needs.release.outputs.sha256 }}
     expected-source-revision: ${{ needs.release.outputs.source-revision }}
     fastly-api-token: ${{ secrets.FASTLY_API_TOKEN }}
+    fastly-service-id: ${{ vars.FASTLY_SERVICE_ID }}
     working-directory: publisher-config
     app-config: app.toml
     store: app_config
     deploy-to: production
 ```
+
+For Fastly event destinations, pass the same `fastly-service-id` as deploy.
+A release shared across services should omit `service_id` from `fastly.toml`:
+the CLI rejects conflicting IDs. If the input is omitted, the CLI can use
+the manifest ID but never inherits a service ID from the runner.
 
 `app-config` and `app-config-inline` are mutually exclusive. With
 `deploy-to: staging`, Fastly still writes `<logical-id>` to the physical store
@@ -304,6 +310,7 @@ stores when compatibility cannot be guaranteed.
 | `app-release-sha256`       | Yes      | —            | Expected archive SHA-256.                                             |
 | `expected-source-revision` | Yes      | —            | Source revision selected by the deployer.                             |
 | `fastly-api-token`         | Yes      | —            | Token for the Config Store write.                                     |
+| `fastly-service-id`        | No       | empty        | Service to verify when config enables Fastly event destinations.      |
 | `working-directory`        | No       | `.`          | Publisher-owned typed-config directory.                               |
 | `app-config`               | No\*     | empty        | Typed config file under `working-directory`.                          |
 | `app-config-inline`        | No\*     | empty        | Inline typed config.                                                  |

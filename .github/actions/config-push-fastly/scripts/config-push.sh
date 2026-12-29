@@ -4,10 +4,8 @@ set -euo pipefail
 # Pushes the application's typed config to a Fastly config store, and emits the
 # key that was written.
 #
-# Like its sibling lifecycle actions, this passes the token to the shared runner
-# as typed data. The runner clears every Fastly alias before importing only the
-# validated token, so inherited endpoint or token aliases cannot redirect or
-# re-authenticate the push.
+# The shared runner clears inherited Fastly aliases before importing the
+# explicit token and optional service ID for event endpoint verification.
 #
 # Every target uses `<logical-store-id>` as the config entry key. The selected
 # environment chooses the physical store through `__NAME`; using the same name
@@ -21,6 +19,7 @@ set -euo pipefail
 #   EDGEZERO__APP__CLI__PATH              optional  absolute path to the app CLI (preferred; avoids PATH shadowing)
 #   EDGEZERO__APP__CLI__BIN               optional  app CLI name, used when __PATH is unset
 #   EDGEZERO__FASTLY__API_TOKEN           required  action-private Fastly API token
+#   EDGEZERO__FASTLY__SERVICE_ID          optional  explicit service for event verification
 #   EDGEZERO__PROJECT__WORKING_DIRECTORY  required  app dir, relative to github.workspace
 #   GITHUB_WORKSPACE                      required  confinement root
 #   EDGEZERO__DEPLOY__TO                  optional  production | staging (default: production)
@@ -181,7 +180,8 @@ main() {
   local clear_file="$action_workspace/fastly-provider-clear.nul"
   printf '%s\0' "${argv[@]}" >"$args_file"
   write_fastly_provider_clear_file "$clear_file"
-  EDGEZERO__PROVIDER__ENV=$(jq -n --arg token "$token" '{FASTLY_API_TOKEN:$token}')
+  EDGEZERO__PROVIDER__ENV=$(jq -n --arg token "$token" --arg id "${EDGEZERO__FASTLY__SERVICE_ID:-}" \
+    '{FASTLY_API_TOKEN:$token} + (if $id == "" then {} else {FASTLY_SERVICE_ID:$id} end)')
   export EDGEZERO__PROVIDER__ENV
   export EDGEZERO__PROVIDER__ENV_CLEAR_FILE="$clear_file"
   export EDGEZERO__APP__CLI__ARGS_FILE="$args_file"
