@@ -7,12 +7,14 @@ use edgezero_core::outbound::{
 #[cfg(unix)]
 use libc::O_NONBLOCK;
 use reqwest::{Client, Identity, Url};
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::{PemObject as _, SectionKind, from_buf};
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::pki_types::pem::{PemObject as _, from_buf};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ParsedCertificate;
+use rustls::sign::CertifiedKey;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -28,7 +30,21 @@ struct Binding {
     client: Client,
     hosts: String,
     identity: Identity,
-    public: OnceLock<Result<Client, ClientIdentityError>>,
+    public: OnceLock<Client>,
+}
+
+/// Whether the next request may load the binding again.
+enum LoadFailure {
+    /// Absent or invalid files. Kept until restart, like a loaded binding.
+    Retained(ClientIdentityError),
+    /// The host could not open or read a file, or set up TLS.
+    Transient(ClientIdentityError),
+}
+
+impl From<ClientIdentityError> for LoadFailure {
+    fn from(error: ClientIdentityError) -> Self {
+        Self::Retained(error)
+    }
 }
 
 #[derive(Clone)]
@@ -49,14 +65,17 @@ impl Bindings {
                 .or_default(),
         );
         entry
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 let config = self.clone();
                 let id = name.clone();
-                spawn_blocking(move || load(&config, &id).map(Arc::new))
-                    .await
-                    .unwrap_or_else(|_error| Err(invalid(ClientIdentityMaterial::Store)))
+                match spawn_blocking(move || load(&config, &id)).await {
+                    Ok(Ok(binding)) => Ok(Ok(Arc::new(binding))),
+                    Ok(Err(LoadFailure::Retained(error))) => Ok(Err(error)),
+                    Ok(Err(LoadFailure::Transient(error))) => Err(error),
+                    Err(_) => Err(invalid(ClientIdentityMaterial::Store)),
+                }
             })
-            .await
+            .await?
             .clone()
     }
 
@@ -85,7 +104,7 @@ fn invalid(which: ClientIdentityMaterial) -> ClientIdentityError {
     ClientIdentityError::MaterialInvalid { which }
 }
 
-fn load(config: &Bindings, name: &ClientIdentityName) -> Result<Binding, ClientIdentityError> {
+fn load(config: &Bindings, name: &ClientIdentityName) -> Result<Binding, LoadFailure> {
     let root = &config.root;
     let hosts = read(
         root,
@@ -102,10 +121,12 @@ fn load(config: &Bindings, name: &ClientIdentityName) -> Result<Binding, ClientI
         MAX_PEM_BYTES,
     )?;
     let chain = ClientCertificateChain::parse(&certificate)?;
+    let mut certificates = Vec::new();
     for der in CertificateDer::pem_slice_iter(chain.pem().as_bytes()) {
         let cert = der.map_err(|_error| invalid(ClientIdentityMaterial::Certificate))?;
         ParsedCertificate::try_from(&cert)
             .map_err(|_error| invalid(ClientIdentityMaterial::Certificate))?;
+        certificates.push(cert);
     }
     let mut key = read(
         root,
@@ -116,16 +137,15 @@ fn load(config: &Bindings, name: &ClientIdentityName) -> Result<Binding, ClientI
     )?;
     // reqwest takes the last key and all certificates. Reject ambiguous bundles.
     let mut input = key.as_bytes();
-    if !matches!(
-        from_buf(&mut input),
-        Ok(Some((
-            SectionKind::PrivateKey | SectionKind::RsaPrivateKey | SectionKind::EcPrivateKey,
-            _
-        )))
-    ) || !matches!(from_buf(&mut input), Ok(None))
-    {
-        return Err(invalid(ClientIdentityMaterial::Key));
-    }
+    let private_key = from_buf(&mut input)
+        .ok()
+        .flatten()
+        .and_then(|(kind, der)| PrivateKeyDer::from_pem(kind, der))
+        .filter(|_| matches!(from_buf(&mut input), Ok(None)))
+        .ok_or_else(|| invalid(ClientIdentityMaterial::Key))?;
+    // Reject a bad key here. A later failure is the host's, such as unreadable system roots.
+    CertifiedKey::from_der(certificates, private_key, &default_provider())
+        .map_err(|_error| invalid(ClientIdentityMaterial::Key))?;
     key.push('\n');
     key.push_str(chain.pem());
     let identity = Identity::from_pem(key.as_bytes())
@@ -141,7 +161,7 @@ fn load(config: &Bindings, name: &ClientIdentityName) -> Result<Binding, ClientI
         #[cfg(test)]
         config.test_ca.clone(),
     )
-    .map_err(|_error| invalid(ClientIdentityMaterial::Key))?;
+    .map_err(|_error| LoadFailure::Transient(invalid(ClientIdentityMaterial::Store)))?;
     Ok(Binding {
         client,
         hosts,
@@ -156,25 +176,39 @@ fn read(
     suffix: &str,
     which: ClientIdentityMaterial,
     limit: usize,
-) -> Result<String, ClientIdentityError> {
+) -> Result<String, LoadFailure> {
     let path = root.join(format!("{name}.{suffix}"));
     let mut open = OpenOptions::new();
     open.read(true);
     // As with native store bindings, a FIFO must not stall the blocking pool.
     #[cfg(unix)]
     open.custom_flags(O_NONBLOCK);
-    let file = open
-        .open(path)
-        .map_err(|_error| ClientIdentityError::MaterialMissing { which })?;
-    if !file.metadata().map_err(|_error| invalid(which))?.is_file() {
-        return Err(invalid(which));
+    let file = open.open(path).map_err(|error| {
+        let reason = ClientIdentityError::MaterialMissing { which };
+        if error.kind() == ErrorKind::NotFound {
+            LoadFailure::Retained(reason)
+        } else {
+            LoadFailure::Transient(reason)
+        }
+    })?;
+    let metadata = file
+        .metadata()
+        .map_err(|_error| LoadFailure::Transient(invalid(which)))?;
+    if !metadata.is_file() {
+        return Err(invalid(which).into());
     }
     let mut value = String::new();
     file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_string(&mut value)
-        .map_err(|_error| invalid(which))?;
+        .map_err(|error| {
+            if error.kind() == ErrorKind::InvalidData {
+                LoadFailure::Retained(invalid(which))
+            } else {
+                LoadFailure::Transient(invalid(which))
+            }
+        })?;
     if value.len() > limit {
-        return Err(invalid(which));
+        return Err(invalid(which).into());
     }
     Ok(value)
 }
@@ -208,17 +242,16 @@ pub(super) async fn resolve(
         .check(&url.as_str().parse().map_err(|_error| invalid_url())?)
         .map_err(error)?;
     let client = if request.requires_public_destination() {
-        binding
-            .public
-            .get_or_init(|| {
-                destination::public_builder()
-                    .tls_backend_rustls()
-                    .identity(binding.identity.clone())
-                    .build()
-                    .map_err(|_error| invalid(ClientIdentityMaterial::Key))
-            })
-            .as_ref()
-            .map_err(|reason| error(reason.clone()))?
+        if let Some(client) = binding.public.get() {
+            client
+        } else {
+            let client = destination::public_builder()
+                .tls_backend_rustls()
+                .identity(binding.identity.clone())
+                .build()
+                .map_err(|_error| error(invalid(ClientIdentityMaterial::Store)))?;
+            binding.public.get_or_init(|| client)
+        }
     } else {
         &binding.client
     };

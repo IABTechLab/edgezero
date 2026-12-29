@@ -12,7 +12,11 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
+use std::env::current_exe;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::process::Command;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -311,6 +315,117 @@ async fn client_identity_material_errors_precede_connections() {
         Some(&ClientIdentityError::MaterialInvalid {
             which: ClientIdentityMaterial::Key
         })
+    );
+    timeout(Duration::from_millis(50), listener.accept())
+        .await
+        .expect_err("no connection");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn client_identity_retries_only_transient_file_errors() {
+    let dir = tempdir().unwrap();
+    let issuer =
+        CertifiedIssuer::self_signed(CertificateParams::default(), KeyPair::generate().unwrap())
+            .unwrap();
+    let owner = AxumOutboundExecutor::new();
+    let make_client = || {
+        let mut native = AxumOutboundClient::try_new(owner.handle())
+            .unwrap()
+            .with_client_identity_dir(dir.path())
+            .unwrap();
+        native.identities.as_mut().unwrap().test_ca =
+            Some(reqwest::Certificate::from_der(issuer.der()).unwrap());
+        HttpClient::with_client(native).with_client_identity_policy(policy("https://*:*"))
+    };
+    for (suffix, which) in [
+        ("hosts", ClientIdentityMaterial::Hosts),
+        ("certificate", ClientIdentityMaterial::Certificate),
+        ("private-key", ClientIdentityMaterial::Key),
+    ] {
+        for transient in [true, false] {
+            issue(dir.path(), "one", "https://listed.example", &issuer);
+            let file = dir.path().join(format!("one.{suffix}"));
+            let contents = fs::read(&file).unwrap();
+            fs::remove_file(&file).unwrap();
+            if transient {
+                // A symlink loop fails to open even as root, without reading as absent.
+                symlink(&file, &file).unwrap();
+            }
+            let client = make_client();
+            let missing = ClientIdentityError::MaterialMissing { which };
+            let send = || client.send(request("https://127.0.0.1:9", "one"));
+            assert_eq!(
+                send().await.unwrap_err().client_identity_error(),
+                Some(&missing)
+            );
+            if transient {
+                fs::remove_file(&file).unwrap();
+            }
+            fs::write(&file, contents).unwrap();
+            let error = send().await.unwrap_err();
+            let reason = error.client_identity_error().unwrap();
+            if transient {
+                // The host check runs only once the binding has loaded.
+                assert!(
+                    matches!(reason, ClientIdentityError::HostNotAllowed { .. }),
+                    "{suffix}: {reason}"
+                );
+            } else {
+                assert_eq!(reason, &missing);
+            }
+        }
+    }
+}
+
+#[test]
+fn client_identity_ignores_environment_proxies() {
+    // reqwest reads proxies from the process environment, so dispatch runs in a child.
+    let output = Command::new(current_exe().unwrap())
+        .args([
+            "--exact",
+            "outbound::client_identity::tests::client_identity_dispatch",
+        ])
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn client_identity_public_destination_filters_resolved_addresses() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let dir = tempdir().unwrap();
+    let issuer =
+        CertifiedIssuer::self_signed(CertificateParams::default(), KeyPair::generate().unwrap())
+            .unwrap();
+    issue(dir.path(), "one", &origin, &issuer);
+    let owner = AxumOutboundExecutor::new();
+    let native = AxumOutboundClient::try_new(owner.handle())
+        .unwrap()
+        .with_client_identity_dir(dir.path())
+        .unwrap();
+    let client = HttpClient::with_client(native).with_client_identity_policy(policy("https://*:*"));
+    let result = timeout(
+        Duration::from_secs(10),
+        client.send(request(&origin, "one").require_public_destination()),
+    )
+    .await
+    .expect("refused before the handshake");
+    assert!(
+        matches!(result, Err(EdgeError::OutboundDestinationRefused)),
+        "hostname resolving to loopback must be refused"
     );
     timeout(Duration::from_millis(50), listener.accept())
         .await

@@ -495,9 +495,11 @@ hosting, use `AxumRunOptions::with_client_identity_dir` or `AxumDevServer::with_
 If you supply your own `AxumOutboundClient`, call its `with_client_identity_dir` method directly.
 The runner leaves application-provided clients unchanged.
 
-Axum loads each binding on first use and retains the result, including file errors.
-A missing directory setting or file yields `MaterialMissing` on use. Malformed files, an
-oversized entry or a mismatched key yield `MaterialInvalid`. An origin can still reject a
+Axum loads each binding on first use and retains the result, including missing or invalid files.
+It loads the binding again on the next request if the host could not open or read an existing
+file, or could not set up TLS. A missing directory setting, or a file that is absent or cannot be
+opened, yields `MaterialMissing` on use. Malformed files, an oversized entry, a mismatched key or
+a failed TLS setup yield `MaterialInvalid`. An origin can still reject a
 well-formed certificate during TLS negotiation. To rotate or repair a binding, stage all
 three files together and restart the service. For direct wiring, replace the client and
 its clones.
