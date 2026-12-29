@@ -347,8 +347,8 @@ settings, and request records.
 - Declare a TLS client identity with `[capabilities.outbound.client-identities.<name>]`. Names are
   1 to 64 characters of `[a-z0-9-]` and cannot start or end with `-`. The optional `config-store`
   and `secret-store` fields default to the declared store defaults. The new
-  `outbound-client-identity` capability is `Native` on Fastly, `BestEffort` on Cloudflare, and
-  `Unsupported` on Spin and Axum. Select an identity per request with
+  `outbound-client-identity` capability is `Native` on Axum and Fastly, `BestEffort` on Cloudflare,
+  and `Unsupported` on Spin. Select an identity per request with
   `OutboundRequest::client_identity(ClientIdentityName)`. Redirect hops keep the identity and are
   checked again, and identity responses bypass the provider's response cache. See
   [Client Certificates (mTLS)](docs/guide/proxying.md#client-certificates-mtls).
@@ -359,6 +359,9 @@ settings, and request records.
 - `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- Axum reads each identity's hosts, certificate chain and key from
+  `EDGEZERO__ADAPTER__CLIENT_IDENTITY_DIR` on first use. Restart to rotate the files.
+  See [Axum client certificates](docs/guide/adapters/axum.md#client-certificates).
 - Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
   variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
   registered as router state rejects identities as `Unsupported`. See

@@ -409,7 +409,7 @@ so CPU-bound or blocking work overruns it.
 | `outbound-batch-completion-order`       | Native                            | Native                            | BestEffort⁴                         | Native                            |
 | `outbound-batch-slot-isolation`         | Native                            | Native                            | BestEffort⁴                         | Native                            |
 | `outbound-cache-bypass`                 | Native                            | Native                            | Native                              | Native                            |
-| `outbound-client-identity`              | Unsupported                       | BestEffort                        | Native                              | Unsupported                       |
+| `outbound-client-identity`              | Native                            | BestEffort                        | Native                              | Unsupported                       |
 | `outbound-complete-resource-accounting` | Unsupported[^resource-accounting] | Unsupported[^resource-accounting] | Unsupported[^resource-accounting]   | Unsupported[^resource-accounting] |
 | `outbound-connect-timeout`              | BestEffort                        | BestEffort                        | Native[^connect-timeout]            | BestEffort                        |
 | `outbound-header-fidelity`              | Native                            | BestEffort⁸                       | Native                              | BestEffort[^spin-header-fidelity] |
@@ -732,8 +732,9 @@ See [Public Outbound Destinations](/guide/proxying#public-outbound-destinations)
 requests. Fastly reads the binding from a config store and a secret store and is `Native`.
 Cloudflare selects a Wrangler mTLS binding per request and reports `BestEffort`. Local tests
 cover binding selection and host enforcement. Certificate presentation requires a hosted
-origin check, and Cloudflare-proxied destinations cannot receive the certificate. Spin and
-Axum reject identity requests before I/O. An identity's runtime hosts list must stay inside
+origin check, and Cloudflare-proxied destinations cannot receive the certificate.
+[Axum](/guide/adapters/axum#client-certificates) loads operator files on first use and reports
+`Native`. Spin rejects identity requests before I/O. An identity's runtime hosts list must stay inside
 `[capabilities.outbound].hosts`. See
 [Client Certificates (mTLS)](/guide/proxying#client-certificates-mtls).
 

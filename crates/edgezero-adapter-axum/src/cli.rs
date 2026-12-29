@@ -139,7 +139,7 @@ struct AxumCliAdapter;
 
 #[expect(
     clippy::missing_trait_methods,
-    reason = "inherit the pinned deployment default and unsupported client-identity validation default"
+    reason = "inherit the pinned deployment default and no-op client-identity validation for runtime files"
 )]
 impl Adapter for AxumCliAdapter {
     fn capability(&self, capability: Capability) -> CapabilitySupport {
@@ -161,6 +161,7 @@ impl Adapter for AxumCliAdapter {
             | Capability::OutboundBatchCompletionOrder
             | Capability::OutboundBatchSlotIsolation
             | Capability::OutboundCacheBypass
+            | Capability::OutboundClientIdentity
             | Capability::OutboundDeadlines
             | Capability::OutboundFlexiblePhaseBudget
             | Capability::OutboundHeaderFidelity
@@ -1794,6 +1795,10 @@ mod integrated_contract_tests {
             ),
             (
                 Capability::BufferedResponseContentLength,
+                CapabilitySupport::Native,
+            ),
+            (
+                Capability::OutboundClientIdentity,
                 CapabilitySupport::Native,
             ),
             (Capability::OutboundHttp, CapabilitySupport::Native),
