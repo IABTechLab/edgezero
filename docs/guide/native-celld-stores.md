@@ -230,20 +230,20 @@ Inside the fleet, celld can deliver one call twice when a peer connection fails 
 A failed write can therefore still land after the client reported the error, and after a later write to the same key. The client's timeout runs from when it sends the request, but the budget runs from the Worker's receipt. Delays before that point, such as a slow network or a proxy that buffers or retries the request, let it land later, as do clock differences between celld nodes. The ordinary KV provider still does not promise exactly-once operations from the caller's point of view, CAS or transactions.
 
 ::: warning Waiting and reading back is not enough
-No finite wait or read proves that a timed-out ordinary write or delete cannot still commit. Reading the old value shows only that the mutation had not applied yet. It can still arrive and overwrite whatever you write next. Waiting makes that less likely, but do not rely on it where a stale overwrite would be incorrect.
+No finite wait or read proves that a timed-out ordinary write or delete cannot still commit. Reading the old value tells you neither whether the mutation already applied nor whether it can still arrive and overwrite your next write. Do not rely on waiting or reading back where a stale overwrite would be incorrect.
 :::
 
 For correctness-sensitive updates, use one of these instead:
 
 - **[Conditional records](#conditional-records).** Write with `IfGenerationMatch`, or `Add` for a missing key. After `KvError::MutationUncertain`, look the record up and write the replacement with a condition based on that lookup. If both writes are conditional on the same state, whichever arrives second is rejected.
-- **Application fencing.** Take an increasing token for each update from a strongly ordered source; record generations are not ordered, so they cannot serve as tokens. Each consumer keeps the highest token it has accepted, outside this value, and rejects lower ones. Ordinary KV stores a token but never compares it, so a late write still replaces the newer value. Fencing stops consumers from acting on the stale value; it does not restore the lost one.
+- **Application fencing.** Take an increasing token for each update from a strongly ordered source; record generations are not ordered, so they cannot serve as tokens. Each consumer keeps the highest token it has accepted, outside this value, and rejects lower ones. Ordinary KV stores a token but never compares it, so a late write still replaces the newer value. Fencing stops only consumers that have already accepted the newer token from acting on the stale value; any other consumer still accepts it. It does not restore the lost value.
 
 Conditional records have limits:
 
 - An unchanged generation does not prove that the earlier write is dead. It can still commit until another write changes the record.
 - Every writer of the key must use a condition. `Overwrite`, `delete` and ordinary KV operations check no generation, so a late one can still replace or remove a newer record. There is no conditional delete.
 - A late `Add` can recreate a key that was deleted, or that expired and was swept. A late `IfGenerationMatch` can revive an expired record that has not been swept. Where that matters, conditionally write a tombstone value without a TTL instead of deleting the key or letting it expire.
-- `PreconditionFailed` on the replacement does not say whether your earlier write or another writer changed the record. Store an operation ID in the record if you need to tell them apart.
+- `PreconditionFailed` on the replacement does not say whether your earlier write or another writer changed the record. Store an operation ID in the record to help tell them apart: finding your ID proves that your write committed, but not finding it proves nothing, because a later write may have replaced it.
 - Restoring an older snapshot of the same instance can bring old generations back, and is not detected.
 
 Provider errors and Debug output redact credentials and omit remote payloads, URLs and source chains.
