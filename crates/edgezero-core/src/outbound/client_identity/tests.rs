@@ -923,6 +923,29 @@ async fn startup_set_router_preserves_identity_policy() {
 }
 
 #[tokio::test]
+async fn startup_set_router_keeps_incoming_peer_unconfigured() {
+    let mut app = App::build::<IdentityHooks>(PlatformMetadata::default()).expect("app");
+    let (client, sent) = bare_identity_client(HOSTS);
+    let router = startup_router(client);
+    let peer = App::new(router.clone());
+
+    app.set_router(router);
+    assert_eq!(send_through_app(&app).await, StatusCode::OK);
+    assert!(
+        peer.router()
+            .state::<HttpClient>()
+            .expect("peer client")
+            .client_identity_policy()
+            .is_none()
+    );
+    assert_eq!(
+        send_through_app(&peer).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(sent.lock().expect("sent").len(), 1);
+}
+
+#[tokio::test]
 async fn startup_set_router_rejects_old_admission_with_identities() {
     check_startup_replacement_rejects_old_admission(|app, client| {
         app.set_router(startup_router(client));
