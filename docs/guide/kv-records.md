@@ -145,7 +145,11 @@ re-read and re-plan case.
 
 `KvError::MutationUncertain` means a mutation may have committed. EdgeZero does not
 replay it. Reconcile with storage before deciding what to do next; blindly retrying
-an overwrite or delete can erase another writer's work.
+an overwrite or delete can erase another writer's work. A lookup that still returns
+the old record does not prove that the mutation cannot commit later, so make any
+replacement conditional on what the lookup returned. See
+[failed celld writes](./native-celld-stores#failed-writes) for the limits of this
+on celld.
 
 ## Re-plan after a lost precondition
 
