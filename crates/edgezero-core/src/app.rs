@@ -174,6 +174,20 @@ impl App {
         )
     }
 
+    fn attach_router_client_policy(&mut self) {
+        // Router state replaces the request's client after dispatch attaches the policy.
+        if let Some(client) = self
+            .router
+            .state::<HttpClient>()
+            .filter(|client| client.client_identity_policy().is_none())
+            .cloned()
+        {
+            let policy = Arc::clone(&self.client_identity_policy);
+            self.router
+                .insert_state(client.with_client_identity_policy(policy));
+        }
+    }
+
     /// Resolves and admits a normalized request head before an adapter transfers native body
     /// ownership into a core [`Request`].
     ///
@@ -519,17 +533,7 @@ impl App {
                 "application configuration changed adapter-selected platform metadata"
             )));
         }
-        // Router state replaces the request's client after dispatch attaches the policy.
-        if let Some(client) = app
-            .router
-            .state::<HttpClient>()
-            .filter(|client| client.client_identity_policy().is_none())
-            .cloned()
-        {
-            let policy = Arc::clone(&app.client_identity_policy);
-            app.router
-                .insert_state(client.with_client_identity_policy(policy));
-        }
+        app.attach_router_client_policy();
         app.record_store_requirements_sealed = true;
         Ok(app)
     }
@@ -551,6 +555,10 @@ impl App {
         T: Clone + Send + Sync + 'static,
     {
         self.router.insert_state(value);
+        // Leave bare clients reusable by another app when there are no identities to inherit.
+        if !self.client_identity_policy.is_empty() {
+            self.attach_router_client_policy();
+        }
     }
 
     /// Consume the app and return the contained router service.
@@ -842,6 +850,9 @@ impl App {
     #[inline]
     pub fn set_router(&mut self, router: RouterService) {
         self.router = router;
+        if !self.client_identity_policy.is_empty() {
+            self.attach_router_client_policy();
+        }
     }
 
     /// Validates and installs fields for framework-generated errors and adapter fallbacks.
