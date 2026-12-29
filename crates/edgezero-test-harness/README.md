@@ -19,12 +19,12 @@ These are the same commands CI uses. The shell launcher only invokes this Rust c
 it contains no suite selection, assertions or process supervision. CI installs tools and
 uploads artifacts, while Rust owns the test phases and persisted-evidence checks.
 
-| Adapter    | Phases                                                                                                                                                           |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Axum       | Guarded native contracts/TCP tests, fixture compilation, redirect wire acceptance                                                                                |
-| Fastly     | Native preflight, SDK contracts, runtime unit tests, feature matrix, ingress, guarded fixture tests, lifecycle smoke, client progress, redirect wire acceptance  |
-| Cloudflare | Native preflight, guest-shim tests, SDK contracts, browser ingress, runtime unit tests, feature matrix, real-runtime ingress, fixture compilation                |
-| Spin       | Pinned tools, feature matrix, native contracts, SDK/private-boundary tests, shared guest scenarios, async CLI component, actual HTTP wire/policy matrix, ingress |
+| Adapter    | Phases                                                                                                                                                               |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Axum       | Guarded native contracts/TCP tests, fixture compilation, redirect wire acceptance                                                                                    |
+| Fastly     | Native preflight, SDK contracts, runtime unit tests, feature matrix, ingress, guarded fixture tests, lifecycle smoke, client progress, redirect wire acceptance      |
+| Cloudflare | Native preflight, guest-shim tests, SDK contracts, browser ingress, runtime unit tests, feature matrix, real-runtime ingress, fixture compilation, SQLite DO records |
+| Spin       | Pinned tools, feature matrix, native contracts, SDK/private-boundary tests, shared guest scenarios, async CLI component, actual HTTP wire/policy matrix, ingress     |
 
 Cloudflare's full outbound wire suite remains a focused, separately executable acceptance
 leg; this consolidation does not silently activate or qualify it in CI. Fastly client

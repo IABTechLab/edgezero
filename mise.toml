@@ -152,6 +152,8 @@ run = [
   "cargo clippy --workspace --all-targets --all-features -- -D warnings",
   "cargo clippy -p edgezero-adapter-fastly --features cli --all-targets -- -D warnings",
   "cargo clippy -p edgezero-adapter-fastly --no-default-features --lib -- -D warnings",
+  "cargo clippy --locked -p edgezero-adapter-axum --no-default-features --features axum --all-targets -- -D warnings",
+  "cargo clippy --locked -p edgezero-adapter-axum --no-default-features --features axum,test-utils --all-targets -- -D warnings",
   "cargo clippy -p edgezero-cli --lib --no-default-features -- -D warnings",
   "cargo clippy -p edgezero-cli --all-targets --no-default-features --features cli -- -D warnings",
   "cargo clippy --locked --manifest-path crates/edgezero-test-harness/Cargo.toml --all-targets -- -D warnings",
@@ -281,10 +283,11 @@ run = [
 ]
 
 [tasks."test:js"]
-description = "node --test on every tracked *.test.mjs"
+description = "node --test on every tracked *.test.mjs outside the harness fixtures"
 depends = ["scripts:install", "harness:build"]
 env = { EDGEZERO_TEST_HARNESS_BIN = "{{ config_root }}/crates/edgezero-test-harness/target/debug/edgezero-test-harness" }
-run = "scripts/tracked.sh '*.test.mjs' -- node --test"
+# The harness runs its fixtures' tests itself, with the arguments they need.
+run = "scripts/tracked.sh '*.test.mjs' ':!:crates/edgezero-test-harness/fixtures/**' -- node --test"
 
 [tasks.test]
 description = "Test every language"

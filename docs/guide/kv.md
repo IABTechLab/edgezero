@@ -1,6 +1,6 @@
 # Key-Value Store
 
-EdgeZero provides a unified interface for Key-Value (KV) storage, abstracting differences between Axum local storage, Fastly KV Store, Cloudflare Workers KV, and Spin KV.
+EdgeZero provides a unified interface for Key-Value (KV) storage, abstracting differences between Axum local storage, Fastly KV Store, Cloudflare SQLite Durable Objects, and Spin KV.
 
 ## End-to-End Example
 
@@ -120,9 +120,9 @@ prepared ordinary-only provider.
 
 ## Declared Store Failures
 
-Fastly, Cloudflare and Spin install every declared logical KV ID without opening its
+Fastly, Cloudflare and Spin install every ordinary KV ID without opening its
 provider binding. Named/default lookups remain present even if the provider store is
-missing; an undeclared ID remains absent. KV-free routes do not open these stores.
+missing; an undeclared ID remains absent. KV-free routes do not open these stores. Cloudflare record requirements instead validate the shared namespace at assembly.
 
 The first operation opens the binding and retains its result only for that request.
 Concurrent Spin operations share initialization, but do not hold the initialization lock
@@ -157,7 +157,7 @@ Timing logs are limited to derived metadata such as lengths, counts, booleans, a
 `runtime-config.toml` are all excluded by the workspace
 `.gitignore`. Regenerate each after cloning — and after adding a
 new store id — by re-running `<app-cli> provision --adapter <name>
---local`; the local provisioner upserts new `[[kv_namespaces]]`
+--local`; the local provisioner upserts `[[durable_objects.bindings]]`
 / `[local_server.kv_stores.*]` / `key_value_stores` entries and
 leaves your operator edits in place.
 :::
@@ -180,15 +180,7 @@ leaves your operator edits in place.
   writing a setup block. Managed deploy performs that link reconciliation on
   its unpublished target version.
 
-- **Cloudflare (Workerd)**: `<app-cli> provision --adapter cloudflare` creates the namespace and appends the `[[kv_namespaces]]` binding to your local `wrangler.toml` using the env-resolved platform name (`EDGEZERO__STORES__KV__<ID>__NAME` or the logical id by default). The example below shows what provision writes for a `sessions` id with no override:
-
-  ```toml
-  [[kv_namespaces]]
-  binding = "sessions"
-  id = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"       # filled by provision
-  ```
-
-  The `binding` name MUST match what the runtime opens — by default the logical id, otherwise the env override. `<app-cli> provision --adapter cloudflare --local` skips the `wrangler` shell-out and writes a placeholder `id`, which is enough for a local `wrangler dev` bootstrap; the cloud form fills the real namespace id in.
+- **Cloudflare (workerd)**: local and cloud provision configure [one SQLite Durable Object namespace](./adapters/cloudflare#kv-storage) for all application KV stores. Each resolved store name selects its own shards. Follow the cursor until it is absent, even when a page is empty.
 
 - **Spin**: Requires a `key_value_stores` label in `spin.toml`.
 
@@ -229,10 +221,7 @@ my-app-cli provision --adapter spin       --local
 my-app-cli provision --adapter axum       --local
 ```
 
-Each re-run appends a fresh `[[kv_namespaces]] binding = "rate_limits"`
-/ `[local_server.kv_stores.rate_limits]` / `key_value_stores +=
-["rate_limits"]` entry and leaves everything else in place. Pair
-with `--dry-run` if you want to preview the diff before writing:
+Cloudflare reuses the shared binding for new IDs. Other providers add per-store entries. Pair with `--dry-run` if you want to preview the diff before writing:
 
 ```bash
 my-app-cli provision --adapter cloudflare --local --dry-run
@@ -240,11 +229,11 @@ my-app-cli provision --adapter cloudflare --local --dry-run
 
 ### Consistency
 
-Ordinary Fastly and Cloudflare value lookups are **eventually consistent**.
+Fastly value lookups are **eventually consistent**. Cloudflare routes reads and writes for a key to one strongly consistent SQLite Durable Object.
 [Record operations](./kv-records) make separate, explicit promises for authoritative
 existence and partition pages on supported bindings.
 
-- A value written at one edge location may not be immediately visible at another.
+- On Fastly, a value written at one edge location may not be immediately visible at another.
 - `read_modify_write()` is **not atomic**. Concurrent updates to the same key may result in lost writes.
 - **TTL**: `put_with_ttl` and `put_bytes_with_ttl` enforce a minimum of **60 seconds** and a maximum of **365 days**, inclusive, before delegating to an adapter. Spin KV does not support TTL, so the Spin adapter returns `KvError::Unsupported { operation: "put_bytes_with_ttl" }` for requests passing handle validation, without writing the value.
 
@@ -253,7 +242,7 @@ existence and partition pages on supported bindings.
 `KvHandle` enforces the following portable policy limits before calling a
 backend. These limits do not describe each provider's maximum capabilities;
 backends can impose additional restrictions or reject unsupported operations,
-such as DynamoDB's 384 KiB payload budget. Record metadata limits are listed in
+such as Cloudflare's 1 MiB body limit and DynamoDB's 384 KiB payload budget. Record metadata limits are listed in
 [conditional records](./kv-records).
 
 | Rule          | Limit                                |

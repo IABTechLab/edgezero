@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::{env, fs, io};
 use validator::{Validate, ValidationError};
 
+/// Shared Wrangler Durable Object binding reserved when application KV is declared.
+pub const CLOUDFLARE_KV_SHARDS: &str = "EDGEZERO_RECORD_SHARDS";
+
 /// Longest accepted client identity name.
 pub const MAX_CLIENT_IDENTITY_NAME_LEN: usize = 64;
 
@@ -384,6 +387,7 @@ impl ManifestLoader {
 #[validate(schema(function = "validate_manifest_adapter_geo_placement"))]
 #[validate(schema(function = "validate_manifest_adapter_client_metadata_placement"))]
 #[validate(schema(function = "validate_manifest_client_identity_stores"))]
+#[validate(schema(function = "validate_cloudflare_kv_binding"))]
 #[validate(schema(
     function = "validate_manifest_fastly_logging",
     skip_on_field_errors = false
@@ -824,7 +828,7 @@ pub struct ManifestAdapter {
 #[non_exhaustive]
 pub struct ManifestAdapterDeployed {
     /// Primary namespace ids, keyed by logical
-    /// `[stores.kv]` / `[stores.config]` id (Cloudflare only).
+    /// `[stores.config]` id (Cloudflare only).
     #[serde(default)]
     pub kv_namespaces: BTreeMap<String, String>,
     /// Preview-namespace ids, keyed by the SAME logical id.
@@ -1910,6 +1914,26 @@ fn validate_manifest_adapter_geo_placement(manifest: &Manifest) -> Result<(), Va
                      other adapters use their platform's geo"
                 )
                 .into(),
+            );
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn validate_cloudflare_kv_binding(manifest: &Manifest) -> Result<(), ValidationError> {
+    if manifest.stores.kv.is_some() && manifest.adapter_entry("cloudflare").is_some() {
+        let environment = manifest.environment_for("cloudflare");
+        if environment
+            .secrets
+            .iter()
+            .chain(&environment.variables)
+            .any(|entry| entry.env == CLOUDFLARE_KV_SHARDS)
+        {
+            let mut error = ValidationError::new("kv_binding_collision");
+            error.message = Some(
+                format!("`{CLOUDFLARE_KV_SHARDS}` is reserved for Cloudflare application KV")
+                    .into(),
             );
             return Err(error);
         }
@@ -3144,6 +3168,21 @@ level = "info"
                 "{case}: {message}",
             );
         }
+    }
+
+    #[test]
+    fn cloudflare_kv_reserves_the_shard_binding_only_with_application_stores() {
+        let base = "[adapters.cloudflare.adapter]\ncrate = 'worker'\n[[environment.secrets]]\nname = 'token'\nenv = 'EDGEZERO_RECORD_SHARDS'\n";
+        ManifestLoader::try_load_from_str(base).expect("config-only Worker");
+        let error =
+            ManifestLoader::try_load_from_str(&format!("{base}[stores.kv]\nids = ['cache']"))
+                .err()
+                .expect("secret collision");
+        assert!(
+            error
+                .to_string()
+                .contains("reserved for Cloudflare application KV")
+        );
     }
 
     #[test]
