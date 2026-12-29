@@ -224,8 +224,9 @@ On every adapter that supports identities:
   `PlatformDefaultWithSurrogateKey` or with Image Optimizer options is unsupported.
 
 `App` gives the manifest's identity policy to the adapter's request client and to an `HttpClient`
-registered with `RouterBuilder::with_state` or with `App::insert_state` during `configure`, unless
-that client already carries a policy. A client the application keeps anywhere else, such as a
+in router state, unless that client already carries a policy. This covers clients registered with
+`RouterBuilder::with_state` or `App::insert_state`, and routers installed with `App::set_router`,
+both in `configure` and later in startup. A client the application keeps anywhere else, such as a
 field of its own state type, has no policy, so every identity it sends fails as `Undeclared`.
 Give it the policy in `configure`:
 

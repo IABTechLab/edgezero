@@ -549,6 +549,9 @@ impl App {
     /// Same-type insertion replaces previous state for this App only. Shared routers
     /// fork on write, preserving routes and peer Apps. Previously resolved or admitted
     /// dispatch tokens are invalid for this App after insertion. This is not live reload.
+    ///
+    /// If the manifest declares client identities, a router-state [`HttpClient`] without an
+    /// explicit policy receives this App's [`ClientIdentityPolicy`].
     #[inline]
     pub fn insert_state<T>(&mut self, value: T)
     where
@@ -847,6 +850,9 @@ impl App {
     /// Application metadata, clocks and admission/egress policies remain unchanged.
     /// Dispatch tokens from a different router are rejected. This is not live reload;
     /// finish initialization before sharing the App with a listener.
+    ///
+    /// If the manifest declares client identities, a router-state [`HttpClient`] without an
+    /// explicit policy receives this App's [`ClientIdentityPolicy`].
     #[inline]
     pub fn set_router(&mut self, router: RouterService) {
         self.router = router;

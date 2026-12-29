@@ -25,8 +25,10 @@ use crate::app::{App, Hooks};
 use crate::body::Body;
 use crate::context::RequestContext;
 use crate::error::EdgeError;
-use crate::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, request_builder};
-use crate::ingress::{IngressFraming, IngressHeadAccounting};
+use crate::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, request_builder};
+use crate::ingress::{
+    IngressBeginOutcome, IngressFraming, IngressHeadAccounting, IngressHeadParts, PreparedIngress,
+};
 use crate::manifest::{BakedManifest, ManifestLoader};
 use crate::outbound::{
     HttpClient, IndependentOutboundProgress, OutboundBatch, OutboundBatchDriverEvent,
@@ -861,14 +863,71 @@ async fn check_startup_replacement(replace: fn(&mut App, HttpClient)) {
     assert_eq!(sent.lock().expect("sent").len(), 1);
 }
 
+fn admit_send(app: &App) -> PreparedIngress {
+    let head = IngressHeadParts::new(
+        Method::GET,
+        "/send".parse().expect("URI"),
+        Version::HTTP_11,
+        HeaderMap::new(),
+    );
+    let IngressBeginOutcome::Admitted(admitted) = app
+        .begin_ingress(head, app.monotonic_now())
+        .expect("admission")
+    else {
+        panic!("expected admission");
+    };
+    admitted
+}
+
+async fn check_startup_replacement_rejects_old_admission(replace: fn(&mut App, HttpClient)) {
+    let (initial, original_sent) = bare_identity_client(HOSTS);
+    let mut app =
+        App::from_router::<IdentityHooks>(startup_router(initial), PlatformMetadata::default())
+            .expect("app");
+    let request = || {
+        request_builder()
+            .uri("/send")
+            .body(Body::empty())
+            .expect("request")
+    };
+    let old = admit_send(&app);
+    let (replacement, sent) = bare_identity_client(HOSTS);
+    replace(&mut app, replacement);
+
+    let mut rejected = app.dispatch_admitted(old, request()).await;
+    assert_eq!(
+        rejected.response_mut().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(original_sent.lock().expect("original").is_empty());
+    assert!(sent.lock().expect("sent").is_empty());
+
+    let mut current = app.dispatch_admitted(admit_send(&app), request()).await;
+    assert_eq!(current.response_mut().status(), StatusCode::OK);
+    assert_eq!(sent.lock().expect("sent").len(), 1);
+}
+
 #[tokio::test]
 async fn startup_insert_state_preserves_identity_policy() {
     check_startup_replacement(App::insert_state).await;
 }
 
 #[tokio::test]
+async fn startup_insert_state_rejects_old_admission_with_identities() {
+    check_startup_replacement_rejects_old_admission(App::insert_state).await;
+}
+
+#[tokio::test]
 async fn startup_set_router_preserves_identity_policy() {
     check_startup_replacement(|app, client| app.set_router(startup_router(client))).await;
+}
+
+#[tokio::test]
+async fn startup_set_router_rejects_old_admission_with_identities() {
+    check_startup_replacement_rejects_old_admission(|app, client| {
+        app.set_router(startup_router(client));
+    })
+    .await;
 }
 
 async fn dispatch_probe(app: &App, client: Option<HttpClient>) -> Option<Observed> {
