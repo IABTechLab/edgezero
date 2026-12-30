@@ -2,6 +2,7 @@ mod checks;
 mod evidence;
 mod fidelity;
 mod net;
+mod provider;
 mod runners;
 mod startup;
 use evidence::{Result, require};
@@ -27,6 +28,7 @@ use std::{
 pub struct Args {
     adapter: String,
     suite: String,
+    smoke_kind: Option<runners::demo_smoke::Kind>,
     output: Option<PathBuf>,
     requests: usize,
     repetitions: usize,
@@ -44,6 +46,7 @@ impl Args {
         let mut a = Self {
             adapter: "fastly".into(),
             suite: "smoke".into(),
+            smoke_kind: None,
             output: None,
             requests: 100,
             repetitions: 3,
@@ -58,7 +61,7 @@ impl Args {
         while let Some(key) = args.next() {
             if key == "--help" || key == "-h" {
                 println!(
-                    "edgezero-test-harness [--adapter fastly|cloudflare|spin|axum|all] [--suite smoke|benchmark|assembly|record-contract|outbound-readiness|outbound-client-progress|outbound-progress|outbound-overflow|outbound-wire|outbound-lifetimes|response-framing|synthesized-headers|ingress-fidelity|ci] [--output EMPTY_DIR] [--requests 100] [--repetitions 3] [--seed 856] [--construction-rounds 0] [--max-requests 10] [--readiness-timeout 40] [--record-observations]"
+                    "edgezero-test-harness [--adapter fastly|cloudflare|spin|axum|all] [--suite smoke|benchmark|assembly|record-contract|outbound-readiness|outbound-client-progress|outbound-progress|outbound-overflow|outbound-wire|outbound-lifetimes|response-framing|synthesized-headers|ingress-fidelity|demo-smoke|ci] [--smoke-kind kv|config|secrets|config_key_override] [--output EMPTY_DIR] [--requests 100] [--repetitions 3] [--seed 856] [--construction-rounds 0] [--max-requests 10] [--readiness-timeout 40] [--record-observations]"
                 );
                 std::process::exit(0);
             }
@@ -73,6 +76,7 @@ impl Args {
                     adapter_selected = true;
                 }
                 "--suite" => a.suite = value,
+                "--smoke-kind" => a.smoke_kind = Some(value.parse()?),
                 "--output" => a.output = Some(value.into()),
                 "--requests" => a.requests = value.parse()?,
                 "--repetitions" => a.repetitions = value.parse()?,
@@ -105,6 +109,7 @@ impl Args {
                 "response-framing",
                 "synthesized-headers",
                 "ingress-fidelity",
+                "demo-smoke",
                 "ci",
             ]
             .contains(&a.suite.as_str()),
@@ -137,6 +142,14 @@ impl Args {
         require(
             a.suite != "ci" || (adapter_selected && a.adapter != "all"),
             "ci requires one explicit adapter",
+        )?;
+        require(
+            a.suite != "demo-smoke" || (adapter_selected && a.adapter != "all"),
+            "demo-smoke requires one explicit adapter",
+        )?;
+        require(
+            a.smoke_kind.is_none() || a.suite == "demo-smoke",
+            "--smoke-kind requires --suite demo-smoke",
         )?;
         require(
             !a.readiness_timeout.is_zero(),
@@ -736,6 +749,11 @@ fn rustc() -> PathBuf {
         .unwrap_or_else(|| "rustc".into())
 }
 fn run(arguments: Vec<String>) -> Result<i32> {
+    if arguments.first().is_some_and(|arg| arg == "provider") {
+        ctrlc::set_handler(request_cancellation)?;
+        provider::run(&arguments[1..])?;
+        return Ok(0);
+    }
     if arguments
         .first()
         .is_some_and(|argument| argument == "response-egress")
@@ -796,6 +814,8 @@ fn run(arguments: Vec<String>) -> Result<i32> {
         let recorded = records.values.len();
         let result = if args.suite == "ci" {
             runners::ci::run(&args, &path, &mut records)
+        } else if args.suite == "demo-smoke" {
+            runners::demo_smoke::run(&args, &path, &mut records)
         } else if adapter == "fastly" {
             runners::fastly(&args, &path, &mut records)
         } else {

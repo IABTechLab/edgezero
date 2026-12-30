@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 mod assembly;
 pub(crate) mod ci;
 mod client_identity;
+pub(crate) mod demo_smoke;
 mod framing;
 mod lifetimes;
 mod overflow;

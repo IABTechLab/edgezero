@@ -397,14 +397,7 @@ pub(super) fn run(args: &Args, output: &Path, records: &mut Records) -> Result<(
         } else {
             "wasm32-unknown-unknown"
         };
-        phase(
-            adapter,
-            "feature-matrix",
-            Command::new("bash").args(["scripts/check_adapter_feature_matrix.sh", adapter, target]),
-            &repo,
-            output,
-            records,
-        )?;
+        feature_matrix(adapter, target, &repo, output, records)?;
         phase(
             adapter,
             "ingress",
@@ -505,6 +498,7 @@ pub(super) fn run(args: &Args, output: &Path, records: &mut Records) -> Result<(
             adapter,
         )?;
     }
+    super::super::demo_smoke::run(args, output, records)?;
     records.push(
         json!({"event":"ci-inventory","adapter":adapter,"status":"pass","qualification":false}),
     )

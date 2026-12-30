@@ -66,8 +66,7 @@ use super::runtime_config;
 /// `log::warn!` on first SQLite-direct push.
 ///
 /// This is deliberately wider than the Spin 4.1 floor that
-/// `.tool-versions`, the adapter guide and `spin_version_guard.sh`
-/// state. Those describe what it takes to *run* a spin-sdk 8
+/// the adapter guide and the harness's demo smoke check enforce. Those describe what it takes to *run* a spin-sdk 8
 /// component; this describes which runtimes' on-disk KV schema we
 /// have compared ours against. `config push --adapter spin --local`
 /// only writes that file, so it stays correct on Spin 2.x/3.x even
