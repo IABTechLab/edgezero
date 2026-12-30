@@ -504,6 +504,24 @@ settings, and request records.
   `--app-config` still works with every adapter, and Spin's explicit and default runtime-config
   paths are unchanged.
 
+### Typed config validation hooks
+
+- Typed CLIs can add application checks to `config validate`, `config push` and `config diff`:
+  implement `TypedConfigHooks` and call `run_config_validate_typed_with_hooks`,
+  `run_config_push_typed_with_hooks` or `run_config_diff_typed_with_hooks`. `validate_source`
+  gets the exact file bytes before decoding and env overlays; `validate_command` gets the
+  effective typed value after the built-in validation, before any config store is read or written.
+  The push function also takes the optional `EventConfigProjection`, so one push can run both
+  checks. See [Application validation hooks](docs/guide/configuration.md#application-validation-hooks).
+- Typed validate, push and diff now read the app-config file once. Replacing the file while a
+  command runs can no longer publish or diff a config other than the one validated.
+- `config push` and `config diff` now check the selected adapter and its paths before reading the
+  app-config file. `config push` also resolves the config store and key first. Errors from those
+  checks are reported before problems in the file.
+- `edgezero_core::app_config` adds `read_app_config_source` and
+  `parse_app_config_raw_with_options`, the read and parse halves of
+  `load_app_config_raw_with_options`.
+
 ### KV-backed Geo
 
 - Axum can opt into lookup from a pinned KV dataset with the `geo-kv` feature. Off is still

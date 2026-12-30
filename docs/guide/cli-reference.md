@@ -359,6 +359,8 @@ edgezero config validate [--manifest <path>] [--app-config <path>] [--strict] [-
 - The default `edgezero` binary runs the **raw** validator — manifest + app-config TOML/schema + the two Spin checks that don't need the typed struct (key syntax, component discovery).
 - A downstream CLI built on `edgezero-cli` that owns its app-config struct (e.g. `app-demo-cli`) runs the **typed** validator: everything the raw flow does, plus the typed deserialise, `validator` rules, the `#[secret]` / `#[secret(store_ref)]` checks, and the Spin config / secret namespace collision check.
 
+The app that owns a downstream CLI can add its own checks to the typed validate, push, and diff commands. See [Application validation hooks](/guide/configuration#application-validation-hooks).
+
 **Examples:**
 
 ```bash

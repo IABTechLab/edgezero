@@ -65,6 +65,11 @@ projection for all three. Return the active physical names from the verified
 document's data without resolving secrets. Return an error for malformed
 configuration, not an empty list.
 
+If the CLI also uses
+[application validation hooks](/guide/configuration#application-validation-hooks), pass
+the projection to `run_config_push_typed_with_hooks` instead of calling
+`run_config_push_with_events`. One push then runs both checks.
+
 - A Fastly cloud write checks the proposed document against the selected
   service's deployed version and other live versions using the affected store
   and key. Select the service with `FASTLY_SERVICE_ID` or the adapter manifest.

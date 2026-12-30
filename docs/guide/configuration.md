@@ -464,6 +464,74 @@ or count limit. Every such case remains a validation **failure**, with generic
 reporting where no approved diagnostic is retained. Explanations are never
 truncated. Existing extraction byte/depth/node limits and deadlines are unchanged.
 
+### Application validation hooks
+
+Your app's typed CLI can add its own checks to `config validate`, `config push`, and
+`config diff`. Implement `edgezero_cli::TypedConfigHooks` for the config type. Each
+method accepts the config by default. Projects from `edgezero new` deny
+`clippy::missing_trait_methods`, so there you write both methods or add an `#[expect]`.
+
+```rust
+use edgezero_cli::{TypedConfigCommandContext, TypedConfigHooks, TypedConfigSourceContext};
+
+struct DeployRules;
+
+impl TypedConfigHooks<MyAppConfig> for DeployRules {
+    fn validate_command(
+        &self,
+        context: &TypedConfigCommandContext<'_, MyAppConfig>,
+    ) -> Result<(), String> {
+        let on_fastly = context.source.adapters.iter().any(|name| name == "fastly");
+        if on_fastly && context.config.service.timeout_ms > 15_000 {
+            return Err("service.timeout_ms must not exceed 15000 on Fastly".to_owned());
+        }
+        Ok(())
+    }
+
+    fn validate_source(&self, source: &TypedConfigSourceContext<'_>) -> Result<(), String> {
+        if source.raw_bytes.len() > 64 * 1024 {
+            return Err("the app config must not exceed 64 KiB".to_owned());
+        }
+        Ok(())
+    }
+}
+```
+
+Pass the hooks to the matching entry point in place of the plain typed one:
+
+```rust
+edgezero_cli::run_config_validate_typed_with_hooks(&args, &[], &DeployRules)
+edgezero_cli::run_config_push_typed_with_hooks(&args, &DeployRules, None)
+edgezero_cli::run_config_diff_typed_with_hooks(&args, &DeployRules)
+```
+
+| Hook               | Runs                                                                          | Receives                                       |
+| ------------------ | ----------------------------------------------------------------------------- | ---------------------------------------------- |
+| `validate_source`  | After the file is read, before UTF-8 decoding, TOML parsing, and env overlays | The exact bytes, path, and command settings    |
+| `validate_command` | After the built-in validation, before any config store is read or written     | The same settings, plus the typed config value |
+
+Each command reads the app config once. The value `validate_command` accepts is the value
+that is diffed or pushed, even if the file changes in the meantime.
+
+- **Keep secrets out of hook errors.** The CLI prints the returned text as is, after
+  `application source validation failed:` or `application command validation failed:`. With
+  `config validate --format json` it is also the envelope's error message. The redaction
+  described above does not apply to it, so never include source text, config values, or
+  secret key names.
+- `#[secret]` fields still hold key names. Hooks must not resolve secrets, reopen the
+  file, or write anything. Don't print to stdout either: `config validate --format json`
+  writes its envelope there, and `config diff` writes the diff.
+- For validate, `adapters` is the list your CLI passes in, and may be empty. EdgeZero still
+  checks every declared adapter that is compiled into the CLI. For push and diff, it is the
+  one selected adapter by its registered name, such as `fastly`, whatever case the operator
+  typed.
+- `config validate --adapter axum --store-bindings <path>` does not read the app config, so
+  it runs neither hook.
+- The last argument of the push function is the optional
+  [event endpoint check](/guide/application-events#verify-before-publishing). `None` skips
+  that check, so pass your projection if the app publishes events from Fastly. The
+  projection runs after both hooks, on the value they accepted.
+
 ### Secret annotations
 
 | Attribute              | Meaning                                                                                        |
