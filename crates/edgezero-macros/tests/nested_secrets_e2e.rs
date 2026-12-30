@@ -26,7 +26,6 @@ use edgezero_core::store_registry::{
     BoundSecretStore, ConfigRegistry, ConfigStoreBinding, SecretRegistry, StoreRegistry,
 };
 use edgezero_core::time::{Deadline, MonotonicClock};
-use futures::executor::block_on;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use validator::Validate as _;
@@ -196,11 +195,12 @@ fn envelope_with_key_names() -> String {
 
 // --- the end-to-end assertions ---------------------------------------------
 
-#[test]
-fn nested_and_named_store_secrets_resolve_through_extractor() {
+#[tokio::test]
+async fn nested_and_named_store_secrets_resolve_through_extractor() {
     let ctx = ctx_with_stores(envelope_with_key_names());
-    let AppConfigExtractor(cfg) =
-        block_on(AppConfigExtractor::<Settings>::from_request(&ctx)).expect("extraction succeeds");
+    let AppConfigExtractor(cfg) = AppConfigExtractor::<Settings>::from_request(&ctx)
+        .await
+        .expect("extraction succeeds");
 
     // Nested `KeyInDefault`: `datadome.server_side_key` -> default store.
     assert_eq!(cfg.datadome.server_side_key, "DD");
@@ -210,13 +210,6 @@ fn nested_and_named_store_secrets_resolve_through_extractor() {
     // verbatim (it names a store, not a secret).
     assert_eq!(cfg.vaulted.token, "TOK");
     assert_eq!(cfg.vaulted.vault, "named");
-}
-
-#[test]
-fn array_element_secrets_resolve_per_index() {
-    let ctx = ctx_with_stores(envelope_with_key_names());
-    let AppConfigExtractor(cfg) =
-        block_on(AppConfigExtractor::<Settings>::from_request(&ctx)).expect("extraction succeeds");
 
     // Each `partners[n].api_key` resolves independently against the default
     // store — proving the `ArrayEach` runtime walk.
@@ -225,17 +218,17 @@ fn array_element_secrets_resolve_per_index() {
     assert_eq!(cfg.partners[1].api_key, "P1");
 }
 
-#[test]
-fn optional_secrets_with_allowed_serde_options_resolve() {
+#[tokio::test]
+async fn optional_secrets_with_allowed_serde_options_resolve() {
     let data = serde_json::json!({
         "token": "dd_key",
         "child": { "key": "p0_key" }
     });
     let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
     let ctx = ctx_with_stores(serde_json::to_string(&envelope).expect("serialise envelope"));
-    let AppConfigExtractor(cfg) =
-        block_on(AppConfigExtractor::<OptionsSettings>::from_request(&ctx))
-            .expect("extraction succeeds");
+    let AppConfigExtractor(cfg) = AppConfigExtractor::<OptionsSettings>::from_request(&ctx)
+        .await
+        .expect("extraction succeeds");
 
     // Resolved values, not the key names stored in the blob.
     assert_eq!(cfg.token.as_deref(), Some("DD"));

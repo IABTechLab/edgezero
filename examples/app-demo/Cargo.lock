@@ -121,8 +121,6 @@ dependencies = [
  "edgezero-adapter-fastly",
  "edgezero-core",
  "fastly",
- "log",
- "once_cell",
 ]
 
 [[package]]
@@ -152,6 +150,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -165,6 +164,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "validator",
 ]
 
@@ -1275,7 +1275,6 @@ dependencies = [
  "ipnet",
  "libc",
  "log",
- "mime",
  "redb",
  "reqwest",
  "serde",
@@ -1297,6 +1296,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "base64",
  "brotli",
  "bytes",
  "ctor",
@@ -1307,10 +1307,13 @@ dependencies = [
  "futures",
  "futures-util",
  "log",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "toml_edit",
  "walkdir 3.1.0",
+ "wasm-bindgen",
  "wasm-streams 0.7.1",
  "web-sys",
  "worker",
@@ -1365,10 +1368,8 @@ dependencies = [
  "log",
  "rusqlite",
  "serde",
- "serde_json",
  "spin-sdk",
  "subtle",
- "thiserror 2.0.21",
  "toml",
  "toml_edit",
  "walkdir 3.1.0",
@@ -1426,9 +1427,9 @@ dependencies = [
  "futures",
  "futures-util",
  "http",
- "http-body",
  "log",
  "matchit 0.9.2",
+ "mime",
  "miniz_oxide",
  "ryu",
  "serde",

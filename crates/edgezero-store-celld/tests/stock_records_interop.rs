@@ -7,6 +7,10 @@ mod tests {
         clippy::arbitrary_source_item_ordering,
         reason = "keep local service and lost-reply fixture lifecycles before public contract assertions"
     )]
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "test harness runs celld with captured stdio; the `--format json` stdout policy does not apply"
+    )]
 
     use std::env;
     use std::fmt::Write as _;

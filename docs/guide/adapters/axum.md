@@ -201,7 +201,9 @@ portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap a
 regardless of Content-Type. Generic buffered helpers clamp their caller cap only when the original
 ingress media type is `application/json` or `application/*+json`. For classification, the adapter
 uses the first Content-Type field value. A missing or malformed value does not classify the body as
-JSON or cause the adapter to reject it. Ordinary Form retains its 1 MiB caller cap, which the
+JSON or cause the adapter to reject it. The `Json`, `ValidatedJson` and `ValidatedJsonWithin`
+extractors do reject any request without a JSON Content-Type, with HTTP 415; see
+[Content-Type](../handlers.md#content-type). Ordinary Form retains its 1 MiB caller cap, which the
 native ceiling can lower on JSON ingress.
 
 Header and extension edits do not change policy, and rebuilding a request with the original
@@ -913,11 +915,18 @@ EDGEZERO__ADAPTER__JA4_HEADER=x-ja4
 EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.0.2.7
 ```
 
-Both variables must be set together. Entries are CIDRs or bare IPs; startup
-fails on an invalid entry, an empty list or a `/0` network. IPv4-mapped IPv6
-peers and entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as
-`192.0.2.7`; an IPv6 entry covering every mapped address, such as
-`::ffff:0:0/96` or `::/64`, is rejected like `/0`.
+Both variables must be set together. Use a comma-separated list of CIDRs or bare
+IPs. Startup fails if the list exceeds 256 entries (including duplicates) or
+16 KiB (including commas and whitespace). Only spaces and horizontal tabs are
+allowed around entries. Other ASCII control characters, invalid entries and
+empty entries (including a trailing comma) are errors. The error identifies the
+JA4 proxy list without printing the offending entry.
+
+Startup rejects any `/0` network and lists that cover all of IPv4, such as
+`0.0.0.0/1,128.0.0.0/1`. IPv4-mapped IPv6 peers and
+entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as `192.0.2.7`.
+An IPv6 entry covering every mapped address, such as `::ffff:0:0/96` or `::/64`,
+is rejected like `/0`.
 
 | Request                                          | `ctx.ja4()`                                      |
 | ------------------------------------------------ | ------------------------------------------------ |
@@ -961,8 +970,9 @@ they like, so its requests pass the peer check. Use
 [protected CloudFront JA4](#ja4-from-protected-cloudfront) instead.
 :::
 
-In code, build the setting with `TrustedJa4Header::parse(header, cidrs)` and
-pass it to `AxumDevServer::with_trusted_ja4_header`.
+In code, use `TrustedJa4Header::parse(header, cidrs)?` for a string or
+`TrustedJa4Header::new(header, networks)?` for a `HeaderName` and a `Vec<IpNet>`.
+Both validate the allowlist before you pass it to `AxumDevServer::with_trusted_ja4_header`.
 
 The header cannot be `Forwarded` or an `X-Forwarded-*` name. The listener
 removes those before it reads JA4, so startup fails on one, from the variables

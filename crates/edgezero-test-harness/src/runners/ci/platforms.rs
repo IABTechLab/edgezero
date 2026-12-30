@@ -432,6 +432,40 @@ pub(super) fn run(args: &Args, output: &Path, records: &mut Records) -> Result<(
             records,
         )?;
     }
+    if adapter == "cloudflare" {
+        // Ingress installed the fixture's lockfile-pinned Wrangler package.
+        let worker = fixture_root().join("crates/fixture-cloudflare");
+        let tools =
+            repo.join("crates/edgezero-test-harness/fixtures/request-fidelity/node_modules/.bin");
+        phase(
+            adapter,
+            "records-build",
+            Command::new("worker-build")
+                .env("ESBUILD_BIN", tools.join("esbuild"))
+                .args([
+                    "--dev",
+                    ".",
+                    "--",
+                    "--locked",
+                    "--offline",
+                    "--features",
+                    "records",
+                ]),
+            &worker,
+            output,
+            records,
+        )?;
+        phase(
+            adapter,
+            "records-workerd",
+            Command::new("node")
+                .arg("records.test.mjs")
+                .arg(tools.join("wrangler")),
+            &worker,
+            output,
+            records,
+        )?;
+    }
     if adapter == "fastly" {
         phase(
             adapter,

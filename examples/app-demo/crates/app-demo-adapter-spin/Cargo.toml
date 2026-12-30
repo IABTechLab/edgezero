@@ -18,12 +18,9 @@ path = "src/lib.rs"
 default = ["spin"]
 spin = ["edgezero-adapter-spin/spin"]
 
-[dependencies]
-app-demo-core = { path = "../app-demo-core" }
-edgezero-adapter-spin = { workspace = true }
-anyhow = { workspace = true }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+app-demo-core = { path = "../app-demo-core" }
+anyhow = { workspace = true }
 edgezero-adapter-spin = { workspace = true, features = ["spin"] }
 edgezero-core = { workspace = true }
 spin-sdk = { workspace = true }

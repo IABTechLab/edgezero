@@ -6,6 +6,10 @@
 //! and manifest are extended in the temporary project. SDK traffic uses a literal-loopback
 //! fixture with dummy credentials and a cleared child environment. Serialize builds that share
 //! `EDGEZERO_GENERATED_TEST_TARGET_DIR`.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(test)]
 mod tests {

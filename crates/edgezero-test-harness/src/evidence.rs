@@ -538,22 +538,25 @@ mod tests {
 
     #[test]
     fn missing_observation_is_unknown_and_mixed_builds_are_rejected() {
-        let summary = summarize(&[
-            json!({"event":"request_start","variant":"c","instance":"one","ordinal":1,"token":"a"}),
-            json!({"event":"build","variant":"c","repetition":0,"artifact":{"fnv1a64":"a"}}),
-            json!({"event":"build","variant":"c","repetition":1,"artifact":{"fnv1a64":"b"}}),
-        ]);
-        assert!(summary["guests"][0]["requests"][0]["response_committed"].is_null());
-        assert_eq!(summary["build_identity"]["status"], "invalid");
-    }
-    #[test]
-    fn equal_build_fingerprints_across_repetitions_stay_consistent() {
-        let summary = summarize(&[
-            json!({"event":"build","variant":"c","repetition":0,"artifact":{"fnv1a64":"a"}}),
-            json!({"event":"build","variant":"c","repetition":1,"artifact":{"fnv1a64":"a"}}),
-            json!({"event":"build","variant":"b","repetition":0,"artifact":{"fnv1a64":"b"}}),
-        ]);
-        assert_eq!(summary["build_identity"]["status"], "consistent");
+        for (case, hash, expected) in [
+            ("same build", "a", "consistent"),
+            ("mixed builds", "b", "invalid"),
+        ] {
+            let summary = summarize(&[
+                json!({"event":"request_start","variant":"c","instance":"one","ordinal":1,"token":"a"}),
+                json!({"event":"build","variant":"c","repetition":0,"artifact":{"fnv1a64":"a"}}),
+                json!({"event":"build","variant":"c","repetition":1,"artifact":{"fnv1a64":hash}}),
+                json!({"event":"build","variant":"b","repetition":0,"artifact":{"fnv1a64":"b"}}),
+            ]);
+            assert!(
+                summary["guests"][0]["requests"][0]["response_committed"].is_null(),
+                "{case}: missing observation"
+            );
+            assert_eq!(
+                summary["build_identity"]["status"], expected,
+                "{case}: build identity"
+            );
+        }
     }
     fn measured(event: &str, ordinal: u64, cpu: u64, heap: u64) -> Value {
         json!({"event":event,"variant":"C","repetition":1,"instance":"same",
@@ -684,24 +687,34 @@ mod tests {
     }
     #[test]
     fn unmatched_workloads_excluded() {
-        let s = summarize(&[
+        let mut records = vec![
             json!({"event":"client_completed","variant":"c","workload":"probe","status":200,"guest":{"ordinal":1},"complete_ns":10}),
             json!({"event":"client_completed","variant":"c","workload":"probe","status":200,"guest":{"ordinal":2},"complete_ns":20}),
             json!({"event":"client_completed","variant":"c","assertion":"idle","complete_ns":999}),
             json!({"event":"client_completed","variant":"c","guest":{"ordinal":2},"status":200,"complete_ns":999}),
             json!({"event":"client_completed","variant":"c","workload":"probe","guest":{"ordinal":2},"status":503,"complete_ns":999}),
-        ]);
+        ];
+        records.extend(
+            [("retained", 30), ("per-request", 40)].map(|(mode, latency)| {
+                json!({
+                    "event":"client_completed","adapter":"spin","mode":mode,"workload":"probe",
+                    "status":200,"guest":{"ordinal":2},"complete_ns":latency
+                })
+            }),
+        );
+        let s = summarize(&records);
         assert_eq!(s["variants"]["c:probe:reused"]["samples"], 1);
         assert_eq!(s["variants"]["c:probe:cold"]["completion_ns"]["p50"], 10);
         assert_eq!(s["variants"]["c:probe:reused"]["completion_ns"]["p50"], 20);
-    }
-    #[test]
-    fn provider_modes_separate() {
-        let records=["retained","per-request"].map(|mode|json!({"event":"client_completed","adapter":"spin","mode":mode,"workload":"probe","status":200,"guest":{"ordinal":2},"complete_ns":10}));
-        assert_eq!(
-            summarize(&records)["variants"].as_object().unwrap().len(),
-            2
-        );
+        assert_eq!(s["variants"].as_object().unwrap().len(), 4);
+        for (mode, latency) in [("retained", 30), ("per-request", 40)] {
+            let key = format!("spin:{mode}:probe:reused");
+            assert_eq!(s["variants"][&key]["samples"], 1, "{mode}: distinct cohort");
+            assert_eq!(
+                s["variants"][&key]["completion_ns"]["p50"], latency,
+                "{mode}: assigned latency"
+            );
+        }
     }
     #[test]
     fn probe_quantiles_keep_repetitions_separate() {
