@@ -73,7 +73,7 @@ sources = ["package.json", "package-lock.json"]
 outputs = ["node_modules/.package-lock.json"]
 
 [tasks."scripts:install"]
-description = "Install the scripts' npm packages (the CI tooling tests need them)"
+description = "Install dependencies for the remaining Node tooling"
 run = "npm ci --prefix scripts --ignore-scripts --no-audit --no-fund"
 sources = ["scripts/package.json", "scripts/package-lock.json"]
 outputs = ["scripts/node_modules/.package-lock.json"]
@@ -210,18 +210,13 @@ alias = "check-spin-wasm"
 run = "cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin"
 
 [tasks."check:contracts"]
-description = "Repository contract scripts"
+description = "Repository and native feature contracts"
+depends = ["harness:build"]
 run = [
-  "scripts/check_no_placeholder_pins.sh",
-  "scripts/check_ci_gate_docs.sh",
-  "scripts/check_no_legacy_typed_reads.sh",
-  "bash scripts/check_outbound_legacy_api.sh",
-  "node scripts/check_outbound_docs_contract.mjs",
+  "crates/edgezero-test-harness/target/debug/edgezero-test-harness check",
   "scripts/check_shared_dep_pins.sh",
-  "bash scripts/check_native_store_dependency_contract.sh",
-  "bash scripts/check_geo_dependency_contract.sh",
   "scripts/render_mise_shared.sh --check",
-  "for a in axum cloudflare fastly spin; do bash scripts/check_adapter_feature_matrix.sh \"$a\" native; done",
+  "crates/edgezero-test-harness/target/debug/edgezero-test-harness check feature-matrix",
 ]
 
 [tasks."check:rust"]
@@ -279,15 +274,12 @@ depends = ["cli:build"]
 env = { LC_ALL = "C.UTF-8" }
 run = [
   "for t in .github/actions/*/tests/run.sh; do echo \"==> $t\"; bash \"$t\" || exit 1; done",
-  "bash scripts/test_ci_gate_docs.sh",
-  "bash scripts/lib/smoke_backup_test.sh",
-  "bash scripts/test_mise_app.sh",
+  "scripts/run_test_nonzero.sh --ignored mise_app_tasks cargo test --locked -p edgezero-cli --test mise_app",
 ]
 
 [tasks."test:js"]
 description = "node --test on every tracked *.test.mjs outside the harness fixtures"
-depends = ["scripts:install", "harness:build"]
-env = { EDGEZERO_TEST_HARNESS_BIN = "{{ config_root }}/crates/edgezero-test-harness/target/debug/edgezero-test-harness" }
+depends = ["scripts:install"]
 # The harness runs its fixtures' tests itself, with the arguments they need.
 run = "scripts/tracked.sh '*.test.mjs' ':!:crates/edgezero-test-harness/fixtures/**' -- node --test"
 
@@ -336,7 +328,7 @@ usage = '''
 arg "<adapter>" { choices "axum" "fastly" "cloudflare" "spin" }
 arg "[target]" default="native"
 '''
-run = "bash scripts/check_adapter_feature_matrix.sh {{usage.adapter}} {{usage.target}}"
+run = "scripts/test_integration.sh check feature-matrix {{usage.adapter}} {{usage.target}}"
 
 [tasks.integration]
 description = "Runtime integration suite for one adapter"
@@ -347,12 +339,26 @@ arg "[suite]"
 run = "scripts/test_integration.sh --adapter {{usage.adapter}} {% if usage.suite %}--suite {{usage.suite}}{% endif %}"
 
 [tasks.smoke]
-description = "Smoke test against a running adapter"
+description = "Run a local app-demo smoke group (key override defaults to all adapters)"
 usage = '''
 arg "<kind>" { choices "config" "kv" "secrets" "config_key_override" }
-arg "[adapter]"
+arg "[adapter]" { choices "axum" "fastly" "cloudflare" "cf" "spin" }
 '''
-run = "scripts/smoke_test_{{usage.kind}}.sh {{usage.adapter}}"
+run = '''
+kind="{{usage.kind}}"
+adapter="{{usage.adapter}}"
+case "$adapter" in
+  cf) adapter=cloudflare ;;
+  "") if [ "$kind" = config_key_override ]; then
+        for a in axum cloudflare fastly spin; do
+          scripts/test_integration.sh --adapter "$a" --suite demo-smoke --smoke-kind "$kind" || exit 1
+        done
+        exit 0
+      fi
+      adapter=axum ;;
+esac
+scripts/test_integration.sh --adapter "$adapter" --suite demo-smoke --smoke-kind "$kind"
+'''
 
 # --- demo and tooling --------------------------------------------------------
 
@@ -362,8 +368,8 @@ run = "cargo run -p edgezero-cli --features demo-example -- demo"
 
 [tasks."native:aws"]
 description = "Native AWS provider integration (needs Docker)"
-run = "node scripts/run_native_aws_integration.mjs"
+run = "scripts/test_integration.sh provider aws"
 
 [tasks."native:celld"]
 description = "Native celld integration on the pinned official release"
-run = "node scripts/run_native_celld_integration.mjs"
+run = "scripts/test_integration.sh provider celld"
