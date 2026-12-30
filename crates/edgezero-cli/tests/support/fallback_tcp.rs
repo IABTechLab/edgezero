@@ -1,3 +1,7 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 use std::env;
 use std::fmt::Write as _;
 use std::fs::File;

@@ -1200,7 +1200,9 @@ response surrogate keys without making private/no-store responses cacheable. The
 also select `Bypass`, whose pass mode would be cleared by Fastly's tag setter. The list must
 contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e` and are separated by
 ASCII spaces. Common dispatch preflight rejects the entire invalid list as `BadRequest` before
-body polling or provider I/O. It does not deduplicate keys or set size or count limits.
+body polling or provider I/O. It limits each key to 1,024 bytes and the supplied value to
+16,384 bytes, including spaces, which are Fastly's documented `Surrogate-Key` limits. It does
+not deduplicate keys or set a count limit, and it cannot see keys the origin adds.
 Axum and Spin accept valid lists without changing transport behavior. Cloudflare rejects
 the tagged policy in adapter preflight before Fetch; its untagged cache modes are unchanged.
 Image Optimizer still requires exactly `PlatformDefault` because the pinned SDK overrides tags

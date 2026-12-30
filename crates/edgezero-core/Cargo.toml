@@ -32,8 +32,8 @@ flate2 = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
-http-body = { workspace = true }
 matchit = { workspace = true }
+mime = { workspace = true }
 ryu = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -67,3 +67,4 @@ test-utils = []
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }

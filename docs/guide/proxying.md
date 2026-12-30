@@ -157,11 +157,19 @@ let policy = request.cache_policy_setting();
 Fastly extends origin response surrogate keys without a TTL/stale override. Origin
 `private`/`no-store` remains origin policy; tags are not permission to cache a private response.
 A tag list must contain at least one key. Keys use printable ASCII bytes `0x21..=0x7e`
-and are separated by ASCII spaces. A malformed or empty list returns `BadRequest` before
-body polling or provider I/O. No keys are filtered or deduplicated, and EdgeZero adds no size
-or count limit. Parse application strings into `HeaderValue` at their boundary, but note that
-a successful conversion does not validate the tag list. If the application requires purge
-tags, do not silently fall back to untagged default caching.
+and are separated by ASCII spaces. Shared preflight enforces
+[Fastly's limits](https://www.fastly.com/documentation/reference/http/http-headers/Surrogate-Key/):
+at most 1,024 bytes per key and 16,384 bytes for the application-supplied value, including
+all spaces. Empty, malformed or oversized lists return `BadRequest` before body polling or
+provider I/O. EdgeZero preserves spacing and duplicate keys.
+
+Preflight cannot account for keys added by the origin. If both sources supply keys, verify
+the combined cache and purge behavior on hosted Fastly. Fastly can ignore the key that
+exceeds a limit and all subsequent keys.
+
+Parse application strings into `HeaderValue` at their boundary, but note that a successful
+conversion does not validate the tag list. If the application requires purge tags, do not
+silently fall back to untagged default caching.
 
 The enum cannot combine a tag with `Bypass`, because Fastly's tag setter clears pass mode.
 Replacing a cache policy replaces that whole selection. The enum is `Clone`, not `Copy`;
@@ -253,8 +261,49 @@ A rendered refusal carries only fixed text for its status (`internal server erro
 `service unavailable` or `bad gateway`) in the response body. The identity name, origin and reason
 stay in `Display`, logs and `client_identity_error()`.
 
-Only Fastly presents identities today; Cloudflare, Spin and Axum reject them with `Unsupported`.
-See [Fastly client certificates](/guide/adapters/fastly#client-certificates) for its binding.
+Fastly and Cloudflare select identities per request, so two identities can target the same host.
+On Cloudflare, certificate presentation requires a Wrangler mTLS binding. The Worker cannot
+verify the binding type at runtime.
+Requests without an identity use the ordinary transport and present no client certificate. Spin
+and Axum reject identity requests with `Unsupported`. For setup, see
+[Fastly client certificates](/guide/adapters/fastly#client-certificates) and
+[Cloudflare client certificates](/guide/adapters/cloudflare#client-certificates).
+
+## Public Outbound Destinations
+
+Call `require_public_destination()` on an `OutboundRequest` when its destination
+comes from an untrusted source. The option is off by default. The built-in Axum
+client checks IP literals, filters resolved addresses before connecting and
+ignores forward proxies for opted-in requests. A refused request returns
+`EdgeError::OutboundDestinationRefused` with kind `outbound_destination_refused`
+and status 403. The error contains no target URL. The shared `is_non_public_ip`
+predicate exposes the same address policy to applications.
+
+The policy refuses the address set from
+[#612](https://github.com/IABTechLab/edgezero/issues/612) (requirement R5), which
+matches the set Trusted Server refuses for literals:
+
+- IPv4 loopback (`127.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`), link-local (`169.254.0.0/16`), `0.0.0.0/8`, shared address
+  space (`100.64.0.0/10`) and `255.255.255.255`.
+- IPv6 loopback, unspecified, unique-local (`fc00::/7`) and unicast link-local
+  (`fe80::/10`).
+- IPv4-mapped IPv6 (`::ffff:0:0/96`), judged by its IPv4 form.
+
+It is not a general test for global routability. Every other address passes,
+including documentation, multicast and reserved IPv4 ranges. IPv6 forms that
+embed an IPv4 address in another way, such as NAT64 (`64:ff9b::/96`,
+`64:ff9b:1::/48`), IPv4-compatible (`::a.b.c.d`) and 6to4 (`2002::/16`), are
+judged as IPv6 and pass. On a host behind DNS64/NAT64, a name or a literal in a
+NAT64 prefix can reach private IPv4 addresses through the translator; block those
+prefixes in the network where that matters.
+
+Prepared redirects copy the option to each hop. Apply it yourself when
+constructing a hop or supplying a replacement request to a redirect callback.
+Fastly, Cloudflare and Spin reject the option before dispatch, since the
+guest cannot inspect the dialed address. Applications that install their own
+outbound client must enforce or reject the option in that client.
+See the [outbound capability matrix](/guide/capabilities#outbound-matrix).
 
 ## Following Redirects
 
@@ -288,10 +337,11 @@ let result = client.follow(request, OutboundRedirectLimit::new(4)?, |hop| {
 ```
 
 The initial target is not passed to the redirect policy: authorize it before calling `follow`.
-The policy is the only target authorization policy. An open policy also follows private or
-link-local addresses. There is no built-in SSRF filter; select schemes, hosts, ports and any
-application-specific network restrictions deliberately. A platform host declaration is not a
-substitute for application authorization.
+By default, an open redirect policy can follow hops to private or link-local addresses.
+When `require_public_destination()` is set, the built-in Axum client checks each prepared
+redirect hop against the [public destination policy](#public-outbound-destinations). Use the
+redirect policy to authorize schemes, hosts, ports and any other targets your application
+restricts. Apply those rules alongside platform host declarations.
 
 ### Methods And Replay
 

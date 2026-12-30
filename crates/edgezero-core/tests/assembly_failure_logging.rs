@@ -6,7 +6,6 @@ mod tests {
     use edgezero_core::app::App;
     use edgezero_core::http::Method;
     use edgezero_core::{BOOT_LOG_TARGET, EdgeError, MonotonicClock};
-    use futures::executor::block_on;
 
     static LOGGER: BootLogger = BootLogger(Mutex::new(Vec::new()));
 
@@ -29,8 +28,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn assembly_error_logs_full_source_once_and_never_exposes_it_on_the_wire() {
+    #[tokio::test]
+    async fn assembly_error_logs_full_source_once_and_never_exposes_it_on_the_wire() {
         log::set_logger(&LOGGER).unwrap();
         log::set_max_level(log::LevelFilter::Error);
         let source = anyhow::anyhow!("private-token=secret").context("state initialization failed");
@@ -46,13 +45,12 @@ mod tests {
         else {
             panic!("assembly failure response must prepare");
         };
-        let bytes = block_on(
-            prepared
-                .into_response()
-                .into_body()
-                .into_bytes_bounded(2048),
-        )
-        .unwrap();
+        let bytes = prepared
+            .into_response()
+            .into_body()
+            .into_bytes_bounded(2048)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["message"], "internal server error");
         assert!(attempt.begin_writing());

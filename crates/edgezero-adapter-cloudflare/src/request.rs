@@ -50,17 +50,17 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 use worker::js_sys::Reflect;
 use worker::wasm_bindgen::JsValue;
 use worker::{
-    Cf, Context, Delay, Env, Error as WorkerError, Method, Request as CfRequest,
-    Response as CfResponse,
+    Cf, Context, Delay, Env, Error as WorkerError, Request as CfRequest, Response as CfResponse,
 };
 
 use crate::after_response;
 use crate::config_store::CloudflareConfigStore;
 use crate::context::CloudflareRequestContext;
-use crate::key_value_store::CloudflareKvStore;
 use crate::outbound::{CloudflareOutboundClient, native_time};
+use crate::record_store::{CloudflareRecordStore, validate_store_aliases};
 use crate::response::{CloudflareEgressRuntime, from_egress_response};
 use crate::secret_store::CloudflareSecretStore;
+use edgezero_core::record_store::RecordStoreRequirements;
 
 /// Groups the optional per-request store handles injected at dispatch time.
 ///
@@ -99,7 +99,7 @@ pub(crate) struct Stores {
 ///
 /// ```rust,ignore
 /// CloudflareService::new(&app)
-///     .with_kv("sessions").require_kv()
+///     .with_kv("EDGEZERO_RECORD_SHARDS").require_kv()
 ///     .with_config("app_config")
 ///     .with_secrets()
 ///     .dispatch(req, env, ctx).await
@@ -250,10 +250,10 @@ impl<'app> CloudflareService<'app> {
         self
     }
 
-    /// Open the KV namespace bound as `binding` and inject its
-    /// handle. Non-required by default: an absent binding logs
-    /// once and dispatch continues. Pair with `require_kv()` when
-    /// the manifest declares `[stores.kv]`.
+    /// Open the Durable Object namespace `binding` for the literal ordinary store
+    /// `default`, not the manifest default. Use `run_app` or `dispatch_app` for
+    /// resolved names and record layouts. A missing or invalid binding logs once
+    /// and dispatch continues without KV unless paired with `require_kv()`.
     #[must_use]
     #[inline]
     pub fn with_kv<S>(mut self, binding: S) -> Self
@@ -328,9 +328,12 @@ fn detached_error_envelope(
 /// and [`EdgeError::internal`] if the body cannot be read or the core
 /// request cannot be built.
 #[inline]
-#[expect(
-    clippy::unused_async,
-    reason = "the public converter retains its established async API while request bodies remain lazy"
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::unused_async,
+        reason = "the public converter retains its established async API while request bodies remain lazy"
+    )
 )]
 pub async fn into_core_request(
     req: CfRequest,
@@ -396,13 +399,14 @@ fn into_core_request_head(
     let mut request = builder.body(Body::empty()).map_err(EdgeError::internal)?;
 
     request.extensions_mut().insert(ingress);
+    request.extensions_mut().insert(HttpClient::with_client(
+        CloudflareOutboundClient::with_time(native_time(outbound_clock)).with_env(env.clone()),
+    ));
     CloudflareRequestContext::insert(&mut request, env, ctx);
-    request
-        .extensions_mut()
-        .insert(outbound_client(outbound_clock));
     Ok(request)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn outbound_client(clock: MonotonicClock) -> HttpClient {
     HttpClient::with_client(CloudflareOutboundClient::with_time(native_time(clock)))
 }
@@ -800,9 +804,7 @@ fn request_geo(req: &CfRequest, direct_ingress: bool) -> GeoOutcome {
 /// Dispatch with per-id store registries built from baked metadata.
 ///
 /// Cloudflare capability map:
-/// - KV (Multi): each declared id binds its KV namespace lazily via
-///   `EDGEZERO__STORES__KV__<ID>__NAME` (default = id). Opening occurs on
-///   first use, with a typed failure retained for that request only.
+/// - KV (Multi): store names select isolated shards in one Durable Object namespace.
 /// - Config (Multi): each declared id opens its own KV namespace via
 ///   `EDGEZERO__STORES__CONFIG__<ID>__NAME`, read asynchronously.
 /// - Secrets (Single): one shared [`CloudflareSecretStore`] is registered
@@ -815,7 +817,24 @@ pub(crate) async fn dispatch_with_registries(
     inputs: RegistryInputs<'_>,
 ) -> Result<CfResponse, WorkerError> {
     let request_start = app.monotonic_now();
-    let kv_registry = build_kv_registry(&env, inputs.kv_meta, inputs.env_config);
+    let kv_registry = match build_kv_registry(
+        &env,
+        inputs.kv_meta,
+        inputs.env_config,
+        app.record_store_requirements(),
+    ) {
+        Ok(registry) => registry,
+        Err(error) => {
+            drop(env);
+            return send_assembly_error(
+                req,
+                EdgeError::internal(error),
+                ctx,
+                request_start,
+                app.monotonic_clock(),
+            );
+        }
+    };
     let config_registry = build_config_registry(&env, inputs.config_meta, inputs.env_config);
     let secret_registry = build_secret_registry(&env, inputs.secret_meta, inputs.env_config);
     dispatch_with_handles(
@@ -841,7 +860,7 @@ pub(crate) fn resolve_kv_handle(
     kv_binding: &str,
     kv_required: bool,
 ) -> Result<Option<KvHandle>, WorkerError> {
-    match CloudflareKvStore::from_env(env, kv_binding) {
+    match CloudflareRecordStore::from_env(env, kv_binding, "default".to_owned(), None) {
         Ok(store) => Ok(Some(KvHandle::new(Arc::new(store)))),
         Err(err) => {
             if kv_required {
@@ -897,21 +916,31 @@ fn build_kv_registry(
     env: &Env,
     kv_meta: Option<StoreMetadata>,
     env_config: &EnvConfig,
-) -> Option<KvRegistry> {
-    let meta = kv_meta?;
+    record_requirements: &RecordStoreRequirements,
+) -> Result<Option<KvRegistry>, KvError> {
+    let Some(meta) = kv_meta else {
+        return Ok(None);
+    };
+    let resolved: Vec<(&'static str, String)> = meta
+        .ids
+        .iter()
+        .map(|id| (*id, env_config.store_name("kv", id)))
+        .collect();
+    validate_store_aliases(
+        resolved.iter().map(|(id, backing)| (*id, backing.as_str())),
+        record_requirements,
+    )?;
     let mut by_id: BTreeMap<String, KvHandle> = BTreeMap::new();
-    for id in meta.ids {
-        let binding = env_config.store_name("kv", id);
-        by_id.insert(
-            (*id).to_owned(),
-            KvHandle::new(Arc::new(CloudflareKvStore::declared(
-                env.clone(),
-                id,
-                binding,
-            ))),
-        );
+    for (id, binding) in resolved {
+        let store = CloudflareRecordStore::declared(
+            env,
+            id,
+            binding,
+            record_requirements.get(id).cloned(),
+        )?;
+        by_id.insert(id.to_owned(), KvHandle::new(Arc::new(store)));
     }
-    StoreRegistry::from_parts(by_id, meta.default.to_owned())
+    Ok(StoreRegistry::from_parts(by_id, meta.default.to_owned()))
 }
 
 fn build_secret_registry(
@@ -999,17 +1028,6 @@ fn edge_error_to_worker(err: &EdgeError) -> WorkerError {
     WorkerError::RustError(err.to_string())
 }
 
-fn into_core_method(method: &Method) -> CoreMethod {
-    let bytes = method.as_ref().as_bytes();
-    CoreMethod::from_bytes(bytes).unwrap_or_else(|_| {
-        log::warn!(
-            "unknown HTTP method {:?}, defaulting to GET",
-            method.as_ref()
-        );
-        CoreMethod::GET
-    })
-}
-
 /// Begins canonical detached delivery of an assembly error without a configured app.
 ///
 /// Releases the unread request after capturing its method and abort signal. The caller supplies
@@ -1025,7 +1043,7 @@ pub fn send_assembly_error(
     request_start: MonotonicInstant,
     clock: MonotonicClock,
 ) -> Result<CfResponse, WorkerError> {
-    let method = into_core_method(&req.method());
+    let method = CoreMethod::from_bytes(req.inner().method().as_bytes()).unwrap_or(CoreMethod::GET);
     let runtime = CloudflareEgressRuntime::new(req.inner().signal(), Arc::new(ctx));
     drop(req);
     from_egress_response(
@@ -1161,6 +1179,7 @@ mod tests {
     use futures_util::stream::empty;
     use futures_util::stream::{once, poll_fn};
     use wasm_bindgen_test::wasm_bindgen_test;
+    use worker::Method;
     use worker::js_sys::{Function, Object, Reflect, Uint8Array};
     use worker::wasm_bindgen::JsCast as _;
     use worker::wasm_bindgen::JsValue;
@@ -2399,17 +2418,43 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn into_http_method_defaults_unknown_to_get() {
-        let method = Method::from("FOO".to_owned());
-        assert_eq!(into_core_method(&method), CoreMethod::GET);
-    }
-
-    #[wasm_bindgen_test]
-    fn into_http_method_maps_known_methods() {
-        assert_eq!(into_core_method(&Method::Get), CoreMethod::GET);
-        assert_eq!(into_core_method(&Method::Post), CoreMethod::POST);
-        assert_eq!(into_core_method(&Method::Put), CoreMethod::PUT);
-        assert_eq!(into_core_method(&Method::Delete), CoreMethod::DELETE);
+    async fn assembly_error_egress_suppresses_head_body() {
+        let _timers = NumericTimeoutGuard::install();
+        for (case, method, expected) in [
+            ("GET", Method::Get, "assembly failed"),
+            ("HEAD", Method::Head, ""),
+            ("POST", Method::Post, "assembly failed"),
+            ("PUT", Method::Put, "assembly failed"),
+            ("DELETE", Method::Delete, "assembly failed"),
+        ] {
+            let (_, context) = env_context();
+            let mut response = send_assembly_error(
+                native_request(method, "/", None),
+                EdgeError::bad_request("assembly failed"),
+                context,
+                MonotonicInstant::now(),
+                MonotonicClock::default(),
+            )
+            .expect(case);
+            assert_eq!(
+                response.status_code(),
+                StatusCode::BAD_REQUEST.as_u16(),
+                "{case}"
+            );
+            let text = response.text().await.expect(case);
+            if expected.is_empty() {
+                assert!(text.is_empty(), "{case}: unexpected response body");
+            } else {
+                let json: serde_json::Value = serde_json::from_str(&text).expect(case);
+                assert_eq!(json["error"]["kind"], "bad_request", "{case}");
+                assert_eq!(
+                    json["error"]["status"],
+                    StatusCode::BAD_REQUEST.as_u16(),
+                    "{case}"
+                );
+                assert_eq!(json["error"]["message"], expected, "{case}");
+            }
+        }
     }
 
     #[wasm_bindgen_test]

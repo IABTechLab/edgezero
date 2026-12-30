@@ -299,6 +299,10 @@ if [ -n "$EDGEZERO_VENDOR_BARRIER" ]; then touch "$EDGEZERO_VENDOR_BARRIER/done"
                 .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
         )
         .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "every stdio stream is null, so the child never writes to our stdout"
+        )]
         let mut parent = Command::new(env::current_exe().unwrap())
             .args(["--exact", "cli::local_vendor::tests::cancelled_parent_cannot_leave_vendor_writing_source_manifests", "--nocapture"])
             .env(CHILD_ENV, dir.path()).env("PATH", path).env_remove("FASTLY_SERVICE_ID")
