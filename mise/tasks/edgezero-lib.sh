@@ -6,6 +6,8 @@
 # The CLI that owns the app's typed config (config push/diff), or the bundled one.
 EDGEZERO__TASKS__CLI="${EDGEZERO__TASKS__CLI:-edgezero}"
 EDGEZERO__TASKS__APP_CLI="${EDGEZERO__TASKS__APP_CLI:-$EDGEZERO__TASKS__CLI}"
+# build, serve and deploy read this variable themselves; the other commands
+# need it as --manifest.
 EDGEZERO_MANIFEST="${EDGEZERO_MANIFEST:-edgezero.toml}"
 
 die() {
@@ -49,11 +51,18 @@ run_for_adapter() {
 }
 
 # The adapter's own manifest, from [adapters.<id>.adapter]; empty when unset.
+# Like the CLI, relative to the directory of $EDGEZERO_MANIFEST.
 adapter_manifest() {
-  awk -v header="[adapters.$1.adapter]" '
+  local path root
+  path="$(awk -v header="[adapters.$1.adapter]" '
     /^[[:space:]]*\[/ { inside = ($1 == header); next }
     inside
-  ' "$EDGEZERO_MANIFEST" | sed -n 's/^[[:space:]]*manifest[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p'
+  ' "$EDGEZERO_MANIFEST" | sed -n 's/^[[:space:]]*manifest[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p')"
+  root="$(dirname "$EDGEZERO_MANIFEST")"
+  if [[ -n "$path" && "$path" != /* && "$root" != . ]]; then
+    path="$root/$path"
+  fi
+  printf '%s\n' "$path"
 }
 
 linked() { [[ -d .edgezero/link-backup ]]; }

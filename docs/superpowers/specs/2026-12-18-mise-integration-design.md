@@ -56,9 +56,28 @@ Revision 16 records the implementation (Phases 1 to 10 on the
   cases fail in the root container. They pass on the host and are recorded in
   `.github/act/skip.txt` as a known act difference.
 - `mise/edgezero.toml` does not set `idiomatic_version_file_enable_tools`.
-  Apps with a `rust-toolchain.toml` opt in themselves, as
-  `docs/guide/mise-apps.md` describes, because mise's `RUSTUP_TOOLCHAIN`
-  otherwise takes precedence over that file.
+  That setting would not help an app with a `rust-toolchain.toml`: a `rust` in
+  any `mise.toml`, including an included one, ranks above the file. Such an app
+  adds a `[tools]` entry that reads its channel from the file, as
+  `docs/guide/mise-apps.md` describes.
+- `edgezero:check` always runs. mise compares modification times, so a cached
+  check was also skipped after `EDGEZERO_MANIFEST` moved to an older file, and
+  the three CLI checks take about 20 ms. There is no `EDGEZERO__TASKS__TRACK`.
+- `edgezero:provision` runs only `edgezero tools check` first. `config validate`
+  needs the adapter manifests, and provisioning creates the ones an app doesn't
+  commit, such as Spin's `spin.toml`.
+- `edgezero:deploy` doesn't deploy Fastly apps that declare stores. They need a
+  packaged release, which holds no typed config for preflight to compare. They
+  use the deploy actions or `edgezero deploy --application-release`.
+- `edgezero:upgrade` moves every `[workspace.dependencies]` entry from
+  `edgezero-cli`'s repository, through `edgezero tools upgrade`. It stops when one
+  of them has no tag or a workspace member pins EdgeZero itself.
+- `edgezero:unlink` also refuses when a linked `Cargo.toml` entry was edited, by
+  comparing it with a copy of what `edgezero:link` wrote.
+- The bundled CLI's `cargo:` tool uses the dependency's own git URL, and
+  `tools check` reports `other remote` when they differ.
+- This repository sets `[task_config] includes = []`. `mise/tasks` is a default
+  mise task directory, so the app tasks would otherwise be listed here too.
 
 Phase 1 results (real installs on Linux x64, mise 2026.12.9):
 - `mise install` installed Fastly CLI 17.3.0, Spin 4.3.1, Viceroy 0.23.0,
@@ -220,7 +239,7 @@ _.path = ["crates/edgezero-adapter-cloudflare/node_modules/.bin"]
 _.edgezero-env = { tools = true, manifest = "examples/app-demo/edgezero.toml" }
 
 [task_config]
-includes = ["mise/tasks", "mise-tasks"]
+includes = []
 ```
 
 - **Wrangler:** a `wrangler:install` task runs
@@ -230,8 +249,8 @@ includes = ["mise/tasks", "mise-tasks"]
   `[deps.npm]` would do this automatically, but it stays inactive without a
   lockfile, and committing one would pin Wrangler more tightly than
   `package.json` does today. That is a separate decision.
-- **`mise-tasks/`** holds this repository's own tasks. **`mise/tasks/`**
-  holds the shared tasks apps also include (Part B).
+- **Tasks:** this repository's own tasks are in `mise.toml`. **`mise/tasks/`**
+  holds the shared tasks that only apps include (Part B).
 
 ### Tasks (this repository)
 
@@ -600,7 +619,7 @@ That template was tested against all six dependency forms (see Status).
 
 - **Input:** the `edgezero-cli` entry in the app's root
   `[workspace.dependencies]`, where trusted-server has it. An app that
-  declares it elsewhere edits one path in the template; the app guide shows
+  declares it elsewhere edits one path in each template; the app guide shows
   the variant for a plain `[dependencies]` entry.
 - **What it follows:**
   - A tag, rev or branch gives `git::<url>.git//mise/edgezero.toml?ref=<ref>`.
@@ -614,11 +633,10 @@ That template was tested against all six dependency forms (see Status).
 - **Overrides:** anything the app sets itself wins. An app line
   `fastly = "16.0.0"` beats the included `17.3.0`. The app's own tools
   (`awscli`, `terraform`) are listed as usual.
-- **Rust and `rust-toolchain.toml`:** an app with a `rust-toolchain.toml`
-  sets `idiomatic_version_file_enable_tools = ["rust"]` locally. mise then
-  reads the channel, profile, components and targets from that file, and it
-  wins over the included `rust` because the app's config ranks higher. The
-  app keeps one Rust pin, and the deploy actions read the same file.
+- **Rust and `rust-toolchain.toml`:** an app with a `rust-toolchain.toml` adds
+  a `rust` entry to its own `[tools]` that reads the channel from that file. The
+  app's entry wins over the included `rust`, so the app keeps one Rust pin, and
+  the deploy actions read the same file.
 - **Lockfile:** included tools are locked in the app's own `mise.lock`.
 - **Caching and trust:**
   - mise caches the included file. A tag or branch is refreshed after
@@ -668,22 +686,14 @@ with `usage` specs, so they need no generation step:
 
 ### Config tracking
 
-`edgezero:check` validates tracked config and skips itself when nothing
-changed:
+`edgezero:check` validates the config every time it runs:
 
-- **Sources:** `edgezero.toml`, the typed `<name>.toml`, the adapter
-  manifests (`fastly.toml`, `wrangler.toml`, `spin.toml`, `axum.toml`),
-  `.tool-versions`, `rust-toolchain.toml`, `Cargo.toml`, plus
-  `$EDGEZERO__TASKS__TRACK`: extra globs the app lists in its `[env]` as a
-  comma-separated value.
-- **Output:** `outputs = { auto = true }`. mise keeps the stamp, so nothing
-  is written into the app's tree.
 - **Runs:**
-  - `edgezero config validate`.
-  - `edgezero tools check`.
+  - `edgezero config validate --manifest $EDGEZERO_MANIFEST`. Every task that
+    calls a CLI uses that manifest.
+  - `edgezero tools check`, and `tools check --ci` with GitHub workflows.
   - Any commands in `$EDGEZERO__TASKS__CHECK_EXTRA` (the app's own validators).
-- **Who depends on it:** `build`, `serve`, `deploy`, `provision` and
-  `config-push`.
+- **Who depends on it:** `build`, `serve`, `deploy` and `config-push`.
 
 ### Env
 
@@ -729,10 +739,11 @@ New commands of the bundled CLI (see Compatibility for how they're added).
 
   It supports `--format json` and `--strict`.
 - **`tools check --ci`** reports workflow jobs that compile Rust, build
-  npm, or run a platform CLI before setting up pinned tools. This
-  generalizes trusted-server's `check-ci-node-pin.mjs`. It is written in
-  Rust with fixtures taken from that script's tests. `edgezero:check` runs
-  it when `.github/workflows` exists.
+  npm, or run a platform CLI before a step pins that tool. It parses the
+  workflows as YAML, follows local composite actions, and tracks Rust, Node,
+  Fastly and Spin separately. A setup step counts only when it names a version.
+  This generalizes trusted-server's `check-ci-node-pin.mjs`. `edgezero:check`
+  runs it when `.github/workflows` exists.
 - **`tools sync`** has two jobs:
   - It writes the resolved versions into `.tool-versions`, for the deploy
     actions and for people without mise. With `--rust-toolchain`, it also
@@ -753,7 +764,7 @@ New commands of the bundled CLI (see Compatibility for how they're added).
 
 - `edgezero-include` passes when the include resolves (`mise config ls`).
 - `edgezero-tools` runs `edgezero tools check --strict`.
-- `edgezero-manifest` runs `edgezero config validate`.
+- `edgezero-manifest` runs `edgezero config validate` on `$EDGEZERO_MANIFEST`.
 - `rust-toolchain` reports a `toolchain-conflict`.
 - `linked` reports when an `edgezero:link` is active.
 
@@ -779,7 +790,8 @@ mise loads `mise.<env>.toml` when `MISE_ENV=<env>` is set.
 runs, in order:
 
 1. `edgezero:check`.
-2. `$EDGEZERO__TASKS__APP_CLI config diff --adapter <id>` against the live store,
+2. `$EDGEZERO__TASKS__APP_CLI config diff --manifest $EDGEZERO_MANIFEST
+   --adapter <id>` against the live store,
    with credentials masked. If anything changed, the `confirm` prompt runs,
    unless `--yes` is passed or `CI=true` with `EDGEZERO__TASKS__DEPLOY_APPROVED=1`.
 3. A check that the adapter's `.<adapter>.toml.edgezero-lock` matches the
@@ -973,19 +985,18 @@ Nothing in this design breaks existing code, commands, output or apps.
    local file.
 6. **trusted-server, on a branch:**
    - Adding the include and the task include gives EdgeZero's tool versions
-     for `v1.0.0`, its own overrides still win, and
-     `idiomatic_version_file_enable_tools = ["rust"]` makes
-     `rust-toolchain.toml` its only Rust pin.
+     for the tag it depends on, its own overrides still win, and a `rust`
+     entry that reads `rust-toolchain.toml` gives mise and the deploy actions
+     the same Rust.
    - `mise tasks ls` shows the `edgezero:*` tasks next to its own.
    - `edgezero:upgrade --dry-run` lists the right `Cargo.toml` edit, and
      `edgezero:link ../edgezero` sets its `.tool-versions` and
      `rust-toolchain.toml` to the checkout's versions, and `unlink`
      round-trips `Cargo.toml`, `.tool-versions` and `rust-toolchain.toml`
      byte for byte.
-   - `tools check --ci` reports the same jobs as `check-ci-node-pin.mjs`.
-7. **Config tracking.** Editing `edgezero.toml` makes the next
-   `edgezero:build` rerun `edgezero:check`, and a second run skips it. An
-   invalid manifest stops the build.
+   - `tools check --ci` reports no job, because each pins its tools first.
+7. **Config tracking.** `edgezero:build` runs `edgezero:check` every time, on
+   the manifest `EDGEZERO_MANIFEST` names. An invalid manifest stops the build.
 8. **Env plugin.** Editing a manifest value changes `mise env` on the next
    prompt. A secret never appears. An invalid manifest leaves the prompt
    working.

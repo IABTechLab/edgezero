@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-#MISE description="Run `edgezero provision` for one adapter, after edgezero:check"
-#MISE depends=["edgezero:check"]
+#MISE description="Run `edgezero provision` for one adapter, after `edgezero tools check`"
 #USAGE arg "<adapter>" help="An adapter declared in edgezero.toml"
 #USAGE arg "[args]..." help="Passed to the CLI" var=#true
 set -euo pipefail
 # shellcheck source=../edgezero-lib.sh
 source "$(dirname "$0")/../edgezero-lib.sh"
-run_for_adapter "$EDGEZERO__TASKS__CLI" provision
+# Not edgezero:check: it needs every adapter manifest, and provisioning is what
+# creates a missing one, such as Spin's gitignored spin.toml on a fresh clone.
+"$EDGEZERO__TASKS__CLI" tools check
+run_for_adapter "$EDGEZERO__TASKS__CLI" provision --manifest "$EDGEZERO_MANIFEST"

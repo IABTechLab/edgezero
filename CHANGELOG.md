@@ -39,7 +39,7 @@
 - Apps can include `mise/edgezero.toml` and the shared `edgezero:*` tasks at the EdgeZero ref their
   `Cargo.toml` uses, so the tool versions, the bundled CLI and the tasks follow an EdgeZero
   upgrade. See `docs/guide/mise-apps.md`.
-- **Added:** `edgezero env` and `edgezero tools check|sync|latest|link|unlink`, parsed before the
+- **Added:** `edgezero env` and `edgezero tools check|sync|latest|upgrade|link|unlink`, parsed before the
   normal commands so `edgezero_cli::args::Command` is unchanged; `edgezero new --mise`.
 - `AdapterBlueprint::tool_pins` accepts a bare tool name, which takes EdgeZero's pinned version.
 - Shell, JavaScript and Markdown files are formatted with shfmt and Prettier (one formatter-only

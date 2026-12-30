@@ -21,7 +21,8 @@ else
   # The exit code decides, never the output, which contains config values:
   # 0 no changes, 1 changes, anything else could not compare.
   status=0
-  diff_out="$("$EDGEZERO__TASKS__APP_CLI" config diff --adapter "$adapter" --exit-code 2>&1)" || status=$?
+  diff_out="$("$EDGEZERO__TASKS__APP_CLI" config diff --manifest "$EDGEZERO_MANIFEST" \
+    --adapter "$adapter" --exit-code 2>&1)" || status=$?
   [[ $status -le 1 ]] || die "config diff failed: $diff_out"
   if [[ $status -eq 1 ]]; then
     printf '%s\n' "$diff_out"

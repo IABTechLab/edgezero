@@ -76,6 +76,8 @@ pub mod args;
 /// [`args::Command`] stays unchanged for downstream CLIs.
 #[cfg(feature = "cli")]
 pub mod tooling;
+#[cfg(feature = "cli")]
+mod workflow_pins;
 
 #[cfg(feature = "cli")]
 pub use auth::run_auth;

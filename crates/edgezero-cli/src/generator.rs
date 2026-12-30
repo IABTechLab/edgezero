@@ -4,7 +4,7 @@ use crate::scaffold::{
     ResolvedDependency, ScaffoldError, register_templates, resolve_dep_line, sanitize_crate_name,
     write_tmpl,
 };
-use crate::tooling::merged_mise_toml;
+use crate::tooling::{edgezero_remote, merged_mise_toml};
 use edgezero_adapter::process;
 use edgezero_adapter::scaffold;
 use edgezero_adapter::scaffold::AdapterBlueprint;
@@ -277,9 +277,10 @@ pub fn generate_new(args: &NewArgs) -> Result<(), GeneratorError> {
 /// Write `mise.toml` for `edgezero new --mise`.
 fn write_mise_config(out_dir: &Path) -> Result<(), GeneratorError> {
     let path = out_dir.join("mise.toml");
-    let (body, _kept) = merged_mise_toml("").map_err(|err| {
-        GeneratorError::io(&path, io::Error::new(io::ErrorKind::InvalidData, err))
-    })?;
+    let (body, _kept) =
+        merged_mise_toml("", edgezero_remote(out_dir).as_deref()).map_err(|err| {
+            GeneratorError::io(&path, io::Error::new(io::ErrorKind::InvalidData, err))
+        })?;
     fs::write(&path, format!("{MISE_HEADER}\n{body}")).map_err(|err| GeneratorError::io(&path, err))
 }
 

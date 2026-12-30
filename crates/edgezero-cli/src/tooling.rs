@@ -10,6 +10,7 @@
 )]
 
 use crate::stream::stdout_line;
+use crate::workflow_pins::unpinned_tools;
 use clap::{Parser, Subcommand, ValueEnum};
 use edgezero_adapter::process;
 use edgezero_adapter::{scaffold, tool_versions};
@@ -51,6 +52,8 @@ pub enum ToolsCmd {
     Sync(SyncArgs),
     /// Print the highest `SemVer` tag from a list or a git remote.
     Latest(LatestArgs),
+    /// Move the app's `EdgeZero` dependencies to a newer tag.
+    Upgrade(UpgradeArgs),
     /// Point the app's `edgezero-*` dependencies at a local `EdgeZero` checkout.
     Link(LinkArgs),
     /// Undo `tools link`.
@@ -87,7 +90,7 @@ pub struct CheckArgs {
     /// Exit 1 when any tool is not `ok` or `override`.
     #[arg(long)]
     pub strict: bool,
-    /// Instead, check GitHub workflows set up pinned tools before using them.
+    /// Instead, check that GitHub workflow jobs pin each tool before using it.
     #[arg(long)]
     pub ci: bool,
 }
@@ -117,6 +120,20 @@ pub struct LatestArgs {
     pub pre: bool,
     /// Tags to choose from.
     pub tags: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UpgradeArgs {
+    /// Target tag (default: the highest `SemVer` tag).
+    pub tag: Option<String>,
+    #[arg(long, default_value = ".")]
+    pub dir: PathBuf,
+    /// Consider pre-releases.
+    #[arg(long)]
+    pub pre: bool,
+    /// Print what would change without writing.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -163,6 +180,7 @@ pub fn run(cli: ToolingCli) -> Result<(), String> {
         ToolingCmd::Tools(ToolsCmd::Check(args)) => run_check(&args),
         ToolingCmd::Tools(ToolsCmd::Sync(args)) => run_sync(&args),
         ToolingCmd::Tools(ToolsCmd::Latest(args)) => run_latest(&args),
+        ToolingCmd::Tools(ToolsCmd::Upgrade(args)) => run_upgrade(&args),
         ToolingCmd::Tools(ToolsCmd::Link(args)) => run_link(&args),
         ToolingCmd::Tools(ToolsCmd::Unlink(args)) => run_unlink(&args),
     }
@@ -322,16 +340,48 @@ fn resolved_tools(dir: &Path) -> BTreeMap<String, Resolved> {
         .collect()
 }
 
-/// The `edgezero-cli` dependency's git ref, as the include template reads it.
-fn edgezero_ref(dir: &Path) -> Option<(&'static str, String)> {
-    let doc = fs::read_to_string(dir.join("Cargo.toml"))
-        .ok()?
-        .parse::<DocumentMut>()
-        .ok()?;
-    let dep = doc
+/// A TOML file in the app, or `None` when it is missing or invalid.
+fn read_toml(path: &Path) -> Option<DocumentMut> {
+    fs::read_to_string(path).ok()?.parse().ok()
+}
+
+/// The text of `doc`, parsed from `original`. `toml_edit` ends every document
+/// with a newline, even when the original doesn't.
+fn edited_text(doc: &DocumentMut, original: &str) -> String {
+    let mut text = doc.to_string();
+    if !original.ends_with('\n') {
+        text.truncate(text.trim_end_matches('\n').len());
+    }
+    text
+}
+
+/// The app's `edgezero-cli` entry, where the include template reads it.
+fn edgezero_dependency(dir: &Path) -> Option<Item> {
+    read_toml(&dir.join("Cargo.toml"))?
         .get("workspace")?
         .get("dependencies")?
-        .get("edgezero-cli")?;
+        .get("edgezero-cli")
+        .cloned()
+}
+
+/// The git URL of the `edgezero-cli` dependency; `None` for a path dependency.
+pub(crate) fn edgezero_remote(dir: &Path) -> Option<String> {
+    let dep = edgezero_dependency(dir)?;
+    dep.get("git").and_then(Item::as_str).map(str::to_owned)
+}
+
+/// Whether two git URLs name the same repository, with or without `.git`.
+fn same_remote(left: &str, right: &str) -> bool {
+    let base = |url: &str| {
+        let trimmed = url.trim_end_matches('/');
+        trimmed.strip_suffix(".git").unwrap_or(trimmed).to_owned()
+    };
+    base(left) == base(right)
+}
+
+/// The `edgezero-cli` dependency's git ref, as the include template reads it.
+fn edgezero_ref(dir: &Path) -> Option<(&'static str, String)> {
+    let dep = edgezero_dependency(dir)?;
     for kind in ["path", "tag", "rev", "branch"] {
         if let Some(found) = dep.get(kind).and_then(Item::as_str) {
             return Some((kind, found.to_owned()));
@@ -388,6 +438,10 @@ fn run_check(args: &CheckArgs) -> Result<(), String> {
         rows.push(json!({"tool": "edgezero", "status": "floating ref",
             "actual": git_ref, "expected": "a tag or rev"}));
     }
+    if let Some((actual, expected)) = other_cli_remote(&args.dir) {
+        rows.push(json!({"tool": "edgezero-cli", "status": "other remote",
+            "actual": actual, "expected": expected}));
+    }
     let failed = rows
         .iter()
         .any(|row| !matches!(row["status"].as_str(), Some("ok" | "override")));
@@ -414,93 +468,15 @@ fn run_check(args: &CheckArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn rust_toolchain_channel(dir: &Path) -> Option<String> {
-    let doc = fs::read_to_string(dir.join("rust-toolchain.toml"))
-        .ok()?
-        .parse::<DocumentMut>()
-        .ok()?;
-    doc.get("toolchain")?
+pub(crate) fn rust_toolchain_channel(dir: &Path) -> Option<String> {
+    read_toml(&dir.join("rust-toolchain.toml"))?
+        .get("toolchain")?
         .get("channel")?
         .as_str()
         .map(str::to_owned)
 }
 
 // --- check --ci --------------------------------------------------------------
-
-/// Commands that need pinned tools, and the steps that pin them.
-const NEEDS_TOOLS: [&str; 7] = [
-    "cargo ",
-    "rustup ",
-    "npm ",
-    "npx ",
-    "fastly ",
-    "spin ",
-    "wrangler ",
-];
-const SETS_UP_TOOLS: [&str; 4] = [
-    "jdx/mise-action",
-    "actions-rust-lang/setup-rust-toolchain",
-    "dtolnay/rust-toolchain",
-    "actions/setup-node",
-];
-
-/// Jobs whose steps run a tool before any step sets up pinned tools.
-///
-/// A line-based scan of the workflow YAML: job keys share the indentation of
-/// the first line under `jobs:`, and each step's `uses:` and `run:` text is
-/// read in order. Reusable-workflow jobs and composite actions are not followed.
-fn unpinned_jobs(workflow: &str) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let mut in_jobs = false;
-    let mut job_indent: Option<usize> = None;
-    let mut job: Option<String> = None;
-    let mut pinned = false;
-    let mut reported = false;
-    for line in workflow.lines() {
-        if line.starts_with("jobs:") {
-            in_jobs = true;
-            continue;
-        }
-        if !in_jobs {
-            continue;
-        }
-        let indent = line.len().saturating_sub(line.trim_start().len());
-        let text = line.trim();
-        if text.is_empty() || text.starts_with('#') {
-            continue;
-        }
-        if indent == 0 {
-            in_jobs = false;
-            continue;
-        }
-        let key = text.split(" #").next().unwrap_or_default().trim_end();
-        if indent == *job_indent.get_or_insert(indent) && key.ends_with(':') {
-            job = Some(key.trim_end_matches(':').to_owned());
-            pinned = false;
-            reported = false;
-            continue;
-        }
-        let Some(name) = job.as_ref() else { continue };
-        if SETS_UP_TOOLS.iter().any(|action| text.contains(action)) {
-            pinned = true;
-            continue;
-        }
-        if pinned || reported {
-            continue;
-        }
-        let body = text
-            .trim_start_matches("- ")
-            .trim_start_matches("run:")
-            .trim();
-        if let Some(tool) = NEEDS_TOOLS.iter().find(|tool| {
-            body.starts_with(**tool) || body.contains(&format!("&& {}", tool.trim_end()))
-        }) {
-            found.push((name.clone(), tool.trim_end().to_owned()));
-            reported = true;
-        }
-    }
-    found
-}
 
 fn run_check_ci(args: &CheckArgs) -> Result<(), String> {
     let workflows = args.dir.join(".github").join("workflows");
@@ -521,8 +497,11 @@ fn run_check_ci(args: &CheckArgs) -> Result<(), String> {
         let file = path
             .file_name()
             .map_or_default(|name| name.to_string_lossy().into_owned());
-        for (job, tool) in unpinned_jobs(&text) {
-            rows.push(json!({"workflow": file, "job": job, "tool": tool}));
+        for found in unpinned_tools(&args.dir, &text).map_err(|err| format!("{file}: {err}"))? {
+            rows.push(
+                json!({"workflow": file, "job": found.job, "command": found.command,
+                "tool": found.tool.name()}),
+            );
         }
     }
     match args.format {
@@ -532,14 +511,15 @@ fn run_check_ci(args: &CheckArgs) -> Result<(), String> {
             for row in &rows {
                 let _infallible = writeln!(
                     out,
-                    "{}: job `{}` runs {} before setting up pinned tools",
+                    "{}: job `{}` runs {} before a step pins {}",
                     row["workflow"].as_str().unwrap_or_default(),
                     row["job"].as_str().unwrap_or_default(),
+                    row["command"].as_str().unwrap_or_default(),
                     row["tool"].as_str().unwrap_or_default(),
                 );
             }
             if rows.is_empty() {
-                out.push_str("every workflow job sets up pinned tools before using them\n");
+                out.push_str("every workflow job pins its tools before using them\n");
             }
             print(&out)?;
         }
@@ -616,9 +596,37 @@ fn cli_tool_version() -> String {
     "{% set c = read_toml(path='Cargo.toml') %}{% set d = c.workspace.dependencies['edgezero-cli'] %}{% if d.tag is defined %}tag:{{ d.tag }}{% elif d.rev is defined %}rev:{{ d.rev }}{% elif d.branch is defined %}branch:{{ d.branch }}{% else %}branch:main{% endif %}".to_owned()
 }
 
+const EDGEZERO_REMOTE: &str = "https://github.com/IABTechLab/edgezero";
+const CARGO_BACKEND: &str = "cargo:";
+
+/// The `[tools]` key that installs the bundled CLI, from any repository.
+fn bundled_cli_key(tools: &Item) -> Option<String> {
+    tools
+        .as_table_like()?
+        .iter()
+        .find(|(key, spec)| {
+            key.starts_with(CARGO_BACKEND)
+                && spec.get("crate").and_then(Item::as_str) == Some("edgezero-cli")
+        })
+        .map(|(key, _)| key.to_owned())
+}
+
+/// The repository `mise.toml` installs the bundled CLI from and the one the
+/// app depends on, when they differ.
+fn other_cli_remote(dir: &Path) -> Option<(String, String)> {
+    let expected = edgezero_remote(dir)?;
+    let key = bundled_cli_key(read_toml(&dir.join("mise.toml"))?.get("tools")?)?;
+    let actual = key.strip_prefix(CARGO_BACKEND)?.to_owned();
+    (!same_remote(&actual, &expected)).then_some((actual, expected))
+}
+
 /// Add what `--with-mise` manages to `mise.toml`, keeping anything already
-/// there. Returns the new text and the keys it left alone.
-pub(crate) fn merged_mise_toml(current: &str) -> Result<(String, Vec<String>), String> {
+/// there. `remote` is the app's `EdgeZero` git URL, which also provides the
+/// bundled CLI. Returns the new text and the keys it left alone.
+pub(crate) fn merged_mise_toml(
+    current: &str,
+    remote: Option<&str>,
+) -> Result<(String, Vec<String>), String> {
     let mut doc = current
         .parse::<DocumentMut>()
         .map_err(|err| format!("mise.toml: {err}"))?;
@@ -652,15 +660,15 @@ pub(crate) fn merged_mise_toml(current: &str) -> Result<(String, Vec<String>), S
     let tools = doc
         .entry("tools")
         .or_insert_with(|| Item::Table(toml_edit::Table::new()));
-    let cli_key = "cargo:https://github.com/IABTechLab/edgezero";
-    if tools.get(cli_key).is_some() {
+    if let Some(cli_key) = bundled_cli_key(tools) {
         kept.push(format!("tools.\"{cli_key}\""));
     } else {
+        let cli_key = format!("{CARGO_BACKEND}{}", remote.unwrap_or(EDGEZERO_REMOTE));
         let mut spec = toml_edit::InlineTable::new();
         spec.insert("version", cli_tool_version().into());
         spec.insert("crate", "edgezero-cli".into());
         spec.insert("locked", true.into());
-        tools[cli_key] = value(spec);
+        tools[cli_key.as_str()] = value(spec);
     }
     for (name, description, run, hint) in [
         (
@@ -671,9 +679,9 @@ pub(crate) fn merged_mise_toml(current: &str) -> Result<(String, Vec<String>), S
         ),
         (
             "edgezero-manifest",
-            "edgezero.toml is valid",
-            "edgezero config validate",
-            "edgezero config validate",
+            "the EdgeZero manifest is valid",
+            r#"edgezero config validate --manifest "${EDGEZERO_MANIFEST:-edgezero.toml}""#,
+            "mise run edgezero:check",
         ),
         (
             "edgezero-linked",
@@ -741,7 +749,7 @@ fn run_sync(args: &SyncArgs) -> Result<(), String> {
     if args.with_mise {
         let path = args.dir.join("mise.toml");
         let old = read_text_or_empty(&path)?;
-        let (new, kept) = merged_mise_toml(&old)?;
+        let (new, kept) = merged_mise_toml(&old, edgezero_remote(&args.dir).as_deref())?;
         write_or_show(&path, &old, &new, args.dry_run)?;
         for key in kept {
             print(&format!("mise.toml already sets `{key}`; left as it is"))?;
@@ -761,29 +769,209 @@ fn latest_tag<'tag>(tags: impl IntoIterator<Item = &'tag str>, pre: bool) -> Opt
         .map(|(_, tag)| tag)
 }
 
+fn remote_tags(remote: &str) -> Result<Vec<String>, String> {
+    let out = Process::new("git")
+        .args(["ls-remote", "--tags", "--refs", remote])
+        .output()
+        .map_err(|err| format!("git ls-remote: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-remote {remote}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.split("refs/tags/").nth(1).map(str::to_owned))
+        .collect())
+}
+
 fn run_latest(args: &LatestArgs) -> Result<(), String> {
-    let tags: Vec<String> = match &args.remote {
-        Some(remote) => {
-            let out = Process::new("git")
-                .args(["ls-remote", "--tags", "--refs", remote])
-                .output()
-                .map_err(|err| format!("git ls-remote: {err}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "git ls-remote {remote}: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|line| line.split("refs/tags/").nth(1).map(str::to_owned))
-                .collect()
-        }
+    let tags = match &args.remote {
+        Some(remote) => remote_tags(remote)?,
         None => args.tags.clone(),
     };
     let latest =
         latest_tag(tags.iter().map(String::as_str), args.pre).ok_or("no SemVer tag found")?;
     print(latest)
+}
+
+// --- upgrade -----------------------------------------------------------------
+
+const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+fn uses_remote(dep: &Item, remote: &str) -> bool {
+    dep.get("git")
+        .and_then(Item::as_str)
+        .is_some_and(|git| same_remote(git, remote))
+}
+
+/// Dependencies on `remote` that the packages in `dir`'s workspace declare
+/// themselves, as `name in manifest`. Moving `[workspace.dependencies]` would
+/// leave them behind, and the app would build two versions of `EdgeZero`.
+fn own_pins(dir: &Path, remote: &str) -> Result<Vec<String>, String> {
+    let out = Process::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(dir)
+        .output()
+        .map_err(|err| format!("cargo metadata: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let metadata: Value =
+        serde_json::from_slice(&out.stdout).map_err(|err| format!("cargo metadata: {err}"))?;
+    let manifests = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|package| package.get("manifest_path")?.as_str());
+    let mut found = Vec::new();
+    for manifest in manifests {
+        let doc = fs::read_to_string(manifest)
+            .map_err(|err| format!("{manifest}: {err}"))?
+            .parse::<DocumentMut>()
+            .map_err(|err| format!("{manifest}: {err}"))?;
+        let targets = doc
+            .get("target")
+            .and_then(Item::as_table_like)
+            .into_iter()
+            .flat_map(|table| table.iter().map(|(_, target)| target));
+        for section in [doc.as_item()].into_iter().chain(targets) {
+            for name in DEPENDENCY_TABLES {
+                let deps = section.get(name).and_then(Item::as_table_like);
+                for (dep, item) in deps.into_iter().flat_map(|table| table.iter()) {
+                    if uses_remote(item, remote) {
+                        found.push(format!("{dep} in {manifest}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What `tools upgrade` read from `[workspace.dependencies]`.
+struct Pins {
+    /// The git URL of `edgezero-cli`.
+    remote: String,
+    /// The tags of every dependency from `remote`.
+    tags: Vec<String>,
+    /// `edgezero-*` dependencies that come from somewhere else.
+    others: Vec<String>,
+}
+
+fn workspace_pins(cargo: &DocumentMut) -> Result<Pins, String> {
+    let deps = cargo
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Item::as_table_like)
+        .ok_or("Cargo.toml has no [workspace.dependencies]")?;
+    let remote = deps
+        .get("edgezero-cli")
+        .and_then(|dep| dep.get("git"))
+        .and_then(Item::as_str)
+        .ok_or("Cargo.toml has no git edgezero-cli dependency in [workspace.dependencies]")?;
+    let mut tags = Vec::new();
+    let mut untagged = Vec::new();
+    let mut others = Vec::new();
+    for (name, dep) in deps.iter() {
+        if uses_remote(dep, remote) {
+            match dep.get("tag").and_then(Item::as_str) {
+                Some(tag) => tags.push(tag.to_owned()),
+                None => untagged.push(name),
+            }
+        } else if name.starts_with("edgezero-") {
+            others.push(name.to_owned());
+        } else {
+            // Not an EdgeZero dependency.
+        }
+    }
+    if !untagged.is_empty() {
+        return Err(format!(
+            "not pinned by tag: {}; upgrade moves tags only",
+            untagged.join(", ")
+        ));
+    }
+    Ok(Pins {
+        remote: remote.to_owned(),
+        tags,
+        others,
+    })
+}
+
+/// Point every `[workspace.dependencies]` entry from `remote` at `target`,
+/// leaving all other text as it is.
+fn move_pins(cargo: &mut DocumentMut, remote: &str, target: &str) {
+    let deps = cargo
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("dependencies"))
+        .and_then(Item::as_table_like_mut);
+    for (_, dep) in deps.into_iter().flat_map(|table| table.iter_mut()) {
+        if !uses_remote(dep, remote) {
+            continue;
+        }
+        if let Some(tag) = dep.get_mut("tag").and_then(Item::as_value_mut) {
+            let decor = tag.decor().clone();
+            *tag = target.into();
+            *tag.decor_mut() = decor;
+        }
+    }
+}
+
+fn run_upgrade(args: &UpgradeArgs) -> Result<(), String> {
+    let path = args.dir.join("Cargo.toml");
+    let current = fs::read_to_string(&path).map_err(|err| format!("Cargo.toml: {err}"))?;
+    let mut cargo = current
+        .parse::<DocumentMut>()
+        .map_err(|err| format!("Cargo.toml: {err}"))?;
+    let pins = workspace_pins(&cargo)?;
+    let own = own_pins(&args.dir, &pins.remote)?;
+    if !own.is_empty() {
+        return Err(format!(
+            "these would stay on their version: {}; use `workspace = true` for them",
+            own.join(", ")
+        ));
+    }
+    let target = if let Some(tag) = &args.tag {
+        tag.clone()
+    } else {
+        let tags = remote_tags(&pins.remote)?;
+        let latest =
+            latest_tag(tags.iter().map(String::as_str), args.pre).ok_or("no SemVer tag found")?;
+        // Never move backwards, such as from a pre-release to an older stable tag.
+        let in_use = pins.tags.iter().map(String::as_str);
+        latest_tag(in_use.chain([latest]), true)
+            .unwrap_or(latest)
+            .to_owned()
+    };
+    if !pins.others.is_empty() {
+        print(&format!(
+            "edgezero: from another source, left as they are: {}",
+            pins.others.join(", ")
+        ))?;
+    }
+    if pins.tags.iter().all(|tag| *tag == target) {
+        return print(&format!("edgezero: already at {target}"));
+    }
+    let mut from = pins.tags;
+    from.sort();
+    from.dedup();
+    print(&format!(
+        "edgezero: {} -> {target} ({})",
+        from.join(", "),
+        pins.remote
+    ))?;
+    move_pins(&mut cargo, &pins.remote, &target);
+    let new = edited_text(&cargo, &current);
+    write_or_show(&path, &current, &new, args.dry_run)?;
+    let web = pins.remote.strip_suffix(".git").unwrap_or(&pins.remote);
+    print(&format!(
+        "edgezero: changelog: {web}/blob/{target}/CHANGELOG.md"
+    ))
 }
 
 // --- link / unlink -------------------------------------------------------------
@@ -793,6 +981,8 @@ const BACKUP_DIR: &str = ".edgezero/link-backup";
 /// Inside `BACKUP_DIR`: the tool files as `link` left them, so `unlink` can tell
 /// whether they were edited since.
 const LINKED_DIR: &str = "linked";
+/// Inside `BACKUP_DIR`: `Cargo.toml` as `link` wrote it, for the same reason.
+const LINKED_CARGO: &str = "linked-Cargo.toml";
 /// The files `tools sync --rust-toolchain` writes.
 const TOOL_FILES: [&str; 2] = [".tool-versions", "rust-toolchain.toml"];
 
@@ -850,35 +1040,92 @@ fn linked_cargo_toml(current: &str, checkout: &Path) -> Result<(String, Vec<Stri
             "no git edgezero-* dependencies to link in [workspace.dependencies]".to_owned(),
         );
     }
-    let mut out = doc.to_string();
-    if !current.ends_with('\n') {
-        // toml_edit ends every document with a newline.
-        out.truncate(out.trim_end_matches('\n').len());
-    }
-    Ok((out, linked))
+    Ok((edited_text(&doc, current), linked))
 }
 
-/// Restore every dependency `linked_cargo_toml` rewrote.
-fn unlinked_cargo_toml(current: &str) -> Result<(String, usize), String> {
-    let mut restored = 0_usize;
+/// A dependency line `linked_cargo_toml` rewrote.
+struct LinkedLine<'text> {
+    name: &'text str,
+    linked: &'text str,
+    original: String,
+}
+
+fn linked_lines(cargo: &str) -> Vec<LinkedLine<'_>> {
+    cargo
+        .lines()
+        .filter_map(|linked| {
+            let (head, old) = linked.split_once(LINK_MARK)?;
+            // Everything before the linked table is the original text.
+            let start = head.split('{').next().unwrap_or_default();
+            Some(LinkedLine {
+                name: start.split('=').next().unwrap_or_default().trim(),
+                linked,
+                original: format!("{start}{old}"),
+            })
+        })
+        .collect()
+}
+
+/// Restore the dependencies in `lines` and keep every other line of `current`.
+/// An entry that is neither as linked nor as it was before is an edit: that is
+/// an error, unless `force` discards it.
+fn unlinked_cargo_toml(
+    current: &str,
+    lines: &[LinkedLine<'_>],
+    force: bool,
+) -> Result<String, String> {
+    let edited: Vec<&LinkedLine<'_>> = lines
+        .iter()
+        .filter(|entry| {
+            !current
+                .lines()
+                .any(|line| line == entry.linked || line == entry.original)
+        })
+        .collect();
+    if !edited.is_empty() && !force {
+        let names: Vec<&str> = edited.iter().map(|entry| entry.name).collect();
+        return Err(format!(
+            "{} in Cargo.toml changed since linking; keep a copy of your edits, then pass --force to restore the original",
+            names.join(", ")
+        ));
+    }
     let mut out = String::new();
     for line in current.split_inclusive('\n') {
-        match line.split_once(LINK_MARK) {
-            // Everything before the linked table is the original text.
-            Some((head, old)) => {
-                out.push_str(head.split('{').next().unwrap_or_default());
-                out.push_str(old);
-                restored = restored.saturating_add(1);
+        let text = line.trim_end_matches(['\r', '\n']);
+        match lines.iter().find(|entry| entry.linked == text) {
+            Some(entry) => {
+                out.push_str(&entry.original);
+                out.push_str(line.strip_prefix(text).unwrap_or_default());
             }
             None => out.push_str(line),
         }
     }
-    if restored == 0 {
-        return Err("Cargo.toml has no edgezero:link markers".to_owned());
+    let mut doc = out
+        .parse::<DocumentMut>()
+        .map_err(|err| format!("Cargo.toml: {err}"))?;
+    if edited.is_empty() {
+        return Ok(out);
     }
-    out.parse::<DocumentMut>()
-        .map_err(|err| format!("restored Cargo.toml does not parse: {err}"))?;
-    Ok((out, restored))
+    let deps = doc
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("dependencies"))
+        .and_then(Item::as_table_like_mut)
+        .ok_or("Cargo.toml has no [workspace.dependencies]")?;
+    for entry in edited {
+        let original = entry
+            .original
+            .parse::<DocumentMut>()
+            .map_err(|err| format!("the linked {} entry: {err}", entry.name))?;
+        for (name, item) in original.iter() {
+            match deps.get_mut(name) {
+                Some(slot) => *slot = item.clone(),
+                None => {
+                    deps.insert(name, item.clone());
+                }
+            }
+        }
+    }
+    Ok(edited_text(&doc, current))
 }
 
 /// Copy the tool files that exist in `from` into the new directory `to`,
@@ -922,6 +1169,8 @@ fn run_link(args: &LinkArgs) -> Result<(), String> {
     // The backup directory marks an active link, so it appears only once complete.
     let staging = args.dir.join(format!("{BACKUP_DIR}.tmp"));
     copy_tool_files(&args.dir, &staging)?;
+    fs::write(staging.join(LINKED_CARGO), &new_cargo)
+        .map_err(|err| format!("{}: {err}", staging.display()))?;
     fs::rename(&staging, &backup).map_err(|err| format!("{}: {err}", backup.display()))?;
     if let Err(err) = fs::write(&cargo_path, new_cargo) {
         fs::remove_dir_all(&backup)
@@ -985,13 +1234,17 @@ fn run_unlink(args: &UnlinkArgs) -> Result<(), String> {
     }
     let cargo_path = args.dir.join("Cargo.toml");
     let cargo = fs::read_to_string(&cargo_path).map_err(|err| format!("Cargo.toml: {err}"))?;
-    match unlinked_cargo_toml(&cargo) {
-        Ok((restored_text, count)) => {
-            fs::write(&cargo_path, restored_text).map_err(|err| format!("Cargo.toml: {err}"))?;
-            print(&format!("restored {count} edgezero dependencies"))?;
-        }
-        Err(err) if args.force => print(&format!("skipping Cargo.toml: {err}"))?,
-        Err(err) => return Err(err),
+    let record = read_text_or_empty(&backup.join(LINKED_CARGO))?;
+    // Without the backup, `--force` goes by the comments in Cargo.toml itself.
+    let lines = linked_lines(if record.is_empty() { &cargo } else { &record });
+    if !lines.is_empty() {
+        let unlinked = unlinked_cargo_toml(&cargo, &lines, args.force)?;
+        fs::write(&cargo_path, unlinked).map_err(|err| format!("Cargo.toml: {err}"))?;
+        print(&format!("restored {} edgezero dependencies", lines.len()))?;
+    } else if args.force {
+        print("skipping Cargo.toml: it has no edgezero:link markers")?;
+    } else {
+        return Err("Cargo.toml has no edgezero:link markers".to_owned());
     }
     for (path, saved) in restores {
         match saved {
@@ -1010,6 +1263,8 @@ fn run_unlink(args: &UnlinkArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::manifest_guard;
+    use std::sync::PoisonError;
 
     #[test]
     fn tooling_commands_are_detected_by_their_first_argument() {
@@ -1100,16 +1355,168 @@ env = "TOKEN"
 
     #[test]
     fn with_mise_adds_missing_keys_and_keeps_existing_ones() {
-        let (out, kept) = merged_mise_toml("[tools]\nterraform = \"1.9.0\"\n").unwrap();
+        let (out, kept) = merged_mise_toml("[tools]\nterraform = \"1.9.0\"\n", None).unwrap();
         assert_eq!(kept, Vec::<String>::new());
         assert!(out.contains("include = ["), "{out}");
         assert!(out.contains("//mise/tasks?ref="), "{out}");
         assert!(out.contains("[settings]\nexperimental = true"), "{out}");
         assert!(out.contains("terraform = \"1.9.0\""), "{out}");
         assert!(out.contains("[doctor.checks.edgezero-tools]"), "{out}");
-        let (again, kept_again) = merged_mise_toml(&out).unwrap();
+        assert!(
+            out.contains("\"cargo:https://github.com/IABTechLab/edgezero\" ="),
+            "{out}"
+        );
+        let (again, kept_again) = merged_mise_toml(&out, None).unwrap();
         assert_eq!(again, out, "idempotent");
         assert_eq!(kept_again.len(), 7, "{kept_again:?}");
+    }
+
+    #[test]
+    fn the_bundled_cli_comes_from_the_dependencys_repository() {
+        let app = tempfile::tempdir().unwrap();
+        let depend_on = |git: &str| {
+            fs::write(
+                app.path().join("Cargo.toml"),
+                format!("[workspace.dependencies]\nedgezero-cli = {{ git = \"{git}\", tag = \"v1.0.0\" }}\n"),
+            )
+            .unwrap();
+        };
+        depend_on("https://example.invalid/fork/edgezero.git");
+        run_sync(&SyncArgs {
+            dir: app.path().to_path_buf(),
+            rust_toolchain: false,
+            with_mise: true,
+            dry_run: false,
+        })
+        .unwrap();
+        let mise = fs::read_to_string(app.path().join("mise.toml")).unwrap();
+        assert!(
+            mise.contains("\"cargo:https://example.invalid/fork/edgezero.git\" ="),
+            "{mise}"
+        );
+        assert_eq!(other_cli_remote(app.path()), None);
+        depend_on("https://example.invalid/fork/edgezero");
+        assert_eq!(other_cli_remote(app.path()), None, "`.git` is optional");
+        depend_on(EDGEZERO_REMOTE);
+        assert_eq!(
+            other_cli_remote(app.path()),
+            Some((
+                "https://example.invalid/fork/edgezero.git".to_owned(),
+                EDGEZERO_REMOTE.to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn upgrade_moves_every_dependency_from_the_same_remote() {
+        let original = r#"[workspace]
+members = []
+
+[workspace.dependencies]
+  edgezero-core = { default-features = false, tag = "v1.0.1", git = "https://x/edgezero.git" } # keep
+edgezero-cli={git="https://x/edgezero",tag="v1.2.3"}
+edgezero-fork = { git = "https://fork/edgezero", tag = "v1.0.1" }
+edgezero-local = { path = "../local" }
+other = { git = "https://x/other", tag = "v1.0.1" }
+
+[workspace.dependencies.renamed]
+package = "edgezero-adapter"
+git = "https://x/edgezero"
+tag = "v1.0.1"
+
+[workspace.metadata.example]
+edgezero-core = { git = "https://x/edgezero", tag = "v1.0.1" }"#;
+        let mut cargo = original.parse::<DocumentMut>().unwrap();
+        let pins = workspace_pins(&cargo).unwrap();
+        assert_eq!(pins.remote, "https://x/edgezero");
+        assert_eq!(pins.tags, ["v1.0.1", "v1.2.3", "v1.0.1"]);
+        assert_eq!(pins.others, ["edgezero-fork", "edgezero-local"]);
+        move_pins(&mut cargo, &pins.remote, "v1.3.0");
+        let expected = original
+            .replace(
+                r#"tag = "v1.0.1", git = "https://x/edgezero.git""#,
+                r#"tag = "v1.3.0", git = "https://x/edgezero.git""#,
+            )
+            .replace(r#"tag="v1.2.3""#, r#"tag="v1.3.0""#)
+            .replace(
+                "git = \"https://x/edgezero\"\ntag = \"v1.0.1\"",
+                "git = \"https://x/edgezero\"\ntag = \"v1.3.0\"",
+            );
+        assert_eq!(edited_text(&cargo, original), expected);
+    }
+
+    /// An app with one member crate, whose `edgezero-core` line is `member_dep`.
+    fn app_with_member(workspace_deps: &str, member_dep: &str) -> tempfile::TempDir {
+        let app = tempfile::tempdir().unwrap();
+        let member = app.path().join("member");
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(member.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[target.'cfg(unix)'.dependencies]\nedgezero-core = {member_dep}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app.path().join("Cargo.toml"),
+            format!("[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n\n[workspace.dependencies]\n{workspace_deps}"),
+        )
+        .unwrap();
+        app
+    }
+
+    /// Runs `cargo metadata`, so it waits for tests that change `$PATH`.
+    fn upgrade_to(app: &tempfile::TempDir, tag: &str, dry_run: bool) -> Result<(), String> {
+        let _env_lock = manifest_guard()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        run_upgrade(&UpgradeArgs {
+            tag: Some(tag.to_owned()),
+            dir: app.path().to_path_buf(),
+            pre: false,
+            dry_run,
+        })
+    }
+
+    fn cargo_toml(app: &tempfile::TempDir) -> String {
+        fs::read_to_string(app.path().join("Cargo.toml")).unwrap()
+    }
+
+    #[test]
+    fn upgrade_finishes_a_partial_one_and_a_dry_run_writes_nothing() {
+        let deps = |core: &str, cli: &str| {
+            format!(
+                "edgezero-core = {{ git = \"https://x/edgezero\", tag = \"{core}\" }}\nedgezero-cli = {{ git = \"https://x/edgezero\", tag = \"{cli}\" }}\n"
+            )
+        };
+        let app = app_with_member(&deps("v1.0.1", "v1.2.3"), "{ workspace = true }");
+        upgrade_to(&app, "v1.2.3", true).unwrap();
+        let dry = cargo_toml(&app);
+        assert!(dry.ends_with(&deps("v1.0.1", "v1.2.3")), "{dry}");
+        upgrade_to(&app, "v1.2.3", false).unwrap();
+        let moved = cargo_toml(&app);
+        assert!(moved.ends_with(&deps("v1.2.3", "v1.2.3")), "{moved}");
+    }
+
+    #[test]
+    fn upgrade_stops_when_a_dependency_would_stay_behind() {
+        let cli = "edgezero-cli = { git = \"https://x/edgezero\", tag = \"v1.0.1\" }\n";
+        let own = app_with_member(cli, "{ git = \"https://x/edgezero\", tag = \"v1.0.1\" }");
+        let err = upgrade_to(&own, "v1.2.3", false).unwrap_err();
+        assert!(err.contains("edgezero-core in "), "{err}");
+        let rev =
+            format!("{cli}edgezero-core = {{ git = \"https://x/edgezero\", rev = \"abc\" }}\n");
+        let untagged = app_with_member(&rev, "{ workspace = true }");
+        let rev_err = upgrade_to(&untagged, "v1.2.3", false).unwrap_err();
+        assert_eq!(
+            rev_err,
+            "not pinned by tag: edgezero-core; upgrade moves tags only"
+        );
+        for app in [own, untagged] {
+            let cargo = cargo_toml(&app);
+            assert!(cargo.contains(cli), "nothing was written: {cargo}");
+        }
     }
 
     #[test]
@@ -1126,9 +1533,52 @@ serde = "1""#;
         assert!(linked.contains(r#"edgezero-core    = { default-features = false, path = "/src/edgezero/crates/edgezero-core" }"#), "{linked}");
         assert!(linked.contains(LINK_MARK), "{linked}");
         assert!(linked.contains("serde = \"1\""));
-        let (restored, count) = unlinked_cargo_toml(&linked).unwrap();
-        assert_eq!(count, 2);
+        let lines = linked_lines(&linked);
+        let restored = unlinked_cargo_toml(&linked, &lines, false).unwrap();
         assert_eq!(restored, original);
+        assert_eq!(
+            unlinked_cargo_toml(original, &lines, false).unwrap(),
+            original,
+            "already restored by hand"
+        );
+    }
+
+    #[test]
+    fn unlink_keeps_edits_to_linked_dependencies_unless_forced() {
+        let original = "[workspace.dependencies]
+edgezero-core    = { git = \"https://x/edgezero\", tag = \"v1.0.0\" } # keep
+edgezero-cli = { git = \"https://x/edgezero\", tag = \"v1.0.0\" }
+serde = \"1\"
+";
+        let (linked, _) = linked_cargo_toml(original, Path::new("/e")).unwrap();
+        let lines = linked_lines(&linked);
+        let core = lines.first().unwrap().linked;
+        let unrelated = linked.replace("serde = \"1\"", "serde = \"1\"\nlog = \"0.4\"");
+        assert_eq!(
+            unlinked_cargo_toml(&unrelated, &lines, false).unwrap(),
+            original.replace("serde = \"1\"", "serde = \"1\"\nlog = \"0.4\"")
+        );
+        for (edit, kept) in [
+            (core.replace("{ ", "{ default-features = false, "), original),
+            ("edgezero-core    = { path = \"/e\" }".to_owned(), original),
+        ] {
+            let edited = linked.replace(core, &edit);
+            let err = unlinked_cargo_toml(&edited, &lines, false).unwrap_err();
+            assert!(
+                err.starts_with("edgezero-core in Cargo.toml changed since linking"),
+                "{err}"
+            );
+            assert_eq!(unlinked_cargo_toml(&edited, &lines, true).unwrap(), kept);
+        }
+        let removed = linked.replace(&format!("{core}\n"), "");
+        unlinked_cargo_toml(&removed, &lines, false).unwrap_err();
+        let forced = unlinked_cargo_toml(&removed, &lines, true).unwrap();
+        assert!(
+            forced.contains(
+                "edgezero-core = { git = \"https://x/edgezero\", tag = \"v1.0.0\" } # keep"
+            ),
+            "{forced}"
+        );
     }
 
     #[test]
@@ -1166,6 +1616,7 @@ serde = "1""#;
         fs::write(file(".tool-versions"), "rust 1.100.1\n").unwrap();
         fs::write(file("rust-toolchain.toml"), "[toolchain]\n").unwrap();
         copy_tool_files(app.path(), &file(BACKUP_DIR).join(LINKED_DIR)).unwrap();
+        fs::copy(file("Cargo.toml"), file(BACKUP_DIR).join(LINKED_CARGO)).unwrap();
         app
     }
 
@@ -1211,6 +1662,29 @@ serde = "1""#;
     }
 
     #[test]
+    fn an_edited_dependency_stops_unlink_before_it_writes() {
+        let app = linked_app();
+        let cargo_path = app.path().join("Cargo.toml");
+        let edited = fs::read_to_string(&cargo_path)
+            .unwrap()
+            .replace("{ path", "{ default-features = false, path");
+        fs::write(&cargo_path, &edited).unwrap();
+        let err = unlink(&app, false).unwrap_err();
+        assert!(err.contains("edgezero-cli in Cargo.toml changed"), "{err}");
+        assert_eq!(fs::read_to_string(&cargo_path).unwrap(), edited);
+        assert_eq!(
+            fs::read_to_string(app.path().join(".tool-versions")).unwrap(),
+            "rust 1.100.1\n"
+        );
+        assert!(app.path().join(BACKUP_DIR).is_dir(), "still linked");
+        unlink(&app, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&cargo_path).unwrap(),
+            "[workspace.dependencies]\nedgezero-cli = { git = \"https://x/edgezero\", tag = \"v1.0.0\" }\n"
+        );
+    }
+
+    #[test]
     fn sync_refuses_a_file_it_cannot_read() {
         let app = tempfile::tempdir().unwrap();
         let versions = app.path().join(".tool-versions");
@@ -1239,55 +1713,6 @@ serde = "1""#;
         assert!(!pinned_in(Some("/app/.tool-versions")));
         assert!(!pinned_in(Some("/home/me/.config/mise/config.toml")));
         assert!(!pinned_in(None));
-    }
-
-    #[test]
-    fn ci_check_reads_any_job_indentation_and_ignores_comments() {
-        let workflow = "jobs:
-    # uses: jdx/mise-action@v5
-    good: # pinned
-        steps:
-            - uses: jdx/mise-action@v5
-            - run: cargo test
-    bad: # not pinned
-        steps:
-            # uses: jdx/mise-action@v5
-            - run: cargo build
-";
-        assert_eq!(
-            unpinned_jobs(workflow),
-            [("bad".to_owned(), "cargo".to_owned())]
-        );
-    }
-
-    #[test]
-    fn ci_check_flags_jobs_that_use_tools_before_pinning_them() {
-        let workflow = "name: ci
-on: [push]
-jobs:
-  good:
-    steps:
-      - uses: jdx/mise-action@v5
-      - run: cargo test
-  bad:
-    steps:
-      - uses: actions/checkout@v6
-      - run: cargo build
-      - uses: actions/setup-node@v6
-  also-bad:
-    steps:
-      - name: build
-        run: |
-          npm ci
-";
-        let found = unpinned_jobs(workflow);
-        assert_eq!(
-            found,
-            [
-                ("bad".to_owned(), "cargo".to_owned()),
-                ("also-bad".to_owned(), "npm".to_owned())
-            ]
-        );
     }
 
     #[test]

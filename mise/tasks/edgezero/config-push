@@ -6,4 +6,4 @@
 set -euo pipefail
 # shellcheck source=../edgezero-lib.sh
 source "$(dirname "$0")/../edgezero-lib.sh"
-run_for_adapter "$EDGEZERO__TASKS__APP_CLI" config push
+run_for_adapter "$EDGEZERO__TASKS__APP_CLI" config push --manifest "$EDGEZERO_MANIFEST"

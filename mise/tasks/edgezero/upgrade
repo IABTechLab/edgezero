@@ -9,35 +9,14 @@ set -euo pipefail
 source "$(dirname "$0")/../edgezero-lib.sh"
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "commit or stash your changes first"
 
-line="$(grep -E '^edgezero-cli *= *\{.*git *= *"' Cargo.toml | head -n 1)" ||
-  die "Cargo.toml has no git edgezero-cli dependency in [workspace.dependencies]"
-remote="$(sed -E 's/.*git *= *"([^"]+)".*/\1/' <<<"$line")"
-current="$(sed -nE 's/.*tag *= *"([^"]+)".*/\1/p' <<<"$line")"
-[[ -n "$current" ]] || die "edgezero-cli is not pinned by tag; upgrade moves tags only"
-
-target="${usage_tag:-}"
-if [[ -z "$target" ]]; then
-  latest=("$EDGEZERO__TASKS__CLI" tools latest --remote "$remote")
-  [[ "${usage_pre:-false}" == true ]] && latest+=(--pre)
-  target="$("${latest[@]}")"
-  # Never move backwards, such as from a pre-release to an older stable tag.
-  if [[ "$("$EDGEZERO__TASKS__CLI" tools latest --pre "$target" "$current")" == "$current" ]]; then
-    target="$current"
-  fi
-fi
-if [[ "$target" == "$current" ]]; then
-  echo "edgezero: already at $current"
-  exit 0
-fi
-echo "edgezero: $current -> $target ($remote)"
-
-new="$(sed -E "/^edgezero-[A-Za-z0-9_-]* *= *\{.*git *= *\"${remote//\//\\/}\"/ s/tag *= *\"$current\"/tag = \"$target\"/" Cargo.toml)"
-if [[ "${usage_dry_run:-false}" == true ]]; then
-  diff -u Cargo.toml - <<<"$new" || true
-  echo "edgezero: changelog: ${remote%.git}/blob/$target/CHANGELOG.md"
-  exit 0
-fi
-printf '%s\n' "$new" >Cargo.toml
+args=(tools upgrade)
+[[ -n "${usage_tag:-}" ]] && args+=("$usage_tag")
+[[ "${usage_pre:-false}" == true ]] && args+=(--pre)
+[[ "${usage_dry_run:-false}" == true ]] && args+=(--dry-run)
+before="$(cat Cargo.toml)"
+"$EDGEZERO__TASKS__CLI" "${args[@]}"
+# A dry run, or the app is already at the target.
+[[ "$(cat Cargo.toml)" != "$before" ]] || exit 0
 
 # Re-resolves the dependencies whose source changed, and only those.
 cargo update --workspace
@@ -45,5 +24,4 @@ mise install
 # This task's PATH still has the previous CLI; mise exec finds the new one.
 mise exec -- "$EDGEZERO__TASKS__CLI" tools sync
 mise run edgezero:check
-echo "edgezero: changelog: ${remote%.git}/blob/$target/CHANGELOG.md"
 git status --short
