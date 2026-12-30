@@ -1345,6 +1345,7 @@ name = "edgezero-cli"
 version = "0.1.0"
 dependencies = [
  "app-demo-core",
+ "base64",
  "clap",
  "edgezero-adapter",
  "edgezero-adapter-axum",
@@ -1359,6 +1360,7 @@ dependencies = [
  "libc",
  "log",
  "proc-macro2",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -1370,6 +1372,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
+ "tokio",
+ "tokio-rustls",
  "toml",
  "toml_edit",
  "url",
@@ -1478,6 +1482,7 @@ dependencies = [
  "edgezero-core",
  "futures-util",
  "getrandom 0.4.4",
+ "nix",
  "reqwest",
  "serde",
  "serde_json",
@@ -2336,6 +2341,18 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]

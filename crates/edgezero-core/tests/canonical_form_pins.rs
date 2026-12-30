@@ -1,7 +1,7 @@
 //! Pin test for the v1 canonical-form rules.
 //!
 //! The SHA below is committed verbatim.
-//! `scripts/check_no_placeholder_pins.sh` (per spec section 13.1) which
+//! `scripts/test_integration.sh check placeholder-pins` (spec section 13.1)
 //! refuses pin tests carrying unresolved placeholder hex; this file
 //! ships the actual computed value so the gate stays green.
 

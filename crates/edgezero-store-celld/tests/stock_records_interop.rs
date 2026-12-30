@@ -16,8 +16,6 @@ mod tests {
     use std::fmt::Write as _;
     use std::fs::{self, File};
     use std::net::TcpListener as StdTcpListener;
-    #[cfg(unix)]
-    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
@@ -50,15 +48,12 @@ mod tests {
 
     struct LocalService {
         child: Child,
+        binary: PathBuf,
         _directory: TempDir,
     }
 
     impl Drop for LocalService {
         fn drop(&mut self) {
-            #[cfg(unix)]
-            let _group = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", self.child.id())])
-                .status();
             let _killed = self.child.kill();
             let _reaped = self.child.wait();
         }
@@ -75,6 +70,16 @@ mod tests {
             String::from_utf8(version.stdout).unwrap().trim(),
             "celld 0.6.3"
         );
+        let help = Command::new(binary).arg("--help").output().unwrap();
+        assert!(help.status.success());
+        assert!(
+            !String::from_utf8_lossy(&help.stdout).contains("--store-api-config"),
+            "modified celld is not the official release"
+        );
+        verify_binary_digest(binary);
+    }
+
+    fn verify_binary_digest(binary: &Path) {
         let mut digest = String::with_capacity(64);
         for byte in sha2::Sha256::digest(fs::read(binary).unwrap()) {
             write!(&mut digest, "{byte:02x}").unwrap();
@@ -130,7 +135,7 @@ mod tests {
         drop(reserved);
         let log = directory.path().join("celld.log");
         let output = File::create(&log).unwrap();
-        let mut command = Command::new(binary);
+        let mut command = Command::new(&binary);
         command
             .current_dir(directory.path())
             .env_clear()
@@ -148,10 +153,10 @@ mod tests {
             ])
             .stdout(Stdio::from(output.try_clone().unwrap()))
             .stderr(Stdio::from(output));
-        #[cfg(unix)]
-        command.process_group(0);
+        // Inherit the harness-owned group so a failed guarded run also stops celld.
         let mut service = LocalService {
             child: command.spawn().expect("start official celld"),
+            binary,
             _directory: directory,
         };
         let end = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
@@ -461,7 +466,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires explicit official CELLD_BIN and EDGEZERO_CELLD_STORE_SERVICE, or a disposable EDGEZERO_CELLD_RECORDS_ENDPOINT with alias identity"]
     async fn stock_celld_public_contract_races_and_lost_acknowledgement() {
-        let (endpoint, _service) = service_fixture().await;
+        let (endpoint, fixture) = service_fixture().await;
         let url = Url::parse(&endpoint).unwrap();
         assert_eq!(url.scheme(), "http");
         assert_eq!(url.host_str(), Some("127.0.0.1"));
@@ -526,5 +531,8 @@ mod tests {
         );
         kv.delete("uncertain/key").await.unwrap();
         maximum_length_key_pages(&kv).await;
+        if let Some(service) = &fixture {
+            verify_binary_digest(&service.binary);
+        }
     }
 }

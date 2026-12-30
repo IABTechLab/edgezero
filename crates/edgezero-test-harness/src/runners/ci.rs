@@ -162,6 +162,26 @@ fn validate_markers(
     require(required > 0, "no implemented Spin CI criteria")
 }
 
+fn feature_matrix(
+    adapter: &str,
+    target: &str,
+    repo: &Path,
+    run: &Path,
+    records: &mut Records,
+) -> Result<()> {
+    for (label, mut command) in crate::checks::feature_matrix::commands(adapter, target)? {
+        phase(
+            adapter,
+            &format!("feature-matrix-{label}"),
+            &mut command,
+            repo,
+            run,
+            records,
+        )?;
+    }
+    Ok(())
+}
+
 fn phase(
     adapter: &str,
     name: &str,
@@ -226,6 +246,9 @@ fn pinned_tool(
         records,
     )?;
     let version = fs::read_to_string(log)?;
+    if name == "spin" {
+        super::demo_smoke::require_spin_floor(&version)?;
+    }
     require(
         version.split_whitespace().nth(1) == Some(pin.trim()),
         format!("{name} does not match the repository pin"),
@@ -290,18 +313,7 @@ pub(crate) fn run(args: &Args, run: &Path, records: &mut Records) -> Result<()> 
     let wasmtime = pinned_tool("WASMTIME_BIN", "wasmtime", &repo, run, records)?;
     let spin = pinned_tool("SPIN_BIN", "spin", &repo, run, records)?;
 
-    phase(
-        "spin",
-        "feature-matrix",
-        Command::new("bash").args([
-            "scripts/check_adapter_feature_matrix.sh",
-            "spin",
-            "wasm32-wasip2",
-        ]),
-        &repo,
-        run,
-        records,
-    )?;
+    feature_matrix("spin", "wasm32-wasip2", &repo, run, records)?;
     let native_log = phase(
         "spin",
         "native-tests",
@@ -461,6 +473,7 @@ pub(crate) fn run(args: &Args, run: &Path, records: &mut Records) -> Result<()> 
         &run.join("ingress/observations.json"),
         &repo.join("crates/edgezero-test-harness/fixtures/request-fidelity/observations.json"),
     )?;
+    super::demo_smoke::run(args, run, records)?;
     records.push(json!({"event":"spin-ci-inventory","status":"pass","qualification":false}))
 }
 

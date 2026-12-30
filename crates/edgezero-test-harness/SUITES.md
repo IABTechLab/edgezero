@@ -20,7 +20,21 @@ The driver is the standalone native Rust `edgezero-test-harness` crate under `cr
 It has its own workspace and lockfile, separate from the runtime and fixture applications.
 Its HTTP clients, controlled
 loopback backend, process management, and evidence checks run outside the WASM
-applications. The shell script only launches it through Cargo.
+applications. The launcher uses `EDGEZERO_TEST_HARNESS_BIN` when supplied, otherwise Cargo.
+
+### App-demo smoke
+
+`scripts/test_integration.sh --adapter axum --suite demo-smoke` exercises the
+actual demo CLI and HTTP routes, not the reusable app tested by `--suite smoke`.
+Select `--smoke-kind kv`, `config`, `secrets` or `config_key_override` to
+isolate a group. The adapter's CI suite runs all four. Fetch the app-demo
+lockfile before offline builds. For Fastly use repaired Viceroy; Cloudflare
+needs request-fidelity's npm install, worker-build and lock-matched wasm-bindgen.
+Spin Cloud dispatch uses a recording executable rather than credentials.
+Generated manifests, local store state and test secrets belong to a disposable
+fixture, not the checkout.
+
+### Fixture readiness
 
 The runner now treats TCP readiness as provisional and requires responder identity on
 the first prescribed response, with bounded startup and capture. See the
@@ -662,7 +676,7 @@ Missing/duplicate fences, weakening annotations, zero tests and compile failures
 Regression tests include the missing `into_request()?` mutation and embedded-fence bypasses
 through real compilation.
 
-The workspace CI runs `CARGO_NET_OFFLINE=true scripts/test_integration.sh check` once,
+The workspace CI runs the prebuilt harness with `CARGO_NET_OFFLINE=true` and `check` once,
 combining this example with the focus compiler owner and Brotli, flate and no-CLI JSON-map audits. Both decoder
 contracts share one locked/offline all-features metadata snapshot per root, demo and reusable
 workspace; the no-CLI feature query stays separate. Existing JSON contracts retain independent

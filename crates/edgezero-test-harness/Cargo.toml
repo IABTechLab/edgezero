@@ -8,6 +8,9 @@ publish = false
 resolver = "2"
 
 [dependencies]
+httparse = "=1.10.1"
+regex = "=1.13.1"
+time = { version = "0.3", features = ["formatting", "macros"] }
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }

@@ -2,13 +2,18 @@
 //! apps offline and runs them against a loopback fixture, without celld.
 //!
 //! Run the official celld TLS proof on Linux with
-//! `node scripts/run_native_celld_integration.mjs`, an explicit official
-//! `CELLD_BIN`, Node.js and OpenSSL. The app trusts the fixture certificate
+//! `mise run native:celld`, an explicit official `CELLD_BIN`, and OpenSSL.
+//! The app trusts the fixture certificate
 //! through `SSL_CERT_FILE`.
 #![expect(
     clippy::disallowed_methods,
     reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
 )]
+
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "support/celld_tls_proxy.rs"]
+mod celld_tls_proxy;
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -18,6 +23,8 @@ mod tests {
         reason = "keep fixture ownership, generated source and proof steps together"
     )]
 
+    #[cfg(target_os = "linux")]
+    use super::celld_tls_proxy::{TlsProxy, certificate, pem_identity};
     use edgezero_core::test_net::accept_blocking;
     use std::collections::BTreeMap;
     use std::env;
@@ -680,7 +687,7 @@ store = "state"
     /// The official celld binary behind a local TLS terminator.
     #[cfg(target_os = "linux")]
     struct StoreService {
-        _terminator: StoreProcess,
+        _terminator: TlsProxy,
         _celld: StoreProcess,
         endpoint: String,
         cert: PathBuf,
@@ -722,35 +729,7 @@ store = "state"
                 serde_json::to_vec_pretty(&wrangler).expect("service configuration"),
             )
             .expect("write service configuration");
-            let cert = root.join("terminator-cert.pem");
-            let key = root.join("terminator-key.pem");
-            let certificate_status = Command::new("openssl")
-                .args([
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=celld-proof",
-                    "-addext",
-                    "subjectAltName=IP:127.0.0.1",
-                    "-addext",
-                    "basicConstraints=critical,CA:FALSE",
-                    "-addext",
-                    "extendedKeyUsage=serverAuth",
-                    "-keyout",
-                ])
-                .arg(&key)
-                .arg("-out")
-                .arg(&cert)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .expect("explicit OpenSSL prerequisite");
-            assert!(certificate_status.success());
+            let _identity = certificate(root, "celld-proof");
             service
         }
 
@@ -789,7 +768,7 @@ store = "state"
             drop(reserved);
             let log = root.join(format!("celld-{port}.log"));
             let output = fs::File::create(&log).expect("celld log");
-            // Inherit the runner's process group so its deadline reaches both helpers.
+            // Inherit the harness-owned group so its deadline also reaches celld.
             let mut celld = StoreProcess(
                 Command::new(binary)
                     .current_dir(service)
@@ -812,29 +791,10 @@ store = "state"
             );
             let address = Self::wait_for_line(&log, &mut celld.0, "celld listening on ");
             assert_eq!(address, format!("127.0.0.1:{port}"));
-            let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../scripts/celld_store_tls_terminator.mjs");
-            let terminator_log = root.join(format!("terminator-{port}.log"));
-            let terminator_output = fs::File::create(&terminator_log).expect("terminator log");
-            let cert = root.join("terminator-cert.pem");
-            let mut terminator = StoreProcess(
-                Command::new("node")
-                    .arg(script)
-                    .arg("--cert")
-                    .arg(&cert)
-                    .arg("--key")
-                    .arg(root.join("terminator-key.pem"))
-                    .args(["--target", &address])
-                    .env_clear()
-                    .env("PATH", env::var_os("PATH").unwrap_or_default())
-                    .stdout(Stdio::from(
-                        terminator_output.try_clone().expect("log clone"),
-                    ))
-                    .stderr(Stdio::from(terminator_output))
-                    .spawn()
-                    .expect("explicit Node.js prerequisite"),
-            );
-            let tls = Self::wait_for_line(&terminator_log, &mut terminator.0, "listening on ");
+            let cert = root.join("cert.pem");
+            let (chain, key) = pem_identity(&cert, &root.join("key.pem"));
+            let terminator = TlsProxy::start(chain, key, address.parse().expect("celld address"));
+            let tls = terminator.address();
             Self {
                 _terminator: terminator,
                 _celld: celld,
@@ -855,7 +815,7 @@ store = "state"
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "run the official Linux TLS proof with node scripts/run_native_celld_integration.mjs"]
+    #[ignore = "run the official Linux TLS proof with mise run native:celld"]
     fn generated_native_consumer_uses_stock_celld_store_records() {
         let temp = TempDir::new().expect("generated record fixture");
         let service_dir = StoreService::prepare(temp.path());
@@ -920,7 +880,7 @@ store = "state"
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "run the official Linux TLS proof with node scripts/run_native_celld_integration.mjs"]
+    #[ignore = "run the official Linux TLS proof with mise run native:celld"]
     fn generated_native_consumer_uses_stock_celld_store_service() {
         let temp = TempDir::new().expect("real-service fixture");
         let service_dir = StoreService::prepare(temp.path());

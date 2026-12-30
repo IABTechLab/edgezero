@@ -6,7 +6,31 @@ fn pre_separation_inventory(mut inventory: Value) -> Value {
 
     let previous = "scripts/run_test_nonzero.sh --include-ignored --inventory axum/native-tcp,unit/axum,axum/http1,axum,axum/http1-chunked cargo test --offline --locked -p edgezero-adapter-axum --no-default-features --features axum,test-utils --all-targets";
     let mut counts = (0, 0, 0);
+    let mut docs_commands = (0, 0);
     for row in inventory["cases"].as_array_mut().unwrap() {
+        // The frozen scenarios predate the move to the Rust docs checker.
+        match key(row).as_str() {
+            "EZ-25/acceptance/01@edgezero-ci"
+            | "EZ-25/acceptance/02@edgezero-ci"
+            | "EZ-25/acceptance/03@edgezero-ci"
+            | "EZ-25/acceptance/05@edgezero-ci" => {
+                assert_eq!(
+                    row["command"],
+                    "scripts/test_integration.sh check docs-contract"
+                );
+                row["command"] = json!("node scripts/check_outbound_docs_contract.mjs");
+                docs_commands.0 += 1;
+            }
+            "EZ-25/acceptance/05b@edgezero-ci" => {
+                assert_eq!(
+                    row["command"],
+                    "scripts/run_test_nonzero.sh outbound_docs_checker_rejects_drift cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml outbound_docs_checker_rejects_drift"
+                );
+                row["command"] = json!("node --test scripts/check_outbound_docs_contract.test.mjs");
+                docs_commands.1 += 1;
+            }
+            _ => {}
+        }
         if row["command"] == AXUM_NATIVE {
             row["command"] = json!(previous);
             counts.0 += 1;
@@ -40,6 +64,7 @@ fn pre_separation_inventory(mut inventory: Value) -> Value {
         }
     }
     assert_eq!(counts, (37, 1, 1));
+    assert_eq!(docs_commands, (4, 1));
     inventory
 }
 
@@ -100,7 +125,7 @@ fn reviewed_catalog_scenarios_preserve_all_parser_policy_and_selection_outcomes(
     );
     assert_eq!(
         hash(&inventory_bytes),
-        "fc89bb75c4b22b6c4c0304a220f0460a0a16c5f957f4b9661006fb5490e6201d"
+        "63841e293b4062328671d3c0f5f05330ade4f792c6c72e3a11e3750bd05b63c6"
     );
     assert_eq!(
         reviewed["original_test_titles"].as_array().unwrap().len(),

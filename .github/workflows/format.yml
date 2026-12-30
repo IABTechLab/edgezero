@@ -163,7 +163,7 @@ jobs:
         run: cargo build --locked -p edgezero-cli
 
       - name: Test the shared tasks
-        run: bash scripts/test_mise_app.sh
+        run: scripts/run_test_nonzero.sh --ignored mise_app_tasks cargo test --locked -p edgezero-cli --test mise_app
 
   adapter-clippy:
     name: ${{ matrix.check_name }}

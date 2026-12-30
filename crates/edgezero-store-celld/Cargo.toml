@@ -46,6 +46,9 @@ tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 [dev-dependencies]
 serde_json = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.32.0", default-features = false, features = ["signal"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 edgezero-core = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }

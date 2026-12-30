@@ -1,4 +1,4 @@
-//! Explicit `DynamoDB` Local acceptance. Invoked by the existing local AWS runner.
+//! Explicit `DynamoDB` Local acceptance. Run with `mise run native:aws`.
 //! No hosted AWS credentials, IAM qualification, retry fault injection or native
 //! TTL sweeper behavior is claimed by these tests.
 
@@ -67,7 +67,7 @@ mod tests {
 
     fn endpoint() -> String {
         let endpoint = env::var("EDGEZERO_AWS_TEST_DYNAMODB_ENDPOINT")
-            .expect("explicit DynamoDB Local endpoint required; use the existing local AWS runner");
+            .expect("explicit DynamoDB Local endpoint required; run `mise run native:aws`");
         let address = endpoint
             .strip_prefix("http://")
             .and_then(|authority| authority.parse::<SocketAddr>().ok())
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires EDGEZERO_AWS_TEST_DYNAMODB_ENDPOINT from existing local AWS runner"]
+    #[ignore = "requires DynamoDB Local; run `mise run native:aws`"]
     #[expect(
         clippy::too_many_lines,
         reason = "keep the actual common contract, independent writers and physical-layout assertions together"
@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires EDGEZERO_AWS_TEST_DYNAMODB_ENDPOINT from existing local AWS runner"]
+    #[ignore = "requires DynamoDB Local; run `mise run native:aws`"]
     #[expect(
         clippy::too_many_lines,
         reason = "keep retained-row visibility, simulated cleanup and provider reconstruction in one lifecycle"
