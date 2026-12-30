@@ -19,7 +19,7 @@ Rules:
 - Don't refactor working code just for style — only simplify if it measurably
   reduces complexity (fewer lines, fewer branches, fewer allocations)
 - Don't touch test code unless it's clearly redundant
-- Keep WASM compatibility: no Tokio, no `Send` bounds, use `web-time` not `std::time::Instant`
+- Keep WASM compatibility: no Tokio production dependencies, no `Send` bounds, use `web-time` not `std::time::Instant`
 - Run `cargo test -p <crate>` after each file you change
 
 Focus on the crates that were most recently modified. Present a summary of what

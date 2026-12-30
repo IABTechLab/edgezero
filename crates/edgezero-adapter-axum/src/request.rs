@@ -1,4 +1,3 @@
-use std::iter::Peekable;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,13 +8,14 @@ use axum::http::{Request, request::Parts};
 use edgezero_core::body::Body;
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::Request as CoreRequest;
-use edgezero_core::http::header::{CONTENT_TYPE, HOST};
+use edgezero_core::http::header::HOST;
 use edgezero_core::http::{HeaderMap, Uri};
 use edgezero_core::ingress::{
     CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, Preservation, RequestIngress,
     TargetSource,
 };
 use edgezero_core::ja4::{CapturedJa4, Ja4Unavailable};
+use edgezero_core::media_type::has_json_content_type;
 use edgezero_core::outbound::HttpClient;
 use edgezero_core::time::{Deadline, MonotonicClock};
 use futures_util::{StreamExt as _, stream};
@@ -171,87 +171,6 @@ fn inbound_origin(
     Some(origin)
 }
 
-fn has_json_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .is_some_and(|value| is_json_media_type(value.as_bytes()))
-}
-
-fn is_json_media_type(raw: &[u8]) -> bool {
-    let separator = raw
-        .iter()
-        .position(|&byte| byte == b';')
-        .unwrap_or(raw.len());
-    let (essence_bytes, parameters) = raw.split_at(separator);
-    let Ok(essence) = str::from_utf8(essence_bytes) else {
-        return false;
-    };
-    let Ok(media) = essence.trim_matches([' ', '\t']).parse::<mime::Mime>() else {
-        return false;
-    };
-    (media == mime::APPLICATION_JSON
-        || (media.type_() == mime::APPLICATION && media.suffix() == Some(mime::JSON)))
-        && valid_media_type_parameters(parameters)
-}
-
-// RFC 9110 §§5.6.2–5.6.6. `mime` parses the type/subtype but its parameter
-// parser does not follow HTTP's OWS, empty entries, or quoted-pair rules.
-fn valid_media_type_parameters(parameters: &[u8]) -> bool {
-    let mut bytes = parameters.iter().copied().peekable();
-    while let Some(separator) = bytes.by_ref().find(|&byte| !is_ows(byte)) {
-        if separator != b';' {
-            return false;
-        }
-        while bytes.next_if(|&byte| is_ows(byte)).is_some() {}
-        if matches!(bytes.peek(), None | Some(b';')) {
-            continue;
-        }
-        if !consume_token(&mut bytes) || bytes.next() != Some(b'=') {
-            return false;
-        }
-        let valid_value = if bytes.next_if_eq(&b'"').is_some() {
-            consume_quoted_parameter(&mut bytes)
-        } else {
-            consume_token(&mut bytes)
-        };
-        if !valid_value {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_ows(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
-}
-
-fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-}
-
-fn consume_token(bytes: &mut Peekable<impl Iterator<Item = u8>>) -> bool {
-    if bytes.next_if(|&byte| is_token_byte(byte)).is_none() {
-        return false;
-    }
-    while bytes.next_if(|&byte| is_token_byte(byte)).is_some() {}
-    true
-}
-
-fn consume_quoted_parameter(bytes: &mut impl Iterator<Item = u8>) -> bool {
-    loop {
-        match bytes.next() {
-            Some(b'"') => return true,
-            Some(b'\\') => {
-                if !matches!(bytes.next(), Some(b'\t' | b' '..=b'~' | 0x80..=0xff)) {
-                    return false;
-                }
-            }
-            Some(b'\t' | b' '..=b'~' | 0x80..=0xff) => {}
-            _ => return false,
-        }
-    }
-}
-
 fn deadline_body(
     body_stream: BodyDataStream,
     deadline: Deadline,
@@ -315,7 +234,7 @@ mod tests {
     use super::*;
     use crate::outbound_executor::AxumOutboundExecutor;
     use bytes::Bytes;
-    use edgezero_core::http::{HeaderValue, Method, StatusCode};
+    use edgezero_core::http::{Method, StatusCode};
     use edgezero_core::time::MonotonicInstant;
     use std::io;
     use std::sync::Arc;
@@ -549,36 +468,56 @@ mod tests {
     async fn converts_request_and_records_connect_info() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/demo")
-            .header("x-test", "1")
-            .body(AxumBody::from("payload"))
-            .expect("request");
-        request
-            .extensions_mut()
-            .insert(ConnectInfo::<SocketAddr>("127.0.0.1:4000".parse().unwrap()));
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-        assert_eq!(core_request.method(), &Method::POST);
-        assert_eq!(core_request.uri().path(), "/demo");
-        assert_eq!(core_request.headers()["x-test"], "1");
-        assert!(
-            core_request.body().is_stream(),
-            "body should remain streaming"
-        );
-
-        let context = AxumRequestContext::get(&core_request).expect("context");
-        assert_eq!(context.remote_addr, Some("127.0.0.1:4000".parse().unwrap()));
-        assert!(
-            core_request
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .is_none()
-        );
-        assert!(core_request.extensions().get::<HttpClient>().is_some());
+        let remote = "127.0.0.1:4000"
+            .parse::<SocketAddr>()
+            .expect("socket address");
+        for (case, peer, method, body) in [
+            (
+                "known peer",
+                Some(remote),
+                Method::POST,
+                AxumBody::from("payload"),
+            ),
+            ("unknown peer", None, Method::GET, AxumBody::empty()),
+        ] {
+            let builder = Request::builder().method(method.clone()).uri("/demo");
+            let mut request = if peer.is_some() {
+                builder.header("x-test", "1").body(body).expect(case)
+            } else {
+                builder.body(body).expect(case)
+            };
+            if let Some(addr) = peer {
+                request.extensions_mut().insert(ConnectInfo(addr));
+            }
+            let core_request = into_core_request(request, executor_handle.clone())
+                .await
+                .expect(case);
+            assert_eq!(core_request.method(), &method, "{case}: method");
+            assert_eq!(core_request.uri().path(), "/demo", "{case}: path");
+            let context = AxumRequestContext::get(&core_request);
+            if peer.is_some() {
+                assert_eq!(core_request.headers()["x-test"], "1", "{case}: header");
+                assert!(core_request.body().is_stream(), "{case}: streaming body");
+                assert_eq!(
+                    context.expect(case).remote_addr,
+                    peer,
+                    "{case}: peer address"
+                );
+            } else {
+                assert!(context.is_none(), "{case}: no context");
+            }
+            assert!(
+                core_request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .is_none(),
+                "{case}: raw ConnectInfo forwarded"
+            );
+            assert!(
+                core_request.extensions().get::<HttpClient>().is_some(),
+                "{case}: client missing"
+            );
+        }
     }
 
     #[tokio::test]
@@ -608,107 +547,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_connect_info_is_handled_gracefully() {
+    async fn json_and_non_json_content_types_stay_streaming() {
         let executor_owner = AxumOutboundExecutor::new();
         let executor_handle = executor_owner.handle();
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri("/demo")
-            .body(AxumBody::empty())
-            .expect("request");
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-        assert!(AxumRequestContext::get(&core_request).is_none());
-    }
-
-    #[test]
-    fn ingress_json_classifier_validates_media_type_syntax() {
-        for raw in [
-            "application/json",
-            "APPLICATION/JSON; charset=utf-8",
-            "application/problem+json",
-            "application/vnd.fixture+json; profile=\"a;b\"",
-            "\tapplication/json \t;\tcharset=utf-8 \t; profile=\"\" \t",
-            "application/json; ; charset=utf-8;",
-            "application/problem+JSON; profile=\"a;b\\\"c\\\\d\te\"; version=1",
+        for (path, content_type, payload) in [
+            (
+                "/api/test",
+                "application/json",
+                serde_json::json!({"name": "test"}).to_string(),
+            ),
+            (
+                "/upload",
+                "application/octet-stream",
+                "binary data".to_owned(),
+            ),
         ] {
-            assert!(is_json_media_type(raw.as_bytes()), "{raw:?}");
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("content-type", content_type)
+                .body(AxumBody::from(payload))
+                .expect(path);
+            let core_request = into_core_request(request, executor_handle.clone())
+                .await
+                .expect(path);
+            assert_eq!(core_request.method(), &Method::POST, "{content_type}");
+            assert!(core_request.body().is_stream(), "{content_type}");
         }
-        assert!(is_json_media_type(b"application/json; profile=\"\xff\""));
-        for raw in [
-            "text/json",
-            "application/jsonp",
-            "application/json+xml",
-            "application/json+",
-            "application/json; broken",
-            "application/json; charset=",
-            "application/json; charset =utf-8",
-            "application/json; charset= utf-8",
-            "application/json; profile=\"unterminated",
-            "application/json; profile=\"trailing escape\\\"",
-            "application/json; profile=\"value\"extra",
-            "application/json, text/plain",
-            "application /json",
-            "application/json extra",
-            "application/",
-            "",
-        ] {
-            assert!(!is_json_media_type(raw.as_bytes()), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn ingress_json_classifier_uses_only_the_first_content_type() {
-        for (first, second, json) in [
-            ("application/json", "text/plain", true),
-            ("text/plain", "application/json", false),
-            ("application/json; broken", "application/json", false),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.append(CONTENT_TYPE, HeaderValue::from_static(first));
-            headers.append(CONTENT_TYPE, HeaderValue::from_static(second));
-            assert_eq!(has_json_content_type(&headers), json);
-        }
-    }
-
-    #[tokio::test]
-    async fn json_content_type_stays_streaming() {
-        let executor_owner = AxumOutboundExecutor::new();
-        let executor_handle = executor_owner.handle();
-        let json_payload = serde_json::json!({"name": "test"}).to_string();
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/test")
-            .header("content-type", "application/json")
-            .body(AxumBody::from(json_payload))
-            .expect("request");
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-        assert_eq!(core_request.method(), &Method::POST);
-
-        assert!(core_request.body().is_stream());
-    }
-
-    #[tokio::test]
-    async fn non_json_content_type_streams_body() {
-        let executor_owner = AxumOutboundExecutor::new();
-        let executor_handle = executor_owner.handle();
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/upload")
-            .header("content-type", "application/octet-stream")
-            .body(AxumBody::from("binary data"))
-            .expect("request");
-
-        let core_request = into_core_request(request, executor_handle.clone())
-            .await
-            .expect("request conversion");
-
-        assert!(core_request.body().is_stream());
     }
 }
 

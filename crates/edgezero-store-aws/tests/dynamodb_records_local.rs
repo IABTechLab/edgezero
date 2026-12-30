@@ -78,6 +78,10 @@ mod tests {
         endpoint
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test spawns a helper process with inherited stdio; the `--format json` stdout policy does not apply"
+    )]
     fn isolated_child(test: &str) -> bool {
         let endpoint = endpoint();
         if env::var("EDGEZERO_DYNAMODB_RECORDS_CHILD").as_deref() == Ok(test) {

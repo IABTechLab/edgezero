@@ -8,9 +8,11 @@
 use std::collections::{HashMap, HashSet};
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Group, Span, TokenStream as TokenStream2};
 use quote::quote;
+use syn::meta::ParseNestedMeta;
 use syn::punctuated::Punctuated;
+use syn::token::Paren;
 use syn::{
     Attribute, Data, DeriveInput, Expr, Field, Fields, GenericArgument, Ident, Lit, Meta,
     MetaNameValue, Path, PathArguments, Type, parse_macro_input,
@@ -146,7 +148,13 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2, syn::Error> {
         }
     }
 
-    Ok(emit_impl(input, &annotations, &nested_descriptors))
+    let diagnostics = diagnostics_registry(&input.attrs)?;
+    Ok(emit_impl(
+        input,
+        &annotations,
+        &nested_descriptors,
+        diagnostics.as_ref(),
+    ))
 }
 
 /// Classify every field as a direct `#[secret]` annotation or a
@@ -168,10 +176,10 @@ fn classify_fields(
             Some(annotation) => annotations.push(annotation),
             None if is_nested => {
                 // The emitter writes `Field(field_name)` verbatim, so a
-                // `#[serde(rename/flatten/skip*)]` on the nested parent would
+                // `#[serde(alias/rename/flatten/skip*)]` on the nested parent would
                 // desync the path segment from the serialized key — banned on
                 // any secret path.
-                enforce_no_disallowed_serde_attrs(field)?;
+                enforce_no_disallowed_serde_attrs(field, "#[app_config(nested)]")?;
                 let Some(field_name) = field.ident.clone() else {
                     return Err(syn::Error::new_spanned(
                         field,
@@ -198,7 +206,9 @@ fn emit_impl(
     input: &DeriveInput,
     annotations: &[FieldAnnotation],
     nested_descriptors: &[NestedDescriptor<'_>],
+    diagnostics: Option<&syn::Path>,
 ) -> TokenStream2 {
+    let diagnostic_method = emit_diagnostic_method(diagnostics);
     let struct_ident = &input.ident;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
 
@@ -311,6 +321,7 @@ fn emit_impl(
         impl #impl_generics ::edgezero_core::app_config::AppConfigMeta
             for #struct_ident #type_generics #where_clause
         {
+            #diagnostic_method
             fn secret_fields() -> ::std::vec::Vec<::edgezero_core::app_config::SecretField> {
                 #root_bound_checks
                 #secret_fields_body
@@ -386,7 +397,7 @@ fn scan_field(field: &Field) -> Result<Option<FieldAnnotation>, syn::Error> {
             "`#[secret(store_ref)]` may not be `Option<String>`: a store id is structural and must always be present",
         ));
     }
-    enforce_no_disallowed_serde_attrs(field)?;
+    enforce_no_disallowed_serde_attrs(field, "#[secret]")?;
 
     Ok(Some(FieldAnnotation {
         kind,
@@ -530,6 +541,21 @@ fn is_scalar_string_type(ty: &Type) -> bool {
     false
 }
 
+/// Consume the value of one `#[serde(...)]` option (`= <expr>` or a
+/// parenthesised list) so `parse_nested_meta` advances to the next option.
+/// Returning without consuming it makes the scan stop at the next comma,
+/// which would let a forbidden option after an allowed one slip through.
+fn skip_serde_option_value(meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+    if meta.input.peek(syn::Token![=]) {
+        meta.value()?.parse::<Expr>()?;
+    } else if meta.input.peek(Paren) {
+        meta.input.parse::<Group>()?;
+    } else {
+        // Bare flag such as `flatten` or `default`: nothing to consume.
+    }
+    Ok(())
+}
+
 /// Walk ALL fields of an `AppConfig`-derived struct and reject
 /// `#[serde(skip_serializing)]`, `#[serde(skip_serializing_if = "...")]`,
 /// and `#[serde(flatten)]`. These attributes desync the canonical-form
@@ -544,7 +570,7 @@ fn enforce_no_disallowed_serde_attrs_on_all_fields(
                 continue;
             }
             let mut offending: Option<String> = None;
-            let _parse_result: syn::Result<()> = attr.parse_nested_meta(|meta| {
+            attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("skip_serializing")
                     || meta.path.is_ident("skip_serializing_if")
                     || meta.path.is_ident("flatten")
@@ -555,8 +581,8 @@ fn enforce_no_disallowed_serde_attrs_on_all_fields(
                             .map_or_else(String::new, ToString::to_string),
                     );
                 }
-                Ok(())
-            });
+                skip_serde_option_value(&meta)
+            })?;
             if let Some(name) = offending {
                 return Err(syn::Error::new_spanned(
                     attr,
@@ -587,12 +613,12 @@ fn enforce_no_container_rename_all(attrs: &[Attribute]) -> Result<(), syn::Error
             continue;
         }
         let mut offending = false;
-        let _parse_result: syn::Result<()> = attr.parse_nested_meta(|meta| {
+        attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("rename_all") {
                 offending = true;
             }
-            Ok(())
-        });
+            skip_serde_option_value(&meta)
+        })?;
         if offending {
             return Err(syn::Error::new_spanned(
                 attr,
@@ -603,24 +629,28 @@ fn enforce_no_container_rename_all(attrs: &[Attribute]) -> Result<(), syn::Error
     Ok(())
 }
 
-/// `#[secret]` cannot coexist with `#[serde(flatten)]` /
+/// `#[secret]` and `#[app_config(nested)]` (whichever `annotation` names, for
+/// the diagnostic) cannot coexist with `#[serde(alias)]` / `#[serde(flatten)]` /
 /// `#[serde(rename)]` / `#[serde(skip*)]` because the derive emits the
 /// Rust field name verbatim and downstream tooling (config validate /
 /// config push) expects that name to round-trip via TOML serde without
 /// translation or omission.
-fn enforce_no_disallowed_serde_attrs(field: &Field) -> Result<(), syn::Error> {
+fn enforce_no_disallowed_serde_attrs(field: &Field, annotation: &str) -> Result<(), syn::Error> {
     for attr in &field.attrs {
         if !attr.path().is_ident("serde") {
             continue;
         }
         let mut offending: Option<&'static str> = None;
         // `parse_nested_meta` walks each comma-separated entry in the
-        // `#[serde(...)]` list. We swallow its own parse errors — those
-        // belong to the user's serde macros, not ours — and only react
-        // when a disallowed key is observed.
-        let _parse_result: syn::Result<()> = attr.parse_nested_meta(|meta| {
+        // `#[serde(...)]` list; every option's value is consumed so the
+        // scan reaches the end, and a malformed list is a compile error.
+        attr.parse_nested_meta(|meta| {
             if let Some(ident) = meta.path.get_ident() {
                 offending = match ident.to_string().as_str() {
+                    // The runtime secret walk looks up only the Rust
+                    // field name, so a value stored under an alias would
+                    // deserialize unresolved (the store key, not the secret).
+                    "alias" => Some("alias"),
                     "flatten" => Some("flatten"),
                     "rename" => Some("rename"),
                     "skip" => Some("skip"),
@@ -635,16 +665,97 @@ fn enforce_no_disallowed_serde_attrs(field: &Field) -> Result<(), syn::Error> {
                     _ => offending,
                 };
             }
-            Ok(())
-        });
+            skip_serde_option_value(&meta)
+        })?;
         if let Some(name) = offending {
             return Err(syn::Error::new_spanned(
                 attr,
                 format!(
-                    "`#[secret]` is incompatible with `#[serde({name})]` — the derive emits the Rust field name verbatim and config validate / push round-trip it via TOML",
+                    "`{annotation}` is incompatible with `#[serde({name})]` — the derive emits the Rust field name verbatim and config validate / push round-trip it via TOML",
                 ),
             ));
         }
     }
     Ok(())
+}
+
+/// Parse the root-only diagnostic registry opt-in, rejecting typos/duplicates.
+fn diagnostics_registry(attrs: &[Attribute]) -> Result<Option<syn::Path>, syn::Error> {
+    let mut registry = None;
+    for attr in attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("app_config"))
+    {
+        let mut seen = false;
+        attr.parse_nested_meta(|meta| {
+            seen = true;
+            if !meta.path.is_ident("diagnostics") {
+                return Err(meta.error("root app_config only accepts diagnostics = REGISTRY"));
+            }
+            if registry.is_some() {
+                return Err(meta.error("duplicate diagnostics registry"));
+            }
+            registry = Some(meta.value()?.parse()?);
+            Ok(())
+        })?;
+        if !seen {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected diagnostics = REGISTRY",
+            ));
+        }
+    }
+    Ok(registry)
+}
+
+fn emit_diagnostic_method(diagnostics: Option<&syn::Path>) -> Option<TokenStream2> {
+    diagnostics.map(|registry| quote! {
+        fn validation_diagnostics() -> &'static [::edgezero_core::config_diagnostics::ApprovedDiagnostic] {
+            #registry
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_registry_attribute_rejects_unknown_duplicate_and_empty_options() {
+        for input in [
+            syn::parse_quote!(
+                #[app_config(bogus = RULES)]
+                struct C {
+                    value: String,
+                }
+            ),
+            syn::parse_quote!(
+                #[app_config(diagnostics = A, diagnostics = B)]
+                struct C {
+                    value: String,
+                }
+            ),
+            syn::parse_quote!(
+                #[app_config()]
+                struct C {
+                    value: String,
+                }
+            ),
+        ] {
+            expand(&input).expect_err("invalid registry declaration");
+        }
+    }
+
+    #[test]
+    fn diagnostic_registry_attribute_emits_root_method() {
+        let input = syn::parse_quote!(
+            #[app_config(diagnostics = crate::RULES)]
+            struct C {
+                value: String,
+            }
+        );
+        let output = expand(&input).expect("registry attribute").to_string();
+        assert!(output.contains("fn validation_diagnostics"));
+        assert!(output.contains("crate :: RULES"));
+    }
 }

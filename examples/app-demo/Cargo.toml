@@ -33,7 +33,6 @@ spin-sdk = { version = "=8.0.0", default-features = false }
 fastly = "=0.13.3"
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 log = "0.4"
-once_cell = "1"
 # `bundled` so the demo workspace also vendors SQLite source. Used by
 # the `app-demo-cli` integration test for `config push --adapter spin`
 # (which writes through our SQLite-direct backend writer).
@@ -51,6 +50,10 @@ worker = { version = "=0.9.0", default-features = false, features = ["http"] }
 debug = 1
 codegen-units = 1
 lto = "fat"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
 
 [workspace.lints.clippy]
 # Same strict gate as the main workspace. Allow-list mirrors the parent

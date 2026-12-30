@@ -6,6 +6,7 @@ use std::process::Command;
 use edgezero_adapter::cli_support::{
     self, find_manifest_upwards, find_workspace_root, path_distance, read_package_name,
 };
+use edgezero_adapter::process;
 use edgezero_adapter::registry::AdapterExecContext;
 use walkdir::WalkDir;
 
@@ -52,9 +53,8 @@ pub(super) fn build(
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run cargo build: {err}"))?;
+    let status =
+        process::status(&mut command).map_err(|err| format!("failed to run cargo build: {err}"))?;
     if !status.success() {
         return Err(format!("cargo build failed with status {status}"));
     }
@@ -102,8 +102,7 @@ pub(super) fn deploy(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Res
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
+    let status = process::status(&mut command)
         .map_err(|err| format!("failed to run wrangler CLI: {err}"))?;
     if !status.success() {
         return Err(format!("wrangler deploy failed with status {status}"));
@@ -135,8 +134,7 @@ pub(super) fn serve(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Resu
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
+    let status = process::status(&mut command)
         .map_err(|err| format!("failed to run wrangler CLI: {err}"))?;
     if !status.success() {
         return Err(format!("wrangler dev failed with status {status}"));

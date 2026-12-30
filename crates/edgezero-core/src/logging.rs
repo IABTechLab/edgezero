@@ -191,26 +191,22 @@ mod tests {
     }
 
     #[test]
-    fn resolver_defaults_absent_and_invalid_levels_to_info() {
-        for raw in [None, Some(""), Some("invalid"), Some(" debug ")] {
-            let env = EnvConfig::from_vars(raw.map(|level| ("EDGEZERO__LOGGING__LEVEL", level)));
-            assert_eq!(super::resolve_logging_level(&env), LevelFilter::Info);
-        }
-    }
-
-    #[test]
     fn resolver_preserves_all_levels_and_case_insensitivity() {
         for (raw, expected) in [
-            ("off", LevelFilter::Off),
-            ("error", LevelFilter::Error),
-            ("warn", LevelFilter::Warn),
-            ("info", LevelFilter::Info),
-            ("debug", LevelFilter::Debug),
-            ("trace", LevelFilter::Trace),
-            ("DeBuG", LevelFilter::Debug),
+            (Some("off"), LevelFilter::Off),
+            (Some("error"), LevelFilter::Error),
+            (Some("warn"), LevelFilter::Warn),
+            (Some("info"), LevelFilter::Info),
+            (Some("debug"), LevelFilter::Debug),
+            (Some("trace"), LevelFilter::Trace),
+            (Some("DeBuG"), LevelFilter::Debug),
+            (None, LevelFilter::Info),
+            (Some(""), LevelFilter::Info),
+            (Some("invalid"), LevelFilter::Info),
+            (Some(" debug "), LevelFilter::Info),
         ] {
-            let env = EnvConfig::from_vars([("EDGEZERO__LOGGING__LEVEL", raw)]);
-            assert_eq!(super::resolve_logging_level(&env), expected);
+            let env = EnvConfig::from_vars(raw.map(|level| ("EDGEZERO__LOGGING__LEVEL", level)));
+            assert_eq!(super::resolve_logging_level(&env), expected, "{raw:?}");
         }
     }
 

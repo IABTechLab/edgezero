@@ -3,6 +3,8 @@
 mod managed_logging;
 #[cfg(feature = "progress")]
 mod progress;
+#[cfg(feature = "records")]
+mod records;
 
 use edgezero_core::MonotonicClock;
 use edgezero_core::app::{App, Hooks};
@@ -81,6 +83,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response>
 }
 
 async fn fetch_inner(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+    #[cfg(feature = "records")]
+    if req.path().starts_with("/records/") {
+        return records::dispatch(req, env, ctx).await;
+    }
     if req.path().starts_with("/managed-logging") {
         return managed_logging::dispatch(req, env, ctx).await;
     }
@@ -137,5 +143,17 @@ async fn fetch_inner(req: Request, env: Env, ctx: Context) -> worker::Result<Res
     if req.path() == "/other" {
         return dispatch_selected::<OtherApp>(req, env, ctx, retained, &OTHER_APP).await;
     }
+    // Application IDs share one namespace. Simulate a missing deployment only
+    // for failure probes without mutating the Worker's retained environment.
+    let env =
+        if req.path() == "/declared-kv/free" || req.path().starts_with("/declared-kv/missing/") {
+            use worker::js_sys::{Object, Reflect};
+            use worker::wasm_bindgen::{JsCast as _, JsValue};
+            let copy = Object::assign(&Object::new(), env.unchecked_ref());
+            Reflect::delete_property(&copy, &JsValue::from_str("EDGEZERO_RECORD_SHARDS"))?;
+            copy.unchecked_into()
+        } else {
+            env
+        };
     dispatch_selected::<FixtureApp>(req, env, ctx, retained, &APP).await
 }
