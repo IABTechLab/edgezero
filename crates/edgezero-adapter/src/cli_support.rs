@@ -6,10 +6,11 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::atomic_file;
 use crate::process;
 use crate::registry::{AuthState, AuthStatusOutcome};
 #[cfg(test)]
@@ -33,6 +34,75 @@ pub enum CargoTargetDir {
     /// a STALE artifact from an earlier default-target build after a
     /// successful custom-target one.
     Explicit(PathBuf),
+}
+
+/// An exclusive, cross-process advisory lock covering a local platform-manifest
+/// rewrite. Serialises concurrent writers so their read-modify-write cycles
+/// cannot interleave and lose each other's edits.
+///
+/// The lock is a persistent sidecar file next to the manifest. It is never
+/// unlinked — deleting it would reintroduce a create/lock race between two
+/// processes each making their own lock file. Dropping the guard releases the
+/// OS lock (closing the file descriptor). `File::lock` is advisory, so it only
+/// coordinates other lockers, which is exactly the writers we control.
+pub struct ManifestLock {
+    _file: fs::File,
+    /// The REAL file the lock guards, resolved through any symlink. Callers read
+    /// and replace THIS path, so every alias operates on one target.
+    target: PathBuf,
+}
+
+impl ManifestLock {
+    /// Lock the real file behind `manifest_path`, waiting for any other holder.
+    ///
+    /// # Errors
+    /// Returns an error if the symlink chain cannot be resolved, the manifest has
+    /// more than one hard link, or the lock file cannot be opened or locked.
+    #[inline]
+    pub fn acquire(manifest_path: &Path) -> Result<Self, String> {
+        // Key the lock on the REAL target, so a symlinked manifest and a direct
+        // path to the same file acquire the SAME lock rather than two different
+        // sidecars. Every manifest writer (config push AND provision) takes this
+        // lock, so their read-modify-writes serialise instead of clobbering.
+        let target = canonical_manifest_target(manifest_path)?;
+        // A hard-linked manifest cannot be safely replaced: two hard links share
+        // one inode but have distinct pathnames, so they key DIFFERENT sidecar
+        // locks (no mutual exclusion), and the atomic rename swaps in a NEW inode,
+        // breaking the link. We cannot detect the other names, so fail closed
+        // rather than silently diverge or break the link.
+        reject_hard_linked_manifest(&target)?;
+        let dir = target.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("manifest");
+        let lock_path = dir.join(format!(".{file_name}.edgezero-lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| format!("failed to open lock file {}: {err}", lock_path.display()))?;
+        // Blocks until any other writer holding the lock releases it.
+        file.lock()
+            .map_err(|err| format!("failed to lock {}: {err}", lock_path.display()))?;
+        // Re-check AFTER the (possibly long) lock wait: a hard link created while
+        // we blocked would not have been visible to the pre-lock check above. The
+        // replacement path re-checks once more immediately before the rename.
+        reject_hard_linked_manifest(&target)?;
+        Ok(Self {
+            _file: file,
+            target,
+        })
+    }
+
+    /// The real file this lock guards. Callers read and replace THIS path.
+    #[inline]
+    #[must_use]
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
 }
 
 /// Directory an adapter's manifest discovery should start from.
@@ -504,6 +574,158 @@ pub fn native_auth_status(
             },
         }
     })
+}
+
+/// Resolve a manifest path to the REAL file every alias shares, so a symlink and
+/// a direct path lock and replace the SAME target. An existing file (or symlink)
+/// canonicalizes directly; a not-yet-created file canonicalizes via its parent
+/// so a fresh manifest still keys on a stable location.
+///
+/// FAILS CLOSED on an ambiguous chain: a symlink whose target cannot be read, or
+/// a chain too deep / cyclic, returns `Err` rather than falling back to a writable
+/// path that could replace an intermediate link.
+fn canonical_manifest_target(path: &Path) -> Result<PathBuf, String> {
+    // Follow the WHOLE symlink chain to the final target -- each hop may itself be
+    // a dangling symlink (fastly.toml -> middle.toml -> missing.toml). We write at
+    // the final target, preserving every intermediate link, and a direct writer to
+    // that same target keys on the same lock.
+    let mut current = path.to_owned();
+    // Bounded to avoid spinning on a symlink cycle (canonicalize would ELOOP).
+    for _ in 0..40_u32 {
+        // Fully resolvable => the real existing file.
+        if let Ok(real) = fs::canonicalize(&current) {
+            return Ok(real);
+        }
+        // Otherwise, if this hop is a symlink, follow one link and continue.
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&current) {
+                Ok(link) => {
+                    current = if link.is_absolute() {
+                        link
+                    } else {
+                        // A relative link resolves against the DIRECTORY holding it.
+                        current
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(link)
+                    };
+                }
+                // A symlink we cannot read: refuse rather than guess a target.
+                Err(err) => {
+                    return Err(format!(
+                        "could not read the manifest symlink `{}` ({err}); refusing to write",
+                        current.display()
+                    ));
+                }
+            },
+            // Not a symlink -- a plain not-yet-created file, or the final dangling
+            // target: this is where the write should land.
+            _ => return Ok(canonicalize_parent_join(&current)),
+        }
+    }
+    // Exhausted the hop budget: a cyclic or absurdly deep chain. Fail closed.
+    Err(format!(
+        "the manifest symlink chain starting at `{}` is too deep or cyclic; refusing to write",
+        path.display()
+    ))
+}
+
+/// Canonicalize `path`'s PARENT (which should exist) and rejoin the file name,
+/// so a not-yet-created file still resolves to a stable absolute location.
+fn canonicalize_parent_join(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let file_name = path.file_name().unwrap_or(path.as_os_str());
+    match fs::canonicalize(parent) {
+        Ok(real_parent) => real_parent.join(file_name),
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// Refuse to operate on a manifest that has MORE THAN ONE hard link. Such a file
+/// cannot be replaced safely: the atomic rename installs a new inode (breaking
+/// the link), and the path-based lock cannot serialise writers arriving via the
+/// other names. Fail closed with a fix. A not-yet-created file, or a filesystem
+/// that does not report a link count, is left alone.
+fn reject_hard_linked_manifest(target: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let link_count: Option<u64> = {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(target).ok().map(|meta| meta.nlink())
+    };
+    #[cfg(windows)]
+    let link_count: Option<u64> = {
+        use std::os::windows::fs::MetadataExt as _;
+        fs::metadata(target)
+            .ok()
+            .and_then(|meta| meta.number_of_links())
+            .map(u64::from)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let link_count: Option<u64> = None;
+
+    if let Some(count) = link_count
+        && count > 1
+    {
+        return Err(format!(
+            "{} has multiple hard links (link count {count}); refusing to replace it -- an atomic \
+             rename would break the link and concurrent writers via the other names could \
+             diverge. Remove the extra hard link(s), or use a symlink instead.",
+            target.display(),
+        ));
+    }
+    Ok(())
+}
+
+/// Replace an already-canonical `target`'s contents ATOMICALLY. Callers pass
+/// [`ManifestLock::target`] and hold the lock across the surrounding
+/// read-modify-write, so this is not racing another writer; the re-read + compare
+/// is a defence-in-depth corruption check, not the concurrency guard.
+///
+/// # Errors
+/// Returns an error if the file no longer holds `expected_before`, has more than
+/// one hard link, or cannot be replaced.
+#[inline]
+pub fn atomically_replace_file(
+    target: &Path,
+    expected_before: &str,
+    contents: &str,
+) -> Result<(), String> {
+    let current = match fs::read_to_string(target) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("failed to re-read {}: {err}", target.display())),
+    };
+    if current != expected_before {
+        return Err(format!(
+            "{} changed on disk while this write was preparing its rewrite; nothing was written. \
+             Re-run to pick up the other change.",
+            target.display()
+        ));
+    }
+
+    // An existing manifest keeps its permissions; a brand NEW one (NotFound) has
+    // none to preserve and gets the create default. Any OTHER metadata error means the
+    // target EXISTS yet we cannot read its mode: fail rather than guess.
+    let permissions = match fs::metadata(target) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "failed to read the permissions of {} (refusing to widen access): {err}",
+                target.display()
+            ));
+        }
+    };
+    // Re-check the hard-link count IMMEDIATELY before the rename: a link created
+    // since the lock was acquired survives the byte comparison above, and the
+    // rename would break the alias. This is the last moment we can fail closed.
+    atomic_file::replace_manifest(target, contents.as_bytes(), permissions, || {
+        reject_hard_linked_manifest(target).map_err(io::Error::other)
+    })
+    .map_err(|err| format!("failed to replace {}: {err}", target.display()))
 }
 
 /// Read the crate name from the DECLARED `.crate` directory's
@@ -1719,5 +1941,72 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("PRIVATE_PARSE_SENTINEL"), "{error}");
+    }
+
+    /// The atomic replace must PRESERVE the target's permissions: a 0600 manifest
+    /// must not widen to the umask default when it is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replace_preserves_restrictive_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().expect("tempdir");
+        let manifest = dir.path().join("fastly.toml");
+        fs::write(&manifest, "before\n").expect("seed");
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        atomically_replace_file(&manifest, "before\n", "after\n").expect("replace");
+
+        let mode = fs::metadata(&manifest).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "restrictive permissions must survive the replace"
+        );
+        assert_eq!(fs::read_to_string(&manifest).expect("read"), "after\n");
+    }
+
+    /// The happy path replaces contents and leaves no temp file behind.
+    #[cfg(unix)]
+    #[test]
+    fn local_rewrite_replaces_atomically_and_cleans_up() {
+        let dir = tempdir().expect("tempdir");
+        let fastly_toml = dir.path().join("fastly.toml");
+        fs::write(&fastly_toml, "before\n").expect("seed");
+
+        atomically_replace_file(&fastly_toml, "before\n", "after\n").expect("replace");
+        assert_eq!(
+            fs::read_to_string(&fastly_toml).expect("read"),
+            "after\n",
+            "contents must be replaced"
+        );
+        let entries = fs::read_dir(dir.path()).expect("read_dir").count();
+        assert_eq!(entries, 1, "no temp file may be left behind");
+    }
+
+    /// A concurrent edit to `fastly.toml` between the push's read and its write
+    /// must NOT be clobbered: the rewrite refuses and reports, leaving the other
+    /// writer's file intact so no sibling change is silently lost.
+    #[cfg(unix)]
+    #[test]
+    fn local_rewrite_refuses_to_clobber_a_concurrent_edit() {
+        let dir = tempdir().expect("tempdir");
+        let fastly_toml = dir.path().join("fastly.toml");
+        fs::write(&fastly_toml, "name = \"demo\"\n").expect("seed");
+
+        // Simulate: we read one thing, another writer moved the file, we write.
+        let stale_view = "name = \"demo\"\n";
+        fs::write(&fastly_toml, "name = \"demo\"\nother = \"sibling edit\"\n")
+            .expect("concurrent write");
+
+        let err = atomically_replace_file(&fastly_toml, stale_view, "name = \"clobbered\"\n")
+            .expect_err("a concurrent edit must not be overwritten");
+        assert!(
+            err.contains("changed on disk"),
+            "must report the conflict: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&fastly_toml).expect("read"),
+            "name = \"demo\"\nother = \"sibling edit\"\n",
+            "the other writer's file must survive untouched"
+        );
     }
 }

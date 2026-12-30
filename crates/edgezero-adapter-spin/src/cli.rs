@@ -17,7 +17,9 @@ use std::sync::Mutex;
 
 use ctor::ctor;
 use edgezero_adapter::cli_support;
-use edgezero_adapter::cli_support::{native_auth_status, run_native_cli};
+use edgezero_adapter::cli_support::{
+    ManifestLock, atomically_replace_file, native_auth_status, run_native_cli,
+};
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
     ActionOutcome, Adapter, AdapterAction, AdapterDeployContext, AdapterDeployedState,
@@ -39,7 +41,12 @@ mod runtime_config;
 static SPIN_ADAPTER: SpinCliAdapter = SpinCliAdapter;
 
 static SPIN_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
-    local_ignore_patterns: &["spin.toml", "runtime-config.toml", ".spin/"],
+    local_ignore_patterns: &[
+        "spin.toml",
+        "runtime-config.toml",
+        ".spin/",
+        ".*.edgezero-lock",
+    ],
     tool_pins: &["spin 4.3.1"],
     install_notes: &[
         "Spin is not asdf-managed in this scaffold; install via",
@@ -389,7 +396,11 @@ impl Adapter for SpinCliAdapter {
         // anything to provision.
         let needs_component = !stores.kv.is_empty() || !stores.config.is_empty();
         if needs_component {
-            let component_id = resolve_spin_component(&spin_path, component_selector)?;
+            let lock = (!dry_run)
+                .then(|| ManifestLock::acquire(&spin_path))
+                .transpose()?;
+            let target = lock.as_ref().map_or(&*spin_path, ManifestLock::target);
+            let component_id = resolve_spin_component(target, component_selector)?;
             for (kind, store_kind, store) in stores
                 .kv
                 .iter()
@@ -417,7 +428,7 @@ impl Adapter for SpinCliAdapter {
                     )));
                     continue;
                 }
-                let added = ensure_kv_label_in_component(&spin_path, &component_id, label)?;
+                let added = ensure_kv_label_in_component(target, &component_id, label)?;
                 if added {
                     entries.push(ProvisionEntry::for_store(ProvisionAction::Created, store_kind, store, format!(
                         "added {kind} label `{label}` (logical id `{logical}`) to [component.{component_id}].key_value_stores in {}",
@@ -1061,6 +1072,7 @@ fn resolve_spin_component(
 /// Returns `Ok(true)` if the label was newly added, `Ok(false)` if
 /// it was already there (idempotent across re-runs). Preserves the
 /// rest of the spin manifest, including formatting and comments.
+/// `spin_path` is a [`ManifestLock::target`] whose lock the caller holds.
 fn ensure_kv_label_in_component(
     spin_path: &Path,
     component_id: &str,
@@ -1117,8 +1129,7 @@ fn ensure_kv_label_in_component(
     }
     arr.push(label);
 
-    fs::write(spin_path, doc.to_string())
-        .map_err(|err| format!("failed to write {}: {err}", spin_path.display()))?;
+    atomically_replace_file(spin_path, &raw, &doc.to_string())?;
     Ok(true)
 }
 

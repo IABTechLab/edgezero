@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use toml_edit::DocumentMut;
 
+use edgezero_adapter::cli_support::{ManifestLock, atomically_replace_file};
 use edgezero_adapter::env_file::{
     EDGEZERO_PROVISION_HEADER, append_lines_dedup_with_header, preserved_name_conflicts,
     reject_symlinked_target,
@@ -67,8 +68,14 @@ pub(super) fn provision(
     reject_symlinked_target(&spin_path)?;
     reject_symlinked_target(&rc_path)?;
 
+    // Held until both manifests are replaced.
+    let lock = (!dry_run)
+        .then(|| ManifestLock::acquire(&spin_path))
+        .transpose()?;
+    let target = lock.as_ref().map_or(&*spin_path, ManifestLock::target);
+
     // 1. spin.toml: append platform labels to [component.<id>].key_value_stores.
-    let spin_raw = fs::read_to_string(&spin_path)
+    let spin_raw = fs::read_to_string(target)
         .map_err(|err| format!("failed to read {}: {err}", spin_path.display()))?;
     let mut spin_doc = parse_local_toml(&spin_raw, &spin_path)?;
     let mut spin_changed = false;
@@ -118,15 +125,14 @@ pub(super) fn provision(
     };
 
     if spin_changed && !dry_run {
-        fs::write(&spin_path, spin_doc.to_string())
-            .map_err(|err| format!("failed to write {}: {err}", spin_path.display()))?;
+        atomically_replace_file(target, &spin_raw, &spin_doc.to_string())?;
     }
     if rc_changed && !dry_run {
-        fs::write(
+        atomically_replace_file(
             &rc_path,
-            normalise_runtime_config_header(rc_doc.to_string()),
-        )
-        .map_err(|err| format!("failed to write {}: {err}", rc_path.display()))?;
+            &rc_raw,
+            &normalise_runtime_config_header(rc_doc.to_string()),
+        )?;
     }
     // `env_changed` reflects whether the write actually landed lines --
     // NOT merely whether we had candidates -- so a dedup no-op isn't
@@ -439,7 +445,11 @@ pub(super) fn provision_typed(
         ));
     }
 
-    let spin_raw = fs::read_to_string(&spin_path)
+    let lock = (!dry_run)
+        .then(|| ManifestLock::acquire(&spin_path))
+        .transpose()?;
+    let target = lock.as_ref().map_or(&*spin_path, ManifestLock::target);
+    let spin_raw = fs::read_to_string(target)
         .map_err(|err| format!("failed to read {}: {err}", spin_path.display()))?;
     let mut spin_doc = parse_local_toml(&spin_raw, &spin_path)?;
 
@@ -474,8 +484,7 @@ pub(super) fn provision_typed(
     }
 
     if spin_changed && !dry_run {
-        fs::write(&spin_path, spin_doc.to_string())
-            .map_err(|err| format!("failed to write {}: {err}", spin_path.display()))?;
+        atomically_replace_file(target, &spin_raw, &spin_doc.to_string())?;
     }
     append_lines_dedup_with_header(
         &env_path,
@@ -764,6 +773,7 @@ fn build_env_lines(
 mod tests {
     use super::super::SpinCliAdapter;
     use super::super::run::{synthesise_runtime_config_toml, synthesise_spin_toml};
+    use edgezero_adapter::cli_support::{ManifestLock, atomically_replace_file};
     use edgezero_adapter::registry::{
         Adapter as _, ProvisionAction, ProvisionMode, ProvisionStores, ResolvedStoreId,
         TypedSecretEntry,
@@ -771,6 +781,9 @@ mod tests {
     use edgezero_core::test_env::{EnvOverride, PathPrepend};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     // Shared fixture names. Pinning these as consts (instead of
@@ -839,6 +852,92 @@ mod tests {
             }
             assert_eq!(fs::read_to_string(invalid_path).unwrap(), original);
         }
+    }
+
+    /// Every provision path must take the manifest lock before it reads, so an
+    /// edit another writer lands while holding the lock survives.
+    #[test]
+    fn provision_waits_for_manifest_lock_before_reading() {
+        let before = "[component.demo]\nsource = \"demo.wasm\"\n";
+        for path_kind in ["cloud", "local", "typed"] {
+            let dir = tempdir().unwrap();
+            let path = write_spin(dir.path(), before);
+            fs::write(dir.path().join("runtime-config.toml"), "").unwrap();
+            let guard = ManifestLock::acquire(&path).unwrap();
+            let root = dir.path().to_owned();
+            let (send, receive) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let kv = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+                let stores = ProvisionStores {
+                    config: &[],
+                    kv: &kv,
+                    secrets: &[],
+                };
+                let manifest = Some("spin.toml");
+                let result = match path_kind {
+                    "typed" => super::provision_typed(
+                        &root,
+                        manifest,
+                        None,
+                        &[TypedSecretEntry::new("vault", "token", TEST_KV_ID)],
+                        false,
+                    ),
+                    "local" => super::provision(&root, manifest, None, &stores, false),
+                    _ => SpinCliAdapter.provision(
+                        &root,
+                        manifest,
+                        None,
+                        &stores,
+                        None,
+                        ProvisionMode::Cloud,
+                        false,
+                    ),
+                };
+                let _sent = send.send(());
+                result
+            });
+            let early = receive.recv_timeout(Duration::from_millis(200));
+            atomically_replace_file(guard.target(), before, &format!("{before}# sibling edit\n"))
+                .unwrap();
+            drop(guard);
+            worker.join().unwrap().unwrap();
+            assert!(
+                early.is_err(),
+                "{path_kind} provision bypassed the manifest lock"
+            );
+            let after = fs::read_to_string(&path).unwrap();
+            assert!(after.contains("# sibling edit"), "{path_kind}: {after}");
+            assert!(after.contains(TEST_KV_ID), "{path_kind}: {after}");
+        }
+    }
+
+    #[test]
+    fn provision_dry_run_creates_no_files() {
+        let dir = tempdir().unwrap();
+        write_spin(dir.path(), "[component.demo]\nsource = \"demo.wasm\"\n");
+        fs::write(dir.path().join("runtime-config.toml"), "").unwrap();
+        let kv = ResolvedStoreId::from_logicals(&[TEST_KV_ID]);
+        let stores = ProvisionStores {
+            config: &[],
+            kv: &kv,
+            secrets: &[],
+        };
+        for mode in [ProvisionMode::Cloud, ProvisionMode::Local] {
+            SpinCliAdapter
+                .provision(
+                    dir.path(),
+                    Some("spin.toml"),
+                    None,
+                    &stores,
+                    None,
+                    mode,
+                    true,
+                )
+                .unwrap();
+        }
+        let secrets = [TypedSecretEntry::new("vault", "token", "api_token")];
+        super::provision_typed(dir.path(), Some("spin.toml"), None, &secrets, true).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

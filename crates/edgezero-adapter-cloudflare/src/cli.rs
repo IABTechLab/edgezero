@@ -37,7 +37,13 @@ mod run;
 static CLOUDFLARE_ADAPTER: CloudflareCliAdapter = CloudflareCliAdapter;
 
 static CLOUDFLARE_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
-    local_ignore_patterns: &["wrangler.toml", ".dev.vars", ".dev.vars.*", ".wrangler/"],
+    local_ignore_patterns: &[
+        "wrangler.toml",
+        ".dev.vars",
+        ".dev.vars.*",
+        ".wrangler/",
+        ".*.edgezero-lock",
+    ],
     tool_pins: &["nodejs 26.15.0"],
     install_notes: &[],
     id: "cloudflare",
