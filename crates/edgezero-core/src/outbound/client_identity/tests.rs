@@ -84,6 +84,9 @@ struct IdentityClient {
 
 struct IdentityHooks;
 
+/// Assembles without a manifest, so its app has no identities to give away.
+struct NoIdentityHooks;
+
 /// Registers a router-state client, with an explicit empty policy when `EXPLICIT`.
 struct StateClientHooks<const EXPLICIT: bool>;
 
@@ -187,6 +190,16 @@ impl Hooks for IdentityHooks {
 
     fn routes() -> Result<RouterService, EdgeError> {
         Ok(RouterService::builder().get("/probe", probe).build())
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the app needs only its supplied router"
+)]
+impl Hooks for NoIdentityHooks {
+    fn routes() -> Result<RouterService, EdgeError> {
+        Ok(RouterService::builder().build())
     }
 }
 
@@ -920,6 +933,19 @@ async fn startup_insert_state_rejects_old_admission_with_identities() {
 #[tokio::test]
 async fn startup_set_router_preserves_identity_policy() {
     check_startup_replacement(|app, client| app.set_router(startup_router(client))).await;
+}
+
+#[tokio::test]
+async fn startup_set_router_configures_client_from_app_without_identities() {
+    let (client, sent) = bare_identity_client(HOSTS);
+    let assembled =
+        App::from_router::<NoIdentityHooks>(startup_router(client), PlatformMetadata::default())
+            .expect("app without identities");
+    let mut app = App::build::<IdentityHooks>(PlatformMetadata::default()).expect("app");
+
+    app.set_router(assembled.into_router());
+    assert_eq!(send_through_app(&app).await, StatusCode::OK);
+    assert_eq!(sent.lock().expect("sent").len(), 1);
 }
 
 #[tokio::test]
