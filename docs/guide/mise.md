@@ -58,7 +58,8 @@ Every gate is a verb, and each verb covers every language in the repository.
 
 - `mise run ci` runs `fmt:check`, `lint`, `check` and `test` in that order.
 - `mise run full` runs `ci`, then `scripts/run_tests.sh`. It needs the
-  repaired Viceroy (below).
+  repaired Viceroy (below), Python 3 and ShellCheck. The script mirrors the
+  portable `host-tests` steps without requiring mise; it repeats some `ci` gates.
 - The old names still work: `clippy`, `check-features`, `check-spin-wasm`,
   `test-doc`, `harness`, `docs`, `docs:lint`.
 - File gates run only on tracked files, and fail instead of passing when git
@@ -66,6 +67,22 @@ Every gate is a verb, and each verb covers every language in the repository.
 - `mise tasks ls` lists everything, including `test-crate <crate>`,
   `adapter:features <adapter>`, `integration <adapter>`, `smoke <kind>`,
   `demo`, `native:aws` and `native:celld`.
+
+Use `mise run smoke config axum` for one app-demo check, or
+`mise run integration axum demo-smoke` for all groups on that adapter.
+`smoke kv`, `smoke config` and `smoke secrets` default to Axum;
+`smoke config_key_override` defaults to all four adapters. The live AWS
+and celld proofs are separate from `ci`; see [AWS](native-aws-stores.md)
+and [celld](native-celld-stores.md) for prerequisites.
+
+Before running demo smoke on a fresh checkout, run
+`cargo fetch --locked --manifest-path examples/app-demo/Cargo.toml`. The demo
+builds offline. For Cloudflare also run
+`npm ci --prefix crates/edgezero-test-harness/fixtures/request-fidelity` and
+use worker-build pinned by that fixture's Cargo manifest and wasm-bindgen
+matching the demo lockfile. When using mise shims outside a mise task, set
+`WORKER_BUILD_BIN`, `SPIN_BIN` or `WASMTIME_BIN` to the corresponding
+executable from `mise which`.
 
 Formatting config lives in `.editorconfig` (shfmt), `.prettierrc` and
 `.prettierignore`. Prettier and ESLint come from `docs/package-lock.json`, so

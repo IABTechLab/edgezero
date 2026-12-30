@@ -256,18 +256,21 @@ The service unit tests run against real SQLite:
 node --test services/celld-store/test/service.test.mjs
 ```
 
-To run the TLS proof locally, use Linux, the official celld v0.6.3 binary, Node.js and OpenSSL. The proof trusts a temporary CA through `SSL_CERT_FILE`. It exercises `celld dev` behind a local TLS proxy, including binary and escaped keys, pagination, TTL expiry, restart and rejection of an invalid token:
+To run the TLS proof locally, use Linux, the official celld v0.6.3 binary and OpenSSL. The proof trusts a temporary CA through `SSL_CERT_FILE`. It exercises `celld dev` behind a local TLS proxy, including binary and escaped keys, pagination, TTL expiry, restart and rejection of an invalid token:
 
 ```sh
 CELLD_BIN=/absolute/path/to/official/celld \
 EDGEZERO_GENERATED_TEST_TARGET_DIR=/absolute/path/to/disposable-build-cache \
-node scripts/run_native_celld_integration.mjs
+scripts/test_integration.sh provider celld
 ```
 
-The fleet proof needs the binary, Docker and curl. It starts a disposable bucket container and two nodes, and drops one reply between them after the owning node has run the write. It holds celld's resend of that call until a later write to the same key commits, then checks that the client gets the first outcome and that the resend does not overwrite the later write. It then kills the owning node and checks that every acknowledged write survives takeover:
+The separate fleet proof needs the binary, Docker with a local `rustfs/rustfs:1.0.1` image, curl and Node.js. It reads the live apply window from the JavaScript service. It starts a disposable bucket container and two nodes, and drops one reply between them after the owning node has run the write. It holds celld's resend of that call until a later write to the same key commits, then checks that the client gets the first outcome and that the resend does not overwrite the later write. It then kills the owning node and checks that every acknowledged write survives takeover:
 
 ```sh
-CELLD_BIN=/absolute/path/to/official/celld node scripts/run_celld_store_fleet_proof.mjs
+CELLD_BIN=/absolute/path/to/official/celld RUST_TEST_NOCAPTURE=1 \
+  scripts/run_test_nonzero.sh --ignored fleet_proof \
+  cargo test --offline --locked -p edgezero-store-celld \
+  --no-default-features --features records --test celld_fleet_proof
 ```
 
 The local fleet proof does not establish production capacity or uptime. Before production adoption, qualify the target bucket, network isolation, rolling upgrades and takeover under the expected sustained load. If one namespace cannot meet the workload's throughput or recovery needs, revisit the layout before storing production data.

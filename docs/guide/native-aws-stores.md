@@ -255,20 +255,20 @@ filters, after reviewing the process filters, sinks, and sensitive-body settings
 The required CI checks run deterministic tests, generated SDK loopback fixtures, and runner
 unit tests without pulling images. The separate **Native AWS emulator contracts (advisory)**
 job runs against independent local services. It reports failures separately and is not part of
-`cargo test`. Run it locally with Docker, Node.js and the repository Rust toolchain after
+`cargo test`. Run it locally with Docker and the repository Rust toolchain after
 fetching the locked Cargo dependencies:
 
 ```sh
-node scripts/run_native_aws_integration.mjs
+scripts/test_integration.sh provider aws
 ```
 
-The Node runner starts digest-pinned DynamoDB Local, Moto and the actual AWS
+The Rust harness starts digest-pinned DynamoDB Local, Moto and the actual AWS
 AppConfig Agent in local development mode. It creates disposable resources,
 builds one CLI-generated Axum application with all three providers, and removes
 its containers, network and temporary files afterward. Missing Docker, service
 startup failures and zero executed tests are errors, not skips. Fixture
-administration uses a dependency-free Node.js helper against the published
-loopback endpoints. No Python helper or npm installation is needed.
+administration uses a test-only Rust client against the published loopback
+endpoints. No Python helper or npm installation is needed.
 
 The suite checks exact binary/config/secret bytes, per-ID namespace isolation,
 base-table Query continuation across the 1 MiB evaluation boundary, logically

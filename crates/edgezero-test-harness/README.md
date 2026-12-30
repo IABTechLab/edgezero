@@ -149,20 +149,23 @@ demo and reusable-fixture workspace, separately checks the no-CLI JSON feature g
 and compiles the actual forwarding guide example. Fetch locked dependencies first.
 The harness tests include real compiler-negative controls and static-command regressions.
 
-Remaining workflow/tooling guards are being consolidated from `scripts`. They currently
-use Node with one locked YAML-parser dependency:
+Use `scripts/test_integration.sh check --help` for the focused selectors.
+The default set also checks pins, CI gate documentation, tracked manifests, legacy APIs,
+outbound documentation and native store and Geo dependency isolation. The 32 native feature
+builds are separate: `scripts/test_integration.sh check feature-matrix`. Supply an adapter
+and target to run only that pair, e.g. `check feature-matrix spin wasm32-wasip2`.
 
-```sh
-npm ci --prefix scripts --ignore-scripts --no-audit --no-fund
-node --test scripts/ci_tooling.test.mjs
-```
-
-The workspace CI tooling step and local `scripts/run_tests.sh` install that dependency before
-running the guards. Installation failure stops verification; there is no fallback parser.
+Run `cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml`
+with Node on PATH for the hosted collector's local tests. Rust checks workflow structure,
+the nonzero sentinel guard and parity between `host-tests` and `scripts/run_tests.sh`.
+The complete local runner needs Python 3, ShellCheck, installed wasm targets and repaired
+Viceroy. It checks installed targets rather than downloading them, and leaves attested
+release download and the official Linux celld TLS run to CI.
 
 ```text
 src/                         native controller, suites and evidence validators
-src/checks/                  static dependency audits and forwarding doctest
+src/checks/                  repository contracts and feature matrices
+src/provider/                explicit multi-crate provider proofs
 fixtures/reusable-app/       shared application and provider-specific guest entrypoints
 fixtures/request-fidelity/   raw-ingress applications and observation baseline
 acceptance/                  outbound case inventory and external runbook source

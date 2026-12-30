@@ -31,7 +31,7 @@ scripts/                      # Build/deploy/test helper scripts
 ## Toolchain & Versions
 
 - **Rust**: 1.100.1 (from `.tool-versions`)
-- **Node.js**: 26.15.0 (for docs site only)
+- **Node.js**: 26.15.0 (docs, JavaScript runtimes and the harness collector test)
 - **Fastly CLI**: 17.3.0
 - **Edition**: 2024
 - **Resolver**: 2
@@ -214,7 +214,9 @@ Every PR must pass:
 The isolated integration harness has its own workspace and lockfile. Also run
 `cargo test --offline --locked --manifest-path crates/edgezero-test-harness/Cargo.toml`.
 The complete prescribed suite is `scripts/run_tests.sh`; it includes the
-adapter feature matrices, excluded demo/generated projects and harness checks.
+portable host CI steps, adapter feature matrices and demo/generated projects.
+Have Node, Python 3 and ShellCheck on PATH. Run `scripts/test_integration.sh check --help`
+for focused repository checks.
 It requires `VICEROY_BIN` to name the repaired Viceroy built per
 `patches/viceroy/README.md`; the pinned stock release cannot pass the Fastly suite.
 Runtime/hosted qualification is separate; see `crates/edgezero-test-harness/SUITES.md`.

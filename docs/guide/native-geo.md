@@ -113,9 +113,9 @@ settings and uses its declared local KV; use a managed production runner for rem
 ### Reproduce the local backend proof
 
 From the EdgeZero checkout, build the operator tool and managed listener fixture. Use the
-official celld 0.6.3 binary and a local Docker daemon with the DynamoDB Local image pinned in
-`scripts/run_geo_kv_integration.mjs` already available. The script starts disposable loopback
-services. It does not use hosted AWS or ambient AWS credentials.
+official celld 0.6.3 binary, OpenSSL and a local Docker daemon. Pull the DynamoDB Local image
+pinned in `crates/edgezero-cli/tests/support/local_aws.rs` first. The Rust test starts
+disposable loopback services. It does not use hosted AWS or ambient AWS credentials.
 
 ```sh
 cargo build --locked --manifest-path examples/geo-kv-prototype/Cargo.toml \
@@ -127,7 +127,10 @@ cargo build --locked -p edgezero-adapter-axum \
 CELLD_BIN=/absolute/path/to/official/celld \
 GEO_KV_TOOL_BIN="$PWD/examples/geo-kv-prototype/target/debug/geo-kv-prototype" \
 GEO_KV_HOST_BIN="$PWD/target/debug/edgezero-hosting-fixture" \
-node scripts/run_geo_kv_integration.mjs
+RUST_TEST_NOCAPTURE=1 scripts/run_test_nonzero.sh --ignored \
+  geo_kv_local_backends_publish_verify_and_serve \
+  cargo test --offline --locked --manifest-path examples/geo-kv-prototype/Cargo.toml \
+  --all-features --test geo_kv_integration
 ```
 
 For the production-size comparison, set `GEO_KV_CSV_DIR` to an absolute path to a permitted
