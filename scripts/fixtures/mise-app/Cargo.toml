@@ -1,4 +1,4 @@
-# Fixture app for scripts/test_mise_app.sh. The test rewrites the
+# Fixture app for the edgezero-cli mise_app test. The test rewrites the
 # edgezero-cli entry into each dependency form.
 [workspace]
 members = []
