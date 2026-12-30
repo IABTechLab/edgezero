@@ -18,6 +18,7 @@ use edgezero_core::manifest::ManifestLoader;
 use semver::Version;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
@@ -725,15 +726,23 @@ fn write_or_show(path: &Path, old: &str, new: &str, dry_run: bool) -> Result<(),
     print(&format!("updated {}", path.display()))
 }
 
-fn manifest_adapters(dir: &Path) -> Vec<String> {
-    ManifestLoader::from_path(&dir.join("edgezero.toml"))
-        .map_or_default(|loader| loader.manifest().adapters.keys().cloned().collect())
+/// The adapters in the manifest `EDGEZERO_MANIFEST` names, which must load, or
+/// in the app's `edgezero.toml`, which may be missing.
+fn manifest_adapters(dir: &Path) -> Result<Vec<String>, String> {
+    let selected = env::var_os("EDGEZERO_MANIFEST").map(PathBuf::from);
+    let explicit = selected.is_some();
+    let path = selected.unwrap_or_else(|| dir.join("edgezero.toml"));
+    match ManifestLoader::from_path(&path) {
+        Ok(loader) => Ok(loader.manifest().adapters.keys().cloned().collect()),
+        Err(err) if explicit => Err(format!("{}: {err}", path.display())),
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 fn run_sync(args: &SyncArgs) -> Result<(), String> {
     let versions_path = args.dir.join(".tool-versions");
     let current = read_text_or_empty(&versions_path)?;
-    let synced = synced_tool_versions(&current, &manifest_adapters(&args.dir));
+    let synced = synced_tool_versions(&current, &manifest_adapters(&args.dir)?);
     write_or_show(&versions_path, &current, &synced, args.dry_run)?;
     if args.rust_toolchain {
         let path = args.dir.join("rust-toolchain.toml");
@@ -1263,7 +1272,7 @@ fn run_unlink(args: &UnlinkArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::manifest_guard;
+    use crate::test_support::{EnvOverride, manifest_guard};
     use std::sync::PoisonError;
 
     #[test]
@@ -1382,6 +1391,9 @@ env = "TOKEN"
             .unwrap();
         };
         depend_on("https://example.invalid/fork/edgezero.git");
+        let _env_lock = manifest_guard()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         run_sync(&SyncArgs {
             dir: app.path().to_path_buf(),
             rust_toolchain: false,
@@ -1682,6 +1694,47 @@ serde = \"1\"
             fs::read_to_string(&cargo_path).unwrap(),
             "[workspace.dependencies]\nedgezero-cli = { git = \"https://x/edgezero\", tag = \"v1.0.0\" }\n"
         );
+    }
+
+    #[test]
+    fn sync_adds_the_tools_of_the_selected_manifests_adapters() {
+        let _env_lock = manifest_guard()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let app = tempfile::tempdir().unwrap();
+        let manifest = |adapter: &str| {
+            format!(
+                "[app]\nname = \"demo\"\n\n[adapters.{adapter}.adapter]\nmanifest = \"{adapter}.toml\"\n"
+            )
+        };
+        fs::write(app.path().join("edgezero.toml"), manifest("fastly")).unwrap();
+        let chosen = app.path().join("chosen.toml");
+        fs::write(&chosen, manifest("spin")).unwrap();
+        let versions = app.path().join(".tool-versions");
+        let sync = |selected: Option<&Path>| {
+            let _manifest = selected.map_or_else(
+                || EnvOverride::remove("EDGEZERO_MANIFEST"),
+                |path| EnvOverride::set("EDGEZERO_MANIFEST", path),
+            );
+            run_sync(&SyncArgs {
+                dir: app.path().to_path_buf(),
+                rust_toolchain: false,
+                with_mise: false,
+                dry_run: false,
+            })
+        };
+        let tools = || {
+            let synced: Vec<String> = read_tool_versions(&versions).into_keys().collect();
+            fs::remove_file(&versions).unwrap();
+            synced
+        };
+        sync(None).unwrap();
+        assert_eq!(tools(), ["fastly", "rust", "viceroy"]);
+        sync(Some(&chosen)).unwrap();
+        assert_eq!(tools(), ["rust", "spin"]);
+        let error = sync(Some(&app.path().join("typo.toml"))).unwrap_err();
+        assert!(error.contains("typo.toml"), "{error}");
+        assert!(!versions.exists(), "nothing is written");
     }
 
     #[test]
