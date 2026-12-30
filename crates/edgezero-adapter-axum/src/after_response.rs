@@ -55,10 +55,6 @@ impl AfterResponseTracker {
 /// Decrements the tracker when its task ends for any reason, including spawn failure.
 struct TrackedTask(AfterResponseTracker);
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for TrackedTask {
     fn drop(&mut self) {
         self.0
@@ -73,10 +69,6 @@ impl Drop for TrackedTask {
 /// executor first reaches the task.
 pub(crate) struct AfterResponseRelease(watch::Sender<Option<Instant>>);
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for AfterResponseRelease {
     fn drop(&mut self) {
         // `send_replace` stores the time even when no task subscribed.
@@ -161,10 +153,6 @@ mod tests {
 
     struct DropProbe(Rc<Cell<bool>>);
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for DropProbe {
         fn drop(&mut self) {
             self.0.set(true);

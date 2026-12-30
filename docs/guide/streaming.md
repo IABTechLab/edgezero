@@ -135,7 +135,9 @@ let body = client.send(request).await?.into_body();
 
 Multi-member gzip streams are decoded through every member and drained to transport EOF.
 For Brotli, the stream window is checked before decoder allocation and decoder state is charged
-against the configured policy limit.
+against the configured policy limit. Large-window Brotli (RFC 9841) is not a valid HTTP `br`
+coding, so a stream that uses it fails as `bad_gateway` with reason `Decode(Brotli)` even within
+those limits.
 
 ## Memory Considerations
 
@@ -189,6 +191,8 @@ Host transformations take precedence over source length. For Fastly host compres
 with `x-compress-hint`, Automatic framing may recompute or omit client-visible `Content-Length`.
 Any such hint also disables manual framing for declared streams; EdgeZero still validates their
 untransformed source length. It deliberately does not interpret ambiguous hint values in the guest.
+This describes manual hints. With [explicit delivery compression](./adapters/fastly.md#delivery-compression),
+the adapter removes stale source lengths before framing and weakens strong entity tags.
 Hosted compression and HTTP/1.1/HTTP/2 SDK parity remain qualification gates, not claims inferred
 from Viceroy. See the [response egress capability matrix](/guide/capabilities#response-egress-matrix).
 

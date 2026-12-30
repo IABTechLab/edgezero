@@ -98,6 +98,18 @@ mod tests {
 
     #[test]
     fn logging_expansion_excludes_runtime_parsing_and_route_generation() {
+        use proc_macro2::{TokenStream, TokenTree};
+
+        fn identifiers(expansion: TokenStream, names: &mut Vec<String>) {
+            for token in expansion {
+                match token {
+                    TokenTree::Group(group) => identifiers(group.stream(), names),
+                    TokenTree::Ident(ident) => names.push(ident.to_string()),
+                    TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+                }
+            }
+        }
+
         let args = syn::parse_str::<LoggingConfigArgs>(
             r#""tests/fixtures/logging_config_manual_routes.toml", adapter"#,
         )
@@ -109,16 +121,26 @@ mod tests {
             rendered.contains(":: core :: include_bytes !"),
             "{rendered}"
         );
+        let mut names = Vec::new();
+        identifiers(expanded, &mut names);
+        assert!(
+            names
+                .windows(2)
+                .any(|path| path == ["core", "include_bytes"])
+        );
+        assert!(!names.windows(2).any(|path| path == ["std", "fs"]));
         for forbidden in [
             "ManifestLoader",
             "from_baked_json",
             "serde_json",
-            "std :: fs",
             "build_router",
             "RouterService",
             "return",
         ] {
-            assert!(!rendered.contains(forbidden), "{forbidden}: {rendered}");
+            assert!(
+                !names.iter().any(|name| name == forbidden),
+                "unexpected reference to {forbidden}"
+            );
         }
     }
 }

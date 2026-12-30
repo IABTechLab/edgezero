@@ -317,7 +317,11 @@ mod tests {
 
     #[test]
     fn chunk_entries_handles_empty_slice() {
-        assert!(chunk_entries(&[]).unwrap().is_empty());
+        assert!(
+            chunk_entries(&[]).unwrap().is_empty(),
+            "{:?}",
+            chunk_entries(&[]).unwrap()
+        );
     }
 
     #[test]

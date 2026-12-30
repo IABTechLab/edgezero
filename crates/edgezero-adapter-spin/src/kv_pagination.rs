@@ -83,88 +83,112 @@ mod tests {
     }
 
     #[test]
-    fn empty_prefix_returns_all_sorted() {
-        let page = paginate_keys(keys(&["b", "a", "c"]), "", None, 10, 100).expect("page");
-        assert_eq!(page.keys, vec!["a", "b", "c"]);
-        assert_eq!(page.cursor, None);
-    }
-
-    #[test]
-    fn prefix_filters_then_sorts() {
-        let page = paginate_keys(
-            keys(&["user:42", "post:1", "user:1"]),
-            "user:",
-            None,
-            10,
-            100,
-        )
-        .expect("page");
-        assert_eq!(page.keys, vec!["user:1", "user:42"]);
-        assert_eq!(page.cursor, None);
-    }
-
-    #[test]
-    fn page_smaller_than_match_yields_cursor() {
-        let page = paginate_keys(keys(&["a", "b", "c", "d"]), "", None, 2, 100).expect("page");
-        assert_eq!(page.keys, vec!["a", "b"]);
-        assert_eq!(page.cursor.as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn cursor_advances_past_previous_page() {
-        let page = paginate_keys(keys(&["a", "b", "c", "d"]), "", Some("b"), 2, 100).expect("page");
-        assert_eq!(page.keys, vec!["c", "d"]);
-        assert_eq!(page.cursor, None);
-    }
-
-    #[test]
-    fn final_page_returns_no_cursor() {
-        let page = paginate_keys(keys(&["a", "b"]), "", None, 10, 100).expect("page");
-        assert_eq!(page.keys, vec!["a", "b"]);
-        assert_eq!(page.cursor, None);
-    }
-
-    #[test]
-    fn cap_exceeded_returns_limit_exceeded() {
-        let err = paginate_keys(keys(&["a", "b", "c", "d"]), "", None, 10, 2)
-            .expect_err("expected LimitExceeded");
-        if let KvError::LimitExceeded { message } = err {
-            assert!(message.contains("max_list_keys=2"));
-            assert!(message.contains("4 keys"));
-        } else {
-            panic!("expected LimitExceeded, got {err:?}");
+    fn paginates_sorted_matching_keys() {
+        for (case, input, prefix, cursor, limit, cap, expected, next) in [
+            (
+                "empty prefix",
+                &["b", "a", "c"][..],
+                "",
+                None,
+                10,
+                100,
+                &["a", "b", "c"][..],
+                None,
+            ),
+            (
+                "prefix filter",
+                &["user:42", "post:1", "user:1"][..],
+                "user:",
+                None,
+                10,
+                100,
+                &["user:1", "user:42"][..],
+                None,
+            ),
+            (
+                "first page",
+                &["a", "b", "c", "d"][..],
+                "",
+                None,
+                2,
+                100,
+                &["a", "b"][..],
+                Some("b"),
+            ),
+            (
+                "resumed page",
+                &["a", "b", "c", "d"][..],
+                "",
+                Some("b"),
+                2,
+                100,
+                &["c", "d"][..],
+                None,
+            ),
+            (
+                "last page below limit",
+                &["a", "b"][..],
+                "",
+                None,
+                10,
+                100,
+                &["a", "b"][..],
+                None,
+            ),
+            (
+                "zero disables cap",
+                &["a", "b", "c"][..],
+                "",
+                None,
+                10,
+                0,
+                &["a", "b", "c"][..],
+                None,
+            ),
+            (
+                "cap counts only matching keys",
+                &["user:1", "post:1", "post:2"][..],
+                "post:",
+                None,
+                10,
+                2,
+                &["post:1", "post:2"][..],
+                None,
+            ),
+            (
+                "cursor beyond end",
+                &["a", "b"][..],
+                "",
+                Some("zzz"),
+                10,
+                100,
+                &[][..],
+                None,
+            ),
+        ] {
+            let page = paginate_keys(keys(input), prefix, cursor, limit, cap).expect(case);
+            assert_eq!(page.keys, expected, "{case}: keys");
+            assert_eq!(page.cursor.as_deref(), next, "{case}: cursor");
         }
     }
 
     #[test]
-    fn cap_zero_disables_check() {
-        let page = paginate_keys(keys(&["a", "b", "c"]), "", None, 10, 0).expect("page");
-        assert_eq!(page.keys, vec!["a", "b", "c"]);
-    }
-
-    #[test]
-    fn cap_applies_after_prefix_filter() {
-        // 3 matching keys, cap=2 → exceeded
-        let err = paginate_keys(
-            keys(&["user:1", "user:2", "user:3", "post:99"]),
-            "user:",
-            None,
-            10,
-            2,
-        )
-        .expect_err("expected LimitExceeded");
-        assert!(matches!(err, KvError::LimitExceeded { .. }));
-
-        // Same data, prefix that matches only 1 → under cap
-        let page = paginate_keys(keys(&["user:1", "post:1", "post:2"]), "post:", None, 10, 2)
-            .expect("page");
-        assert_eq!(page.keys, vec!["post:1", "post:2"]);
-    }
-
-    #[test]
-    fn cursor_past_last_key_yields_empty_page() {
-        let page = paginate_keys(keys(&["a", "b"]), "", Some("zzz"), 10, 100).expect("page");
-        assert!(page.keys.is_empty());
-        assert_eq!(page.cursor, None);
+    fn cap_exceeded_returns_limit_exceeded() {
+        for (case, input, prefix, count) in [
+            ("all keys", &["a", "b", "c", "d"][..], "", "4 keys"),
+            (
+                "matching keys",
+                &["user:1", "user:2", "user:3", "post:99"][..],
+                "user:",
+                "3 keys",
+            ),
+        ] {
+            let err = paginate_keys(keys(input), prefix, None, 10, 2).expect_err(case);
+            let KvError::LimitExceeded { message } = err else {
+                panic!("{case}: {err:?}");
+            };
+            assert!(message.contains("max_list_keys=2"), "{case}: {message}");
+            assert!(message.contains(count), "{case}: {message}");
+        }
     }
 }

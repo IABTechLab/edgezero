@@ -23,7 +23,7 @@ uploads artifacts, while Rust owns the test phases and persisted-evidence checks
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Axum       | Guarded native contracts/TCP tests, fixture compilation, redirect wire acceptance                                                                                |
 | Fastly     | Native preflight, SDK contracts, runtime unit tests, feature matrix, ingress, guarded fixture tests, lifecycle smoke, client progress, redirect wire acceptance  |
-| Cloudflare | Native preflight, guest-shim tests, SDK contracts, browser ingress, runtime unit tests, feature matrix, real-runtime ingress, fixture compilation                |
+| Cloudflare | Native preflight, guest-shim tests, SDK contracts, browser ingress, runtime unit tests, feature matrix, real-runtime ingress, fixture compilation, SQLite DO records |
 | Spin       | Pinned tools, feature matrix, native contracts, SDK/private-boundary tests, shared guest scenarios, async CLI component, actual HTTP wire/policy matrix, ingress |
 
 Cloudflare's full outbound wire suite remains a focused, separately executable acceptance
@@ -33,8 +33,8 @@ Neither passing a local runtime suite nor green CI establishes hosted qualificat
 
 Fastly CI selects the tracked [Viceroy repair](../../patches/viceroy/README.md) explicitly
 through `VICEROY_BIN` and the WASIp1 Cargo runner. It requires the repair's actual SDK timeout
-setter/getter readback as well as bounded body readiness; stock Viceroy 0.21.0 has the same
-version text but lacks those hostcalls. Keep the SDK assertions and verify the selected binary,
+setter/getter readback as well as bounded body readiness; stock Viceroy 0.23.0 has the same
+version text, but its timeout getters report `NotAvailable`. Keep the SDK assertions and verify the selected binary,
 rather than substituting helper-setting readback or treating stock-runtime failure as a pass.
 
 Fastly's existing wire and lifetime commands execute the single-request qualification binary,

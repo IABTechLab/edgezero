@@ -10,7 +10,7 @@ use edgezero_adapter::registry::{ProvisionOutcome, ProvisionStores};
 /// Local-mode `provision` arm.
 ///
 /// Axum's baseline `axum.toml` is written by
-/// `Adapter::synthesise_baseline_manifest` (see `cli/mod.rs`); the
+/// `Adapter::synthesise_baseline_manifest` (see `cli.rs`); the
 /// merge path here doesn't touch the manifest because Axum has no
 /// per-machine identifiers to weave in on re-provision. Once
 /// synthesised, operator edits (custom host / port / `crate_dir`)
@@ -372,7 +372,7 @@ mod tests {
             "cloud mode must NOT auto-create .edgezero/"
         );
         assert!(
-            !outcome.status_lines.is_empty(),
+            !outcome.status_lines().is_empty(),
             "cloud arm still emits informational status lines"
         );
     }
@@ -688,7 +688,7 @@ mod tests {
 
         let after = fs::read_to_string(&env_path).unwrap();
         assert_eq!(after, operator, "operator bytes must survive unchanged");
-        let diagnostics = outcome.status_lines.join("\n");
+        let diagnostics = outcome.status_lines().join("\n");
         for expected in [
             "preserv",
             "APP_CONFIG__NAME",

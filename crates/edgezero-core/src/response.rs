@@ -114,52 +114,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_with_body_sets_length_and_type() {
-        let response = response_with_body(StatusCode::OK, Body::from("hello")).expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let headers = response.headers();
-        assert_eq!(
-            headers
-                .get(CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .unwrap(),
-            "5"
-        );
-        assert_eq!(
-            headers
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap(),
-            "text/plain; charset=utf-8"
-        );
+    fn response_with_body_sets_length_for_nonempty_bodies() {
+        for (case, body, length) in [
+            ("buffered text", Body::from("hello"), Some("5")),
+            ("empty body", Body::empty(), None),
+        ] {
+            let response = response_with_body(StatusCode::OK, body).expect(case);
+            assert_eq!(response.status(), StatusCode::OK, "{case}: status");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok()),
+                length,
+                "{case}: length"
+            );
+            if length.is_some() {
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("text/plain; charset=utf-8"),
+                    "{case}: content type"
+                );
+            }
+        }
     }
 
     #[test]
-    fn empty_body_does_not_set_length() {
-        let response = response_with_body(StatusCode::OK, Body::empty()).expect("response");
-        assert!(response.headers().get(CONTENT_LENGTH).is_none());
-    }
-
-    #[test]
-    fn text_wrapper_builds_response() {
-        let response = Text::new("hello").into_response().expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.body().as_bytes().expect("buffered"), b"hello");
-    }
-
-    #[test]
-    fn unit_type_sets_no_content() {
-        let response = ().into_response().expect("response");
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(response.body().as_bytes().expect("buffered").is_empty());
-    }
-
-    #[test]
-    fn status_code_tuple_overrides_status() {
-        let response = (StatusCode::CREATED, "created")
-            .into_response()
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::CREATED);
-        assert_eq!(response.body().as_bytes().expect("buffered"), b"created");
+    fn response_wrappers_preserve_status_and_body() {
+        for (case, result, status, body) in [
+            (
+                "text wrapper",
+                Text::new("hello").into_response(),
+                StatusCode::OK,
+                b"hello".as_slice(),
+            ),
+            (
+                "unit",
+                ().into_response(),
+                StatusCode::NO_CONTENT,
+                b"".as_slice(),
+            ),
+            (
+                "status tuple",
+                (StatusCode::CREATED, "created").into_response(),
+                StatusCode::CREATED,
+                b"created".as_slice(),
+            ),
+        ] {
+            let response = result.expect(case);
+            assert_eq!(response.status(), status, "{case}: status");
+            assert_eq!(response.body().as_bytes(), Some(body), "{case}: body bytes");
+        }
     }
 }

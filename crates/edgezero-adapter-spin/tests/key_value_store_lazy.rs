@@ -104,8 +104,8 @@ mod tests {
         assert_eq!(key_value::OPENS.get(), 2);
     }
 
-    #[test]
-    fn declared_kv_open_failure_retains_binding_and_recovers() {
+    #[tokio::test]
+    async fn declared_kv_open_failure_retains_binding_and_recovers() {
         for (mode, expected) in [
             (1, KvStoreOpenFailure::MissingBinding),
             (2, KvStoreOpenFailure::InvalidConfiguration),
@@ -115,7 +115,7 @@ mod tests {
             key_value::MODE.set(mode);
             let store = SpinKvStore::declared("failed", "provider-name-token".to_owned(), 100);
             let before = key_value::OPENS.get();
-            let failures = block_on(async {
+            let failures = {
                 vec![
                     store.get_bytes("key").await.err(),
                     store.exists("key").await.err(),
@@ -127,7 +127,7 @@ mod tests {
                     store.delete("key").await.err(),
                     store.list_keys_page("", None, 1).await.err(),
                 ]
-            });
+            };
             for failure in failures {
                 let error = failure.expect("declared open failure");
                 assert!(matches!(error, KvError::OpenFailed { reason } if reason == expected));
@@ -138,14 +138,16 @@ mod tests {
         key_value::MODE.set(0);
         let restored = SpinKvStore::declared("failed", "provider-name-token".to_owned(), 100);
         assert_eq!(
-            block_on(restored.get_bytes("key")).unwrap(),
+            restored.get_bytes("key").await.unwrap(),
             Some(Bytes::from_static(b"value"))
         );
         assert!(matches!(
-            block_on(restored.put_bytes_with_ttl("key", Bytes::new(), Duration::from_secs(60))),
+            restored
+                .put_bytes_with_ttl("key", Bytes::new(), Duration::from_secs(60))
+                .await,
             Err(KvError::Unsupported { .. })
         ));
-        let _store = block_on(SpinKvStore::open("physical")).expect("explicit open");
+        let _store = SpinKvStore::open("physical").await.expect("explicit open");
     }
 
     #[test]

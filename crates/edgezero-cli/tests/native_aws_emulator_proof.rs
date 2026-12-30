@@ -2,6 +2,10 @@
 //! services. This test uses one real scaffold and one generated build with all three providers.
 //! Run with `node scripts/run_native_aws_integration.mjs`.
 //! No AWS SDK dependency is added to the CLI or to the temporary application.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -184,10 +188,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Process {
         fn drop(&mut self) {
             let _killed = self.child.kill();

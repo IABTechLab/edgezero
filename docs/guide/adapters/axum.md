@@ -201,7 +201,9 @@ portable 8 MiB fallback. Explicit JSON caps take the minimum of the caller cap a
 regardless of Content-Type. Generic buffered helpers clamp their caller cap only when the original
 ingress media type is `application/json` or `application/*+json`. For classification, the adapter
 uses the first Content-Type field value. A missing or malformed value does not classify the body as
-JSON or cause the adapter to reject it. Ordinary Form retains its 1 MiB caller cap, which the
+JSON or cause the adapter to reject it. The `Json`, `ValidatedJson` and `ValidatedJsonWithin`
+extractors do reject any request without a JSON Content-Type, with HTTP 415; see
+[Content-Type](../handlers.md#content-type). Ordinary Form retains its 1 MiB caller cap, which the
 native ceiling can lower on JSON ingress.
 
 Header and extension edits do not change policy, and rebuilding a request with the original
@@ -286,7 +288,7 @@ scheduled: blocking application code can delay all work on the connection execut
 
 ### Wire Limits And Parser Storage
 
-Let `H = max_raw_head_bytes()` and `N = max_header_count()`. The pinned Hyper 1.12.0 parser
+Let `H = max_raw_head_bytes()` and `N = max_header_count()`. The pinned Hyper 1.13.1 parser
 rejects a complete raw head above `H` bytes or above `N` field lines **before** constructing an
 admitted request. The byte budget includes the entire request line, field names, colons,
 whitespace, line endings, and the final empty line. Duplicate field lines count separately.
@@ -298,8 +300,7 @@ syntax may receive a bounded 400 response. Expiry or disconnect can prevent resp
 Application admission and rendering hooks do not run for raw parser rejections.
 
 `parser_buffer_bytes()` is Hyper's logical threshold `H`, **not** a hard allocation ceiling.
-The receive scratch audit pins Hyper 1.12.0, bytes 1.12.1, http 1.4.2, and Rust 1.95.0
-(not yet repeated on the workspace's Rust 1.98.1):
+The receive scratch audit pins Hyper 1.13.1, bytes 1.12.2, http 1.6.0, and Rust 1.100.1:
 
 - `parser_read_allocation_bytes()` reports the conservative requested-capacity bound `R = 4H`
   for each receive backing allocation. Adaptive reads expose spare capacity and shared-buffer
@@ -316,8 +317,10 @@ The receive scratch audit pins Hyper 1.12.0, bytes 1.12.1, http 1.4.2, and Rust 
   charge covering both ordinary and adversarial collision-driven growth, duplicate-value storage,
   and capacity retained across clear/reuse. For `P = max(100, N) + 1`, raw index capacity is bounded
   by the largest power of two at most `10P`, bucket capacity by three quarters of that number,
-  and duplicate capacity by `next_power_of_two(max(4, P - 1))`. The getter uses public header-type
-  sizes plus conservative machine-word padding for private map nodes. Charge up to `1.5M` for
+  and duplicate capacity by `next_power_of_two(max(4, P - 1))`. http 1.6 moves the duplicate list
+  and adaptive hash state into one lazily boxed node, charged once per map as
+  `size_of::<RandomState>()` plus eight machine words. The getter uses public header-type sizes
+  plus conservative machine-word padding for private map nodes. Charge up to `1.5M` for
   one map's reallocating peak, or `3.5M` for overlapping request, response/cache, and trailer maps.
   An application-retained request map or admission's temporary header clone is an additional
   owner, not included in those three maps.
@@ -452,6 +455,11 @@ HTTP/1 executor, so portable non-`Send` streams remain lazy and are polled under
 The connection supervisor enforces the absolute response-write deadline, but frame acceptance is
 not proof of socket or client receipt; response-egress capabilities therefore remain BestEffort.
 See [Capabilities](/guide/capabilities).
+
+An upstream response that carries both `Transfer-Encoding` and `Content-Length` is accepted, and
+its body decodes by the transfer coding. Hyper's client drops `Content-Length` when
+`Transfer-Encoding` is present (RFC 9112 §6.3), so core's ambiguous-framing check, a 502 with
+reason `Protocol`, never sees both fields on Axum. Earlier releases rejected such responses.
 
 For streamed responses with `Content-Length`, Axum retains only the final chunk until source EOF
 validates, because Hyper stops polling once the declared length is satisfied. A bad tail is not
@@ -601,6 +609,11 @@ The database file grows over time and does not shrink after deletions. To reclai
 space, delete the file in `.edgezero/`; the data is lost. See [KV Storage](/guide/kv)
 for the portable API.
 
+The store uses redb 5. A file that holds [KV records](/guide/kv-records) written by an
+earlier EdgeZero release (redb 4) fails to open, and startup reports
+`file format upgrade required`; delete the file to start empty. Plain KV values in such a
+file still open.
+
 ## Native store providers
 
 The portable manifest still declares logical IDs and defaults only. Select a provider per
@@ -718,8 +731,7 @@ For wire cap `W`, staging reserves `5 * max(W, 32)` bytes: input growth, escaped
 decoder growth (including old/new allocation overlap), and temporary decoded key/value
 strings. A separate 4096-byte read buffer lives on the stack. The startup limit must
 cover staging; every index/payload reservation also checks residency plus staging.
-This decoder allowance is audited against pinned `serde_json 1.0.150` and Rust 1.95.0
-(not yet repeated on the workspace's Rust 1.98.1);
+This decoder allowance is audited against pinned `serde_json 1.0.157` and Rust 1.100.1;
 changing those allocation implementations requires repeating the audit.
 
 The sorted snapshot index reserves `MAX_ENTRIES * size_of::<(String, ConfigValue)>()`
@@ -764,7 +776,7 @@ and its dependencies can still emit sensitive fields at `DEBUG` or `TRACE`. See
 Build and deploy as a standard container:
 
 ```dockerfile
-FROM rust:1.98.1-bookworm as builder
+FROM rust:1.100.1-bookworm as builder
 WORKDIR /app
 COPY . .
 RUN cargo build -p my-app-adapter-axum --release
@@ -903,11 +915,18 @@ EDGEZERO__ADAPTER__JA4_HEADER=x-ja4
 EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.0.2.7
 ```
 
-Both variables must be set together. Entries are CIDRs or bare IPs; startup
-fails on an invalid entry, an empty list or a `/0` network. IPv4-mapped IPv6
-peers and entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as
-`192.0.2.7`; an IPv6 entry covering every mapped address, such as
-`::ffff:0:0/96` or `::/64`, is rejected like `/0`.
+Both variables must be set together. Use a comma-separated list of CIDRs or bare
+IPs. Startup fails if the list exceeds 256 entries (including duplicates) or
+16 KiB (including commas and whitespace). Only spaces and horizontal tabs are
+allowed around entries. Other ASCII control characters, invalid entries and
+empty entries (including a trailing comma) are errors. The error identifies the
+JA4 proxy list without printing the offending entry.
+
+Startup rejects any `/0` network and lists that cover all of IPv4, such as
+`0.0.0.0/1,128.0.0.0/1`. IPv4-mapped IPv6 peers and
+entries match as IPv4, so `::ffff:192.0.2.7` trusts the same peer as `192.0.2.7`.
+An IPv6 entry covering every mapped address, such as `::ffff:0:0/96` or `::/64`,
+is rejected like `/0`.
 
 | Request                                          | `ctx.ja4()`                                      |
 | ------------------------------------------------ | ------------------------------------------------ |
@@ -951,8 +970,9 @@ they like, so its requests pass the peer check. Use
 [protected CloudFront JA4](#ja4-from-protected-cloudfront) instead.
 :::
 
-In code, build the setting with `TrustedJa4Header::parse(header, cidrs)` and
-pass it to `AxumDevServer::with_trusted_ja4_header`.
+In code, use `TrustedJa4Header::parse(header, cidrs)?` for a string or
+`TrustedJa4Header::new(header, networks)?` for a `HeaderName` and a `Vec<IpNet>`.
+Both validate the allowlist before you pass it to `AxumDevServer::with_trusted_ja4_header`.
 
 The header cannot be `Forwarded` or an `X-Forwarded-*` name. The listener
 removes those before it reads JA4, so startup fails on one, from the variables

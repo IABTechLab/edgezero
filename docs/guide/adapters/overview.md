@@ -199,14 +199,16 @@ Adapters that fulfil these steps can be dropped into the EdgeZero CLI without re
 
 ### Store Capabilities
 
-`single_store_kinds` lists the kinds that allow only one declared id; `merged_id_kinds`
-lists the kinds that share one underlying platform resource, so declaring the same
-logical id under both is a collision that `config validate` rejects.
+`single_store_kinds` lists the kinds that allow only one declared id. `merged_id_kinds`
+lists the kinds that share one underlying platform resource: `config validate` rejects
+two stores of those kinds that use the same logical id or resolve to the same platform
+name. On Cloudflare that covers only `config`, because application KV uses Durable
+Objects, so one id can be declared under both `kv` and `config`.
 
 | Adapter    | Single-store kinds | Merged kinds   | Config GC | Staging lifecycle |
 | ---------- | ------------------ | -------------- | --------- | ----------------- |
 | Fastly     | none               | none           | Yes       | Yes               |
-| Cloudflare | `secrets`          | `kv`, `config` | No        | No                |
+| Cloudflare | `secrets`          | `config`       | No        | No                |
 | Spin       | `secrets`          | `kv`, `config` | No        | No                |
 | Axum       | none               | none           | No        | No                |
 
@@ -266,7 +268,9 @@ The table records the historical observations imported from main
 `crates/edgezero-test-harness/fixtures/request-fidelity/observations.json`;
 `./scripts/test_integration.sh --adapter all --suite ingress-fidelity` compares against those expectations
 exactly. The versions below identify that historical record, not a run of the
-merged candidate. Rerun the probes after integration and record the actual
+merged candidate. Three Cloudflare entries (absolute-form target, duplicate and conflicting
+`Content-Length`) were re-observed on `worker` 0.9.0 / workerd 1.20261207.1 when Wrangler
+moved to 4.172.1; workerd now answers 200, 200 and 400 where 1.20260415.1 answered 500. Rerun the probes after integration and record the actual
 dependency sources and runtime identities before citing new evidence. Neither
 the historical record nor a local regression run establishes production-edge
 behavior.

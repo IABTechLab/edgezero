@@ -1,5 +1,9 @@
 //! Subprocess probes keep application logger installation isolated from the test runner.
 #![cfg(all(feature = "cli", feature = "demo-example"))]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(test)]
 #[path = "support/fallback_tcp.rs"]

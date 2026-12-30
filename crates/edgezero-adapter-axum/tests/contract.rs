@@ -443,6 +443,51 @@ async fn collected_begin_stream_stays_live() {
 }
 
 #[tokio::test]
+async fn transfer_encoding_beside_content_length_decodes_by_transfer_coding() {
+    let executor_owner = AxumOutboundExecutor::new();
+    let executor_handle = executor_owner.handle();
+    let client = HttpClient::with_client(
+        AxumOutboundClient::try_new(executor_handle.clone()).expect("client"),
+    );
+    for framing in [
+        "Content-Length: 5\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: chunked\r\nContent-Length: 100000",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("origin");
+        let target = format!("http://{}/", listener.local_addr().expect("address"));
+        let reply = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("connection");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 8192, "bounded fixture head");
+                head.push(socket.read_u8().await.expect("request head"));
+            }
+            socket.write_all(reply.as_bytes()).await.expect("reply");
+        });
+        let response = client
+            .send(
+                OutboundRequest::get(&target)
+                    .expect("request")
+                    .timeout(Duration::from_secs(5)),
+            )
+            .await
+            .expect("hyper drops Content-Length before core normalization");
+        assert_eq!(response.status(), StatusCode::OK, "{framing}");
+        assert!(
+            response.headers().get(CONTENT_LENGTH).is_none(),
+            "{framing}"
+        );
+        assert_eq!(
+            response.into_bytes_bounded(16).await.expect("body"),
+            "hello",
+            "{framing}"
+        );
+        server.await.expect("origin");
+    }
+}
+
+#[tokio::test]
 async fn configured_connect_timeout_reuses_shared_keep_alive_transport() {
     let executor_owner = AxumOutboundExecutor::new();
     let executor_handle = executor_owner.handle();

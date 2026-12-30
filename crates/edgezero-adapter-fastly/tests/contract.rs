@@ -66,6 +66,7 @@ mod tests {
     use edgezero_core::time::{Deadline, MonotonicClock, MonotonicInstant};
     use fastly::Request as FastlyRequest;
     use fastly::http::Method as FastlyMethod;
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::{executor::block_on, stream};
     use futures_util::future::LocalBoxFuture;
 
@@ -271,6 +272,38 @@ mod tests {
         req
     }
 
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn approved_config_diagnostics_stay_private_after_conversion() {
+        use edgezero_core::config_diagnostics::contract_fixture::{self, CANARY, EXPLANATION};
+
+        #[edgezero_core::action]
+        async fn refused() -> Result<Response, EdgeError> {
+            Err(contract_fixture::extraction_error()
+                .await
+                .expect("extraction failure"))
+        }
+
+        let error = block_on(contract_fixture::extraction_error()).expect("extraction failure");
+        assert_eq!(error.validation_diagnostics().len(), 1);
+        assert!(error.operator_message().contains(EXPLANATION));
+        let app = App::new(RouterService::builder().get("/config", refused).build());
+        let req = fastly_request(FastlyMethod::GET, "/config", None);
+        let response = complete_envelope(
+            FastlyService::new(&app)
+                .capture_egress_for_test(req)
+                .expect("egress envelope"),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "60");
+        let bytes = block_on(response.into_body().into_bytes_bounded(4096)).expect("body");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("config_out_of_date"));
+        for hidden in [CANARY, EXPLANATION, "implementation_unavailable"] {
+            assert!(!body.contains(hidden));
+        }
+    }
+
     #[test]
     fn into_core_request_preserves_method_uri_headers_body_and_context() {
         let req = fastly_request(FastlyMethod::POST, "/mirror?foo=bar", Some(b"payload"));
@@ -296,6 +329,78 @@ mod tests {
         let body =
             block_on(core_request.into_body().into_bytes_bounded(1024)).expect("request body");
         assert_eq!(body.as_ref(), b"payload");
+    }
+
+    #[test]
+    fn delivery_compression_reaches_the_handler_after_request_preparation() {
+        use edgezero_core::delivery_compression::{
+            DeliveryCompressionIntent, DeliveryCompressionSupport,
+        };
+
+        #[edgezero_core::action]
+        async fn deliver(ctx: RequestContext) -> Result<Response, EdgeError> {
+            let support = DeliveryCompressionSupport::from_extensions(ctx.extensions());
+            assert_eq!(support, DeliveryCompressionSupport::GzipBrotli);
+            let mut response = Response::new(Body::from("identity"));
+            support.mark_identity_response(&mut response)?;
+            Ok(response)
+        }
+
+        let app = App::new(RouterService::builder().get("/delivery", deliver).build());
+        let delivered = run_request_with_registries_and_hooks_for_test(
+            &app,
+            StoresMetadata::default(),
+            fastly_request(FastlyMethod::GET, "/delivery", None),
+            |_raw, extensions| {
+                extensions.insert(DeliveryCompressionSupport::Unavailable);
+            },
+            |response| {
+                assert!(
+                    response
+                        .extensions()
+                        .get::<DeliveryCompressionIntent>()
+                        .is_some()
+                );
+                assert!(!response.headers().contains_key("x-compress-hint"));
+            },
+            |envelope| {
+                let (response, report) = complete_envelope_with_report(envelope);
+                assert_eq!(response.body().as_bytes(), Some(b"identity".as_slice()));
+                response_delivery(FastlyResponseCommitState::Committed, report, Ok(()))
+            },
+        );
+        assert!(matches!(delivered, FastlyRequestDelivery::Routed { .. }));
+    }
+
+    #[test]
+    fn delivery_compression_custom_sender_finalizes_before_parts_without_polling() {
+        use edgezero_adapter_fastly::delivery_compression::finalize_response;
+        use edgezero_core::delivery_compression::DeliveryCompressionSupport;
+
+        let request =
+            into_core_request(fastly_request(FastlyMethod::GET, "/delivery", None)).unwrap();
+        let support = DeliveryCompressionSupport::from_request(&request);
+        let mut response = Response::new(Body::stream(stream::poll_fn(|_| {
+            panic!("custom sender must own the first poll")
+        })));
+        support.mark_identity_response(&mut response).unwrap();
+        for (name, value) in [
+            ("content-encoding", "gzip"),
+            ("content-length", "9999"),
+            ("cache-control", "private, no-store"),
+            ("etag", "\"late\""),
+        ] {
+            response.headers_mut().insert(name, value.parse().unwrap());
+        }
+        finalize_response(&mut response);
+        let (parts, body) = response.into_parts();
+        assert!(body.is_stream());
+        assert_eq!(parts.headers["x-compress-hint"], "on");
+        assert_eq!(parts.headers["etag"], "W/\"late\"");
+        assert_eq!(parts.headers["cache-control"], "private, no-store");
+        assert_eq!(parts.headers["vary"], "Accept-Encoding");
+        assert!(!parts.headers.contains_key("content-length"));
+        assert!(!parts.headers.contains_key("content-encoding"));
     }
 
     #[test]
@@ -515,7 +620,6 @@ mod tests {
 
         struct CallbackResource(Arc<AtomicUsize>);
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for CallbackResource {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -913,10 +1017,6 @@ mod tests {
     ) -> RouterService {
         struct TaskDropProbe(Arc<AtomicUsize>);
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for TaskDropProbe {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -1257,10 +1357,6 @@ mod tests {
 
         struct DropSignal(Arc<AtomicUsize>);
 
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-        )]
         impl Drop for DropSignal {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -2145,6 +2241,15 @@ mod outbound_contract_tests {
     use std::time::Duration;
 
     #[test]
+    fn public_destination_is_rejected_in_preflight() {
+        let request = edgezero_core::OutboundRequest::get("https://example.com/resource")
+            .expect("request")
+            .require_public_destination();
+        let error = validate_batch_request_for_test(&request).expect_err("unsupported");
+        assert_eq!(error.kind(), "not_implemented");
+    }
+
+    #[test]
     fn image_optimizer_batch_rejection_precedes_other_preflight() {
         let request = OutboundRequest::get("https://example.com/image")
             .unwrap()
@@ -2211,6 +2316,7 @@ mod outbound_contract_tests {
         use edgezero_core::HttpClient;
         use edgezero_core::error::EdgeError;
         use edgezero_core::time::Deadline;
+        // Exercise provider preflight without a Tokio runtime.
         use futures::executor::block_on;
 
         use super::*;
@@ -2320,3 +2426,27 @@ mod outbound_contract_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(all(feature = "fastly", target_arch = "wasm32"))]
+mod timing_tests {
+    #[test]
+    fn request_timing_clock_handle_and_attachment_work_on_runtime() {
+        super::request_timing_tests::clock_handle_and_attachment_work_on_runtime();
+    }
+
+    #[test]
+    fn request_timing_clock_advances_in_viceroy_harness() {
+        use std::time::{Duration, SystemTime};
+
+        let deadline = SystemTime::now() + Duration::from_secs(2);
+        super::request_timing_tests::clock_advances_on_local_runtime(|| {
+            SystemTime::now() >= deadline
+        });
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "fastly", target_arch = "wasm32"))]
+#[path = "../../edgezero-core/tests/support/request_timing.rs"]
+mod request_timing_tests;

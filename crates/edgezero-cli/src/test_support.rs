@@ -20,7 +20,7 @@
 
 use edgezero_adapter::local::{AdapterLocalContext, AdapterLocalLayout, LocalArtifactKind};
 use edgezero_adapter::registry::{
-    Adapter, AdapterAction, AdapterDeployedState, AdapterExecContext, ProvisionMode,
+    ActionOutcome, Adapter, AdapterAction, AdapterDeployedState, AdapterExecContext, ProvisionMode,
     ProvisionOutcome, ProvisionStores,
 };
 use std::path::Path;
@@ -180,8 +180,8 @@ impl Adapter for LayoutTestAdapter {
         _action: AdapterAction,
         _args: &[String],
         _ctx: &AdapterExecContext<'_>,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<ActionOutcome, String> {
+        Ok(ActionOutcome::Empty)
     }
 }
 

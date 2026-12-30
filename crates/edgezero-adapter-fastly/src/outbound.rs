@@ -1887,6 +1887,7 @@ mod fastly_impl {
         use edgezero_core::time::{Deadline, dispatch_budget};
         use edgezero_core::{ContentEncoding, PassthroughReason, classify_content_encoding};
         use flate2::{Compression, write::GzEncoder};
+        // Exercise the Fastly callback path without a Tokio runtime.
         use futures::executor::block_on;
         use futures_util::future::pending;
         use futures_util::stream;
@@ -2045,7 +2046,6 @@ mod fastly_impl {
 
         struct NativeEncodedLease;
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for NativeEncodedLease {
             fn drop(&mut self) {
                 NATIVE_ENCODED_OUTSTANDING.set(
@@ -2267,7 +2267,6 @@ mod fastly_impl {
             }
         }
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for NativeSdkTrace {
             fn drop(&mut self) {
                 NATIVE_SDK_OBSERVER.with(|observer| {
@@ -4832,16 +4831,6 @@ mod fastly_impl {
         }
 
         #[test]
-        fn constant_clock_can_be_sampled_without_exhaustion() {
-            let now = MonotonicInstant::now();
-            let clock = constant_clock(now);
-
-            assert_eq!(clock.now(), now);
-            assert_eq!(clock.now(), now);
-            assert_eq!(clock.now(), now);
-        }
-
-        #[test]
         fn native_body_read_rejects_expiry_before_payload_read() {
             let start = MonotonicInstant::now();
             let budget = clock_budget(start, Duration::from_millis(10));
@@ -5462,7 +5451,7 @@ mod fastly_impl {
                     ..
                 })
             ));
-            assert!(observed.writes.is_empty());
+            assert!(observed.writes.is_empty(), "{:?}", observed.writes);
             assert_eq!(observed.finishes, 0);
             assert_eq!(observed.waits, 0);
         }
@@ -6176,7 +6165,6 @@ mod fastly_impl {
             use std::task::{Context, Waker};
 
             struct TimerOwner(Arc<AtomicUsize>);
-            #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
             impl Drop for TimerOwner {
                 fn drop(&mut self) {
                     self.0.fetch_add(1, Ordering::SeqCst);
@@ -6396,7 +6384,7 @@ mod fastly_impl {
                 trace.entered + Duration::from_millis(100)
             );
             let (pairs, remainder) = events.as_chunks::<2>();
-            assert!(remainder.is_empty());
+            assert!(remainder.is_empty(), "{remainder:?}");
             for [registration, send] in pairs {
                 assert_eq!(registration.0, "register");
                 assert_eq!(*send, ("send", registration.1.clone()));
@@ -7159,6 +7147,11 @@ fn validate_supported_options(
     request: &OutboundRequest,
     mode: OutboundSendMode,
 ) -> Result<(), EdgeError> {
+    if request.requires_public_destination() {
+        return Err(EdgeError::not_implemented(
+            "outbound public destinations are not supported by fastly",
+        ));
+    }
     if let Some(name) = request.client_identity_name()
         && (request.image_optimizer_options().is_some()
             || matches!(
@@ -7205,6 +7198,7 @@ mod send_failure_policy_tests {
         OutboundBatch, OutboundBatchDriverEvent, OutboundBatchTermination, OutboundCollectedSlot,
         OutboundSlotResult,
     };
+    // Exercise Fastly send failure handling without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::stream;
 
@@ -7308,7 +7302,6 @@ mod send_failure_policy_tests {
         use std::sync::{Arc, Mutex};
 
         struct Reply(Arc<AtomicU64>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for Reply {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -7474,10 +7467,6 @@ mod send_failure_policy_tests {
         use std::sync::{Arc, Mutex};
 
         struct Release(Arc<AtomicU64>);
-        #[expect(
-            clippy::missing_trait_methods,
-            reason = "Drop::pin_drop is unstable and conflicts with drop"
-        )]
         impl Drop for Release {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);

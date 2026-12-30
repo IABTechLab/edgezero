@@ -18,6 +18,9 @@ const fastlyBodylessSentinel =
 // Exact interrupted test record from run 41004602092, job 123896528448.
 const viceroyDiagnostic =
   "2026-10-30T04:54:37.540446Z ERROR Backend connection error for 'ez_b31v1_b9a7c76e3ec6916758e259f8dc3e932c30f858c644a3c8cef480baa258e2606b' (http://127.0.0.1:9/): error trying to connect: tcp connect error: Connection refused (os error 111)";
+// Viceroy 0.23.0 records the same error as a structured field with its source chain.
+const structuredViceroyDiagnostic =
+  "2026-12-10T07:23:29.794789Z ERROR error=Backend connection error for 'ez_b31v2_7cefadba27333d076560e624fd26c21faad3cdcf660d7284c1bb8295bacef323' (http://127.0.0.1:62000/) error.sources=[client error (Connect), tcp connect error, Connection refused (os error 61)]";
 const splitViceroyPass = (name) =>
   `test ${name} ... ${viceroyDiagnostic}\nok\n`;
 // A completed pass and a following host diagnostic share a line in run 41777623478.
@@ -286,6 +289,11 @@ for (const [name, output] of [
   [
     "a Viceroy diagnostic on its own line after the test prefix",
     `test ${fastlyBodylessSentinel} ... \n${viceroyDiagnostic}\nok\n` +
+      summary(1),
+  ],
+  [
+    "split and suffixed Viceroy 0.23.0 structured diagnostics",
+    `test ${fastlyBodylessSentinel} ... ${structuredViceroyDiagnostic}\n${structuredViceroyDiagnostic}\nok${structuredViceroyDiagnostic}\n` +
       summary(1),
   ],
   [

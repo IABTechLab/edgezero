@@ -1,5 +1,9 @@
 //! Real local processes, public entrypoints and ordinary main termination output.
 #![cfg(all(feature = "axum", feature = "test-utils", unix))]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
+)]
 
 #[cfg(all(test, feature = "geo-kv"))]
 #[path = "fixtures/geo_artifact.rs"]
@@ -375,10 +379,6 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::missing_trait_methods,
-        reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-    )]
     impl Drop for Server {
         fn drop(&mut self) {
             let _killed = self.child.kill();
@@ -1216,8 +1216,9 @@ mod tests {
             response_json(&json_response)["error"]["message"],
             "invalid JSON payload"
         );
-        assert_upload_status(&upload(&server, "/json", None, exact_json(64), false), 200);
-        assert_upload_status(&upload(&server, "/json", None, exact_json(65), true), 413);
+        let json = Some("application/json");
+        assert_upload_status(&upload(&server, "/json", json, exact_json(64), false), 200);
+        assert_upload_status(&upload(&server, "/json", json, exact_json(65), true), 413);
         let handler_error = server
             .request("/native-handler404")
             .expect("application error");
@@ -1986,13 +1987,14 @@ mod tests {
             let mut server = Server::spawn(launch, addr);
             server.ready();
             for media in [
-                None,
-                Some("text/plain"),
                 Some("APPLICATION/JSON; charset=utf-8"),
                 Some("application/vnd.fixture+json"),
             ] {
                 assert_upload_status(&upload(&server, "/json", media, exact_json(64), false), 200);
                 assert_upload_status(&upload(&server, "/json", media, exact_json(65), true), 413);
+            }
+            for media in [None, Some("text/plain")] {
+                assert_upload_status(&upload(&server, "/json", media, exact_json(64), false), 415);
             }
             assert_upload_status(
                 &upload(&server, "/json-explicit", None, exact_json(65), false),
@@ -2007,7 +2009,13 @@ mod tests {
                 413,
             );
             assert_upload_status(
-                &upload(&server, "/json", None, b"invalid json".to_vec(), false),
+                &upload(
+                    &server,
+                    "/json",
+                    Some("application/json"),
+                    b"invalid json".to_vec(),
+                    false,
+                ),
                 400,
             );
             for media in [
@@ -2043,9 +2051,24 @@ mod tests {
         launch.env("EDGEZERO__ADAPTER__JSON_BODY_LIMIT_BYTES", cap.to_string());
         let mut server = Server::spawn(launch, addr);
         server.ready();
-        assert_upload_status(&upload(&server, "/json", None, exact_json(cap), true), 200);
         assert_upload_status(
-            &upload(&server, "/json", None, exact_json(cap + 1), false),
+            &upload(
+                &server,
+                "/json",
+                Some("application/json"),
+                exact_json(cap),
+                true,
+            ),
+            200,
+        );
+        assert_upload_status(
+            &upload(
+                &server,
+                "/json",
+                Some("application/json"),
+                exact_json(cap + 1),
+                false,
+            ),
             413,
         );
     }
@@ -2796,13 +2819,12 @@ mod tests {
         command
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "geo-kv")]
-    fn kv_geo_listener_checks_reader_provenance_and_pinned_objects() {
+    async fn kv_geo_listener_checks_reader_provenance_and_pinned_objects() {
         use super::geo_artifact::Artifact;
         use edgezero_core::geo::kv::{Location, Range, Source, build, hex, node_key};
         use edgezero_core::key_value_store::KvHandle;
-        use futures::executor::block_on;
         use std::net::Ipv6Addr;
 
         let artifact_dir = tempfile::tempdir().expect("artifact");
@@ -2827,7 +2849,7 @@ mod tests {
             end: u128::from(ip6) + 1,
             location: Location::new("GB", "").expect("country only"),
         }];
-        let (receipt, manifest, inventory) = block_on(build(
+        let (receipt, manifest, inventory) = build(
             &handle,
             Source {
                 edition: "fixture".into(),
@@ -2836,7 +2858,8 @@ mod tests {
             &v4,
             &v6,
             1024,
-        ))
+        )
+        .await
         .expect("fixture dataset");
         let pin = format!("{}@{}", manifest.generation, hex(&receipt.manifest_hash));
         let addr = address();
@@ -2863,7 +2886,7 @@ mod tests {
             server.addr(),
             "GET /geo-abort HTTP/1.1\r\nHost: fixture\r\nForwarded: for=192.0.2.238\r\nConnection: close\r\n\r\n",
         );
-        assert!(rejected.is_empty());
+        assert_eq!(rejected, "");
         let untrusted = geo_response(&server, "Forwarded: for=unknown\r\n");
         assert_eq!(untrusted["geo"]["status"], "missing_reader_ip");
         assert_eq!(untrusted["kv_reads"], country_only["kv_reads"]);

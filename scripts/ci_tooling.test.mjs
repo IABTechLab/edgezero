@@ -154,10 +154,6 @@ test(yamlContractName, () => {
     step.uses?.startsWith("actions-rust-lang/setup-rust-toolchain@"),
   );
   assert.equal(toolchain.with.cache, "false");
-  assert.equal(
-    tests.concurrency.group,
-    "${{ github.workflow }}-${{ github.ref }}",
-  );
   const fetch = host.steps.find(
     (step) => step.name === "Fetch dependencies (locked)",
   );
@@ -462,6 +458,67 @@ test("consolidated static checks follow every locked dependency fetch", () => {
   }
 });
 
+test("only pull request runs share a concurrency group and cancel each other", () => {
+  const codeql = workflow(join(root, ".github/workflows/codeql.yml"));
+  for (const [name, { concurrency }] of Object.entries({ tests, format, codeql })) {
+    assert.deepEqual(
+      concurrency,
+      {
+        group:
+          "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+      },
+      name,
+    );
+  }
+});
+
+test("Axum feature sets are linted in the format job, not a separate runner", () => {
+  const step = format.jobs.format.steps.find(
+    (candidate) => candidate.name === "Run cargo clippy (axum adapter feature sets)",
+  );
+  for (const features of ["axum", "axum,test-utils"]) {
+    assert.ok(
+      step.run.includes(
+        `cargo clippy --locked -p edgezero-adapter-axum --no-default-features --features ${features} --all-targets -- -D warnings`,
+      ),
+      features,
+    );
+  }
+  const native = format.jobs.format.steps.find(
+    (candidate) => candidate.name === "Run cargo clippy (native lifecycle fixtures)",
+  );
+  assert.match(native.run, /-p fixture-core -p fixture-axum --all-targets -- -D warnings/);
+  assert.deepEqual(
+    format.jobs["adapter-clippy"].strategy.matrix.include.map((entry) => entry.adapter),
+    ["cloudflare", "fastly", "spin"],
+  );
+});
+
+test("advisory AWS emulator runs on pushes and on PRs that change its inputs", () => {
+  const scope = tests.jobs["native-aws-emulator-scope"];
+  const emulator = tests.jobs["native-aws-emulator"];
+  assert.equal(scope.if, "github.event_name == 'pull_request'");
+  assert.equal(scope.outputs.changed, "${{ steps.paths.outputs.changed }}");
+  assert.equal(emulator.needs, "native-aws-emulator-scope");
+  assert.equal(
+    emulator.if,
+    "${{ !cancelled() && (github.event_name == 'push' || needs.native-aws-emulator-scope.outputs.changed == 'true') }}",
+  );
+  const paths = scope.steps.find((step) => step.id === "paths").run;
+  for (const path of [
+    "crates/ ':(exclude)crates/edgezero-test-harness/'",
+    "scripts/run_native_aws_integration.mjs",
+    "scripts/native_aws_test_admin.mjs",
+    "scripts/run_test_nonzero.sh",
+    ".github/workflows/test.yml",
+    ".tool-versions Cargo.toml Cargo.lock",
+    ".cargo/config.toml .cargo/config",
+  ]) {
+    assert.ok(paths.includes(path), path);
+  }
+});
+
 test("adapter Clippy caches cover both isolated fixture build roots", () => {
   const cache = format.jobs["adapter-clippy"].steps.find(
     (step) => step.uses === "actions/cache@v5",
@@ -533,15 +590,15 @@ test("Viceroy caches are isolated, exact-keyed, and never gate readiness executi
   }
   assert.equal(
     adapters.env.VICEROY_REVISION,
-    "cbc9c97813769f44a7e12fff7745fbb33287adcf",
+    "cc939fe9313e5462bbacba73ed4130c0a0e380ab",
   );
   assert.equal(
     adapters.env.VICEROY_LOCK_SHA256,
-    "665efc3a2c9f2d221869fbb2cbefbedf422b9957405ef05302d90f4888a10af2",
+    "b21765b918ab7884ec04ba7aa84789abf4803e7195685c63159d99c2b4264abb",
   );
   assert.equal(
     adapters.env.VICEROY_PATCH_SHA256,
-    "0888cc004c6e63023671128109020ae35a12ce6773813ee175c4dc4edd715dd1",
+    "a88bed3be799828a008cb0c469ad5aea7fa797a24efead5afae8d201b87798db",
   );
   assert.equal(
     adapters.env.VICEROY_PATCH_SHA256,
@@ -549,7 +606,7 @@ test("Viceroy caches are isolated, exact-keyed, and never gate readiness executi
       .update(
         readFileSync(
           new URL(
-            "../patches/viceroy/0.22.0-body-readiness.patch",
+            "../patches/viceroy/0.23.0-body-readiness.patch",
             import.meta.url,
           ),
         ),
@@ -590,7 +647,7 @@ function fixture(t) {
   }
   writeFileSync(
     join(workspace, ".tool-versions"),
-    "rust 1.98.1\nviceroy 0.22.0\n",
+    "rust 1.100.1\nviceroy 0.23.0\n",
   );
   copyFileSync(
     join(root, "scripts/run_test_nonzero.sh"),
@@ -613,18 +670,18 @@ function fixture(t) {
     "-qm",
     "fixture",
   );
-  git("tag", "v0.22.0");
+  git("tag", "v0.23.0");
   const revision = git("rev-parse", "HEAD");
   writeFileSync(join(upstream, "src/body.rs"), "repaired body\n");
   const patch = git("diff") + "\n";
   git("restore", "src/body.rs");
   writeFileSync(
-    join(workspace, "patches/viceroy/0.22.0-body-readiness.patch"),
+    join(workspace, "patches/viceroy/0.23.0-body-readiness.patch"),
     patch,
   );
   writeFileSync(
     join(bin, "rustc"),
-    '#!/usr/bin/env bash\nif [[ -n "${FAIL_RUSTC:-}" ]]; then exit 39; fi\nprintf "%s\\n" "${FAKE_RUSTC:-rustc 1.98.1 fixture}"\n',
+    '#!/usr/bin/env bash\nif [[ -n "${FAIL_RUSTC:-}" ]]; then exit 39; fi\nprintf "%s\\n" "${FAKE_RUSTC:-rustc 1.100.1 fixture}"\n',
     { mode: 0o755 },
   );
   writeFileSync(
@@ -649,20 +706,20 @@ const fs = require("node:fs"), path = require("node:path");
 const args = process.argv.slice(2), env = process.env;
 fs.appendFileSync(env.CARGO_LOG, JSON.stringify({ args, home: env.CARGO_HOME, target: env.CARGO_TARGET_DIR }) + "\\n");
 if (env.FAIL_COMMAND === args[0] && (!env.FAIL_FILTER || args.includes(env.FAIL_FILTER))) process.exit(37);
-if (args[0] === "--version") { console.log("cargo 1.98.1 fixture"); process.exit(0); }
+if (args[0] === "--version") { console.log("cargo 1.100.1 fixture"); process.exit(0); }
 if (args[0] === "install") {
   const root = args[args.indexOf("--root") + 1];
   fs.mkdirSync(path.join(root, "bin"), { recursive: true });
-  fs.writeFileSync(path.join(root, "bin/viceroy"), "#!/usr/bin/env bash\\necho 'viceroy " + (env.INSTALLED_VERSION || "0.22.0") + "'\\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(root, "bin/viceroy"), "#!/usr/bin/env bash\\necho 'viceroy " + (env.INSTALLED_VERSION || "0.23.0") + "'\\n", { mode: 0o755 });
 } else if (args[0] === "test") {
-  const names = ["body::tests::readiness_preserves_bytes_without_polling_the_source_again", "body::tests::readiness_preserves_between_bytes_timeout_without_repolling_source", "config::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow", "object_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner", "object_store::tests::test_kv_store_generation_match_requires_live_item"];
+  const names = ["body::tests::readiness_preserves_bytes_without_polling_the_source_again", "body::tests::readiness_preserves_between_bytes_timeout_without_repolling_source", "body::tests::readiness_empty_frames_yield_to_the_selection_timer", "body::tests::readiness_decoder_no_output_yields_to_the_selection_timer", "config::backends::timeout_tests::configured_timeout_readback_preserves_values_and_rejects_absence_or_overflow", "object_store::tests::test_kv_store_concurrent_conditional_inserts_have_one_winner", "object_store::tests::test_kv_store_generation_match_requires_live_item"];
   if (!env.ZERO_TESTS) {
     for (const name of names) console.log(name + (args.includes("--list") ? ": test" : ""));
     if (!args.includes("--list") && !env.MISSING_PASS) {
       for (const name of names) if (name !== env.MISSING_NAME) console.log("test " + name + " ... ok");
     }
   }
-  if (!args.includes("--list")) console.log("test result: ok. " + (env.ZERO_TESTS ? 0 : 5) + " passed; 0 failed; 0 ignored;");
+  if (!args.includes("--list")) console.log("test result: ok. " + (env.ZERO_TESTS ? 0 : 6) + " passed; 0 failed; 0 ignored;");
 } else if (args[0] === "build") {
   fs.mkdirSync(path.join(env.CARGO_TARGET_DIR, "debug"), { recursive: true });
   fs.writeFileSync(path.join(env.CARGO_TARGET_DIR, "debug/viceroy"), "repaired executable", { mode: 0o755 });
@@ -712,7 +769,7 @@ test("stock cache miss installs locked pin; verified hit preserves the exact bin
   const installs = f.calls().filter((c) => c.args[0] === "install");
   assert.equal(installs.length, 1);
   assert.ok(installs[0].args.includes("--locked"));
-  assert.ok(installs[0].args.includes("=0.22.0"));
+  assert.ok(installs[0].args.includes("=0.23.0"));
   assert.deepEqual(readFileSync(f.stock), before);
   assert.ok(
     readFileSync(f.env.GITHUB_PATH, "utf8").includes(
@@ -726,9 +783,9 @@ for (const damage of ["binary", "version", "identity", "compiler"]) {
     const f = fixture(t);
     f.ok("stock");
     if (damage === "binary")
-      writeFileSync(f.stock, "#!/bin/sh\necho 'viceroy 0.22.0'\n# changed\n");
+      writeFileSync(f.stock, "#!/bin/sh\necho 'viceroy 0.23.0'\n# changed\n");
     if (damage === "version") {
-      writeFileSync(f.stock, "#!/bin/sh\necho 'viceroy 0.22.00'\n");
+      writeFileSync(f.stock, "#!/bin/sh\necho 'viceroy 0.23.00'\n");
       writeFileSync(
         join(f.temp, "viceroy-stock/executable.sha256"),
         digest(readFileSync(f.stock)) + "\n",
@@ -759,7 +816,7 @@ test("repair refuses a pre-existing source directory and leaves it untouched", (
 test("stock install failure or wrong installed version cannot publish a usable runtime", (t) => {
   const f = fixture(t);
   assert.equal(f.run("stock", { FAIL_COMMAND: "install" }).status, 37);
-  assert.notEqual(f.run("stock", { INSTALLED_VERSION: "0.22.00" }).status, 0);
+  assert.notEqual(f.run("stock", { INSTALLED_VERSION: "0.23.00" }).status, 0);
   assert.equal(readFileSync(f.env.GITHUB_OUTPUT, "utf8"), "");
   assert.equal(existsSync(f.env.GITHUB_PATH), false);
 });
@@ -796,7 +853,7 @@ test("cache keys bind compiler/platform/upstream/lock/patch/profile, not test re
   }
   const patch = join(
     f.workspace,
-    "patches/viceroy/0.22.0-body-readiness.patch",
+    "patches/viceroy/0.23.0-body-readiness.patch",
   );
   const modified = readFileSync(patch, "utf8") + "\n";
   writeFileSync(patch, modified);
@@ -851,7 +908,7 @@ test("repair miss and hit both execute guarded regressions and build without cha
         call.cwd,
         join(realpathSync(f.temp), "viceroy-readiness-source"),
       );
-      assert.equal(call.toolchain, "1.98.1");
+      assert.equal(call.toolchain, "1.100.1");
     }
     const log = f.calls();
     assert.ok(

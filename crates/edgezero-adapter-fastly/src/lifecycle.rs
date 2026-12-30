@@ -320,6 +320,7 @@ mod tests {
 
     use edgezero_core::logging::ManagedLoggerError;
     use edgezero_core::{EdgeError, OutboundBatch, OutboundBatchDriverEvent};
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::executor::block_on;
     use futures_util::stream::poll_fn;
     use std::task::Poll;
@@ -338,14 +339,12 @@ mod tests {
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for RequestData {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
     impl Drop for DriverOwner {
         fn drop(&mut self) {
             self.0.set(self.0.get().saturating_add(1));
@@ -390,7 +389,6 @@ mod tests {
     #[test]
     fn managed_logging_setup_failure_rejects_once_without_calling_callback() {
         struct RequestDrop(Rc<Cell<usize>>);
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for RequestDrop {
             fn drop(&mut self) {
                 self.0.set(self.0.get() + 1);
@@ -767,7 +765,6 @@ mod tests {
 
         struct ClockOwner(Arc<AtomicUsize>);
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for ClockOwner {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -882,7 +879,6 @@ mod tests {
         struct StateProbe;
         struct RetryHooks;
 
-        #[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
         impl Drop for StateProbe {
             fn drop(&mut self) {
                 DROPS.fetch_add(1, Ordering::SeqCst);

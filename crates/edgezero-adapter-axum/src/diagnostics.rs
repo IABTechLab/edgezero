@@ -405,7 +405,7 @@ fn nonce_from<E>(fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<[u8; 1
 
 fn next_sequence(sequence: &AtomicU64) -> Option<u64> {
     sequence
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .ok()
@@ -426,10 +426,6 @@ pub(crate) struct ConnectionGuard {
     activity: ConnectionActivity,
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         let mut connection = lock(&self.activity.state);
@@ -606,10 +602,6 @@ impl RequestGuard {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         if !self.released {

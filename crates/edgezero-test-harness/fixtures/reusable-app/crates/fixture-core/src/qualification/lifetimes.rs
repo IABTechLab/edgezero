@@ -2181,6 +2181,7 @@ mod tests {
         handoff_route_until(has_return_signal, HandoffEnd::Collect, 0, 0);
     }
 
+    // Drive the callback without a Tokio runtime, as Fastly does during delivery.
     fn handoff_route_until(
         has_return_signal: bool,
         end: HandoffEnd,
@@ -2406,45 +2407,37 @@ mod tests {
     }
 
     #[test]
-    fn cpu_work_stops_at_the_original_target_without_yielding() {
+    fn cpu_work_stops_at_the_target_or_fails_with_bounded_samples() {
         let start = TestTime::default().clock().now();
-        let calls = Arc::new(AtomicU64::new(0));
-        let observed = Arc::clone(&calls);
-        let clock = MonotonicClock::new(move || {
-            start + Duration::from_millis(520 + observed.fetch_add(1, Ordering::SeqCst))
-        });
-        assert_eq!(
-            busy_until(&clock, start + Duration::from_millis(560), 1000).unwrap(),
-            39
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 41);
-    }
-
-    #[test]
-    fn cpu_work_is_finite_when_time_is_frozen_or_backwards() {
-        for backwards in [false, true] {
-            let start = TestTime::default().clock().now();
+        for (case, limit, target, loops, samples) in [
+            ("advancing", 1000, 560, Some(39), 41),
+            ("frozen", 8, 560, None, 9),
+            ("backwards", 8, 560, None, 3),
+            ("expired at entry", 8, 520, None, 1),
+        ] {
             let calls = Arc::new(AtomicU64::new(0));
             let observed = Arc::clone(&calls);
             let clock = MonotonicClock::new(move || {
                 let count = observed.fetch_add(1, Ordering::SeqCst);
-                start + Duration::from_millis(520 + u64::from(backwards && count == 1))
+                let offset = match case {
+                    "advancing" => count,
+                    "backwards" if count == 1 => 1,
+                    _ => 0,
+                };
+                start + Duration::from_millis(520 + offset)
             });
-            let error = busy_until(&clock, start + Duration::from_millis(560), 8).unwrap_err();
-            assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(calls.load(Ordering::SeqCst), if backwards { 3 } else { 9 });
+            let outcome = busy_until(&clock, start + Duration::from_millis(target), limit);
+            if let Some(expected) = loops {
+                assert_eq!(outcome.expect(case), expected, "{case}: loops");
+            } else {
+                assert_eq!(
+                    outcome.expect_err(case).status(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "{case}: rejected timing"
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), samples, "{case}: samples");
         }
-    }
-
-    #[test]
-    fn cpu_work_rejects_an_already_expired_window() {
-        let time = TestTime::default();
-        let clock = time.clock();
-        let target = clock.now();
-        assert_eq!(
-            busy_until(&clock, target, 8).unwrap_err().status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
     }
 
     fn headers(case: &str) -> HeaderMap {
@@ -2497,8 +2490,8 @@ mod tests {
 
     #[test]
     #[cfg(feature = "native-body-witness")]
-    fn batch_operation_observation_keeps_actual_sdk_poll_and_ready_fallback() {
-        use edgezero_core::outbound::test_support::NativeOperationPoll;
+    fn batch_operation_observation_preserves_sdk_polls_and_prioritizes_head_wait() {
+        use edgezero_core::outbound::test_support::{NativeBodyWaitOutcome, NativeOperationPoll};
         let time = TestTime::default();
         let start = time.clock().now();
         for pending in [true, false] {
@@ -2512,17 +2505,11 @@ mod tests {
             };
             assert_eq!(
                 BatchNative::operation_observation(&snapshot, start),
-                json!({"kind":"SdkPoll","pending":pending,"at_us":34_000,"observed_at_us":34_010})
+                json!({"kind":"SdkPoll","pending":pending,"at_us":34_000,"observed_at_us":34_010}),
+                "pending SDK poll = {pending}",
             );
         }
-    }
 
-    #[test]
-    #[cfg(feature = "native-body-witness")]
-    fn batch_operation_observation_prioritizes_historical_head_wait_without_fake_poll() {
-        use edgezero_core::outbound::test_support::{NativeBodyWaitOutcome, NativeOperationPoll};
-        let time = TestTime::default();
-        let start = time.clock().now();
         let mut snapshot = NativeBodySnapshot {
             first_head_wait_timeout: Some(NativeBodyWait {
                 started_at: start + Duration::from_micros(34_000),
@@ -2648,9 +2635,9 @@ mod tests {
         assert_eq!(pair.clock().now(), start + Duration::from_millis(534));
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "native-body-witness")]
-    fn cancel_barrier_has_at_most_128_timer_turns() {
+    async fn cancel_barrier_has_at_most_128_timer_turns() {
         let time = TestTime::default();
         let start = time.clock().now();
         time.advance_to(start + Duration::from_millis(34));
@@ -2664,13 +2651,14 @@ mod tests {
         });
         let owner = OutboundScopeOwner::response_body();
         assert!(
-            block_on(wait_for_batch_native(
+            wait_for_batch_native(
                 &owner.scope(),
                 &pair,
                 Deadline::at_instant(start + Duration::from_millis(534)),
                 &mut 0,
                 || Ok(buffered_a_complete(&buffered_a_snapshot(0)))
-            ))
+            )
+            .await
             .is_err()
         );
         assert_eq!(timers.load(Ordering::SeqCst), 128);
@@ -2709,9 +2697,9 @@ mod tests {
         assert!(!batch_native_complete(&snapshots, true));
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "native-body-witness")]
-    fn batch_native_barrier_phases_share_one_timer_turn_limit() {
+    async fn batch_native_barrier_phases_share_one_timer_turn_limit() {
         let time = TestTime::default();
         let start = time.clock().now();
         let advanced = time.clone();
@@ -2727,43 +2715,33 @@ mod tests {
         let observation_cutoff = Deadline::at_instant(start + Duration::from_millis(534));
         let mut turns = 127;
         let mut observations = 0;
-        block_on(wait_for_batch_native(
-            &scope,
-            &pair,
-            observation_cutoff,
-            &mut turns,
-            || {
-                observations += 1;
-                Ok(observations == 2)
-            },
-        ))
+        wait_for_batch_native(&scope, &pair, observation_cutoff, &mut turns, || {
+            observations += 1;
+            Ok(observations == 2)
+        })
+        .await
         .unwrap();
         assert_eq!(turns, 128);
         assert!(
-            block_on(wait_for_batch_native(
-                &scope,
-                &pair,
-                observation_cutoff,
-                &mut turns,
-                || Ok(false)
-            ))
-            .is_err()
+            wait_for_batch_native(&scope, &pair, observation_cutoff, &mut turns, || Ok(false))
+                .await
+                .is_err()
         );
         assert_eq!(turns, 128);
         assert_eq!(timers.load(Ordering::SeqCst), 1);
         assert_eq!(pair.clock().now(), start + Duration::from_millis(1));
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "native-body-witness")]
-    fn batch_native_barrier_rejects_backwards_time_during_observation() {
+    async fn batch_native_barrier_rejects_backwards_time_during_observation() {
         let time = TestTime::default();
         let pair = time.pair();
         let entered = time.clock().now();
         let owner = OutboundScopeOwner::response_body();
         time.advance_to(entered + Duration::from_millis(1));
         assert!(
-            block_on(wait_for_batch_native(
+            wait_for_batch_native(
                 &owner.scope(),
                 &pair,
                 Deadline::at_instant(entered + Duration::from_millis(534)),
@@ -2772,64 +2750,59 @@ mod tests {
                     time.advance_to(entered);
                     Ok(true)
                 },
-            ))
+            )
+            .await
             .is_err()
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "native-body-witness")]
-    fn cancel_barrier_rejects_closed_scope_missing_witness_and_cutoff_equality() {
+    async fn cancel_barrier_rejects_closed_scope_missing_witness_and_cutoff_equality() {
         let time = TestTime::default();
         let pair = time.pair();
         let observation_cutoff = pair.clock().deadline_after(Duration::from_millis(534));
         let owner = OutboundScopeOwner::response_body();
         let scope = owner.scope();
         assert!(
-            block_on(wait_for_batch_native(
-                &scope,
-                &pair,
-                observation_cutoff,
-                &mut 0,
-                || Err(invalid())
-            ))
-            .is_err()
+            wait_for_batch_native(&scope, &pair, observation_cutoff, &mut 0, || Err(invalid()))
+                .await
+                .is_err()
         );
         time.advance_to(observation_cutoff.instant());
         assert!(
-            block_on(wait_for_batch_native(
-                &scope,
-                &pair,
-                observation_cutoff,
-                &mut 0,
-                || Ok(buffered_a_complete(&buffered_a_snapshot(1))),
-            ))
+            wait_for_batch_native(&scope, &pair, observation_cutoff, &mut 0, || Ok(
+                buffered_a_complete(&buffered_a_snapshot(1))
+            ),)
+            .await
             .is_err()
         );
         let later = pair.clock().deadline_after(Duration::from_millis(1));
         owner.close();
-        let error = block_on(wait_for_batch_native(&scope, &pair, later, &mut 0, || {
+        let error = wait_for_batch_native(&scope, &pair, later, &mut 0, || {
             panic!("closed scope sampled witness")
-        }))
+        })
+        .await
         .unwrap_err();
         assert!(matches!(error, EdgeError::Internal { .. }));
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "native-body-witness")]
-    fn cancel_barrier_preserves_paired_timer_failure() {
+    async fn cancel_barrier_preserves_paired_timer_failure() {
         let time = TestTime::default();
         let pair = edgezero_core::OutboundTime::new(time.clock(), |_, _| {
             Box::pin(async { Err(EdgeError::bad_gateway("timer failure")) })
         });
         let owner = OutboundScopeOwner::response_body();
-        let error = block_on(wait_for_batch_native(
+        let error = wait_for_batch_native(
             &owner.scope(),
             &pair,
             pair.clock().deadline_after(Duration::from_millis(534)),
             &mut 0,
             || Ok(buffered_a_complete(&buffered_a_snapshot(0))),
-        ))
+        )
+        .await
         .unwrap_err();
         assert!(matches!(error, EdgeError::BadGateway { .. }));
         assert_eq!(error.message(), "timer failure");
@@ -2878,6 +2851,7 @@ mod tests {
         }
     }
 
+    // Drive the callback without a Tokio runtime, as Fastly does during delivery.
     fn batch_quiet_route(timer_lag_us: u64, operation_us: u64) {
         use edgezero_core::response_egress_framing::ResponseEgressFramingMode;
         use edgezero_core::{
@@ -3036,6 +3010,7 @@ mod tests {
         }
     }
 
+    // Drive the callback without a Tokio runtime, as Fastly does during delivery.
     fn runtime_batch_route(case: &str, first_body_poll_ms: u64) {
         use edgezero_core::response_egress_framing::ResponseEgressFramingMode;
         use edgezero_core::{
@@ -3362,21 +3337,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn slot_error_provenance_excludes_the_report_readers_own_limit() {
+    #[tokio::test]
+    async fn slot_error_provenance_excludes_the_report_readers_own_limit() {
         let mut report = Report::default();
-        block_on(record_item(
+        record_item(
             &mut report,
             0,
             OutboundSlotResult::new(Duration::ZERO, Ok(response(Body::from(vec![b'x'; 65])))),
             "collect",
-        ));
+        )
+        .await;
         assert_eq!(
             report.items[0]["outcome"]["error"]["reason"],
             "BufferedBody"
         );
         assert_eq!(report.items[0]["slot_error"], false);
-        block_on(record_item(
+        record_item(
             &mut report,
             1,
             OutboundSlotResult::new(
@@ -3387,12 +3363,13 @@ mod tests {
                 )),
             ),
             "collect",
-        ));
+        )
+        .await;
         assert_eq!(report.items[1]["slot_error"], true);
     }
 
-    #[test]
-    fn trickle_reader_records_real_receipts_and_eof_in_the_original_clock() {
+    #[tokio::test]
+    async fn trickle_reader_records_real_receipts_and_eof_in_the_original_clock() {
         let time = TestTime::default();
         let start = time.clock().now();
         let timeline = Timeline::new(time.clock(), start);
@@ -3403,11 +3380,12 @@ mod tests {
             Ok(Bytes::from(vec![48 + index as u8]))
         });
         let observations = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let outcome = block_on(read_trickle(
+        let outcome = read_trickle(
             response(Body::from_stream(source)),
             &timeline,
             &observations,
-        ));
+        )
+        .await;
         assert_eq!(outcome, json!({"status":200,"bytes":b"0123456789:"}));
         let log = observations.borrow();
         assert_eq!(log.len(), 12);
@@ -3420,8 +3398,8 @@ mod tests {
         assert!(log[11]["result"].is_null());
     }
 
-    #[test]
-    fn trickle_reader_bounds_empty_reads_and_payload_before_copying() {
+    #[tokio::test]
+    async fn trickle_reader_bounds_empty_reads_and_payload_before_copying() {
         for bytes in [Bytes::new(), Bytes::from(vec![0; 65])] {
             let time = TestTime::default();
             let timeline = Timeline::new(time.clock(), time.clock().now());
@@ -3433,11 +3411,7 @@ mod tests {
                 Ok(bytes.clone())
             });
             let log = Rc::new(std::cell::RefCell::new(Vec::new()));
-            let outcome = block_on(read_trickle(
-                response(Body::from_stream(source)),
-                &timeline,
-                &log,
-            ));
+            let outcome = read_trickle(response(Body::from_stream(source)), &timeline, &log).await;
             assert!(outcome.get("error").is_some());
             assert_eq!(polls.get(), if oversized { 1 } else { 64 });
             assert_eq!(log.borrow().len(), polls.get());
@@ -3584,13 +3558,13 @@ mod tests {
         assert!(timeline.deadline_at(200).is_expired_at(time.clock().now()));
     }
 
-    #[test]
-    fn collection_report_preserves_receipts_and_delivered_versus_unresolved_slots() {
+    #[tokio::test]
+    async fn collection_report_preserves_receipts_and_delivered_versus_unresolved_slots() {
         let time = TestTime::default();
         let timeline = Timeline::new(time.clock(), time.clock().now());
         let probe = Probe::parse("slow-origin", &headers("slow-origin")).unwrap();
         let mut report = Report::default();
-        block_on(record_item(
+        record_item(
             &mut report,
             0,
             OutboundSlotResult::new(
@@ -3598,8 +3572,9 @@ mod tests {
                 Ok(response(Body::from("A"))),
             ),
             "check",
-        ));
-        block_on(record_slots(
+        )
+        .await;
+        record_slots(
             &mut report,
             vec![
                 OutboundCollectedSlot::AlreadyDelivered,
@@ -3612,7 +3587,8 @@ mod tests {
                 )),
                 OutboundCollectedSlot::Unresolved,
             ],
-        ));
+        )
+        .await;
         let json = report.json(&probe, &timeline);
         assert_eq!(
             json["items"],
@@ -3633,15 +3609,15 @@ mod tests {
         assert!(!json.to_string().contains("private message"));
     }
 
-    #[test]
-    fn report_body_consumption_is_bounded_and_errors_keep_actual_reasons() {
+    #[tokio::test]
+    async fn report_body_consumption_is_bounded_and_errors_keep_actual_reasons() {
         let polls = Rc::new(Cell::new(0));
         let count = Rc::clone(&polls);
         let source = futures::stream::repeat(Bytes::from_static(&[b'x'; 64])).map(move |bytes| {
             count.set(count.get() + 1);
             Ok(bytes)
         });
-        let report = block_on(response_report(Ok(response(Body::from_stream(source)))));
+        let report = response_report(Ok(response(Body::from_stream(source)))).await;
         assert_eq!(
             report,
             json!({"error":{"kind":"response_too_large","status":502,"reason":"BufferedBody"}})
@@ -3660,8 +3636,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn route_requires_an_injected_context_client() {
+    #[tokio::test]
+    async fn route_requires_an_injected_context_client() {
         let router = edgezero_core::router::RouterService::builder()
             .get("/progress/lifetimes/{case}", probe)
             .build();
@@ -3671,7 +3647,7 @@ mod tests {
             .unwrap();
         *request.headers_mut() = headers("fast-origin");
         assert_eq!(
-            block_on(router.oneshot(request)).unwrap().status(),
+            router.oneshot(request).await.unwrap().status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }

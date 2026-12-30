@@ -81,7 +81,8 @@ Known gates:
   joining. Compound probes compare a valid-looking diagnostics value plus
   unrelated invalid FF against original valid EF BF BD: their Worker verdicts
   are identical. They do not implement or prove Trusted Server cookie parsing.
-  Absolute-form and duplicate Content-Length requests return local 500 errors.
+  Absolute-form and identical duplicate Content-Length requests reach the hook;
+  conflicting Content-Length values return a local 400 before Worker invocation.
 - Spin 4.1.0 rejects non-UTF-8 header values before component invocation.
   It consumes chunked framing and removes Transfer-Encoding before the hook in
   `chunked` and `te-cl` cases.

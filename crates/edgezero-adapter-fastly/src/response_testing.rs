@@ -12,10 +12,6 @@ thread_local! {
 
 struct Scope(Option<SynthesizedResponseHeaders>);
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "Drop::pin_drop is unstable and conflicts with drop"
-)]
 impl Drop for Scope {
     fn drop(&mut self) {
         DIAGNOSTIC.with(|current| *current.borrow_mut() = self.0.take());

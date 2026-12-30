@@ -1,6 +1,6 @@
-fastly 17.2.0
-nodejs 24.20.0
-rust 1.98.1
-spin 4.1.0
-viceroy 0.22.0
-wasmtime 48.0.2
+fastly 17.3.0
+nodejs 26.15.0
+rust 1.100.1
+spin 4.3.1
+viceroy 0.23.0
+wasmtime 51.0.1

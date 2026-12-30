@@ -1,16 +1,18 @@
-# Viceroy 0.22.0 Local Runtime Repairs
+# Viceroy 0.23.0 Local Runtime Repairs
 
 This patch is part of PR #275. It repairs the local runtime, not the Fastly SDK or hosted
-service. The repository's SDK/runtime version pins are unchanged. Do not replace an installed
-Viceroy silently or describe a patched executable as unmodified 0.22.0 evidence.
+service. Applying it does not change the repository's SDK or runtime version pins. Do not replace
+an installed Viceroy silently or describe a patched executable as unmodified 0.23.0 evidence.
 
-Base: official Fastly Viceroy commit `cbc9c97813769f44a7e12fff7745fbb33287adcf`, tag `v0.22.0`.
+Base: official Fastly Viceroy commit `cc939fe9313e5462bbacba73ed4130c0a0e380ab`, tag `v0.23.0`.
 The upstream Cargo.lock SHA-256 is
-`665efc3a2c9f2d221869fbb2cbefbedf422b9957405ef05302d90f4888a10af2`.
-The readiness and timeout-readback repairs were written against tag `v0.21.0`
-(`a69d982d1d95e13c0fc9f92683b9118639bb4b04`) and apply to `v0.22.0` unchanged; the files they
-touch differ between the two tags only in lint and rustls certificate-type edits. The conditional
-KV insert repair was written against `v0.22.0`.
+`b21765b918ab7884ec04ba7aa84789abf4803e7195685c63159d99c2b4264abb`.
+The readiness and timeout-readback repairs were first written against tag `v0.21.0`
+(`a69d982d1d95e13c0fc9f92683b9118639bb4b04`) and the conditional KV insert repair against
+`v0.22.0` (`cbc9c97813769f44a7e12fff7745fbb33287adcf`). On `v0.23.0` the timeout-readback and
+conditional-insert repairs apply unchanged apart from line offsets. Upstream commit `964ac42`
+("Implement `http_body::Body` for our Body type") rewrote `src/body.rs` between the two tags and
+fixed most of the readiness defect, so the body repair was rebased down to the part that remains.
 Upstream source is licensed under Apache-2.0 WITH LLVM-exception; its license files remain
 authoritative. The patch repairs body readiness, dynamic-backend timeout readback and conditional
 KV inserts, with co-located regression tests. All three repairs are local-runtime evidence, not
@@ -18,27 +20,37 @@ hosted qualification.
 
 ## Repair
 
-Unmodified `Body::await_ready` consumes errors and reports empty frames as ready even though
-`Body::read` skips empty frames and may then wait. The repair queues the original owned error,
-skips empty frames cooperatively, and yields when gzip produces no output. Queuing rather than
-adding an out-of-band error field preserves ownership through append/iteration. Size hints
-remain unknown while an error is queued. No error is stringified, replaced with EOF or cloned.
+Stock 0.23.0 already keeps readiness errors and skips empty frames. `Body::await_ready` puts a
+source error back as a body that yields that same owned error, so the next read reports it, and
+`poll_data` skips empty frames, so readiness no longer reports an empty frame as ready. The skip
+itself is the remaining defect: `poll_data` polls the same live source again immediately after an
+empty frame, without returning. A source that keeps yielding empty frames, or gzip input that
+decodes to no output yet, holds a single readiness poll for as long as it stays ready, and
+selection deadlines, the between-bytes timer and sibling exchanges cannot run meanwhile. The
+repair still skips an empty frame from a finished source. After an empty frame from a live
+source it wakes the task and returns `Pending` through the existing between-bytes timeout check,
+so timers and siblings progress before the next poll.
 
-Tests assert the first read poll is ready without another source poll after readiness. They
-cover one-byte/16 KiB buffers and retained remainder, fresh readiness after exhaustion, empty
-frames before data/pending/EOF, repeated error observation with original error identity,
-append, cancellation, ready siblings, decoder errors/no-output and between-byte timeout.
-The bounded-poll assertion rejects an infinite empty compressed source before its timer test
-can run; a broken implementation cannot hang that regression indefinitely.
+Eleven readiness tests cover one-byte/16 KiB buffers and retained remainder, fresh readiness
+after exhaustion, empty frames before data/pending/EOF, repeated error observation with original
+error identity, append, cancellation, ready siblings, empty plain and compressed sources against
+a selection timer, decoder errors and between-byte timeout. Where readiness reports data, an
+error or EOF, they assert the first read poll is ready without another source poll. The
+identity test feeds a typed `IoError` straight into the body, because `Body::http_body` wraps
+source errors in `HyperError`. The two timer tests fail on stock 0.23.0; the other nine also
+pass there and guard the upstream fix. Each timer test panics once its source is polled 1,024
+times in one readiness poll, before its timer check runs, so a broken implementation cannot
+hang it.
 
 The timeout-readback repair retains the SDK's dynamic connect-timeout setting and implements
-the existing connect, first-byte and between-bytes getters in both guest ABIs. Distinct values
-remain distinct; absent settings remain unavailable and overflow is rejected. This permits an
-actual SDK setter/getter control rather than inferring registered settings from EdgeZero's
-helpers. It does **not** add connect-timeout enforcement to Viceroy's network stack, change
-backend policy, or establish hosted connect behavior.
+the existing connect, first-byte and between-bytes getters in both guest ABIs; stock 0.23.0
+still reports all three as unavailable or unsupported. Distinct values remain distinct; absent
+settings remain unavailable and overflow is rejected. This permits an actual SDK setter/getter
+control rather than inferring registered settings from EdgeZero's helpers. It does **not** add
+connect-timeout enforcement to Viceroy's network stack, change backend policy, or establish
+hosted connect behavior.
 
-Unmodified `ObjectStore::insert` in `src/object_store.rs` is a non-atomic conditional insert:
+Unmodified `ObjectStores::insert` in `src/object_store.rs` is a non-atomic conditional insert:
 it reads the existing entry through `lookup` and stores the new value under a separate write
 lock, so two concurrent `Add` or if-generation-match inserts can both pass the precondition and
 both write. The repair checks the TTL-aware existing entry, the precondition and the write under
@@ -46,16 +58,17 @@ one write lock. Its test races two writers 1,000 times per mode and requires exa
 EdgeZero's native record race in the Fastly record contract relies on that guarantee.
 
 Under the same lock, the repair also fails an if-generation-match insert when the key has no live
-entry. Unmodified Viceroy compares generations only when a live value exists, so a generation
-read before a delete or expiry recreates the key. A generation names one stored version, so with
-nothing stored it cannot match. Its test covers never-written, deleted and expired keys and a live
-item's own generation; the Fastly record contract's stale CAS after deletion relies on it.
+entry. Unmodified Viceroy, 0.23.0 included, compares generations only when a live value exists,
+so a generation read before a delete or expiry recreates the key. A generation names one stored
+version, so with nothing stored it cannot match. Its test covers never-written, deleted and
+expired keys and a live item's own generation; the Fastly record contract's stale CAS after
+deletion relies on it.
 Fastly's documentation does not state hosted behavior for an absent key, so this is
 local-runtime evidence only.
 
 ## Apply and Build
 
-Run from the EdgeZero checkout with Rust 1.98.1. Choose a new temporary source directory;
+Run from the EdgeZero checkout with Rust 1.100.1. Choose a new temporary source directory;
 the commands never modify the installed executable or the EdgeZero dependency graph. Fetching
 the official source/dependencies needs network access; builds/tests afterward are offline/locked.
 Viceroy's build script compiles its component adapter for `wasm32-unknown-unknown`, so that
@@ -66,14 +79,14 @@ set -eu
 EDGEZERO_ROOT=$(git rev-parse --show-toplevel)
 : "${VICEROY_SOURCE:?choose a new absolute temporary directory}"
 test ! -e "$VICEROY_SOURCE"
-git clone --depth 1 --branch v0.22.0 https://github.com/fastly/Viceroy.git "$VICEROY_SOURCE"
+git clone --depth 1 --branch v0.23.0 https://github.com/fastly/Viceroy.git "$VICEROY_SOURCE"
 base=$(git -C "$VICEROY_SOURCE" rev-parse --verify HEAD)
-test "$base" = cbc9c97813769f44a7e12fff7745fbb33287adcf
-patch="$EDGEZERO_ROOT/patches/viceroy/0.22.0-body-readiness.patch"
+test "$base" = cc939fe9313e5462bbacba73ed4130c0a0e380ab
+patch="$EDGEZERO_ROOT/patches/viceroy/0.23.0-body-readiness.patch"
 git -C "$VICEROY_SOURCE" apply --check "$patch"
 git -C "$VICEROY_SOURCE" apply "$patch"
-export RUSTUP_TOOLCHAIN=1.98.1
-export ASDF_RUST_VERSION=1.98.1
+export RUSTUP_TOOLCHAIN=1.100.1
+export ASDF_RUST_VERSION=1.100.1
 (cd "$VICEROY_SOURCE" && rustup target add wasm32-unknown-unknown)
 export CARGO_TARGET_DIR="$VICEROY_SOURCE/target"
 export CARGO_PROFILE_DEV_DEBUG=0
@@ -83,10 +96,12 @@ cargo test --offline --locked --manifest-path "$VICEROY_SOURCE/Cargo.toml" -p vi
 cargo build --offline --locked --manifest-path "$VICEROY_SOURCE/Cargo.toml" -p viceroy
 ```
 
-Require all 140 library tests, including the ten readiness regressions, the timeout-readback
+Require all 158 library tests, including the eleven readiness tests, the timeout-readback
 boundary test, the conditional-insert race and the absent-key generation test, with zero
 failures. CI additionally checks that the named readiness, timeout and conditional-insert guards
-actually executed; an empty selection cannot pass. These counts are not hosted cases.
+actually executed; an empty selection cannot pass. Its named readiness guards include the
+plain and compressed-source timer tests, which fail against stock 0.23.0's `poll_data`, so a run
+without the body repair cannot pass. These counts are not hosted cases.
 The development profile has no debug symbols/incremental state; record actual compiler,
 profile, source, lockfile, patch and binary hashes rather than inferring identity from version text.
 
@@ -102,11 +117,12 @@ VICEROY_BIN="$VICEROY_SOURCE/target/debug/viceroy" scripts/test_integration.sh -
 
 The fixture must still use its own target directory, as the existing launcher enforces. The
 expanded suite requires 135 probes and 147 origin receipts, including three direct/selected
-error comparisons. The recorded failed control is unmodified 0.21.0; stock 0.22.0 keeps the same
-unrepaired readiness code, but no 0.22.0 control run is recorded. The repaired executable must
-preserve `UnexpectedEof` in both modes. Any HTTP-readiness primitive or exchange-timing failure
-exits 1. Timer-only controls are separate observations: lateness remains recorded, not waived.
-Even a passing
+error comparisons. The recorded failed control is unmodified 0.21.0. Stock 0.22.0 kept the same
+unrepaired readiness code; stock 0.23.0 keeps source errors but still polls a live source through
+its empty frames without yielding. No 0.22.0 or 0.23.0 control run is recorded. The repaired
+executable must preserve `UnexpectedEof` in both modes. Any HTTP-readiness primitive or
+exchange-timing failure exits 1. Timer-only controls are separate observations: lateness
+remains recorded, not waived. Even a passing
 matrix exits 2: production-path integration, exact-version review, backend policy and hosted
 evidence are still required. Do not turn either disposition into an overall gate pass.
 
@@ -146,5 +162,5 @@ names the combined patch and actual SDK control, and discloses the prior failed 
 binary identity rather than treating it as frozen evidence.
 The local repair record's strict upstream clippy run under Rust 1.98.1 reported the same
 diagnostics on the untouched v0.21.0 base and the body-only repair (7 library / 25 test errors).
-No clippy baseline is recorded for v0.22.0 or the later repairs. This patch does not suppress or
-refactor unrelated upstream warnings. EdgeZero's own strict clippy is separate.
+No clippy baseline is recorded for v0.22.0, v0.23.0 or the later repairs. This patch does not
+suppress or refactor unrelated upstream warnings. EdgeZero's own strict clippy is separate.

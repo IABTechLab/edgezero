@@ -4,8 +4,8 @@ Deploy EdgeZero applications to Cloudflare Workers using WebAssembly.
 
 ## Prerequisites
 
-- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/)
-- worker-build: `cargo install worker-build`
+- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/) 4.172.1 or newer for new scaffolds. The adapter supports 4.159 or newer when the bundled workerd supports your app's compatibility date.
+- worker-build 0.9, matching the `worker` 0.9 crate: `cargo install worker-build --version 0.9.0 --locked`
 - Rust `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`
 
 ## Project Setup
@@ -29,8 +29,7 @@ The Wrangler manifest configures your Worker:
 # edgezero-provision: v1
 name = "my-app-adapter-cloudflare"
 main = "build/worker/shim.mjs"
-compatibility_date = "2024-01-01"
-compatibility_flags = ["enable_request_signal", "enable_weak_ref", "cache_option_enabled"]
+compatibility_date = "2026-12-07"
 
 [build]
 command = "worker-build --release"
@@ -62,8 +61,7 @@ cargo run -p my-app-cli -- provision --adapter cloudflare --local
 ```
 
 `provision --local` synthesises `wrangler.toml` if it's missing and
-upserts `[[kv_namespaces]]` bindings from `edgezero.toml`'s
-`[stores.*]` declarations. Any operator edits (custom
+adds a shared SQLite Durable Object binding for `[stores.kv]` and a Workers KV namespace for each `[stores.config]` ID. Any operator edits (custom
 `compatibility_flags`, extra `[[services]]` bindings, etc.) stay
 local until you hand-share them. All adapter manifests follow the
 same gitignored-generated model — `axum.toml`, `wrangler.toml`,
@@ -77,15 +75,18 @@ provisioning leaves existing operator values unchanged. `.dev.vars` is
 gitignored so the placeholders stay per-developer.
 :::
 
-Keep all three compatibility flags when migrating an existing application. `enable_request_signal`
-exposes incoming-request cancellation. Bounded config KV reads require `FinalizationRegistry`
-for wasm-bindgen cleanup callbacks and fail before dispatch if it is absent; `enable_weak_ref`
-enables that support even with an older compatibility date. GC timing is nondeterministic and
-does not provide a certified allocation or teardown bound. See
-[Cloudflare's compatibility contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
-`OutboundCachePolicy::Bypass` sends `cache: "no-store"`, which workerd rejects before compatibility
-date `2024-11-11` unless `cache_option_enabled` is set; without it, a bypass request fails with an
-internal error. Drop the flag only when the compatibility date is `2024-11-11` or later.
+This compatibility date enables by default everything the adapter needs. An existing application
+that keeps an older date must set the flag for each feature whose default date it predates. Drop
+each flag once the date reaches its default; workerd reports it as redundant from then on.
+
+- `enable_request_signal` (default from `2026-11-17`) exposes incoming-request cancellation.
+- `enable_weak_ref` (default from `2025-05-05`) provides `FinalizationRegistry`. Bounded config
+  KV reads require it for wasm-bindgen cleanup callbacks and fail before dispatch if it is absent.
+  GC timing is nondeterministic and does not provide a certified allocation or teardown bound. See
+  [Cloudflare's compatibility contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-finalizationregistry-and-weakref).
+- `cache_option_enabled` (default from `2024-11-11`) allows the fetch `cache` option.
+  `OutboundCachePolicy::Bypass` and every request that selects a client identity send
+  `cache: "no-store"`; without the option, those requests fail with an internal error.
 
 ### Entrypoint
 
@@ -116,7 +117,7 @@ write deadline starts before assembly; see [application assembly](/guide/handler
 
 For fully manual wiring, `CloudflareService::new(&app)` builds a dispatcher one
 store at a time: `.with_config(binding)` (a KV binding name),
-`.with_config_handle(handle)`, `.with_kv(binding)`, `.with_secrets()`, the
+`.with_config_handle(handle)`, `.with_kv(binding)` (a Durable Object namespace for the `default` store), `.with_secrets()`, the
 matching `.require_kv()` / `.require_secrets()` flags, and finally
 `.dispatch(req, env, ctx).await`, which needs the worker `Env` and `Context`
 to open bindings:
@@ -140,14 +141,19 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     CloudflareService::new(&app)
         .with_config("app_config")
-        .with_kv("sessions")
+        .with_kv("EDGEZERO_RECORD_SHARDS")
         .dispatch(req, env, ctx)
         .await
 }
 ```
 
 This path takes bindings verbatim and does not resolve `EDGEZERO__STORES__*`
-selectors, so prefer `run_app` unless you are mocking a backend.
+selectors. Manual `with_kv` uses the literal store name `default` without a record
+layout. It shares data with a registry store only when that store resolves to
+`default` in the same namespace and has no layout. Setting the manifest default
+to `sessions` does not select that store here. Use `run_app` for named or record
+stores. A missing or wrong binding (including an old Workers KV binding) logs a
+warning once and leaves KV unavailable unless you use `require_kv()` to fail dispatch.
 `run_app` delegates to the public `dispatch_app::<A>` registry-aware path.
 Use [application retention](#retaining-an-application) with that function when the
 caller owns a prebuilt app and wants fresh per-request store bindings.
@@ -265,9 +271,10 @@ wrangler deploy --cwd crates/my-app-adapter-cloudflare
 
 ## Fetch API
 
-`CloudflareOutboundClient` uses the Workers global `fetch` API and is injected into core request
-extensions. Workers needs no backend registration, but application manifests still declare
-outbound hosts so the same portable contract validates on every target.
+`CloudflareOutboundClient` uses the Workers global `fetch` API for requests without a client
+identity and is injected into core request extensions. Workers needs no backend registration,
+but application manifests still declare outbound hosts so the same portable contract validates
+on every target.
 
 The adapter requests raw encoded upstream bytes with manual fetch encoding, disables automatic
 redirect following, and owns an abort signal for the absolute request deadline. When an encoded
@@ -287,6 +294,59 @@ with `Context::wait_until`. It awaits writer backpressure and races the request 
 absolute write deadline. Writer acceptance and close are host-handoff observations; deployed
 disconnect and network-completion timing remain unproved, so response-egress capabilities are
 BestEffort.
+
+## Client Certificates
+
+Declare the identity in `edgezero.toml` and select it on an outbound request as shown in
+[Client Certificates (mTLS)](/guide/proxying#client-certificates-mtls). In each Wrangler
+environment, provision one mTLS binding and one text variable per identity. Uppercase the
+identity name and replace each hyphen with an underscore to form the suffix for both names.
+
+For an identity named `prebid-server`, upload its certificate and private key:
+
+```bash
+wrangler mtls-certificate upload --cert cert.pem --key key.pem --name prebid-server
+```
+
+Use the returned certificate ID in the Worker's `wrangler.toml`:
+
+```toml
+[[mtls_certificates]]
+binding = "EDGEZERO_MTLS_CERT_PREBID_SERVER"
+certificate_id = "<uploaded certificate ID>"
+
+[vars]
+EDGEZERO_MTLS_HOSTS_PREBID_SERVER = """
+https://pbs.example.com
+https://pbs-backup.example.com:8443
+"""
+```
+
+Configure the certificate name specifically under `[[mtls_certificates]]`. Service and asset
+bindings also expose `fetch`, so the Worker cannot detect a different fetcher bound to that name.
+
+List one exact HTTPS origin per line. Each origin must be permitted by the application's
+`[capabilities.outbound].hosts`. The adapter checks the destination on the initial request
+and on every redirect hop before using the bound fetcher. Identity requests bypass the
+response cache, so a Worker with a compatibility date before `2024-11-11` needs the
+`cache_option_enabled` flag to send them. A missing binding or hosts variable fails the request
+before fetch.
+To rotate certificates, upload the replacement and redeploy with its new certificate ID.
+
+Only the request's `HttpClient`, from `RequestContext::http_client()`, holds the Worker bindings.
+An `HttpClient` registered as router state in `configure` replaces that client for every
+handler, and `configure` has no Worker `Env`, so identity requests through it fail with
+`Unsupported { adapter: "cloudflare" }` (500) before fetch. Requests without an identity are
+unaffected. Do not register an `HttpClient` as router state in an application that presents
+identities on Cloudflare.
+
+Cloudflare reports `BestEffort` for this capability. To verify certificate presentation, use
+a [remote mTLS binding](https://developers.cloudflare.com/workers/local-development/bindings-per-env/)
+or `wrangler dev --remote` and an origin that requires a client certificate. Check which
+certificate the origin receives for each selected identity and that the origin rejects an
+ordinary request. Local binding tests cannot verify the TLS handshake.
+Cloudflare returns HTTP 520 when the destination is a Cloudflare-proxied zone. See the
+[Workers mTLS binding documentation](https://developers.cloudflare.com/workers/runtime-apis/bindings/mtls/).
 
 ## Logging
 
@@ -389,11 +449,6 @@ warning; the declared id retains a failing handle whose reads return
 [the migration guide](../manifest-store-migration.md) if you are coming
 from the pre-rewrite `[vars]`-backed JSON-string form.
 
-KV and config share the same `[[kv_namespaces]]` binding space on Cloudflare,
-so the same logical id must not appear under both `[stores.kv]` and
-`[stores.config]`; both would resolve to a single underlying namespace at
-runtime. `edgezero config validate` rejects the collision.
-
 ## Secret Store
 
 Worker Secrets is a single flat bag with no namespace concept, so exactly one
@@ -417,33 +472,87 @@ wrangler secret put API_KEY
 
 ## KV Storage
 
-Each declared `[stores.kv]` id maps to a KV namespace binding, exactly like a
-config id:
+All application KV uses sharded SQLite Durable Objects. Declare stores as usual:
 
 ```toml
-# edgezero.toml
 [stores.kv]
-ids = ["sessions"]
+ids = ["sessions", "cache"]
+default = "sessions"
 ```
+
+Both local and cloud provision write one binding and one migration to `wrangler.toml`:
 
 ```toml
-# wrangler.toml
-[[kv_namespaces]]
-binding = "sessions"
-id      = "abc123…"
+[[durable_objects.bindings]]
+name = "EDGEZERO_RECORD_SHARDS"
+class_name = "EdgeZeroRecordShard"
+
+[[migrations]]
+tag = "edgezero-records-v1"
+new_sqlite_classes = ["EdgeZeroRecordShard"]
 ```
 
-The binding name comes from `EDGEZERO__STORES__KV__SESSIONS__NAME`, defaulting
-to the logical id. For a new store, `edgezero provision --adapter cloudflare`
-creates the namespace and appends the binding for you. Existing namespaces need
-the tracked ID migration below. Handlers reach the store through the
-portable `Kv` extractor or `ctx.kv_store(id)`; a hand-picked binding that is not
-declared under `[stores.kv]` is never opened. See [KV Storage](/guide/kv) for
-the API.
+Use `ctx.kv_store("sessions")` as on other platforms. The resolved name
+(`EDGEZERO__STORES__KV__SESSIONS__NAME`, default `sessions`) selects a set of
+objects, not a Wrangler binding. Only config stores use Workers KV. Neither
+provision mode migrates old application data or removes operator bindings.
+
+Ordinary stores hash the full key. To group related keys on one shard and use
+conditional writes, [declare a record layout](/guide/kv-records). Changing the
+store name or layout selects different objects. Values are limited to 1 MiB.
+Follow listing cursors even through empty pages: a complete ordinary listing
+visits all 64 shards.
+
+### Upgrading from Workers KV
+
+**Breaking change:** After deployment, every application KV ID reads from Durable
+Objects, including IDs without a record layout. A new store starts empty. Neither
+a successful provision nor an existing Workers KV binding means the data was copied.
+Configuration still uses Workers KV.
+
+**The upgrade can't be rolled back in place.** Cloudflare refuses to
+[roll back](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)
+to a version from before a Durable Object migration. It also
+[applies the migration all at once](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/):
+only `wrangler deploy` can ship it, not an uploaded version or a gradual deployment.
+To keep a way back, deploy the upgrade as a separate Worker and move traffic to it,
+as in steps 4 and 5.
+
+1. Before deploying, inventory and back up the old namespaces and their primary
+   and preview IDs. Match `[[kv_namespaces]]` by the resolved binding name and
+   `[adapters.cloudflare.deployed]` maps by logical ID. Check environment overrides.
+   Verify config targets **before `config push`**: a matching ID or binding could
+   reuse an old application namespace. Use a separate, verified config namespace.
+   Provision can warn about overlap but cannot determine historical ownership.
+2. Decide whether to start empty or copy the data yourself. For a copy, plan a
+   write pause or reconciliation. Check for values over
+   1 MiB: Cloudflare rejects them with `KvError::LimitExceeded` (503 via `EdgeError`)
+   even when they fit the portable 25 MiB limit. Update any manual wiring as above;
+   the old `key_value_store::CloudflareKvStore` is no longer available.
+3. Preview `provision --adapter cloudflare --local --dry-run`, run local provision,
+   then preview and run cloud provision. Check the shared binding and SQLite
+   migration above. Keep `EDGEZERO_RECORD_SHARDS` free of conflicting bindings
+   while the Durable Object binding remains, even after removing `[stores.kv]`.
+4. Give the upgrade its own Worker: change `name` in `wrangler.toml` and leave out
+   the production routes and custom domains. Set its secrets again, because they
+   belong to a Worker. Deploy it, populate the new stores if needed, and verify
+   reads, writes and pagination. The old Worker keeps serving production.
+   If you deploy over the existing Worker instead, all traffic moves to the new
+   stores at once and you can only fix forward.
+5. Move the routes and custom domains to the new Worker. To go back, return them to
+   the old Worker, which still reads Workers KV. Writes made in between exist only
+   in the new Worker's Durable Objects. After the cutover, keep deploying to the new
+   Worker, because the data belongs to it. `wrangler.toml` is gitignored, and
+   provision names a regenerated one after the adapter crate, so set the new `name`
+   in every checkout and CI job that deploys.
+6. When you no longer need the old Worker, remove only confirmed obsolete
+   application bindings and corresponding tracked `kv_namespaces` and
+   `preview_kv_namespaces` entries. Keep config mappings and Durable Object
+   migration history intact.
 
 ### Migrating existing namespace IDs
 
-Complete this procedure **before removing a tracked `wrangler.toml`, committing
+This procedure applies to configuration only. Complete it **before removing a tracked `wrangler.toml`, committing
 its removal, or asking teammates to pull that commit**. Back up the current
 config, including environment-specific namespace bindings. Provisioning skips
 promotion of an unverified ID found only in the local Wrangler file; it reports
@@ -457,17 +566,17 @@ IDs can create duplicate namespaces on its next cloud provision.
 2. Read the existing top-level `[[kv_namespaces]]` entries, or
    inspect the deployed Worker's binding settings. Match each `binding`, `id`,
    and optional `preview_id` against the verified account resources. Translate
-   the binding to the logical ID declared in `[stores.kv]` or `[stores.config]`,
+   the binding to the logical ID declared in `[stores.config]`,
    accounting for any `EDGEZERO__STORES__*__NAME` override.
 3. Copy the verified IDs into tracked `edgezero.toml`. Keep production and
    preview IDs in separate maps, both keyed by the logical store ID:
 
    ```toml
    [adapters.cloudflare.deployed.kv_namespaces]
-   sessions = "REPLACE_WITH_VERIFIED_PRIMARY_NAMESPACE_ID"
+   app_config = "REPLACE_WITH_VERIFIED_PRIMARY_NAMESPACE_ID"
 
    [adapters.cloudflare.deployed.preview_kv_namespaces]
-   sessions = "REPLACE_WITH_VERIFIED_PREVIEW_NAMESPACE_ID"
+   app_config = "REPLACE_WITH_VERIFIED_PREVIEW_NAMESPACE_ID"
    ```
 
    Replace the example values with verified IDs. Omit the preview entry if the
@@ -628,7 +737,7 @@ outbound runtime unit tests remain Node-based. The historical local workerd
 observations imported from main `87456c70` distinguish pre-Worker rejections:
 its HTTP parser returns 501 for extension methods. These are not results from
 the merged candidate; rerun the locked fixture before citing current evidence.
-Real Worker tests assert valid UTF-8 values C3 A9 and C4 80 survive conversion. Local wire FF becomes U+FFFD in Web Headers before Rust, so its runtime UTF-8 copy EF BF BD cannot prove original bytes. Common octet and multiplicity fidelity is `Unknown`: the observed transformations do not prove every particular field changed. Local absolute-form and duplicate Content-Length requests return 500 without a hook verdict. These transport/runtime limits remain separate from runtime-to-core conversion correctness.
+Real Worker tests assert valid UTF-8 values C3 A9 and C4 80 survive conversion. Local wire FF becomes U+FFFD in Web Headers before Rust, so its runtime UTF-8 copy EF BF BD cannot prove original bytes. Common octet and multiplicity fidelity is `Unknown`: the observed transformations do not prove every particular field changed. Local absolute-form and identical duplicate Content-Length requests reach the hook; conflicting Content-Length values return 400 before Worker invocation. These transport/runtime limits remain separate from runtime-to-core conversion correctness.
 See [the capability matrix](./overview#inbound-request-fidelity).
 
 Captured runtime-target preservation is `Unknown`. Fetch URL normalization is
@@ -662,7 +771,8 @@ a task first polled after expiry is cancelled without polling its user future.
 Construct outbound requests inside the task so they use its fresh callback scope.
 Registration requires the matching active request dispatch and closes at release.
 A handle retained from another request is rejected even while its original response
-is still streaming; late and recursive registrations also fail.
+is still streaming; late and recursive registrations also fail. If Workers rejects the
+`waitUntil` registration, the call returns an error and the task is dropped unpolled.
 
 Workers shares up to 30 seconds after response completion or disconnect across all
 `waitUntil` work, independently of these task budgets. CPU/memory limits and platform

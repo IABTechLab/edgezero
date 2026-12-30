@@ -225,7 +225,7 @@ mod tests {
         }
     }
 
-    fn assert_original_stream_errors(mapper_error: bool, map_depth: usize) {
+    async fn assert_original_stream_errors(variant: &str, mapper_error: bool, map_depth: usize) {
         let detail = ProviderFailureDetail::Fastly {
             phase: ProviderFailurePhase::ResponseBodyRead,
             cause: FastlyFailureCause::ConnectionRefused,
@@ -287,9 +287,7 @@ mod tests {
                     (context.take_body().expect("take body"), Some(context))
                 };
                 let mut source = body.into_stream().expect("streaming body");
-                let first = block_on(source.next())
-                    .expect("first item")
-                    .expect_err("source error");
+                let first = source.next().await.expect("first item").expect_err(variant);
                 assert_fields(&first);
                 if case == 3 {
                     assert_eq!(
@@ -302,7 +300,10 @@ mod tests {
                         Some(42_i32)
                     );
                 }
-                assert!(block_on(source.next()).is_none(), "source closes on error");
+                assert!(
+                    source.next().await.is_none(),
+                    "{variant}: source closes on error"
+                );
                 if let Some(retained) = retained_context {
                     if !mapper_error && case == 4 {
                         assert!(matches!(
@@ -317,19 +318,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn protected_stream_preserves_first_source_error() {
-        assert_original_stream_errors(false, 0);
-    }
-
-    #[test]
-    fn protected_nested_maps_preserve_first_source_error() {
-        assert_original_stream_errors(false, 2);
-    }
-
-    #[test]
-    fn protected_nested_maps_preserve_first_mapper_error() {
-        assert_original_stream_errors(true, 1);
+    #[tokio::test]
+    async fn protected_stream_preserves_first_error_through_nested_mapping() {
+        for (case, mapper_error, depth) in [
+            ("direct source error", false, 0),
+            ("nested source error", false, 2),
+            ("nested mapper error", true, 1),
+        ] {
+            assert_original_stream_errors(case, mapper_error, depth).await;
+        }
     }
 
     fn admitted(max: usize, clock: MonotonicClock) -> AdmittedIngress {
@@ -357,16 +354,16 @@ mod tests {
         ingress
     }
 
-    fn restored_cache() -> Request {
+    async fn restored_cache() -> Request {
         let body = Body::from("body")
             .with_buffered_json_policy(NonZeroUsize::new(8).expect("managed cap"), true);
         let context = RequestContext::new(request(body), PathParams::default());
-        block_on(context.body_bytes(4)).expect("original cache");
+        context.body_bytes(4).await.expect("original cache");
         context.into_request().expect("restore cache")
     }
 
-    #[test]
-    fn restored_cache_fixed_outcome_is_typed_and_sticky() {
+    #[tokio::test]
+    async fn restored_cache_fixed_outcome_is_typed_and_sticky() {
         for expired in [false, true] {
             let start = MonotonicInstant::now();
             let now = Arc::new(Mutex::new(start));
@@ -375,7 +372,7 @@ mod tests {
                 3,
                 MonotonicClock::new(move || *observed.lock().expect("clock")),
             );
-            let wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
+            let wrapped = PreDispatchRequest::new(restored_cache().await, Some(&ingress));
             assert_eq!(wrapped.body_kind(), BodyKind::Cached { len: 4 });
             if expired {
                 *now.lock().expect("clock") =
@@ -383,12 +380,12 @@ mod tests {
             }
             assert!(wrapped.fixed_outcome().is_none(), "no read yet");
 
-            let first = block_on(wrapped.body_bytes(8)).expect_err("fixed input limit");
+            let first = wrapped.body_bytes(8).await.expect_err("fixed input limit");
             assert_eq!(wrapped.body_kind(), BodyKind::Poisoned);
             *now.lock().expect("clock") = start;
-            let retry = block_on(wrapped.body_bytes(8)).expect_err("sticky fixed error");
+            let retry = wrapped.body_bytes(8).await.expect_err("sticky fixed error");
             assert_eq!(retry.message(), first.message());
-            let outcome = block_on(wrapped.discard()).expect("sticky discard outcome");
+            let outcome = wrapped.discard().await.expect("sticky discard outcome");
             if expired {
                 // The deadline wins even though these bytes also exceed the fallback cap.
                 assert!(matches!(first, EdgeError::RequestTimeout { .. }));
@@ -408,8 +405,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn restored_cache_discard_checks_fallback_limits() {
+    #[tokio::test]
+    async fn restored_cache_discard_checks_fallback_limits() {
         for expired in [false, true] {
             let start = MonotonicInstant::now();
             let now = Arc::new(Mutex::new(start));
@@ -418,12 +415,12 @@ mod tests {
                 3,
                 MonotonicClock::new(move || *observed.lock().expect("clock")),
             );
-            let wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
+            let wrapped = PreDispatchRequest::new(restored_cache().await, Some(&ingress));
             if expired {
                 *now.lock().expect("clock") =
                     start.checked_add(Duration::from_secs(1)).expect("deadline");
             }
-            let outcome = block_on(wrapped.discard()).expect("fixed discard outcome");
+            let outcome = wrapped.discard().await.expect("fixed discard outcome");
             if expired {
                 assert!(matches!(outcome, FallbackDrainOutcome::TimedOut));
             } else {
@@ -432,50 +429,61 @@ mod tests {
         }
     }
 
-    #[test]
-    fn restored_cache_read_then_discard_does_not_reaccount() {
-        let start = MonotonicInstant::now();
-        let now = Arc::new(Mutex::new(start));
-        let observed = Arc::clone(&now);
-        let ingress = admitted(
-            4,
-            MonotonicClock::new(move || *observed.lock().expect("clock")),
-        );
-        let wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
-        let bytes = block_on(wrapped.body_bytes(4)).expect("exact fallback cap");
-        *now.lock().expect("clock") = start.checked_add(Duration::from_secs(1)).expect("deadline");
-        assert_eq!(
-            block_on(wrapped.body_bytes(3))
-                .expect_err("local cap")
-                .status(),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
-        assert_eq!(wrapped.body_kind(), BodyKind::Cached { len: 4 });
-        let cached = block_on(wrapped.body_bytes(4)).expect("cache retry");
-        assert_eq!(cached.as_ptr(), bytes.as_ptr());
-        assert!(matches!(
-            block_on(wrapped.discard()).expect("already consumed"),
-            FallbackDrainOutcome::Complete
-        ));
-    }
-
-    #[test]
-    fn restored_cache_transform_does_not_charge_output() {
-        let ingress = admitted(4, MonotonicClock::default());
-        let mut wrapped = PreDispatchRequest::new(restored_cache(), Some(&ingress));
-        let output = Bytes::from_static(b"mapped");
-        block_on(wrapped.transform_body(4, 6, |input| {
-            assert_eq!(input, "body");
-            Ok(output.clone())
-        }))
-        .expect("transform at the raw input cap");
-        let bytes = block_on(wrapped.body_bytes(6)).expect("transformed cache");
-        assert_eq!(bytes.as_ptr(), output.as_ptr());
-        assert_eq!(wrapped.headers()["content-length"], "6");
-        assert!(matches!(
-            block_on(wrapped.discard()).expect("discard transformed body"),
-            FallbackDrainOutcome::Complete
-        ));
+    #[tokio::test]
+    async fn restored_cache_read_transform_and_discard_do_not_reaccount() {
+        for (case, transform) in [
+            ("read cached bytes", false),
+            ("transform cached bytes", true),
+        ] {
+            let start = MonotonicInstant::now();
+            let now = Arc::new(Mutex::new(start));
+            let observed = Arc::clone(&now);
+            let ingress = admitted(
+                4,
+                MonotonicClock::new(move || *observed.lock().expect("clock")),
+            );
+            let mut wrapped = PreDispatchRequest::new(restored_cache().await, Some(&ingress));
+            if transform {
+                let output = Bytes::from_static(b"mapped");
+                wrapped
+                    .transform_body(4, 6, |input| {
+                        assert_eq!(input, "body", "{case}: mapper input");
+                        Ok(output.clone())
+                    })
+                    .await
+                    .expect(case);
+                let bytes = wrapped.body_bytes(6).await.expect(case);
+                assert_eq!(bytes.as_ptr(), output.as_ptr(), "{case}: retained output");
+                assert_eq!(
+                    wrapped.headers()["content-length"],
+                    "6",
+                    "{case}: output length"
+                );
+            } else {
+                let bytes = wrapped.body_bytes(4).await.expect(case);
+                *now.lock().expect("clock") =
+                    start.checked_add(Duration::from_secs(1)).expect(case);
+                assert_eq!(
+                    wrapped.body_bytes(3).await.expect_err(case).status(),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "{case}: local cap"
+                );
+                assert_eq!(
+                    wrapped.body_kind(),
+                    BodyKind::Cached { len: 4 },
+                    "{case}: cache survives"
+                );
+                let cached = wrapped.body_bytes(4).await.expect(case);
+                assert_eq!(cached.as_ptr(), bytes.as_ptr(), "{case}: same allocation");
+            }
+            assert!(
+                matches!(
+                    wrapped.discard().await.expect(case),
+                    FallbackDrainOutcome::Complete
+                ),
+                "{case}: no second charge"
+            );
+        }
     }
 
     #[test]
@@ -539,8 +547,8 @@ mod tests {
         assert_eq!(polls.get(), 0);
     }
 
-    #[test]
-    fn advancing_clock_records_timeout_in_the_original_guard() {
+    #[tokio::test]
+    async fn advancing_clock_records_timeout_in_the_original_guard() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let start = MonotonicInstant::now();
@@ -560,7 +568,9 @@ mod tests {
         let wrapped = PreDispatchRequest::new(request(Body::from("ok")), Some(&ingress));
         reads.store(0, Ordering::SeqCst);
         assert_eq!(
-            block_on(wrapped.body_bytes(4))
+            wrapped
+                .body_bytes(4)
+                .await
                 .expect_err("expired during read")
                 .status(),
             StatusCode::REQUEST_TIMEOUT
@@ -570,13 +580,13 @@ mod tests {
             Some(FallbackDrainOutcome::TimedOut)
         ));
         assert!(matches!(
-            block_on(wrapped.discard()).expect("fixed timeout"),
+            wrapped.discard().await.expect("fixed timeout"),
             FallbackDrainOutcome::TimedOut
         ));
     }
 
-    #[test]
-    fn original_declared_cap_rejection_is_retryable_without_reading() {
+    #[tokio::test]
+    async fn original_declared_cap_rejection_is_retryable_without_reading() {
         for admitted_request in [false, true] {
             let polls = Rc::new(Cell::new(0_usize));
             let observed = Rc::clone(&polls);
@@ -593,7 +603,9 @@ mod tests {
             let mut wrapped = PreDispatchRequest::new(original, ingress.as_ref());
             wrapped.headers_mut().clear();
             assert_eq!(
-                block_on(wrapped.body_bytes(5))
+                wrapped
+                    .body_bytes(5)
+                    .await
                     .expect_err("caller cap")
                     .status(),
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -602,15 +614,15 @@ mod tests {
             assert_eq!(wrapped.body_kind(), BodyKind::Initial);
             assert!(wrapped.fixed_outcome().is_none());
             assert_eq!(
-                block_on(wrapped.body_bytes(10)).expect("retry with larger cap"),
+                wrapped.body_bytes(10).await.expect("retry with larger cap"),
                 Bytes::from_static(b"0123456789")
             );
             assert_eq!(polls.get(), 2);
         }
     }
 
-    #[test]
-    fn mapped_stream_does_not_use_original_declared_length_for_the_output_cap() {
+    #[tokio::test]
+    async fn mapped_stream_does_not_use_original_declared_length_for_the_output_cap() {
         let body = Body::from_stream(stream::iter([Ok(Bytes::from_static(b"0123456789"))]));
         let mut original = request(body);
         original
@@ -621,25 +633,28 @@ mod tests {
             .map_body(2, |_| Ok(Bytes::from_static(b"ok")))
             .expect("shrinking mapper");
         assert_eq!(
-            block_on(wrapped.body_bytes(2)).expect("output cap applies to mapped bytes"),
+            wrapped
+                .body_bytes(2)
+                .await
+                .expect("output cap applies to mapped bytes"),
             Bytes::from_static(b"ok")
         );
     }
 
-    #[test]
-    fn protected_read_does_not_preflight_mutated_content_length() {
+    #[tokio::test]
+    async fn protected_read_does_not_preflight_mutated_content_length() {
         let mut wrapped = PreDispatchRequest::new(request(Body::from("ok")), None);
         wrapped
             .headers_mut()
             .insert("content-length", "100".parse().expect("length"));
         assert_eq!(
-            block_on(wrapped.body_bytes(2)).expect("actual bytes"),
+            wrapped.body_bytes(2).await.expect("actual bytes"),
             Bytes::from_static(b"ok")
         );
     }
 
-    #[test]
-    fn fixed_raw_cap_survives_header_mutation_and_shrinking_map() {
+    #[tokio::test]
+    async fn fixed_raw_cap_survives_header_mutation_and_shrinking_map() {
         let ingress = admitted(4, MonotonicClock::default());
         let body = Body::from_stream(stream::iter([Ok(Bytes::from_static(b"hello"))]));
         let mut wrapped = PreDispatchRequest::new(request(body), Some(&ingress));
@@ -650,9 +665,7 @@ mod tests {
             .map_body(1, |_| Ok(Bytes::new()))
             .expect("install mapper");
         assert_eq!(
-            block_on(wrapped.body_bytes(32))
-                .expect_err("raw cap")
-                .status(),
+            wrapped.body_bytes(32).await.expect_err("raw cap").status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
         wrapped.extensions_mut().clear();
@@ -661,13 +674,13 @@ mod tests {
             Some(FallbackDrainOutcome::Exceeded)
         ));
         assert!(matches!(
-            block_on(wrapped.discard()).expect("sticky outcome"),
+            wrapped.discard().await.expect("sticky outcome"),
             FallbackDrainOutcome::Exceeded
         ));
     }
 
-    #[test]
-    fn original_declared_length_cannot_be_erased_before_reading() {
+    #[tokio::test]
+    async fn original_declared_length_cannot_be_erased_before_reading() {
         let ingress = admitted(4, MonotonicClock::default());
         let polls = Rc::new(Cell::new(0_usize));
         let observed = Rc::clone(&polls);
@@ -680,7 +693,10 @@ mod tests {
             .insert("content-length", "5".parse().expect("length"));
         let mut wrapped = PreDispatchRequest::new(original, Some(&ingress));
         wrapped.headers_mut().clear();
-        block_on(wrapped.body_bytes(32)).expect_err("original declared overflow");
+        wrapped
+            .body_bytes(32)
+            .await
+            .expect_err("original declared overflow");
         assert_eq!(polls.get(), 0);
         assert!(matches!(
             wrapped.fixed_outcome(),
@@ -688,8 +704,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn mapped_output_limit_is_cumulative_and_error_is_sticky() {
+    #[tokio::test]
+    async fn mapped_output_limit_is_cumulative_and_error_is_sticky() {
         let body = Body::from_stream(stream::iter([
             Ok(Bytes::from_static(b"a")),
             Ok(Bytes::from_static(b"b")),
@@ -698,11 +714,15 @@ mod tests {
         wrapped
             .map_body(3, |_| Ok(Bytes::from_static(b"xx")))
             .expect("mapper");
-        let first = block_on(wrapped.body_bytes(32)).expect_err("aggregate expansion");
+        let first = wrapped
+            .body_bytes(32)
+            .await
+            .expect_err("aggregate expansion");
         let ctx = wrapped.into_context(PathParams::default(), None, None);
         assert_eq!(ctx.body_kind(), BodyKind::Poisoned);
         assert_eq!(
-            block_on(ctx.body_bytes(usize::MAX))
+            ctx.body_bytes(usize::MAX)
+                .await
                 .expect_err("sticky")
                 .status(),
             first.status()
@@ -713,35 +733,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn buffered_transform_preserves_cache_and_updates_framing() {
+    #[tokio::test]
+    async fn buffered_transform_preserves_cache_and_updates_framing() {
         let mut original = request(Body::from("input"));
         original
             .headers_mut()
             .insert("content-length", "5".parse().expect("length"));
         let mut wrapped = PreDispatchRequest::new(original, None);
-        block_on(wrapped.transform_body(5, 2, |_| Ok(Bytes::from_static(b"ok"))))
+        wrapped
+            .transform_body(5, 2, |_| Ok(Bytes::from_static(b"ok")))
+            .await
             .expect("transform");
         assert_eq!(wrapped.body_kind(), BodyKind::Cached { len: 2 });
         assert_eq!(wrapped.headers()["content-length"], "2");
         let ctx = wrapped.into_context(PathParams::default(), None, None);
         assert_eq!(ctx.body_kind(), BodyKind::Cached { len: 2 });
         assert_eq!(
-            block_on(ctx.body_bytes(2)).expect("same cache"),
+            ctx.body_bytes(2).await.expect("same cache"),
             Bytes::from_static(b"ok")
         );
     }
 
-    #[test]
-    fn cached_transform_input_cap_error_poison_is_sticky() {
+    #[tokio::test]
+    async fn cached_transform_input_cap_error_poison_is_sticky() {
         let mut wrapped = PreDispatchRequest::new(request(Body::from("input")), None);
-        block_on(wrapped.body_bytes(5)).expect("cached input");
+        wrapped.body_bytes(5).await.expect("cached input");
         assert_eq!(wrapped.body_kind(), BodyKind::Cached { len: 5 });
-        let error = block_on(wrapped.transform_body(1, 5, Ok)).expect_err("transform input cap");
+        let error = wrapped
+            .transform_body(1, 5, Ok)
+            .await
+            .expect_err("transform input cap");
         assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(wrapped.body_kind(), BodyKind::Poisoned);
         assert_eq!(
-            block_on(wrapped.body_bytes(5))
+            wrapped
+                .body_bytes(5)
+                .await
                 .expect_err("sticky transform error")
                 .status(),
             error.status()
@@ -756,21 +783,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn buffered_transform_failure_cannot_restore_original_body() {
+    #[tokio::test]
+    async fn buffered_transform_failure_cannot_restore_original_body() {
         let mut wrapped = PreDispatchRequest::new(request(Body::from("input")), None);
-        let first =
-            block_on(wrapped.transform_body(5, 1, |_| Ok(Bytes::from_static(b"too large"))))
-                .expect_err("output cap");
+        let first = wrapped
+            .transform_body(5, 1, |_| Ok(Bytes::from_static(b"too large")))
+            .await
+            .expect_err("output cap");
         assert_eq!(first.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        block_on(wrapped.body_bytes(32)).expect_err("sticky transform overflow");
+        wrapped
+            .body_bytes(32)
+            .await
+            .expect_err("sticky transform overflow");
         wrapped
             .map_body(32, Ok)
             .expect_err("mapper cannot clear poison");
     }
 
-    #[test]
-    fn mapper_installation_is_lazy_and_retains_pending_source_waker() {
+    #[tokio::test]
+    async fn mapper_installation_is_lazy_and_retains_pending_source_waker() {
         let polls = Rc::new(Cell::new(0_usize));
         let observed = Rc::clone(&polls);
         let body = Body::from_stream(stream::poll_fn(move |cx| {
@@ -794,10 +825,10 @@ mod tests {
             .into_stream()
             .expect("streaming");
         assert_eq!(
-            block_on(source.next()).expect("chunk").expect("mapped"),
+            source.next().await.expect("chunk").expect("mapped"),
             Bytes::from_static(b"a")
         );
-        assert!(block_on(source.next()).is_none());
+        assert!(source.next().await.is_none());
         assert_eq!(polls.get(), 3);
     }
 
@@ -819,8 +850,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cached_input_does_not_acquire_a_new_deadline_at_handoff_or_discard() {
+    #[tokio::test]
+    async fn cached_input_does_not_acquire_a_new_deadline_at_handoff_or_discard() {
         let start = MonotonicInstant::now();
         let now = Arc::new(Mutex::new(start));
         let observed = Arc::clone(&now);
@@ -829,12 +860,12 @@ mod tests {
             MonotonicClock::new(move || *observed.lock().expect("clock")),
         );
         let wrapped = PreDispatchRequest::new(request(Body::from("body")), Some(&ingress));
-        assert_eq!(block_on(wrapped.body_bytes(4)).expect("read").len(), 4);
+        assert_eq!(wrapped.body_bytes(4).await.expect("read").len(), 4);
         *now.lock().expect("clock") = start.checked_add(Duration::from_secs(2)).expect("advance");
         assert!(wrapped.fixed_outcome().is_none());
-        assert_eq!(block_on(wrapped.body_bytes(4)).expect("cache").len(), 4);
+        assert_eq!(wrapped.body_bytes(4).await.expect("cache").len(), 4);
         assert!(matches!(
-            block_on(wrapped.discard()).expect("already read"),
+            wrapped.discard().await.expect("already read"),
             FallbackDrainOutcome::Complete
         ));
     }
@@ -855,8 +886,8 @@ mod tests {
         drop(wrapped);
     }
 
-    #[test]
-    fn timeout_seen_after_a_pending_read_remains_fixed_after_extensions_clear() {
+    #[tokio::test]
+    async fn timeout_seen_after_a_pending_read_remains_fixed_after_extensions_clear() {
         let start = MonotonicInstant::now();
         let now = Arc::new(Mutex::new(start));
         let observed = Arc::clone(&now);
@@ -872,9 +903,7 @@ mod tests {
         }));
         let mut wrapped = PreDispatchRequest::new(request(body), Some(&ingress));
         assert_eq!(
-            block_on(wrapped.body_bytes(4))
-                .expect_err("expired")
-                .status(),
+            wrapped.body_bytes(4).await.expect_err("expired").status(),
             StatusCode::REQUEST_TIMEOUT
         );
         wrapped.extensions_mut().clear();

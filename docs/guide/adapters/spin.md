@@ -150,6 +150,13 @@ Entries with another literal scheme, such as `redis://cache:6379` or `postgres:/
 Spin's non-HTTP outbound APIs and are never consulted for outbound HTTP, so the check ignores them. Wildcard-scheme (`*://`), templated (Spin variable), CIDR and
 port-range entries fail, because EdgeZero cannot verify them against `[capabilities.outbound].hosts`.
 
+Spin rejects `OutboundRequest::require_public_destination()` during preflight
+because WASI HTTP does not expose the resolved address to the guest. On
+self-hosted Spin 4.1.0, operators can configure `block_networks` under
+`[outbound_networking]` in the host runtime configuration. The host setting
+has its own address rules and applies independently of EdgeZero request options.
+[Spin 4.1.0 runtime configuration](https://github.com/spinframework/spin/blob/v4.1.0/crates/factor-outbound-networking/src/runtime_config/spin.rs)
+
 Spin exposes raw header bytes and drives isolated batch slots in completion order. Cache bypass
 adds no synthetic origin header because the adapter owns no intermediary cache. A wire-authority
 override is rejected during preflight: WASI HTTP uses the same authority for connection routing,
@@ -300,7 +307,7 @@ Schema-coupling note: the SQLite writer uses the exact `spin_key_value`
 schema and `INSERT … ON CONFLICT DO UPDATE` statement vendored from
 spinframework/spin's `crates/key-value-spin/src/store.rs`. A contract
 test in `edgezero-adapter-spin/src/cli/push_local.rs` asserts
-byte-equality against the upstream Spin 4.1.0 strings. The workspace's
+byte-equality against the upstream Spin 4.3.1 strings. The workspace's
 exact registry SDK 8.0.0 pin, shared with the demo, reusable fixture and generator,
 makes every SDK upgrade explicit. The
 [dependency audit](https://github.com/IABTechLab/edgezero/blob/main/docs/audits/2026-10-27-spin-sdk-eager-progress.md) records the executor

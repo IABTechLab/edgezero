@@ -277,10 +277,6 @@ impl GeoProvider for FixtureGeoProvider {
 
 struct WorkGuard(&'static str);
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for WorkGuard {
     fn drop(&mut self) {
         println!("{}", self.0);
@@ -595,10 +591,6 @@ fn snapshot_json(snapshot: NativeDiagnosticsSnapshot) -> Value {
 #[expect(
     clippy::expect_used,
     reason = "fixture-owned SIGTERM registration is fatal setup: without that owner this child cannot exercise graceful stop"
-)]
-#[expect(
-    clippy::integer_division_remainder_used,
-    reason = "tokio::select uses internal bounded remainder to randomize branch polling; the fixture itself introduces no integer division"
 )]
 async fn native_stop() {
     #[cfg(unix)]

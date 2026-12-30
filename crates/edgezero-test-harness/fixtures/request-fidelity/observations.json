@@ -1,8 +1,39 @@
 {
   "cloudflare": {
     "absolute": {
-      "status": 500,
-      "verdict": null
+      "status": 200,
+      "verdict": {
+        "client_state": "not_exposed",
+        "content_length_count": 0,
+        "control_count": 0,
+        "cookie_compound_comma_joined": false,
+        "cookie_compound_original": false,
+        "cookie_compound_runtime_utf8": false,
+        "cookie_count": 0,
+        "cookie_latin1": false,
+        "cookie_octets": false,
+        "cookie_repeat_comma_joined": false,
+        "cookie_repeat_semicolon_joined": false,
+        "cookie_replacement": false,
+        "cookie_unicode": false,
+        "cookie_utf8": false,
+        "extension_method": false,
+        "global_order_unavailable": true,
+        "hook": true,
+        "ja4_state": "not_exposed",
+        "native_client_preserved": null,
+        "ordinary": false,
+        "origin_available": true,
+        "origin_count": 0,
+        "origin_matches_expected": true,
+        "same_name_order": false,
+        "spoofed_origin_ignored": true,
+        "target_available": true,
+        "target_matches_original": true,
+        "target_matches_runtime": true,
+        "transfer_encoding_chunked": false,
+        "transfer_encoding_count": 0
+      }
     },
     "chunked": {
       "status": 200,
@@ -225,12 +256,43 @@
       }
     },
     "length-conflict": {
-      "status": 500,
+      "status": 400,
       "verdict": null
     },
     "length-identical": {
-      "status": 500,
-      "verdict": null
+      "status": 200,
+      "verdict": {
+        "client_state": "not_exposed",
+        "content_length_count": 1,
+        "control_count": 0,
+        "cookie_compound_comma_joined": false,
+        "cookie_compound_original": false,
+        "cookie_compound_runtime_utf8": false,
+        "cookie_count": 0,
+        "cookie_latin1": false,
+        "cookie_octets": false,
+        "cookie_repeat_comma_joined": false,
+        "cookie_repeat_semicolon_joined": false,
+        "cookie_replacement": false,
+        "cookie_unicode": false,
+        "cookie_utf8": false,
+        "extension_method": false,
+        "global_order_unavailable": true,
+        "hook": true,
+        "ja4_state": "not_exposed",
+        "native_client_preserved": null,
+        "ordinary": false,
+        "origin_available": true,
+        "origin_count": 0,
+        "origin_matches_expected": true,
+        "same_name_order": false,
+        "spoofed_origin_ignored": true,
+        "target_available": true,
+        "target_matches_original": true,
+        "target_matches_runtime": true,
+        "transfer_encoding_chunked": false,
+        "transfer_encoding_count": 0
+      }
     },
     "repeat": {
       "status": 200,

@@ -98,7 +98,6 @@ impl LocalProxy {
                 let listener = TcpListener::from_std(std_listener).expect("proxy adoption");
                 let tls_acceptor = tls.then(|| TlsAcceptor::from(Arc::new(server_config())));
                 let mut tasks = JoinSet::new();
-                #[expect(clippy::integer_division_remainder_used, reason = "Tokio select macro branch arithmetic")]
                 loop {
                     tokio::select! {
                         () = async { let _closed = (&mut stopped).await; } => break,
@@ -145,10 +144,6 @@ impl LocalProxy {
     }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "`Drop::pin_drop` is unstable (`pin_ergonomics`) and conflicts with `drop`"
-)]
 impl Drop for LocalProxy {
     #[expect(
         clippy::print_stderr,

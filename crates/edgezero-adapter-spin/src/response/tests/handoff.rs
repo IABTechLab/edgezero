@@ -45,7 +45,6 @@ struct ProgressResources {
 }
 
 struct ProgressResource(Arc<ProgressResources>);
-#[expect(clippy::missing_trait_methods, reason = "Drop::pin_drop is unstable")]
 impl Drop for ProgressResource {
     fn drop(&mut self) {
         self.0.released.fetch_add(1, Ordering::SeqCst);
@@ -385,7 +384,11 @@ fn attached_owner_survives_callback_return_and_eof_until_sdk_completion() {
     handoff.scope.check().expect("EOF is not SDK completion");
     handoff.assert_live();
     assert!(handoff.upload.upgrade().is_some());
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     state.borrow_mut().pending = None;
     block_on(task);
     handoff.assert_closed(ResponseEgressOutcome::HostHandoff);
@@ -493,7 +496,11 @@ fn head_suppression_keeps_attached_owner_until_sdk_terminal() {
     handoff.assert_live();
     assert!(handoff.upload.upgrade().is_some());
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     state.borrow_mut().pending = None;
     block_on(task);
     handoff.assert_closed(ResponseEgressOutcome::HostHandoff);
@@ -530,17 +537,29 @@ fn fallback_revokes_application_work_before_sdk_terminal_without_completing_egre
         .check()
         .expect("fallback must not close callback siblings");
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     drop(handoff.callback.take());
     let mut task = committer.tasks.pop_front().expect("fallback coordinator");
     assert!(task.as_mut().now_or_never().is_none());
     assert!(state.borrow().events.contains(&"finish"));
     assert_eq!(state.borrow().accepted, INTERNAL_FALLBACK_BODY);
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     assert!(task.as_mut().now_or_never().is_none());
     assert_eq!(handoff.completed.load(Ordering::SeqCst), 0);
-    assert!(handoff.observer.reports().is_empty());
+    assert!(
+        handoff.observer.reports().is_empty(),
+        "{:?}",
+        handoff.observer.reports()
+    );
     state.borrow_mut().pending = None;
     block_on(task);
     assert_eq!(state.borrow().aborts, 0);
@@ -555,8 +574,8 @@ fn fallback_revokes_application_work_before_sdk_terminal_without_completing_egre
     handoff.assert_closed(ResponseEgressOutcome::ConversionError);
 }
 
-#[test]
-fn externally_retained_attachment_is_revoked_when_callback_returns_error() {
+#[tokio::test]
+async fn externally_retained_attachment_is_revoked_when_callback_returns_error() {
     let now = MonotonicInstant::now();
     let client = HttpClient::with_client(PendingClient(
         OutboundTime::new(stable_clock(now), |_, _| {
@@ -569,7 +588,7 @@ fn externally_retained_attachment_is_revoked_when_callback_returns_error() {
     let mut escaped_response = None;
     let mut escaped_work = None;
     let mut captured = None;
-    let result = block_on(crate::in_outbound_callback(async {
+    let result = crate::in_outbound_callback(async {
         let owner = OutboundScopeOwner::response_body();
         captured = Some(owner.scope());
         escaped_work = Some(owner.with(|| {
@@ -585,7 +604,8 @@ fn externally_retained_attachment_is_revoked_when_callback_returns_error() {
                 .expect("attachment"),
         );
         Err::<(), _>("callback failed before returning its response")
-    }));
+    })
+    .await;
     assert!(result.is_err());
     assert!(
         escaped_response.is_some(),
@@ -597,7 +617,7 @@ fn externally_retained_attachment_is_revoked_when_callback_returns_error() {
         "attachment alone cannot promote work"
     );
     assert!(matches!(
-        block_on(escaped_work.expect("retained Send")),
+        escaped_work.expect("retained Send").await,
         Err(EdgeError::Internal { .. })
     ));
     drop(escaped_response);

@@ -11,6 +11,7 @@ use std::process::Command;
 use edgezero_adapter::cli_support::{
     self, find_manifest_upwards, find_workspace_root, path_distance, read_package_name,
 };
+use edgezero_adapter::process;
 use edgezero_adapter::registry::AdapterExecContext;
 use walkdir::WalkDir;
 
@@ -51,9 +52,8 @@ pub fn build(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<Path
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run cargo build: {err}"))?;
+    let status =
+        process::status(&mut command).map_err(|err| format!("failed to run cargo build: {err}"))?;
     if !status.success() {
         return Err(format!("cargo build failed with status {status}"));
     }
@@ -102,9 +102,8 @@ pub fn serve(extra_args: &[String], ctx: &AdapterExecContext<'_>) -> Result<(), 
     for (key, value) in ctx.env() {
         command.env(key, value);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run fastly CLI: {err}"))?;
+    let status =
+        process::status(&mut command).map_err(|err| format!("failed to run fastly CLI: {err}"))?;
     if !status.success() {
         return Err(format!("fastly compute serve failed with status {status}"));
     }
@@ -214,7 +213,7 @@ pub(crate) fn synthesise_fastly_toml(crate_name: &str, service_id: Option<&str>)
     use toml_edit::{DocumentMut, Item, Table, value};
 
     // The `name` field spells the adapter crate's Cargo package
-    // name. The caller in `cli/mod.rs` reads this from the
+    // name. The caller in `cli.rs` reads this from the
     // `Cargo.toml` adjacent to the adapter manifest (honouring the
     // operator's `[adapters.fastly.adapter].crate` rename) and
     // falls back to the scaffold convention
@@ -278,9 +277,8 @@ pub(super) fn deploy_with_context(
         .args(build_compute_deploy_args(&forwarded))
         .envs(exec.env().iter().map(|(key, value)| (key, value)));
     private.configure(&mut command);
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to run fastly CLI: {err}"))?;
+    let status =
+        process::status(&mut command).map_err(|err| format!("failed to run fastly CLI: {err}"))?;
     if !status.success() {
         return Err(format!("fastly compute deploy failed with status {status}"));
     }
