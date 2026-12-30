@@ -176,10 +176,10 @@ fn classify_fields(
             Some(annotation) => annotations.push(annotation),
             None if is_nested => {
                 // The emitter writes `Field(field_name)` verbatim, so a
-                // `#[serde(rename/flatten/skip*)]` on the nested parent would
+                // `#[serde(alias/rename/flatten/skip*)]` on the nested parent would
                 // desync the path segment from the serialized key — banned on
                 // any secret path.
-                enforce_no_disallowed_serde_attrs(field)?;
+                enforce_no_disallowed_serde_attrs(field, "#[app_config(nested)]")?;
                 let Some(field_name) = field.ident.clone() else {
                     return Err(syn::Error::new_spanned(
                         field,
@@ -397,7 +397,7 @@ fn scan_field(field: &Field) -> Result<Option<FieldAnnotation>, syn::Error> {
             "`#[secret(store_ref)]` may not be `Option<String>`: a store id is structural and must always be present",
         ));
     }
-    enforce_no_disallowed_serde_attrs(field)?;
+    enforce_no_disallowed_serde_attrs(field, "#[secret]")?;
 
     Ok(Some(FieldAnnotation {
         kind,
@@ -629,12 +629,13 @@ fn enforce_no_container_rename_all(attrs: &[Attribute]) -> Result<(), syn::Error
     Ok(())
 }
 
-/// `#[secret]` cannot coexist with `#[serde(alias)]` / `#[serde(flatten)]` /
+/// `#[secret]` and `#[app_config(nested)]` (whichever `annotation` names, for
+/// the diagnostic) cannot coexist with `#[serde(alias)]` / `#[serde(flatten)]` /
 /// `#[serde(rename)]` / `#[serde(skip*)]` because the derive emits the
 /// Rust field name verbatim and downstream tooling (config validate /
 /// config push) expects that name to round-trip via TOML serde without
 /// translation or omission.
-fn enforce_no_disallowed_serde_attrs(field: &Field) -> Result<(), syn::Error> {
+fn enforce_no_disallowed_serde_attrs(field: &Field, annotation: &str) -> Result<(), syn::Error> {
     for attr in &field.attrs {
         if !attr.path().is_ident("serde") {
             continue;
@@ -670,7 +671,7 @@ fn enforce_no_disallowed_serde_attrs(field: &Field) -> Result<(), syn::Error> {
             return Err(syn::Error::new_spanned(
                 attr,
                 format!(
-                    "`#[secret]` is incompatible with `#[serde({name})]` — the derive emits the Rust field name verbatim and config validate / push round-trip it via TOML",
+                    "`{annotation}` is incompatible with `#[serde({name})]` — the derive emits the Rust field name verbatim and config validate / push round-trip it via TOML",
                 ),
             ));
         }
