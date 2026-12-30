@@ -127,7 +127,7 @@ jobs:
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           version: 2026.12.9
-          install_args: node shfmt shellcheck actionlint zizmor
+          install_args: node shfmt shellcheck actionlint zizmor yq
 
       - name: Format, lint and syntax gates
         env:

@@ -994,3 +994,65 @@ for (const variable of [
     assert.equal(readFileSync(f.env.GITHUB_OUTPUT, 'utf8'), '')
   })
 }
+
+// Runs scripts/ci_gates.sh with an `act` that lists `jobs` and records the
+// arguments of each run, and with a `gh` that has no login.
+function gateRuns(t, jobs, args, env = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'edgezero-ci-gates-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const calls = join(directory, 'calls')
+  writeFileSync(
+    join(directory, 'act'),
+    `#!/bin/sh
+case " $* " in
+  *' --list '*) echo 'Stage Job'; for job in ${jobs.join(' ')}; do echo "0 $job"; done ;;
+  *) printf '%s\\n' "$@" >>'${calls}'; echo --end-- >>'${calls}' ;;
+esac
+`,
+    { mode: 0o755 }
+  )
+  writeFileSync(join(directory, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const result = spawnSync(
+    'bash',
+    [join(root, 'scripts/ci_gates.sh'), '--all', ...args],
+    {
+      encoding: 'utf8',
+      env: {
+        PATH: `${directory}:${process.env.PATH}`,
+        HOME: directory,
+        XDG_CACHE_HOME: directory,
+        ...env,
+      },
+      timeout: 30_000,
+    }
+  )
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  if (!existsSync(calls)) return []
+  return readFileSync(calls, 'utf8')
+    .split('--end--\n')
+    .slice(0, -1)
+    .map((call) => call.trimEnd().split('\n'))
+}
+
+function daemonSockets(call) {
+  return call.filter(
+    (_, index) => call[index - 1] === '--container-daemon-socket'
+  )
+}
+
+test('ci-gates gives an ordinary job no Docker socket', (t) => {
+  for (const flags of [[], ['--with-docker-jobs']]) {
+    const runs = gateRuns(t, ['format'], [...flags, 'format.yml'])
+    assert.equal(runs.length, 1)
+    assert.deepEqual(daemonSockets(runs[0]), ['-'])
+  }
+})
+
+test('ci-gates gives the Docker socket only to Docker jobs, only when asked', (t) => {
+  const jobs = ['host-tests', 'native-aws-emulator']
+  const socket = { DOCKER_HOST: 'unix:///run/user/1000/docker.sock' }
+  const skipped = gateRuns(t, jobs, ['test.yml'], socket)
+  assert.deepEqual(skipped.map(daemonSockets), [['-']])
+  const optedIn = gateRuns(t, jobs, ['--with-docker-jobs', 'test.yml'], socket)
+  assert.deepEqual(optedIn.map(daemonSockets), [['-'], [socket.DOCKER_HOST]])
+})

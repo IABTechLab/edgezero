@@ -106,7 +106,8 @@ for workflow in "${workflows[@]}"; do
     fi
     matched_jobs+="$job"$'\n'
     reason="$(skip_reason "$workflow" "$job")"
-    socket_args=()
+    # Without a value, act mounts the host's Docker socket into every job.
+    socket_args=(--container-daemon-socket -)
     if [[ -n "$reason" ]]; then
       if [[ "$docker_jobs" == true && "$reason" == *Docker* ]]; then
         socket_args=(--container-daemon-socket "${DOCKER_HOST:-unix:///var/run/docker.sock}")
@@ -123,7 +124,7 @@ for workflow in "${workflows[@]}"; do
     echo "ci-gates: $workflow / $job (log: $log)"
     if act pull_request -W ".github/workflows/$workflow" -j "$job" -e .github/act/pull_request.json \
       --cache-server-path "$cache/cache-server" --artifact-server-path "$cache/artifacts" \
-      ${secret_args[@]+"${secret_args[@]}"} ${socket_args[@]+"${socket_args[@]}"} \
+      ${secret_args[@]+"${secret_args[@]}"} "${socket_args[@]}" \
       ${mount_args[@]+"${mount_args[@]}"} ${act_args[@]+"${act_args[@]}"} >"$log" 2>&1; then
       results+=("$workflow $job pass")
     else

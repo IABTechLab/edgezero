@@ -18,7 +18,8 @@ mise doctor project          # checks the setup and prints a fix for each failur
 ```
 
 `mise install --locked` installs exactly what `mise.lock` records, with
-checksums, for Linux and macOS on x64 and arm64.
+checksums, for Linux and macOS on x64 and arm64, except that celld is unavailable
+on macOS x64.
 
 ## Where versions live
 
@@ -109,8 +110,8 @@ scripts/ci_gates.sh --all --job mise-gates format.yml
   `main`, unless you pass `--all`.
 - `.github/act/skip.txt` lists the jobs that are skipped, and the known act
   differences, each with a reason.
-- Jobs that need the host Docker socket run only with `--with-docker-jobs`,
-  which gives them control of your Docker.
+- Jobs get no access to your Docker. The ones that need it run only with
+  `--with-docker-jobs`, which gives those jobs control of it.
 - `GITHUB_TOKEN` is `MISE_GITHUB_TOKEN` when you set it, otherwise
   `gh auth token`. act doesn't apply a workflow's `permissions:`, so the jobs get
   everything that token can do: set a read-only one before running code you

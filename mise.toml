@@ -22,8 +22,10 @@ _.path = [
   "{{ config_root }}/docs/node_modules/.bin",
 ]
 
+# mise loads mise/tasks by default. Those are the tasks apps include; here they
+# would only add edgezero:deploy and the like to this repository's own tasks.
 [task_config]
-includes = ["mise/tasks"]
+includes = []
 
 # --- Doctor ------------------------------------------------------------------
 # `mise doctor project` runs these. Each one prints its hint on failure.
