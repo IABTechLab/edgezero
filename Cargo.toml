@@ -26,7 +26,7 @@ license = "Apache-2.0"
 # `examples/app-demo` workspace and is not published at all. Both need resolving
 # before the first release.
 publish = false
-version = "0.1.0"
+version = "1.1.1-dev"
 
 [workspace.dependencies]
 alloc-no-stdlib = "=3.0.0"

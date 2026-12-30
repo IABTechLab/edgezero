@@ -72,7 +72,9 @@ export default defineConfig({
             link: '/guide/configuration',
           },
           { text: 'CLI Reference', link: '/guide/cli-reference' },
+          { text: 'Versioning', link: '/guide/versioning' },
           { text: 'CLI Walkthrough', link: '/guide/cli-walkthrough' },
+          { text: 'Release actions', link: '/guide/release-actions' },
           {
             text: 'Deploying from GitHub Actions',
             link: '/guide/deploy-github-actions',

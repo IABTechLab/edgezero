@@ -323,7 +323,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "edgezero-adapter-cloudflare"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-adapter-fastly"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-adapter-spin"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-core"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "adler2",
  "alloc-no-stdlib",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "edgezero-macros"
-version = "0.1.0"
+version = "1.1.1-dev"
 dependencies = [
  "log",
  "proc-macro2",

@@ -4,8 +4,9 @@ set -euo pipefail
 # Sourced helper library for the deploy engine and adapter wrappers. Defines the
 # shared shell helpers (annotations, output/env writers, input guards, lifecycle
 # log and version-parse helpers, tar and cli-bin safety checks). It is never
-# executed directly and reads no environment of its own; callers source it right
-# after their own strict-mode preamble.
+# executed directly; callers source it right after their own strict-mode
+# preamble. It reads no environment on sourcing; github_api reads the
+# EDGEZERO__GITHUB__* settings when called.
 
 escape_annotation() {
   local value="$*"
@@ -26,6 +27,12 @@ notice() {
   local message
   message=$(escape_annotation "$*")
   echo "::notice::$message" >&2
+}
+
+warning() {
+  local message
+  message=$(escape_annotation "$*")
+  echo "::warning::$message" >&2
 }
 
 # Fail with the SAME exit status the underlying tool returned.
@@ -177,6 +184,99 @@ assert_safe_tarball() {
   if grep -qE '^[lh]' <<<"$listing"; then
     fail "refusing CLI archive containing a symlink or hardlink member"
   fi
+}
+
+# ── GitHub REST API ───────────────────────────────────────────────────────────
+
+# github_api <method> <path> [body-file]
+#
+# Requests <path> under $EDGEZERO__GITHUB__REPOSITORY, or under the API root
+# when <path> starts with /, as /meta does. Prints the response body
+# and returns 0 for 2xx, 4 for 404 and 5 for 422, so a caller can branch on an
+# absent or rejected resource.
+#
+# Under `set -e`, capture the status with `body=$(github_api ...) || status=$?`.
+# In that form a failure only leaves the command substitution: any status other
+# than 0, 4 or 5 means `::error::` is already printed, and the caller must exit
+# with that status. That error names GitHub's message when the response is JSON.
+github_api() {
+  local method="$1" path="$2" body_file="${3:-}"
+  local repository="${EDGEZERO__GITHUB__REPOSITORY:-}"
+  local token="${EDGEZERO__GITHUB__TOKEN:-}"
+  local api_url="${EDGEZERO__GITHUB__API_URL:-https://api.github.com}"
+
+  [[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+    fail "repository must use owner/name form"
+  [[ -n "$token" && "$token" != *[$'\r\n']* ]] ||
+    fail "github-token must be non-empty and contain no line breaks"
+  [[ "$api_url" =~ ^https://[^/]+(/[^[:space:]]*)?$ ]] ||
+    fail "api-url must be an https URL"
+  require_cmd curl
+
+  local url="$api_url/repos/$repository/$path"
+  if [[ "$path" == /* ]]; then
+    url="$api_url$path"
+  fi
+
+  local body_args=()
+  if [[ -n "$body_file" ]]; then
+    body_args=(--header 'Content-Type: application/json' --data-binary "@$body_file")
+  fi
+
+  local response_file
+  response_file=$(mktemp "${RUNNER_TEMP:-/tmp}/edgezero-github-api.XXXXXX") ||
+    fail "could not create a file for the GitHub API response"
+
+  # The token goes on standard input so it never appears in the process list.
+  # No EXIT trap: it would replace the caller's.
+  local curl_status=0 http_code
+  http_code=$(printf 'Authorization: Bearer %s\n' "$token" | curl --silent --show-error \
+    --request "$method" \
+    --output "$response_file" \
+    --write-out '%{http_code}' \
+    --header 'Accept: application/vnd.github+json' \
+    --header @- \
+    --header 'X-GitHub-Api-Version: 2022-11-28' \
+    "${body_args[@]+"${body_args[@]}"}" \
+    "$url") || curl_status=$?
+
+  local result=0 failure="" detail=""
+  if ((curl_status != 0)); then
+    failure="failed: curl exited $curl_status"
+  else
+    case "$http_code" in
+      2??) ;;
+      404) result=4 ;;
+      422) result=5 ;;
+      *) failure="failed with HTTP $http_code" ;;
+    esac
+  fi
+  if [[ -n "$failure" ]]; then
+    if ((curl_status == 0)); then
+      detail=$(github_error_text <"$response_file")
+    fi
+    rm -f -- "$response_file"
+    fail "GitHub API $method $path $failure${detail:+: $detail}"
+  fi
+
+  cat "$response_file"
+  rm -f -- "$response_file"
+  return "$result"
+}
+
+# github_error_text: prints, on one line, the message of the GitHub API error
+# response on standard input and the messages in its errors array. It prints
+# nothing for a response that is not a JSON object, such as an HTML error page,
+# or when jq is missing.
+github_error_text() {
+  command -v jq >/dev/null 2>&1 || return 0
+  jq -r '
+    select(type == "object")
+    | [.message | strings | select(. != "")] as $message
+    | [(.errors | arrays)[] | (strings, (objects | .message | strings)) | select(. != "")] as $errors
+    | $message + (if $errors == [] then [] else [$errors | join("; ")] end)
+    | join(": ")
+    | gsub("[\r\n]+"; " ")' 2>/dev/null || true
 }
 
 # ── Lifecycle helpers (deploy / healthcheck / rollback wrappers) ──────────────

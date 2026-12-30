@@ -22,8 +22,12 @@ cargo install --path crates/edgezero-cli
 Or straight from Git, without cloning first:
 
 ```bash
-cargo install --git https://github.com/IABTechLab/edgezero.git edgezero-cli
+cargo install --git https://github.com/IABTechLab/edgezero.git --tag vX.Y.Z edgezero-cli
 ```
+
+Replace `vX.Y.Z` with the newest release from the
+[releases page](https://github.com/IABTechLab/edgezero/releases).
+[Versioning](/guide/versioning) explains what the version numbers mean and how to pin one.
 
 ## Create a New Project
 

@@ -29,8 +29,10 @@ GitHub Release asset, when the required rollback window exceeds 14 days.
 ### Optional Rust build caching
 
 Call the provider-neutral cache action after checking out the application and
-before its Rust build steps. Replace the repository/ref placeholders and pin
-EdgeZero actions to one reviewed full commit SHA:
+before its Rust build steps. Replace the repository and `<application-ref>`
+placeholders. Replace `<ref>` with the full commit SHA of an EdgeZero release
+tag, the same one for every EdgeZero action, and put the tag in a comment, as
+[Versioning](./versioning.md#pin-a-version) shows:
 
 ```yaml
 - name: Check out application source

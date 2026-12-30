@@ -1847,7 +1847,7 @@ if (
   JSON.stringify(changelogMigrationRows) !== JSON.stringify(designMigrationRows)
 ) {
   fail(
-    'Unreleased changelog must contain the focused design migration table exactly'
+    '1.0.0 changelog must contain the focused design migration table exactly'
   )
 }
 if (
@@ -1855,7 +1855,7 @@ if (
     'CHANGELOG.md#platform-resource-metadata'
   )
 ) {
-  fail('adapter overview must link to the Unreleased migration table')
+  fail('adapter overview must link to the 1.0.0 migration table')
 }
 
 function findMatrixHeader(sectionTitle, name) {

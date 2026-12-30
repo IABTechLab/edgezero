@@ -102,6 +102,9 @@ jobs:
           deploy-to: production
 ```
 
+Replace `<ref>` with the full commit SHA of an EdgeZero release tag, and put the
+tag in a comment, as [Versioning](./versioning.md#pin-a-version) shows.
+
 For cross-repository downloads, the producer repository is explicit and the
 token must have Actions read access there. The built-in workflow token works
 only when the artifact was produced in the deployer repository.
