@@ -1348,6 +1348,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_parses_numeric_path_params() {
+        #[derive(Deserialize)]
+        struct PostParams {
+            id: u64,
+            post_id: u64,
+        }
+
+        async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
+            let params: PostParams = ctx.path()?;
+            Ok(format!("User {} Post {}", params.id, params.post_id))
+        }
+
+        let service = RouterService::builder()
+            .get("/users/{id}/posts/{post_id}", handler)
+            .build();
+        let request = request_builder()
+            .method(Method::GET)
+            .uri("/users/1/posts/2")
+            .body(Body::empty())
+            .expect("request");
+
+        let response = service.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.body().as_bytes().expect("buffered"),
+            b"User 1 Post 2"
+        );
+    }
+
+    #[tokio::test]
     async fn route_matches_path_params() {
         #[derive(Deserialize)]
         struct Params {
