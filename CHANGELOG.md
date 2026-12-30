@@ -396,6 +396,11 @@ settings, and request records.
 - `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- An `HttpClient` installed after assembly with `App::insert_state` or `App::set_router` now gets
+  the manifest's identity policy too. Through v1.1.0, replacing the client dropped the policy, so
+  its identity requests failed as `Undeclared`. An app that declares no identities no longer
+  attaches an empty policy to its router-state client, so an app that does declare them can reuse
+  that router.
 - Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
   variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
   registered as router state rejects identities as `Unsupported`. See
