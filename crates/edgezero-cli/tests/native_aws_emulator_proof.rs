@@ -1,11 +1,20 @@
 //! Independent local AWS proof. The runner supplies pinned `DynamoDB` Local, Moto and Agent
 //! services. This test uses one real scaffold and one generated build with all three providers.
-//! Run with `node scripts/run_native_aws_integration.mjs`.
+//! Run with `mise run native:aws` (the harness `provider aws` command).
 //! No AWS SDK dependency is added to the CLI or to the temporary application.
 #![expect(
     clippy::disallowed_methods,
     reason = "integration tests spawn host processes with captured stdio; the `--format json` stdout policy does not apply"
 )]
+
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "support/local_aws/admin.rs"]
+mod admin;
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "support/local_aws.rs"]
+mod local_aws;
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -20,7 +29,7 @@ mod tests {
     use std::fmt::Write as _;
     use std::fs;
     use std::io::{self, Read as _, Write as _};
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::process::{self, Child, Command, ExitStatus, Stdio};
     use std::str::from_utf8;
@@ -32,6 +41,9 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
     use toml::map::Map;
 
+    use super::admin::{admin_result, fixture_action};
+    use super::local_aws::{Endpoint, FixtureClient, Service};
+
     const WAIT: Duration = Duration::from_secs(45);
     const BUILD_WAIT: Duration = Duration::from_mins(15);
     const RAW_A: &str = "  opaque A\nnot JSON: caf\u{e9}\t\n";
@@ -42,7 +54,6 @@ mod tests {
         secrets: String,
         agent: String,
         directory: PathBuf,
-        node: String,
         token: String,
     }
 
@@ -51,48 +62,31 @@ mod tests {
             let required =
                 |name| env::var(name).unwrap_or_else(|_| panic!("required harness env {name}"));
             let endpoint = |name| {
-                let value = required(name);
-                let address = value
-                    .strip_prefix("http://")
-                    .and_then(|authority| authority.parse::<SocketAddr>().ok())
-                    .expect("endpoint must be a literal http://127.0.0.1:<port>");
-                assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
-                assert_ne!(address.port(), 0);
-                assert_eq!(value, format!("http://{address}"));
-                value
+                Endpoint::new(&required(name))
+                    .expect("endpoint must be a literal http://127.0.0.1:<port>")
+                    .to_string()
             };
             let directory = PathBuf::from(required("EDGEZERO_AWS_TEST_AGENT_DIRECTORY"));
             assert!(directory.is_absolute() && directory.is_dir());
             let token = required("EDGEZERO_AWS_TEST_AGENT_TOKEN");
             assert_eq!(token, "local-agent-token", "only dummy Agent credentials");
-            let node = required("EDGEZERO_AWS_TEST_NODE");
-            assert!(
-                Path::new(&node).is_absolute(),
-                "runner supplies its Node executable"
-            );
             Self {
                 dynamodb: endpoint("EDGEZERO_AWS_TEST_DYNAMODB_ENDPOINT"),
                 secrets: endpoint("EDGEZERO_AWS_TEST_SECRETS_ENDPOINT"),
                 agent: endpoint("EDGEZERO_AWS_TEST_AGENT_ENDPOINT"),
                 directory,
-                node,
                 token,
             }
         }
 
+        fn dynamo(&self) -> FixtureClient {
+            FixtureClient::new(&self.dynamodb, Service::DynamoDb).expect("validated endpoint")
+        }
+
         fn admin(&self, action: &str, input: &Value) -> Value {
-            let mut command = Command::new(&self.node);
-            command
-                .arg(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../scripts/native_aws_test_admin.mjs"),
-                )
-                .arg(action)
-                .arg(input.to_string())
-                .env("EDGEZERO_AWS_TEST_DYNAMODB_ENDPOINT", &self.dynamodb)
-                .env("EDGEZERO_AWS_TEST_SECRETS_ENDPOINT", &self.secrets);
-            let output = checked(command, WAIT, &format!("admin {action}"));
-            serde_json::from_slice(&output).expect("admin stdout is JSON")
+            let secrets = FixtureClient::new(&self.secrets, Service::SecretsManager)
+                .expect("validated endpoint");
+            admin_result(fixture_action(action, input, &self.dynamo(), &secrets))
         }
 
         fn publish(&self, message: &str, raw: &str) -> String {
@@ -114,20 +108,17 @@ mod tests {
         }
 
         fn wait_agent(&self, profile: &str, expected: &str) {
-            let address = self
-                .agent
-                .strip_prefix("http://")
-                .expect("validated endpoint")
-                .parse()
-                .expect("literal Agent address");
+            let endpoint = Endpoint::new(&self.agent).expect("validated endpoint");
+            let path = format!("/applications/probe/environments/test/configurations/{profile}");
+            let authorization = format!("Bearer {}", self.token);
             let deadline = deadline(WAIT);
             loop {
-                if let Ok((status, body)) = http(
-                    address,
+                if let Ok((status, body)) = endpoint.request(
                     "GET",
-                    &format!("/applications/probe/environments/test/configurations/{profile}"),
-                    &format!("Authorization: Bearer {}\r\n", self.token),
+                    &path,
+                    &[("Authorization", &authorization)],
                     b"",
+                    4096,
                 ) && status == 200
                     && body == expected.as_bytes()
                 {
@@ -143,7 +134,7 @@ mod tests {
     }
 
     /// Output goes to files, so a full pipe cannot deadlock startup or a failed build. All children
-    /// inherit the runner's process group; the Node runner also cleans descendants on every exit.
+    /// inherit the harness's process group, so the harness can also clean descendants on exit.
     struct Process {
         child: Child,
         stdout: NamedTempFile,
@@ -1084,39 +1075,8 @@ fn main() -> anyhow::Result<()> {
         .expect("prepared record initializer");
     }
 
-    // The same local dummy authorization shape as native_aws_test_admin.mjs.
-    // DynamoDB Local does not verify the signature or timestamp; no hosted
-    // service can be reached because Services validates a literal loopback URL.
-    fn record_table_admin(services: &Services, operation: &str, input: &Value) -> Value {
-        let address = services
-            .dynamodb
-            .strip_prefix("http://")
-            .expect("validated local endpoint")
-            .parse()
-            .expect("literal Local address");
-        let headers = format!(
-            "Content-Type: application/x-amz-json-1.0\r\nX-Amz-Target: DynamoDB_20120810.{operation}\r\nX-Amz-Date: 20260101T000000Z\r\nAuthorization: AWS4-HMAC-SHA256 Credential=DUMMYLOCAL/20260101/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-date, Signature={}\r\n",
-            "0".repeat(64)
-        );
-        let (status, body) = http(
-            address,
-            "POST",
-            "/",
-            &headers,
-            &serde_json::to_vec(input).expect("local table JSON"),
-        )
-        .expect("bounded local table request");
-        assert_eq!(
-            status,
-            200,
-            "local table {operation}: {}",
-            String::from_utf8_lossy(&body)
-        );
-        serde_json::from_slice(&body).expect("local table JSON response")
-    }
-
     #[test]
-    #[ignore = "requires pinned local services; run node scripts/run_native_aws_integration.mjs"]
+    #[ignore = "requires pinned local services; run `mise run native:aws`"]
     fn generated_native_aws_emulator_contracts_records() {
         let services = Services::required();
         phase("AWS records proof: scaffold explicit record-only consumer");
@@ -1158,15 +1118,15 @@ fn main() -> anyhow::Result<()> {
                 .expect("clock")
                 .as_nanos()
         );
-        record_table_admin(
-            &services,
+        let dynamo = services.dynamo();
+        admin_result(dynamo.call(
             "CreateTable",
             &json!({
                 "TableName": table, "BillingMode": "PAY_PER_REQUEST",
                 "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
                 "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}]
             }),
-        );
+        ));
         let bindings = project.join("record-bindings.toml");
         fs::write(&bindings, format!("version = 1\n[kv.primary]\nprovider = \"aws-dynamodb-records\"\nregion = \"us-east-1\"\ntable = {}\nnamespace = \"generated-records\"\n", toml_string(&table))).expect("explicit record bindings");
         phase("AWS records proof: public shared contract through generated HTTP handler");
@@ -1178,7 +1138,7 @@ fn main() -> anyhow::Result<()> {
         reopened.ready("records-ready");
         assert_eq!(reopened.call(&json!({})), json!({"records": true}));
         drop(reopened);
-        record_table_admin(&services, "DeleteTable", &json!({"TableName": table}));
+        admin_result(dynamo.call("DeleteTable", &json!({"TableName": table})));
         phase("AWS records proof: generated record consumer passed");
     }
 
@@ -1187,7 +1147,7 @@ fn main() -> anyhow::Result<()> {
         clippy::too_many_lines,
         reason = "Keep the single-build, startup and restart lifecycle together as one end-to-end proof."
     )]
-    #[ignore = "requires pinned local AWS emulators; run `node scripts/run_native_aws_integration.mjs`"]
+    #[ignore = "requires pinned local AWS emulators; run `mise run native:aws`"]
     fn generated_native_aws_emulator_contracts() {
         let services = Services::required();
         phase("AWS emulator proof: seed independent services and scaffold real project");
