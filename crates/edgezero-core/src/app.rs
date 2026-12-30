@@ -174,6 +174,24 @@ impl App {
         )
     }
 
+    fn attach_router_client_policy(&mut self) {
+        // Leave bare clients reusable by another app when there are no identities to inherit.
+        if self.client_identity_policy.is_empty() {
+            return;
+        }
+        // Router state replaces the request's client after dispatch attaches the policy.
+        if let Some(client) = self
+            .router
+            .state::<HttpClient>()
+            .filter(|client| client.client_identity_policy().is_none())
+            .cloned()
+        {
+            let policy = Arc::clone(&self.client_identity_policy);
+            self.router
+                .insert_state(client.with_client_identity_policy(policy));
+        }
+    }
+
     /// Resolves and admits a normalized request head before an adapter transfers native body
     /// ownership into a core [`Request`].
     ///
@@ -519,17 +537,7 @@ impl App {
                 "application configuration changed adapter-selected platform metadata"
             )));
         }
-        // Router state replaces the request's client after dispatch attaches the policy.
-        if let Some(client) = app
-            .router
-            .state::<HttpClient>()
-            .filter(|client| client.client_identity_policy().is_none())
-            .cloned()
-        {
-            let policy = Arc::clone(&app.client_identity_policy);
-            app.router
-                .insert_state(client.with_client_identity_policy(policy));
-        }
+        app.attach_router_client_policy();
         app.record_store_requirements_sealed = true;
         Ok(app)
     }
@@ -545,12 +553,16 @@ impl App {
     /// Same-type insertion replaces previous state for this App only. Shared routers
     /// fork on write, preserving routes and peer Apps. Previously resolved or admitted
     /// dispatch tokens are invalid for this App after insertion. This is not live reload.
+    ///
+    /// If the manifest declares client identities, a router-state [`HttpClient`] without an
+    /// explicit policy receives this App's [`ClientIdentityPolicy`].
     #[inline]
     pub fn insert_state<T>(&mut self, value: T)
     where
         T: Clone + Send + Sync + 'static,
     {
         self.router.insert_state(value);
+        self.attach_router_client_policy();
     }
 
     /// Consume the app and return the contained router service.
@@ -839,9 +851,13 @@ impl App {
     /// Application metadata, clocks and admission/egress policies remain unchanged.
     /// Dispatch tokens from a different router are rejected. This is not live reload;
     /// finish initialization before sharing the App with a listener.
+    ///
+    /// If the manifest declares client identities, a router-state [`HttpClient`] without an
+    /// explicit policy receives this App's [`ClientIdentityPolicy`].
     #[inline]
     pub fn set_router(&mut self, router: RouterService) {
         self.router = router;
+        self.attach_router_client_policy();
     }
 
     /// Validates and installs fields for framework-generated errors and adapter fallbacks.

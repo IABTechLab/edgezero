@@ -60,9 +60,14 @@ use edgezero_core::action;
 use edgezero_core::extractor::Path;
 use edgezero_core::response::Text;
 
+#[derive(serde::Deserialize)]
+struct GreetParams {
+    name: String,
+}
+
 #[action]
-async fn greet(Path(name): Path<String>) -> Text<String> {
-    Text::new(format!("Hello, {}!", name))
+async fn greet(Path(params): Path<GreetParams>) -> Text<String> {
+    Text::new(format!("Hello, {}!", params.name))
 }
 ```
 
@@ -89,9 +94,14 @@ Use `{*rest}` for catch-all routes that match any remaining path:
 // Route: /files/{*path}
 // Matches: /files/docs/readme.md -> path = "docs/readme.md"
 
+#[derive(serde::Deserialize)]
+struct FileParams {
+    path: String,
+}
+
 #[action]
-async fn serve_file(Path(path): Path<String>) -> Text<String> {
-    Text::new(format!("Serving: {}", path))
+async fn serve_file(Path(params): Path<FileParams>) -> Text<String> {
+    Text::new(format!("Serving: {}", params.path))
 }
 ```
 

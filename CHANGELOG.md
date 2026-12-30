@@ -340,6 +340,15 @@ settings, and request records.
   explicit file to guard local `config push` against AWS-bound config IDs. Push never
   publishes to AWS. See the [native AWS stores guide](docs/guide/native-aws-stores.md).
 
+### Axum container build
+
+- `edgezero new` writes a root `Dockerfile` and `.dockerignore` for projects with the Axum adapter.
+  The image compiles `[adapters.axum.build].features` in release mode and runs as a non-root user
+  on a distroless base. Prepare portable dependencies and a committed `Cargo.lock` first; see the
+  [Axum guide](docs/guide/adapters/axum.md#container-packaging). Existing projects are unchanged.
+- `examples/container-publishing/` holds an application-owned recipe for testing, verifying and
+  publishing multi-architecture images by digest.
+
 ### Native Geo providers
 
 - Add `RequestContext::geo()`, which returns the request's immutable `GeoOutcome`. It is
@@ -402,6 +411,11 @@ settings, and request records.
 - `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- An `HttpClient` installed after assembly with `App::insert_state` or `App::set_router` now gets
+  the manifest's identity policy too. Through v1.1.0, replacing the client dropped the policy, so
+  its identity requests failed as `Undeclared`. An app that declares no identities no longer
+  attaches an empty policy to its router-state client, so an app that does declare them can reuse
+  that router.
 - Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
   variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
   registered as router state rejects identities as `Unsupported`. See
@@ -730,6 +744,26 @@ settings, and request records.
   structure only:
   `config validate --adapter axum --store-bindings <path>`. See the
   [native celld stores guide](docs/guide/native-celld-stores.md).
+
+### Typed path parameters (#590)
+
+`Path<T>` now parses boolean, floating-point and integer fields of up to 64
+bits from their captured text, so `/users/{id}` binds `id: u64` instead of
+answering 400. `i128`, `u128` and numbers inside `#[serde(flatten)]` remain
+unsupported. Captured strings, including percent-encoded ones, come out
+unchanged. Path parameters bind to
+named struct fields; scalar targets such as `Path<String>` or `Path<u64>` were
+never supported, and the routing and handlers guides no longer show them.
+
+#### Breaking changes
+
+- **Path parameter error type.** `PathParams::deserialize` returns
+  `serde_urlencoded::de::Error` instead of `serde_json::Error`. Update callers
+  that name or match the old type.
+- **Path parameter target shapes.** `Path<Option<Params>>`, a tuple struct
+  wrapping `Params` and an externally tagged enum worked when their fields were
+  strings, and now answer 400. Use the named struct directly in place of the
+  `Option` or enum, and add `#[serde(transparent)]` to a wrapper you want to keep.
 
 ### Bounded record update (#535)
 

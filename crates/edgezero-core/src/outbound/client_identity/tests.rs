@@ -25,8 +25,10 @@ use crate::app::{App, Hooks};
 use crate::body::Body;
 use crate::context::RequestContext;
 use crate::error::EdgeError;
-use crate::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, request_builder};
-use crate::ingress::{IngressFraming, IngressHeadAccounting};
+use crate::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, request_builder};
+use crate::ingress::{
+    IngressBeginOutcome, IngressFraming, IngressHeadAccounting, IngressHeadParts, PreparedIngress,
+};
 use crate::manifest::{BakedManifest, ManifestLoader};
 use crate::outbound::{
     HttpClient, IndependentOutboundProgress, OutboundBatch, OutboundBatchDriverEvent,
@@ -81,6 +83,9 @@ struct IdentityClient {
 }
 
 struct IdentityHooks;
+
+/// Assembles without a manifest, so its app has no identities to give away.
+struct NoIdentityHooks;
 
 /// Registers a router-state client, with an explicit empty policy when `EXPLICIT`.
 struct StateClientHooks<const EXPLICIT: bool>;
@@ -190,6 +195,16 @@ impl Hooks for IdentityHooks {
 
 #[expect(
     clippy::missing_trait_methods,
+    reason = "the app needs only its supplied router"
+)]
+impl Hooks for NoIdentityHooks {
+    fn routes() -> Result<RouterService, EdgeError> {
+        Ok(RouterService::builder().build())
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
     reason = "the probe app needs only a manifest and one route"
 )]
 impl<const EXPLICIT: bool> Hooks for StateClientHooks<EXPLICIT> {
@@ -232,14 +247,18 @@ fn name() -> ClientIdentityName {
     ClientIdentityName::new("mtls").expect("valid name")
 }
 
-fn identity_client(hosts: &'static str) -> (HttpClient, SentLog) {
+fn bare_identity_client(hosts: &'static str) -> (HttpClient, SentLog) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let client = HttpClient::with_client(IdentityClient {
         hosts,
         sent: Arc::clone(&sent),
-    })
-    .with_client_identity_policy(policy());
+    });
     (client, sent)
+}
+
+fn identity_client(hosts: &'static str) -> (HttpClient, SentLog) {
+    let (client, sent) = bare_identity_client(hosts);
+    (client.with_client_identity_policy(policy()), sent)
 }
 
 fn get(uri: &str) -> OutboundRequest {
@@ -780,6 +799,185 @@ async fn batch_slots_fail_alone() {
 }
 
 // --- dispatch attaches the app policy --------------------------------------------
+
+fn startup_router(client: HttpClient) -> RouterService {
+    #[crate::action]
+    async fn send_identity(ctx: RequestContext) -> Result<&'static str, EdgeError> {
+        let client = ctx.http_client().expect("router client");
+        let _response = client.send(get("https://a.example/")).await?;
+        Ok("sent")
+    }
+
+    RouterService::builder()
+        .get("/send", send_identity)
+        .with_state(client)
+        .build()
+}
+
+async fn send_through_app(app: &App) -> StatusCode {
+    let request = request_builder()
+        .uri("/send")
+        .body(Body::empty())
+        .expect("request");
+    let crate::IngressDispatchOutcome::Response(mut envelope) = app
+        .dispatch_ingress(
+            request,
+            app.monotonic_now(),
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        )
+        .await
+        .expect("dispatch")
+    else {
+        panic!("expected response");
+    };
+    envelope.response_mut().status()
+}
+
+async fn check_startup_replacement(replace: fn(&mut App, HttpClient)) {
+    let (initial, original_sent) = bare_identity_client(HOSTS);
+    let mut app =
+        App::from_router::<IdentityHooks>(startup_router(initial), PlatformMetadata::default())
+            .expect("app");
+    let peer = App::new(app.router().clone());
+    assert_eq!(send_through_app(&app).await, StatusCode::OK);
+
+    let (replacement, sent) = bare_identity_client(HOSTS);
+    let mut unconfigured = App::new(app.router().clone());
+    replace(&mut unconfigured, replacement.clone());
+    assert!(
+        unconfigured
+            .router()
+            .state::<HttpClient>()
+            .expect("bare client")
+            .client_identity_policy()
+            .is_none()
+    );
+
+    replace(&mut app, replacement.clone());
+    assert_eq!(send_through_app(&app).await, StatusCode::OK);
+    assert_eq!(
+        *sent.lock().expect("sent"),
+        vec![(
+            "https://a.example/".parse::<Uri>().expect("URI"),
+            Some("mtls".to_owned())
+        )]
+    );
+    assert_eq!(send_through_app(&peer).await, StatusCode::OK);
+    assert_eq!(original_sent.lock().expect("original").len(), 2);
+
+    let explicit =
+        replacement.with_client_identity_policy(Arc::new(ClientIdentityPolicy::default()));
+    replace(&mut app, explicit);
+    assert_eq!(
+        send_through_app(&app).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(sent.lock().expect("sent").len(), 1);
+}
+
+fn admit_send(app: &App) -> PreparedIngress {
+    let head = IngressHeadParts::new(
+        Method::GET,
+        "/send".parse().expect("URI"),
+        Version::HTTP_11,
+        HeaderMap::new(),
+    );
+    let IngressBeginOutcome::Admitted(admitted) = app
+        .begin_ingress(head, app.monotonic_now())
+        .expect("admission")
+    else {
+        panic!("expected admission");
+    };
+    admitted
+}
+
+async fn check_startup_replacement_rejects_old_admission(replace: fn(&mut App, HttpClient)) {
+    let (initial, original_sent) = bare_identity_client(HOSTS);
+    let mut app =
+        App::from_router::<IdentityHooks>(startup_router(initial), PlatformMetadata::default())
+            .expect("app");
+    let request = || {
+        request_builder()
+            .uri("/send")
+            .body(Body::empty())
+            .expect("request")
+    };
+    let old = admit_send(&app);
+    let (replacement, sent) = bare_identity_client(HOSTS);
+    replace(&mut app, replacement);
+
+    let mut rejected = app.dispatch_admitted(old, request()).await;
+    assert_eq!(
+        rejected.response_mut().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(original_sent.lock().expect("original").is_empty());
+    assert!(sent.lock().expect("sent").is_empty());
+
+    let mut current = app.dispatch_admitted(admit_send(&app), request()).await;
+    assert_eq!(current.response_mut().status(), StatusCode::OK);
+    assert_eq!(sent.lock().expect("sent").len(), 1);
+}
+
+#[tokio::test]
+async fn startup_insert_state_preserves_identity_policy() {
+    check_startup_replacement(App::insert_state).await;
+}
+
+#[tokio::test]
+async fn startup_insert_state_rejects_old_admission_with_identities() {
+    check_startup_replacement_rejects_old_admission(App::insert_state).await;
+}
+
+#[tokio::test]
+async fn startup_set_router_preserves_identity_policy() {
+    check_startup_replacement(|app, client| app.set_router(startup_router(client))).await;
+}
+
+#[tokio::test]
+async fn startup_set_router_configures_client_from_app_without_identities() {
+    let (client, sent) = bare_identity_client(HOSTS);
+    let assembled =
+        App::from_router::<NoIdentityHooks>(startup_router(client), PlatformMetadata::default())
+            .expect("app without identities");
+    let mut app = App::build::<IdentityHooks>(PlatformMetadata::default()).expect("app");
+
+    app.set_router(assembled.into_router());
+    assert_eq!(send_through_app(&app).await, StatusCode::OK);
+    assert_eq!(sent.lock().expect("sent").len(), 1);
+}
+
+#[tokio::test]
+async fn startup_set_router_keeps_incoming_peer_unconfigured() {
+    let mut app = App::build::<IdentityHooks>(PlatformMetadata::default()).expect("app");
+    let (client, sent) = bare_identity_client(HOSTS);
+    let router = startup_router(client);
+    let peer = App::new(router.clone());
+
+    app.set_router(router);
+    assert_eq!(send_through_app(&app).await, StatusCode::OK);
+    assert!(
+        peer.router()
+            .state::<HttpClient>()
+            .expect("peer client")
+            .client_identity_policy()
+            .is_none()
+    );
+    assert_eq!(
+        send_through_app(&peer).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(sent.lock().expect("sent").len(), 1);
+}
+
+#[tokio::test]
+async fn startup_set_router_rejects_old_admission_with_identities() {
+    check_startup_replacement_rejects_old_admission(|app, client| {
+        app.set_router(startup_router(client));
+    })
+    .await;
+}
 
 async fn dispatch_probe(app: &App, client: Option<HttpClient>) -> Option<Observed> {
     OBSERVED_POLICY.with(|slot| *slot.borrow_mut() = None);
