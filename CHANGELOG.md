@@ -17,6 +17,23 @@
 - `405` responses list `HEAD` in `Allow` wherever `GET` is allowed.
   `RouteResolution::MethodNotAllowed { allowed }` still lists only registered routes.
 
+### AppConfig serde guards
+
+- **Breaking:** The `#[derive(AppConfig)]` serde guards no longer stop at the first option that
+  takes a value. They check all top-level options in each field's `#[serde(...)]` attributes, and
+  in the container's when the struct has a `#[secret]` or `#[app_config(nested)]` field. The
+  contents of list options such as `bound(...)` are not inspected. A rejected option written
+  after an allowed option that takes a value (`= "..."` or `(...)`) used to compile, for example
+  `#[serde(default = "...", rename = "x")]` on a `#[secret]` field, `flatten` after
+  `default = "..."` on any field, or a container `rename_all` after `bound(...)`. The serde
+  rename then desynced the wire key from `secret_fields()`, and an optional secret silently kept
+  its store key name. These combinations are now compile errors.
+- **Breaking:** `#[serde(alias)]` is rejected on `#[secret]` and `#[app_config(nested)]` fields,
+  because secrets are looked up by the Rust field name only. `alias` on other fields still
+  compiles.
+- The `AppConfig` derive now also reports a malformed option list in the `#[serde(...)]`
+  attributes it checks. Serde handles the others as before.
+
 ### JSON extractors require a JSON Content-Type
 
 - **Breaking:** `Json`, `ValidatedJson` and `ValidatedJsonWithin` reject a request whose
