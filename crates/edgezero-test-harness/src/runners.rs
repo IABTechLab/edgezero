@@ -757,7 +757,7 @@ const DECLARED_KV_FAILURE_CASES: [(&str, u16, usize); 7] = [
     ("/declared-kv/missing/list", 500, 1),
 ];
 const DECLARED_KV_LINKED_OPERATIONS: [&str; 7] =
-    ["write", "read", "list", "delete", "delete", "read", "list"];
+    ["write", "read", "list", "delete", "read", "list", "delete"];
 
 struct DeclaredKvRequest {
     token: String,
@@ -1116,10 +1116,10 @@ fn declared_kv_checks(
         ("read", json!("f8-value")),
         ("list", json!(["f8-key"])),
         ("delete", json!("deleted")),
-        // The key is already gone: deleting a missing key must succeed on every adapter.
-        ("delete", json!("deleted")),
         ("read", json!(null)),
         ("list", json!([])),
+        // The read and list above prove the key is gone: deleting a missing key must succeed on every adapter.
+        ("delete", json!("deleted")),
     ] {
         let path = format!("/declared-kv/linked/{operation}");
         let token = token();
@@ -2432,9 +2432,9 @@ mod tests {
             "/declared-kv/linked/read",
             "/declared-kv/linked/list",
             "/declared-kv/linked/delete",
-            "/declared-kv/linked/delete",
             "/declared-kv/linked/read",
             "/declared-kv/linked/list",
+            "/declared-kv/linked/delete",
         ]
         .into_iter()
         .enumerate()
