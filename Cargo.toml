@@ -70,7 +70,7 @@ fastly-shared = "=0.13.3"
 fastly-sys = "=0.13.3"
 fern = "0.7"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
-fs4 = { version = "0.13", default-features = false, features = ["sync"] }
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 futures = { version = "0.3", features = ["std", "executor"] }
 futures-util = { version = "0.3", features = ["alloc", "io"] }
 getrandom = "0.4.4"
