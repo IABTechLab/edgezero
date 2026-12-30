@@ -6,6 +6,7 @@ use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
 use edgezero_core::extractor::{Headers, Json, Path};
 use edgezero_core::http::{self, Method, Response, StatusCode, Uri};
+use edgezero_core::media_type::has_json_content_type;
 use edgezero_core::outbound::{
     OutboundBatchTermination, OutboundCachePolicy, OutboundCollectedSlot, OutboundFollowFailure,
     OutboundRedirectAction, OutboundRedirectLimit, OutboundRequest, ResponseDecoding,
@@ -164,6 +165,13 @@ pub async fn fanout(RequestContext(ctx): RequestContext) -> Result<Response, Edg
     let Some(client) = ctx.http_client() else {
         return proxy_not_available_response();
     };
+    // `json_within` accepts any Content-Type, so check it here as `Json` does. This keeps
+    // cross-site HTML forms from posting JSON-shaped bodies.
+    if !has_json_content_type(ctx.headers()) {
+        return Err(EdgeError::unsupported_media_type(
+            "expected Content-Type application/json or application/*+json",
+        ));
+    }
     let input: FanoutRequest = ctx.json_within(MAX_FANOUT_INPUT_BYTES).await?;
     if input.paths.len() > MAX_FANOUT_REQUESTS {
         return Err(EdgeError::validation(format!(
@@ -1190,6 +1198,24 @@ mod tests {
     }
 
     #[test]
+    fn fanout_requires_a_json_content_type() {
+        for content_type in [None, Some("text/plain")] {
+            let mut ctx = fanout_context(&serde_json::json!({"paths": []}).to_string());
+            ctx.headers_mut().remove("content-type");
+            if let Some(value) = content_type {
+                ctx.headers_mut()
+                    .insert("content-type", HeaderValue::from_static(value));
+            }
+            let error = block_on(fanout(ctx)).expect_err("non-JSON content type");
+            assert_eq!(
+                error.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{content_type:?}"
+            );
+        }
+    }
+
+    #[test]
     fn fanout_accepts_empty_and_rejects_oversized_input() {
         for (case, paths, within_limit) in [
             ("empty", &[][..], true),
@@ -1305,6 +1331,7 @@ mod tests {
         let mut request = request_builder()
             .method(Method::POST)
             .uri("/fanout")
+            .header("content-type", "application/json")
             .body(Body::from(json))
             .expect("request");
         request
@@ -1340,6 +1367,7 @@ mod tests {
         let request = request_builder()
             .method(Method::POST)
             .uri(path)
+            .header("content-type", "application/json")
             .body(Body::from(json))
             .expect("request");
         RequestContext::new(request, PathParams::default())

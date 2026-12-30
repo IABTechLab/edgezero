@@ -2,7 +2,7 @@
 //!
 //! Values are stored in a `redb` embedded database with TTL support.
 //! Data persists across server restarts, providing parity with edge provider
-//! KV stores (Cloudflare Workers KV, Fastly KV Store).
+//! KV stores (Cloudflare Durable Objects, Fastly KV Store).
 //!
 //! ## Storage Location
 //!
