@@ -120,13 +120,16 @@ RouterService::builder()
 GET routes also answer `HEAD`. When no `HEAD` route matches the path, EdgeZero runs the matching GET
 route and sends its status and headers without the body. Routes are matched one method at a time,
 so a matching `HEAD` route always wins, even when its pattern is broader than the GET route's: with
-`HEAD /{*rest}` and `GET /users/{id}`, `HEAD /users/1` runs the `HEAD` handler. A `HEAD` request
-served by a GET route carries that route's metadata, so admission policies, middleware and
+`HEAD /{*rest}` and `GET /users/{id}`, `HEAD /users/1` runs the `HEAD` handler.
+
+When an adapter dispatches a `HEAD` request through ingress admission and a GET route serves it, the
+request carries that route's metadata: admission policies, middleware and
 `RequestContext::route_metadata()` see `GET` and the GET route's class. `IngressHead::method()` and
-`RequestContext::method()` still report `HEAD`. Response egress observers see only the route:
-`ResponseEgressHead::route()` and `ResponseEgressReport::route` report the GET route, so capture
-`IngressHead::method()` in the admission policy's `ResponseEgressCompletion` if a completion report
-must tell `HEAD` from `GET`.
+`RequestContext::method()` still report `HEAD`. Direct `RouterService::oneshot` calls skip
+admission, so `RequestContext::route_metadata()` is `None` there for every method. Response egress
+observers see only the route: `ResponseEgressHead::route()` and `ResponseEgressReport::route` report
+the GET route, so capture `IngressHead::method()` in the admission policy's
+`ResponseEgressCompletion` if a completion report must tell `HEAD` from `GET`.
 
 EdgeZero automatically returns `405 Method Not Allowed` for requests that match a path but use an
 unsupported method. The response includes an `Allow` header containing the sorted, deduplicated
