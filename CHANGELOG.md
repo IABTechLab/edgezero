@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### HEAD requests on GET routes
+
+- **Behavior change:** on every adapter, a GET route now answers `HEAD` with the GET handler's
+  status and headers and no body, instead of `405`. A matching `HEAD` route still takes
+  precedence, even one with a broader pattern than the GET route's.
+- A `HEAD` request served by a GET route resolves to that route's metadata. On admitted adapter
+  dispatch, admission policies (`IngressHead::route_resolution()`), middleware and
+  `RequestContext::route_metadata()` therefore see `GET` and the GET route's class, while
+  `IngressHead::method()` and `RequestContext::method()` report `HEAD`. Direct
+  `RouterService::oneshot` calls still have no route metadata. `ResponseEgressHead::route()` and
+  `ResponseEgressReport::route` also report the GET route and carry no request method; capture
+  `IngressHead::method()` in the admission policy's `ResponseEgressCompletion` to tell them apart.
+- `405` responses list `HEAD` in `Allow` wherever `GET` is allowed.
+  `RouteResolution::MethodNotAllowed { allowed }` still lists only registered routes.
+
 ### AppConfig serde guards
 
 - **Breaking:** The `#[derive(AppConfig)]` serde guards no longer stop at the first option that
