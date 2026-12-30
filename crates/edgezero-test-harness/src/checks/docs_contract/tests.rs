@@ -4,6 +4,21 @@ use super::rust_shape::{
 };
 use super::*;
 
+const SHARED_HEAD: &str = "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization";
+const DELEGATED_HEAD: &str =
+    "must delegate unchanged native fields, source and context to its single head boundary";
+const TRAIT_HOOKS: &str = "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks";
+const PROGRESS_RUNTIME: &str = "outbound progress must expose its runtime trait and one concrete independent implementation, not aliases or test fixtures";
+const BODY_PAYLOAD: &str = "owned Body inspection must expose canonical BodyPayload variants and transfer its optional owner through into_parts";
+const OPAQUE_BODY: &str = "Body must be an opaque carrier, not the retired public pattern enum";
+const SCOPE_OWNER: &str = "core scope ownership must retain opaque fields";
+const CUTOFF_BINDING: &str = "a stale cutoff binding";
+const CUTOFF_ARGUMENT: &str = "a stale batch cutoff argument";
+const PLAIN_CUTOFF: &str =
+    "dispatch_budget must use plain observation_cutoff: Deadline in 1 signature(s)";
+const OPTIONAL_CUTOFF: &str =
+    "dispatch_budget must use optional observation_cutoff: Deadline in 1 signature(s)";
+
 #[test]
 fn observation_cutoff_signatures_and_examples_match_the_retired_cases() {
     let signatures = &[
@@ -33,46 +48,42 @@ fn observation_cutoff_signatures_and_examples_match_the_retired_cases() {
             1,
             Shape::Plain,
             0,
-            Some("dispatch_budget must use plain observation_cutoff: Deadline in 1 signature(s)"),
+            Some(PLAIN_CUTOFF),
         ),
         (
             "fn dispatch_budget(request: Request, observation_cutoff: Deadline) {}",
             1,
             Shape::Optional,
             0,
-            Some(
-                "dispatch_budget must use optional observation_cutoff: Deadline in 1 signature(s)",
-            ),
+            Some(OPTIONAL_CUTOFF),
         ),
         (
             "fn dispatch_budget(request: Request, cutoff: Deadline) {}",
             1,
             Shape::Plain,
             0,
-            Some("dispatch_budget must use plain observation_cutoff: Deadline in 1 signature(s)"),
+            Some(PLAIN_CUTOFF),
         ),
         (
             "fn dispatch_budget(request: Request, _cutoff: edgezero_core::Deadline) {}",
             1,
             Shape::Plain,
             0,
-            Some("dispatch_budget must use plain observation_cutoff: Deadline in 1 signature(s)"),
+            Some(PLAIN_CUTOFF),
         ),
         (
             "fn dispatch_budget(request: Request, batch_cutoff: Option < Deadline >) {}",
             1,
             Shape::Optional,
             0,
-            Some(
-                "dispatch_budget must use optional observation_cutoff: Deadline in 1 signature(s)",
-            ),
+            Some(OPTIONAL_CUTOFF),
         ),
         (
             "fn dispatch_budget(request: Request, cutoff: Deadline, observation_cutoff: Deadline) {}",
             1,
             Shape::Plain,
             0,
-            Some("dispatch_budget must use plain observation_cutoff: Deadline in 1 signature(s)"),
+            Some(PLAIN_CUTOFF),
         ),
         (
             "fn dispatch_budget(x: Request, observation_cutoff: Deadline) {}\n/*\nlet cutoff = deadline();\nfn dispatch_budget(x: Request, cutoff: Deadline) {}\n*/",
@@ -100,37 +111,37 @@ fn observation_cutoff_signatures_and_examples_match_the_retired_cases() {
         (
             "fixture.rs",
             "let mut cutoff = deadline();",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         (
             "fixture.rs",
             "let _cutoff = deadline();",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         (
             "fixture.rs",
             "let batch_cutoff = deadline();",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         (
             "fixture.rs",
             "client.start_batch_until(vec![request()], cutoff);",
-            Some("a stale batch cutoff argument"),
+            Some(CUTOFF_ARGUMENT),
         ),
         (
             "fixture.rs",
             "client.send_all_until(x, _cutoff);",
-            Some("a stale batch cutoff argument"),
+            Some(CUTOFF_ARGUMENT),
         ),
         (
             "fixture.rs",
             "client.send_all_until(x, batch_cutoff);",
-            Some("a stale batch cutoff argument"),
+            Some(CUTOFF_ARGUMENT),
         ),
         (
             "fixture.rs",
             "client.start_batch_until(\n    make_requests(),\n    cutoff,\n);",
-            Some("a stale batch cutoff argument"),
+            Some(CUTOFF_ARGUMENT),
         ),
         (
             "fixture.rs",
@@ -152,32 +163,32 @@ fn observation_cutoff_signatures_and_examples_match_the_retired_cases() {
         (
             "fixture.md",
             "Prose: send_all_until(requests, cutoff)\n```rust\nlet observation_cutoff = deadline();\n```",
-            Some("a stale batch cutoff argument"),
+            Some(CUTOFF_ARGUMENT),
         ),
         (
             "fixture.md",
             "```rust,no_run\nlet cutoff = deadline();\n```",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         (
             "fixture.md",
             "```rust`bad\nlet cutoff = deadline();\n```",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         (
             "fixture.md",
             "~~~rust:no_run\nlet cutoff = deadline();\n~~~~",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         (
             "fixture.md",
             "   ```rust no_run\nlet cutoff = deadline();\n   ```",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         (
             "fixture.md",
             "````rs:ignore\nlet cutoff = deadline();\n`````",
-            Some("a stale cutoff binding"),
+            Some(CUTOFF_BINDING),
         ),
         ("fixture.md", "```text\nlet cutoff = deadline();\n```", None),
         (
@@ -232,45 +243,30 @@ fn header_normalization_requires_one_shared_head_finalizer() {
         None,
         None,
     );
-    check(
-        source,
-        "AdapterVisibleFields",
-        None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
-    );
+    check(source, "AdapterVisibleFields", None, Some(SHARED_HEAD));
     check(
         &source.replacen("\n    OutboundHead", "\n    OutboundResponse", 1),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &source.replacen("OutboundHeaderInput::new", "raw_head", 1),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &format!("{source}{}", "\nheaders.normalize(limiter);"),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &format!("{source}{}", "\ninsert_proxy_header(headers);"),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &format!(
@@ -279,9 +275,7 @@ fn header_normalization_requires_one_shared_head_finalizer() {
         ),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &source
@@ -291,42 +285,32 @@ fn header_normalization_requires_one_shared_head_finalizer() {
             .join("\n"),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &format!("{}{source}{}", "/* ", " */"),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &format!("{}{source}{}", "const TEXT: &str = r#\"", "\"#;"),
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(delegated, unknown, Some(source), None);
     check(
         &delegated.replacen("ative_headers", "ormalized", 1),
         unknown,
         Some(source),
-        Some(
-            "must delegate unchanged native fields, source and context to its single head boundary",
-        ),
+        Some(DELEGATED_HEAD),
     );
     check(
         &delegated.replacen("mod head;", "", 1),
         unknown,
         Some(source),
-        Some(
-            "must delegate unchanged native fields, source and context to its single head boundary",
-        ),
+        Some(DELEGATED_HEAD),
     );
     check(
         delegated,
@@ -335,33 +319,25 @@ fn header_normalization_requires_one_shared_head_finalizer() {
             "{source}{}",
             "\n    let (parts, context) = request.into_parts();\n    let headers = OutboundHeaderInput::new(\n      \"cloudflare\", response_headers(&response)?,\n      OutboundHeaderFidelity::ProviderFieldBoundariesUnknown,\n    );\n    OutboundHead::new(status, headers, encoded, context, owner)\n  "
         )),
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         delegated,
         "AdapterVisibleFields",
         Some(source),
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         &format!("{delegated}{}", "\nnormalize_response_headers();"),
         unknown,
         Some(source),
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     check(
         "#[cfg(test)] mod tests {\n    OutboundHeaderInput::new(\"cloudflare\", headers, OutboundHeaderFidelity::ProviderFieldBoundariesUnknown);\n    OutboundHead::new(status, headers, encoded, context, owner);\n  }",
         unknown,
         None,
-        Some(
-            "must pass original fields and provider fidelity to the single shared head finalizer without adapter normalization",
-        ),
+        Some(SHARED_HEAD),
     );
     let only_test = "#[cfg(test)] mod tests { OutboundResponse::new(); }";
     assert!(
@@ -407,27 +383,21 @@ fn live_outbound_contract_rejects_each_retired_shape() {
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen("progress", "capture_scope", 1),
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen(";", " { fallback() }", 1),
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen(
@@ -438,27 +408,21 @@ fn live_outbound_contract_rejects_each_retired_shape() {
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen("R", "Ar", 1),
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen("Rc<dyn OutboundProgressRuntime>", "ProgressAlias", 1),
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen(
@@ -469,27 +433,21 @@ fn live_outbound_contract_rejects_each_retired_shape() {
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen("fn time(&self) -> OutboundTime;", "", 1),
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen("d>;", "d> { lazy() }", 1),
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen("b ", "b unsafe ", 1),
@@ -503,9 +461,7 @@ fn live_outbound_contract_rejects_each_retired_shape() {
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         &core.replacen(
@@ -516,9 +472,7 @@ fn live_outbound_contract_rejects_each_retired_shape() {
         batch,
         runtime,
         body,
-        Some(
-            "outbound trait must require all six hooks including explicit progress runtime, without defaults or retired hooks",
-        ),
+        Some(TRAIT_HOOKS),
     );
     check(
         core,
@@ -586,9 +540,7 @@ fn live_outbound_contract_rejects_each_retired_shape() {
         batch,
         &runtime.replacen("pub trait OutboundProgressRuntime {}", "", 1),
         body,
-        Some(
-            "outbound progress must expose its runtime trait and one concrete independent implementation, not aliases or test fixtures",
-        ),
+        Some(PROGRESS_RUNTIME),
     );
     check(
         core,
@@ -599,9 +551,7 @@ fn live_outbound_contract_rejects_each_retired_shape() {
             1,
         ),
         body,
-        Some(
-            "outbound progress must expose its runtime trait and one concrete independent implementation, not aliases or test fixtures",
-        ),
+        Some(PROGRESS_RUNTIME),
     );
     check(
         core,
@@ -612,9 +562,7 @@ fn live_outbound_contract_rejects_each_retired_shape() {
             1,
         ),
         body,
-        Some(
-            "outbound progress must expose its runtime trait and one concrete independent implementation, not aliases or test fixtures",
-        ),
+        Some(PROGRESS_RUNTIME),
     );
     check(
         core,
@@ -625,23 +573,21 @@ fn live_outbound_contract_rejects_each_retired_shape() {
             1,
         ),
         body,
-        Some("core scope ownership must retain opaque fields"),
+        Some(SCOPE_OWNER),
     );
     check(
         core,
         batch,
         &runtime.replacen("{ ", "{ pub ", 1),
         body,
-        Some("core scope ownership must retain opaque fields"),
+        Some(SCOPE_OWNER),
     );
     check(
         core,
         batch,
         &format!("{}{runtime}{}", "#[cfg(test)] mod tests { ", " }"),
         body,
-        Some(
-            "outbound progress must expose its runtime trait and one concrete independent implementation, not aliases or test fixtures",
-        ),
+        Some(PROGRESS_RUNTIME),
     );
     check(core, batch, runtime, body, None);
     check(
@@ -656,21 +602,21 @@ fn live_outbound_contract_rejects_each_retired_shape() {
         batch,
         runtime,
         &body.replacen("struct", "enum", 1),
-        Some("Body must be an opaque carrier, not the retired public pattern enum"),
+        Some(OPAQUE_BODY),
     );
     check(
         core,
         batch,
         runtime,
         &body.replacen("{ p", "{ pub p", 1),
-        Some("Body must be an opaque carrier, not the retired public pattern enum"),
+        Some(OPAQUE_BODY),
     );
     check(
         core,
         batch,
         runtime,
         &body.replacen(", ", ", pub ", 1),
-        Some("Body must be an opaque carrier, not the retired public pattern enum"),
+        Some(OPAQUE_BODY),
     );
     check(
         core,
@@ -681,27 +627,21 @@ fn live_outbound_contract_rejects_each_retired_shape() {
             "type BodyPayload = OtherBody;",
             1,
         ),
-        Some(
-            "owned Body inspection must expose canonical BodyPayload variants and transfer its optional owner through into_parts",
-        ),
+        Some(BODY_PAYLOAD),
     );
     check(
         core,
         batch,
         runtime,
         &body.replacen("(Body", "(Other", 1),
-        Some(
-            "owned Body inspection must expose canonical BodyPayload variants and transfer its optional owner through into_parts",
-        ),
+        Some(BODY_PAYLOAD),
     );
     check(
         core,
         batch,
         runtime,
         &body.replacen("Once(Bytes),", "", 1),
-        Some(
-            "owned Body inspection must expose canonical BodyPayload variants and transfer its optional owner through into_parts",
-        ),
+        Some(BODY_PAYLOAD),
     );
     check(
         core,
@@ -712,16 +652,14 @@ fn live_outbound_contract_rejects_each_retired_shape() {
             "BodyPayload",
             1,
         ),
-        Some(
-            "owned Body inspection must expose canonical BodyPayload variants and transfer its optional owner through into_parts",
-        ),
+        Some(BODY_PAYLOAD),
     );
     check(
         core,
         batch,
         runtime,
         &format!("{}{body}{}", "#[cfg(test)] mod tests { ", " }"),
-        Some("Body must be an opaque carrier, not the retired public pattern enum"),
+        Some(OPAQUE_BODY),
     );
 }
 
@@ -1122,4 +1060,76 @@ fn rust_defaults_reject_malformed_multiplication() {
     ] {
         assert!(rust_default(source, "LIMIT").is_err(), "{source}");
     }
+}
+
+#[test]
+fn each_adapter_requires_its_time_constructor_wakeup_and_clock_test() {
+    let files = load(&crate::repository_root()).unwrap();
+    rust_shape::check_adapters(&files).unwrap();
+    for path in ADAPTER_PATHS {
+        let constructor = if path.contains("axum") {
+            "pub fn try_with_time("
+        } else {
+            "pub fn with_time("
+        };
+        let clock_path = if path.contains("spin") {
+            SPIN_CLOCK_TEST_PATH
+        } else {
+            path
+        };
+        for (source_path, find, replacement, expected) in [
+            (
+                *path,
+                constructor,
+                "pub fn no_paired_constructor(",
+                "must hard-migrate to paired time and use its deadline wakeup",
+            ),
+            (
+                *path,
+                "time.wait_until(",
+                "time.wait_without_deadline(",
+                "must hard-migrate to paired time and use its deadline wakeup",
+            ),
+            (
+                *path,
+                "",
+                "\nfn with_clock() {}\n",
+                "must hard-migrate to paired time and use its deadline wakeup",
+            ),
+            (
+                clock_path,
+                "converted_response_retains_injected_clock",
+                "renamed_clock_test",
+                "must behaviorally test the returned response clock",
+            ),
+        ] {
+            let mut candidate = files.clone();
+            let source = candidate.get_mut(source_path).unwrap();
+            if find.is_empty() {
+                source.push_str(replacement);
+            } else {
+                assert!(source.contains(find), "{source_path}: {find}");
+                *source = source.replace(find, replacement);
+            }
+            let error = rust_shape::check_adapters(&candidate).unwrap_err();
+            assert_eq!(error.to_string(), format!("{path} {expected}"));
+        }
+    }
+}
+
+#[test]
+fn js_space_word_boundaries_and_line_breaks_are_kept() {
+    assert_eq!(
+        collapse_js_space("\u{feff}\tword\u{200a}\u{85}"),
+        " word \u{85}"
+    );
+    assert!(js_regex(r"\btarget\b", "u").is_match("é targeté"));
+    assert_eq!(
+        example_error("fixture.rs", "Example:\u{2028}let cutoff = deadline();"),
+        Some(CUTOFF_BINDING)
+    );
+    assert_eq!(
+        redirect_section("before\r## Following Redirects\nbody\u{2029}## Next section").unwrap(),
+        "body\u{2029}"
+    );
 }
