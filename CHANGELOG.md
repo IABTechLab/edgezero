@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### AppConfig serde guards
+
+- **Breaking:** The `#[derive(AppConfig)]` serde guards no longer stop at the first option that
+  takes a value. They check all top-level options in each field's `#[serde(...)]` attributes, and
+  in the container's when the struct has a `#[secret]` or `#[app_config(nested)]` field. The
+  contents of list options such as `bound(...)` are not inspected. A rejected option written
+  after an allowed option that takes a value (`= "..."` or `(...)`) used to compile, for example
+  `#[serde(default = "...", rename = "x")]` on a `#[secret]` field, `flatten` after
+  `default = "..."` on any field, or a container `rename_all` after `bound(...)`. The serde
+  rename then desynced the wire key from `secret_fields()`, and an optional secret silently kept
+  its store key name. These combinations are now compile errors.
+- **Breaking:** `#[serde(alias)]` is rejected on `#[secret]` and `#[app_config(nested)]` fields,
+  because secrets are looked up by the Rust field name only. `alias` on other fields still
+  compiles.
+- The `AppConfig` derive now also reports a malformed option list in the `#[serde(...)]`
+  attributes it checks. Serde handles the others as before.
+
+### JSON extractors require a JSON Content-Type
+
+- **Breaking:** `Json`, `ValidatedJson` and `ValidatedJsonWithin` reject a request whose
+  `Content-Type` is not `application/json` or `application/*+json` with HTTP 415 and the new
+  `EdgeError::UnsupportedMediaType` (kind `unsupported_media_type`). Clients that omit
+  `Content-Type` or send `text/plain` must now send `application/json`. This stops cross-site
+  HTML forms from posting JSON-shaped bodies to cookie-authenticated handlers.
+  `RequestContext::json_within` still accepts any type for explicit callers; the scaffolded
+  `/fanout` handler, which uses it, now makes the same check. The RFC 9110
+  media-type parser moved from the Axum adapter to `edgezero_core::media_type`.
+
 ### Cloudflare application KV
 
 - **Breaking:** All `[stores.kv]` IDs now use SQLite Durable Objects, not Workers KV.
@@ -359,6 +387,11 @@ settings, and request records.
 - `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- An `HttpClient` installed after assembly with `App::insert_state` or `App::set_router` now gets
+  the manifest's identity policy too. Through v1.1.0, replacing the client dropped the policy, so
+  its identity requests failed as `Undeclared`. An app that declares no identities no longer
+  attaches an empty policy to its router-state client, so an app that does declare them can reuse
+  that router.
 - Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
   variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
   registered as router state rejects identities as `Unsupported`. See

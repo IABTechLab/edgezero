@@ -138,9 +138,7 @@ impl KvStore for FastlyKvStore {
             if self.records.is_some() {
                 return delete_record(store, key);
             }
-            store
-                .delete(key)
-                .map_err(|err| KvError::Internal(anyhow::anyhow!("delete failed: {err}")))
+            ordinary_delete_result(store.delete(key))
         })
     }
 
@@ -438,6 +436,13 @@ fn delete_record(store: &KVStore, key: &str) -> Result<(), KvError> {
     }
 }
 
+fn ordinary_delete_result(result: Result<(), KVStoreError>) -> Result<(), KvError> {
+    match result {
+        Ok(()) | Err(KVStoreError::ItemNotFound) => Ok(()),
+        Err(err) => Err(KvError::Internal(anyhow::anyhow!("delete failed: {err}"))),
+    }
+}
+
 fn strong_list_page(
     store: &KVStore,
     prefix: &str,
@@ -634,6 +639,19 @@ mod tests {
         fn version(&self) -> u32 {
             1
         }
+    }
+
+    #[test]
+    fn ordinary_delete_treats_missing_key_as_success_and_other_errors_as_internal() {
+        assert!(matches!(ordinary_delete_result(Ok(())), Ok(())));
+        assert!(matches!(
+            ordinary_delete_result(Err(KVStoreError::ItemNotFound)),
+            Ok(())
+        ));
+        assert!(matches!(
+            ordinary_delete_result(Err(KVStoreError::TooManyRequests)),
+            Err(KvError::Internal(_))
+        ));
     }
 
     #[test]
