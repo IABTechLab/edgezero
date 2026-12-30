@@ -701,9 +701,11 @@ settings, and request records.
 
 ### Typed path parameters (#590)
 
-`Path<T>` now parses numeric and boolean fields from their captured text, so
-`/users/{id}` binds `id: u64` instead of answering 400. Captured values,
-including percent-encoded ones, come out unchanged. Path parameters bind to
+`Path<T>` now parses boolean, floating-point and integer fields of up to 64
+bits from their captured text, so `/users/{id}` binds `id: u64` instead of
+answering 400. `i128`, `u128` and numbers inside `#[serde(flatten)]` remain
+unsupported. Captured strings, including percent-encoded ones, come out
+unchanged. Path parameters bind to
 named struct fields; scalar targets such as `Path<String>` or `Path<u64>` were
 never supported, and the routing and handlers guides no longer show them.
 
@@ -712,6 +714,10 @@ never supported, and the routing and handlers guides no longer show them.
 - **Path parameter error type.** `PathParams::deserialize` returns
   `serde_urlencoded::de::Error` instead of `serde_json::Error`. Update callers
   that name or match the old type.
+- **Path parameter target shapes.** `Path<Option<Params>>`, a tuple struct
+  wrapping `Params` and an externally tagged enum worked when their fields were
+  strings, and now answer 400. Use the named struct directly in place of the
+  `Option` or enum, and add `#[serde(transparent)]` to a wrapper you want to keep.
 
 ### Bounded record update (#535)
 

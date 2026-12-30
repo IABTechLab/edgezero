@@ -10,8 +10,12 @@ pub struct PathParams {
 }
 
 impl PathParams {
-    /// Deserializes the parameters as URL-encoded form fields, so numeric and boolean
-    /// fields parse from their textual values. Values come out exactly as captured.
+    /// Deserializes the parameters as URL-encoded form fields, so boolean, floating-point and
+    /// integer fields of up to 64 bits parse from their textual values. `i128`, `u128` and
+    /// numbers inside `#[serde(flatten)]` are not supported. Strings come out exactly as captured.
+    ///
+    /// `T` must be a struct with named fields or a map. An [`Option`], tuple struct or externally
+    /// tagged enum around one is rejected.
     ///
     /// # Errors
     /// Returns [`serde_urlencoded::de::Error`] if the path parameters cannot be deserialized
