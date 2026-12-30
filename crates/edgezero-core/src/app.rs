@@ -1169,6 +1169,7 @@ mod tests {
             let request = request_builder()
                 .method(Method::POST)
                 .uri(path)
+                .header("content-type", "application/json")
                 .body(body)
                 .expect("request");
             let envelope = managed_dispatch_request(app, request, detail).await;
