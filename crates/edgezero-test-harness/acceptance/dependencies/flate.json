@@ -6,13 +6,13 @@
   ],
   [
     "async-compression",
-    "0.4.54",
-    "0c31224bd2c09447484a1143f2fc1d871eb405789859c8e5470a3e7f95f40a18"
+    "0.4.55",
+    "3f5ec8acf5788853e6c93500e39eb1e2b92d86ea059aa070827f37eca6878f84"
   ],
   [
     "compression-codecs",
-    "0.4.49",
-    "f938fc0d88fbe2c8d6f0e1ba96ba1165d89ff698e98468cd019d92cff2ecd367"
+    "0.4.50",
+    "ea223e3b7f359ac9545b6735b8440b0e870a1ce7ea92febf1a3f488c133d0f39"
   ],
   [
     "compression-core",
@@ -26,8 +26,8 @@
   ],
   [
     "flate2",
-    "1.1.11",
-    "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+    "1.2.0",
+    "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
   ],
   [
     "miniz_oxide",

@@ -29,10 +29,10 @@ time as the EdgeZero dependency:
 | `log-fastly` | `0.12` | `=0.13.3`               | Fastly adapter              |
 | `spin-sdk`   | `6`    | `=8.0.0` from crates.io | Spin adapter                |
 | `validator`  | `0.20` | `0.21`                  | Any typed app config        |
-| `rusqlite`   | `0.32` | `0.43`                  | Only if you use it directly |
+| `rusqlite`   | `0.32` | `0.44`                  | Only if you use it directly |
 
 Keep the audited SDK requirements exact, including
-`worker = { version = "=0.9.0", default-features = false, features = ["http"] }`
+`worker = { version = "=0.10.0", default-features = false, features = ["http"] }`
 for Cloudflare applications. Spin applications that name the SDK directly must use
 `spin-sdk = "=8.0.0"` from crates.io, not the superseded Git fork.
 The [Spin dependency audit](https://github.com/IABTechLab/edgezero/blob/main/docs/audits/2026-10-27-spin-sdk-eager-progress.md) records that source
@@ -46,6 +46,16 @@ do not loosen pins merely to resolve a conflicting application dependency. Then 
 cargo update
 cargo test --workspace --all-targets
 ```
+
+Cloudflare applications must also install the matching builder,
+`cargo install worker-build --version 0.10.0 --locked`, because worker-build 0.9
+rejects `worker` 0.10. The new builder no longer bundles its output: `build/index.js`
+imports `build/index_bg.js` and any `build/snippets/`, and `build/worker/shim.mjs`
+stays as an alias for it. Wrangler bundles that graph by default, but a `--no-bundle`
+deployment or a hand-written Miniflare or workerd module list must include the extra
+modules. A Wasm abort, such as a panic, now fails every request in flight on its
+isolate, and the builder enables Wasm SIMD128 by default. The changelog has the
+details.
 
 ## Runtime requirement: Spin 4.1
 

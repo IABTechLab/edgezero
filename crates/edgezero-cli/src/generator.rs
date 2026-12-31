@@ -292,7 +292,7 @@ fn seed_workspace_dependencies() -> BTreeMap<String, String> {
     );
     deps.insert(
         "worker".to_owned(),
-        "worker = { version = \"=0.9.0\", default-features = false, features = [\"http\"] }"
+        "worker = { version = \"=0.10.0\", default-features = false, features = [\"http\"] }"
             .to_owned(),
     );
     deps.insert("fastly".to_owned(), "fastly = \"=0.13.3\"".to_owned());
@@ -2616,7 +2616,7 @@ printf 'fresh\n' > "$dir/$triple/release/$name"
         );
         assert!(
             cargo_toml.contains(concat!(
-                "worker = { version = \"=0.9.0\", default-features = false, ",
+                "worker = { version = \"=0.10.0\", default-features = false, ",
                 "features = [\"http\"] }",
             )),
             "generated Cloudflare adapter must use the current SDK release"

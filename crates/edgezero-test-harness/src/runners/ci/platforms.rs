@@ -440,17 +440,15 @@ pub(super) fn run(args: &Args, output: &Path, records: &mut Records) -> Result<(
         phase(
             adapter,
             "records-build",
-            Command::new("worker-build")
-                .env("ESBUILD_BIN", tools.join("esbuild"))
-                .args([
-                    "--dev",
-                    ".",
-                    "--",
-                    "--locked",
-                    "--offline",
-                    "--features",
-                    "records",
-                ]),
+            Command::new("worker-build").args([
+                "--dev",
+                ".",
+                "--",
+                "--locked",
+                "--offline",
+                "--features",
+                "records",
+            ]),
             &worker,
             output,
             records,

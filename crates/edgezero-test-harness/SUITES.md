@@ -35,8 +35,8 @@ not promoted by this instrumented-fixture evidence.
 ### Cloudflare record store
 
 The Cloudflare CI suite builds and runs this fixture after ingress. To run
-it alone from the repository root with Node and worker-build 0.9.0 on PATH,
-use the request-fidelity fixture's pinned Wrangler 4.172.1:
+it alone from the repository root with Node and worker-build 0.10.0 on PATH,
+use the request-fidelity fixture's pinned Wrangler 4.177.0:
 
 ```sh
 fixtures="$PWD/crates/edgezero-test-harness/fixtures"
@@ -978,7 +978,7 @@ All three sampled states are representable: Pending is inconclusive, and early O
 neither client delivery nor cancellation. This SDK-level observation does not replace the
 ordinary-close/reset lifecycle cases or earn additional acceptance credit.
 
-Cloudflare builds require explicit absolute `WASM_BINDGEN_BIN`, `ESBUILD_BIN` and `WASM_OPT_BIN`
+Cloudflare builds require explicit absolute `WASM_BINDGEN_BIN` and `WASM_OPT_BIN`
 executable overrides. The wasm-bindgen version must match the locked crate. Preflight refuses
 implicit tool downloads or dependency repins; missing tools produce unverified exit 2, not pass.
 Actual failed cases produce exit 1, including when another adapter also has unavailable tooling.
@@ -1143,7 +1143,7 @@ Prepare a target JSON object using actual recorded identities:
   "revision": "<40-character committed source SHA>",
   "artifact": "<64-character compiled build-input SHA-256>",
   "binary_sha256": "<64-character deployed artifact SHA-256>",
-  "sdk": "worker 0.9.0",
+  "sdk": "worker 0.10.0",
   "runtime": { "unknown": "provider-unpublished" },
   "compatibility": {
     "date": "<actual deployed date>",
@@ -1273,7 +1273,7 @@ shared dependencies, and keep its Fastly SDK requirement aligned with the root.
 
 Select executables with `VICEROY_BIN`, `WORKER_BUILD_BIN`, `WRANGLER_BIN`, and
 `SPIN_BIN`. Install tools explicitly; the runner never deploys or installs them.
-The PR pins Fastly SDK 0.13.3, Viceroy 0.23.0, `worker` 0.9.0, and registry `spin-sdk` 8.0.0,
+The PR pins Fastly SDK 0.13.3, Viceroy 0.23.0, `worker` 0.10.0, and registry `spin-sdk` 8.0.0,
 using its
 `wasip3 0.10.0` / `wit-bindgen 0.63.0` re-export and `spawn_local`. See the
 [dependency audit](../../docs/audits/2026-10-27-spin-sdk-eager-progress.md).

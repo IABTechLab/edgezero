@@ -2440,7 +2440,7 @@ for (const requiredFragment of [
   '`brotli-decompressor`',
   '`6.4.2`',
   '`compression-codecs`',
-  '`0.4.49`',
+  '`0.4.50`',
   '`alloc-stdlib`',
   '`0.3.0`',
   '`BrotliState::new_strict`',
@@ -2508,14 +2508,14 @@ for (const currentRow of [
 }
 
 for (const dependency of [
-  'async-compression 0.4.54',
+  'async-compression 0.4.55',
   'adler2 = "=2.0.1"',
-  'brotli 9.1.5',
+  'brotli 9.1.6',
   'brotli-decompressor 6.4.2',
-  'compression-codecs 0.4.49',
+  'compression-codecs 0.4.50',
   'compression-core 0.4.34',
   'crc32fast = "=1.5.6"',
-  'flate2 = "=1.1.11"',
+  'flate2 = "=1.2.0"',
   'miniz_oxide = "=0.9.1"',
   'simd-adler32 = "=0.3.10"',
 ]) {

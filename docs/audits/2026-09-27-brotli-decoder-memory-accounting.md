@@ -11,16 +11,22 @@ The audit was repeated on 2026-12-09 with Rust 1.100.1 for the move from `brotli
 `5.0.1` and `compression-codecs` `0.4.38` to the graph below. The subtotal rose from 3,442,530
 to 13,610,932 bytes. The public charge still covers it and is unchanged.
 
+It was repeated again on 2026-12-27 for the move to `async-compression` `0.4.55`,
+`compression-codecs` `0.4.50` and `brotli` `9.1.6`. The subtotal is unchanged, because
+`brotli-decompressor` and the allocator crates did not move. `brotli` 9.1.6 changes only
+encoder and FFI code. `compression-codecs` 0.4.50 changes when its Brotli decoder reports
+completion of a full output buffer, which allocates nothing.
+
 ## Audited Graph
 
 | Package               | Version  | Registry checksum                                                  |
 | --------------------- | -------- | ------------------------------------------------------------------ |
 | `alloc-no-stdlib`     | `3.0.0`  | `c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a` |
 | `alloc-stdlib`        | `0.3.0`  | `0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1` |
-| `async-compression`   | `0.4.54` | `0c31224bd2c09447484a1143f2fc1d871eb405789859c8e5470a3e7f95f40a18` |
-| `brotli`              | `9.1.5`  | `8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86` |
+| `async-compression`   | `0.4.55` | `3f5ec8acf5788853e6c93500e39eb1e2b92d86ea059aa070827f37eca6878f84` |
+| `brotli`              | `9.1.6`  | `3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2` |
 | `brotli-decompressor` | `6.4.2`  | `968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2` |
-| `compression-codecs`  | `0.4.49` | `f938fc0d88fbe2c8d6f0e1ba96ba1165d89ff698e98468cd019d92cff2ecd367` |
+| `compression-codecs`  | `0.4.50` | `ea223e3b7f359ac9545b6735b8440b0e870a1ce7ea92febf1a3f488c133d0f39` |
 | `compression-core`    | `0.4.34` | `2ebdda89edc534bf8d5dd2857562633b6495557e5846552ade994b99ed13c36a` |
 
 `compression-codecs` boxes one `brotli::BrotliState` and constructs it with

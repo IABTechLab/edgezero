@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{AlertDescription, ClientConfig, Error as TlsError, RootCertStore, ServerConfig};
 use tokio::io::{
@@ -338,7 +339,9 @@ fn server_config() -> ServerConfig {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         include_bytes!("tls/server-key.der").to_vec(),
     ));
-    ServerConfig::builder()
+    ServerConfig::builder_with_provider(default_provider().into())
+        .with_safe_default_protocol_versions()
+        .expect("fixture provider supports default TLS protocol versions")
         .with_no_client_auth()
         .with_single_cert(vec![certificate], key)
         .expect("test certificate/key")
@@ -356,7 +359,9 @@ pub(crate) fn verified_tls_request(
         roots
             .add(CertificateDer::from(include_bytes!("tls/ca.der").to_vec()))
             .map_err(|_error| invalid())?;
-        let config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_error| invalid())?
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(config));

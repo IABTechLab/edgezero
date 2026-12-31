@@ -82,7 +82,7 @@ impl AwsPreparation {
             let connect = remaining.min(Duration::from_millis(self.limits.connect_timeout_ms));
             let attempt = remaining.min(Duration::from_millis(self.limits.attempt_timeout_ms));
             let client = timeout(remaining, async {
-                let shared = aws_config::defaults(BehaviorVersion::v2026_11_17())
+                let shared = aws_config::defaults(BehaviorVersion::v2026_12_14())
                     .region(Region::new(region.clone()))
                     .load()
                     .await;

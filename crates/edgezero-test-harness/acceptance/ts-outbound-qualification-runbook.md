@@ -132,11 +132,11 @@ plan; compilation, routing sentinels and local smoke are not hosted outbound acc
 
 Worktree tool pins are Rust 1.100.1, Node 26.15.0, Fastly CLI 17.3.0, Spin 4.3.1,
 standalone Viceroy 0.23.0 and Wasmtime 51.0.1. SDK requirements are Fastly 0.13.3,
-worker 0.9.0 and registry spin-sdk 8.0.0 (`wasip3 0.10.0` / `wit-bindgen 0.63.0`).
+worker 0.10.0 and registry spin-sdk 8.0.0 (`wasip3 0.10.0` / `wit-bindgen 0.63.0`).
 Record actual executable identities rather than borrowing
 historical paths. Local fixture runners accept `VICEROY_BIN`, `SPIN_BIN`, `WRANGLER_BIN` and
-`WORKER_BUILD_BIN`; Cloudflare also requires explicit absolute `WASM_BINDGEN_BIN`,
-`ESBUILD_BIN` and `WASM_OPT_BIN`. Preserve `WRANGLER_SEND_METRICS=false` and a scoped
+`WORKER_BUILD_BIN`; Cloudflare also requires explicit absolute `WASM_BINDGEN_BIN` and
+`WASM_OPT_BIN`. Preserve `WRANGLER_SEND_METRICS=false` and a scoped
 `WRANGLER_LOG_PATH`. See the [suite reference](../SUITES.md) for runtime preflight and limitations.
 
 ## Qualification Builds

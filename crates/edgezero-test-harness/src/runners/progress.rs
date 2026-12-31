@@ -531,7 +531,7 @@ pub(super) fn check_bindgen(records: &mut Records) -> Result<bool> {
         return Ok(false);
     }
     if ready {
-        for variable in ["WASM_BINDGEN_BIN", "ESBUILD_BIN", "WASM_OPT_BIN"] {
+        for variable in ["WASM_BINDGEN_BIN", "WASM_OPT_BIN"] {
             let explicit = std::env::var_os(variable).map(PathBuf::from);
             let Some(path) = explicit.filter(|p| p.is_absolute() && p.is_file()) else {
                 records.push(json!({"status":"unsupported","adapter":"cloudflare","phase":"build-tooling","reason":format!("set {variable} to an existing absolute executable; automatic installation is disabled"),"qualification":false}))?;

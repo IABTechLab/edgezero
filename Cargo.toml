@@ -33,7 +33,7 @@ alloc-no-stdlib = "=3.0.0"
 alloc-stdlib = "=0.3.0"
 adler2 = "=2.0.1"
 anyhow = "1"
-async-compression = { version = "=0.4.54", default-features = false, features = [
+async-compression = { version = "=0.4.55", default-features = false, features = [
     "futures-io",
     "gzip",
     "brotli",
@@ -41,20 +41,20 @@ async-compression = { version = "=0.4.54", default-features = false, features = 
 ] }
 async-stream = "0.3"
 async-trait = "0.1"
-aws-config = { version = "=1.14.0", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
-aws-sdk-dynamodb = { version = "=1.143.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-secretsmanager = { version = "=1.132.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-config = { version = "=1.15.0", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-dynamodb = { version = "=1.145.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-secretsmanager = { version = "=1.134.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # Each runtime-api minor deprecates older behavior versions, which fails
 # warnings-denied consumers that still name one, so it moves with the cohort.
-aws-smithy-runtime-api = { version = "=1.22.3", default-features = false, features = ["client"] }
+aws-smithy-runtime-api = { version = "=1.23.1", default-features = false, features = ["client"] }
 aws-types = "=1.8.0"
 axum = { version = "0.8", default-features = true }
 base16ct = { version = "1", features = ["alloc"] }
 base64 = "=0.23.1"
-brotli = "=9.1.5"
+brotli = "=9.1.6"
 brotli-decompressor = "=6.4.2"
 bytes = "=1.12.2"
-compression-codecs = { version = "=0.4.49", default-features = false, features = ["brotli", "gzip", "zlib"] }
+compression-codecs = { version = "=0.4.50", default-features = false, features = ["brotli", "gzip", "zlib"] }
 compression-core = "=0.4.34"
 crc32fast = "=1.5.6"
 ctor = "1.0"
@@ -69,8 +69,7 @@ fastly = "=0.13.3"
 fastly-shared = "=0.13.3"
 fastly-sys = "=0.13.3"
 fern = "0.7"
-flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
-fs4 = { version = "0.13", default-features = false, features = ["sync"] }
+flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] }
 futures = { version = "0.3", features = ["std", "executor"] }
 futures-util = { version = "0.3", features = ["alloc", "io"] }
 getrandom = "0.4.4"
@@ -101,8 +100,8 @@ simd-adler32 = { version = "=0.3.10", default-features = false }
 # `config push --adapter spin` writer to write into Spin's local KV
 # file (`<spin.toml dir>/.spin/sqlite_key_value.db`) using the schema
 # vendored from spinframework/spin's `crates/key-value-spin/src/store.rs`.
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
-rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 ryu = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.157"
@@ -138,8 +137,8 @@ url = "=2.5.9"
 validator = { version = "0.21", features = ["derive"] }
 walkdir = { version = "3" }
 web-time = "1"
-worker = { version = "=0.9.0", default-features = false, features = ["http"] }
-wasm-bindgen = "=0.2.130"
+worker = { version = "=0.10.0", default-features = false, features = ["http"] }
+wasm-bindgen = "=0.2.131"
 wasm-streams = "=0.7.1"
 
 # `unused_dependencies` stays at Cargo's default warning: it flags `worker` and `spin-sdk`,

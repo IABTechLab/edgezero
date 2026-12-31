@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Dependency updates
+
+- Crates move to their latest releases in every workspace, including `tokio 1.55.1`,
+  `tracing 0.1.45`, `rustls 0.23.49` and `chrono 0.4.46`. The test harness pins `mio 1.2.6` and
+  `socket2 0.6.7`. The docs toolchain and the request-fidelity fixture's Wrangler (`4.177.0`) move
+  to their latest releases too.
+- The pinned response-decoder stack moves to `async-compression 0.4.55`, `compression-codecs 0.4.50`,
+  `brotli 9.1.6` and `flate2 1.2.0`. Both decoder memory audits were repeated: the decoders
+  themselves (`brotli-decompressor`, `miniz_oxide`) did not move, and the charges are unchanged.
+  `flate2`'s default features now name an optional `sirocco` backend, so the lockfiles list
+  `sirocco` and `adler32furious`; nothing enables or builds them.
+- **Behavior change:** an upstream gzip response whose header sets a reserved FLG bit now fails as
+  `bad_gateway` with reason `Decode(Gzip)`, as RFC 1952 requires. It used to decode.
+- `rusqlite` moves to `0.44`, whose bundled SQLite moves from 3.54.1 to 3.55.0 for the Spin local
+  config writer. The vendored Spin KV schema still matches byte for byte.
+- The CLI's provision lock uses `std::fs::File::lock` instead of the `fs4` crate, which is removed.
+- **Behavior change:** the native AWS stores move to `aws-config 1.15.0`, the DynamoDB SDK
+  `1.145.0`, the Secrets Manager SDK `1.134.0` and `aws-smithy-runtime-api 1.23.1`, and their
+  clients to behavior version `v2026_12_14`. Credentials are now cached with static stability: when
+  a refresh of expiring credentials from IMDS, the ECS container endpoint, web identity, SSO,
+  `aws login` or STS assume-role fails with a recoverable error, the client keeps signing with the
+  last credentials it resolved, past their expiry, and retries the refresh with backoff. AWS still
+  rejects credentials it no longer accepts. Credentials from a direct `credential_process` or a
+  custom provider, and credentials without an expiry, behave as before, and a non-recoverable
+  error still fails the request at once. Runtime API 1.23 deprecates `v2026_11_17`, so an
+  application that names it under `deny(warnings)` must move to `v2026_12_14` or allow
+  `deprecated`.
+- **Breaking:** the Cloudflare adapter and scaffolded projects pin `worker = "=0.10.0"` with
+  `wasm-bindgen 0.2.131`, and need worker-build `0.10`, which refuses to build `worker` 0.9.
+  - worker-build no longer bundles its output. `build/index.js` is the entry of a module graph that
+    imports `build/index_bg.js` and any wasm-bindgen `build/snippets/`, and
+    `build/worker/shim.mjs` stays as an alias for it. Wrangler bundles the graph by default. A
+    `--no-bundle` run or a hand-written Miniflare or workerd module list must include the extra
+    modules, or bundle them first.
+  - A Wasm abort, such as a panic under the default `panic=abort`, now condemns the isolate
+    instead of reinitializing the instance in place, so every request in flight on that isolate
+    fails. This needs workerd 1.20260429.1 or later, which Wrangler 4.159 and newer bundle.
+  - worker-build compiles with Wasm SIMD128 enabled by default. Set `-Ctarget-feature=-simd128`
+    in `RUSTFLAGS` to opt out.
+
 ### HEAD requests on GET routes
 
 - **Behavior change:** on every adapter, a GET route now answers `HEAD` with the GET handler's
@@ -130,11 +170,12 @@
   reject non-ASCII characters. Build opaque (obs-text) field values with
   `HeaderValue::from_bytes` instead. Every adapter builds received field values from bytes, so
   wire values are unaffected.
-- **Breaking:** The Cloudflare adapter and scaffolded projects pin `worker = "=0.9.0"`, with
-  `wasm-streams` `0.7.1` and `wasm-bindgen` `0.2.130`. Cloudflare applications must build with
-  worker-build `0.9`, which rejects `worker` 0.8 (worker-build 0.8 rejects `worker` 0.9), and need
-  Wrangler `4.159` or newer. `worker` 0.9 imports `tracing` from `cloudflare:workers`, so under
-  Wrangler 4.84 or older the Worker fails to load; releases before 4.159 bundle a workerd without
+- **Breaking:** The Cloudflare adapter and scaffolded projects move from `worker` 0.8 to 0.9, with
+  `wasm-streams` `0.7.1`. This release then moves them to `worker` 0.10, so build with worker-build
+  `0.10` as the Dependency updates section above describes; each builder rejects other `worker`
+  minor releases. Cloudflare applications need Wrangler `4.159` or newer. Since 0.9, `worker`
+  imports `tracing` from `cloudflare:workers`, so under Wrangler 4.84 or older the Worker fails to
+  load; releases before 4.159 bundle a workerd without
   the `tracing.withActiveSpan` that keeps handler work in the request's Workers Observability
   span. The adapter schedules after-response and response-delivery tasks through the raw
   `waitUntil`, so unlike `worker::Context::wait_until` they do not re-enter that span. When the
