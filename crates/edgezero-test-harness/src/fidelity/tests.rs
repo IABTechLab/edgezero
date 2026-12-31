@@ -589,7 +589,7 @@ fn routing_probe_failure_retains_native_log_and_inputs() {
     let inputs = [
         ("workerd.capnp", b"# exact probe configuration\n".as_slice()),
         (
-            "build/cloudflare/index.js",
+            "build/cloudflare/workerd.js",
             b"export default {};\n".as_slice(),
         ),
         (

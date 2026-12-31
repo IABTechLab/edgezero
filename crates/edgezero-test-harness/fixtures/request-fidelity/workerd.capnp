@@ -5,7 +5,7 @@ const config :Workerd.Config = (
   services = [(name = "fixture", worker = (
     compatibilityDate = "2026-12-07",
     modules = [
-      (name = "index.js", esModule = embed "build/cloudflare/index.js"),
+      (name = "workerd.js", esModule = embed "build/cloudflare/workerd.js"),
       (name = "index_bg.wasm", wasm = embed "build/cloudflare/index_bg.wasm")
     ]
   ))],

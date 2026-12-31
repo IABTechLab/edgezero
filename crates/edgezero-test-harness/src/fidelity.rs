@@ -286,7 +286,8 @@ fn build(platform: &str, fixture: &Path, cancelled: &Cancelled) -> io::Result<()
                 "worker-build changes the locked fixture dependencies",
             ));
         }
-        // worker-build leaves a module graph; the direct workerd launch embeds one module.
+        // worker-build leaves a module graph for Wrangler; the direct workerd launch embeds one
+        // module, so bundle it beside the graph rather than over it.
         run_command(
             &fixture.join("build/cloudflare"),
             &esbuild.to_string_lossy(),
@@ -296,8 +297,7 @@ fn build(platform: &str, fixture: &Path, cancelled: &Cancelled) -> io::Result<()
                 "--format=esm",
                 "--bundle",
                 "./index.js",
-                "--outfile=index.js",
-                "--allow-overwrite",
+                "--outfile=workerd.js",
             ],
             cancelled,
             false,
@@ -1017,7 +1017,7 @@ fn cloudflare_routing_inputs(fixture: &Path, output: &Path) -> io::Result<PathBu
     fs::create_dir_all(artifacts.join("build/cloudflare"))?;
     for name in [
         "workerd.capnp",
-        "build/cloudflare/index.js",
+        "build/cloudflare/workerd.js",
         "build/cloudflare/index_bg.wasm",
     ] {
         fs::copy(fixture.join(name), artifacts.join(name))?;

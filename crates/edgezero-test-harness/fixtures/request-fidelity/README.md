@@ -22,8 +22,9 @@ The runner uses `WASM_BINDGEN_BIN` when set, otherwise resolves `wasm-bindgen`
 from `PATH`, checks it against the fixture Cargo lock, and passes its absolute
 path to worker-build. An invalid override fails instead of falling back to a
 download. After `npm ci`, the runner requires the local esbuild binary and checks
-its npm-locked version. It bundles worker-build's module graph into the one
-module the direct workerd launch embeds.
+its npm-locked version. It bundles worker-build's module graph into
+`build/cloudflare/workerd.js`, the one module the direct workerd launch embeds,
+and leaves the graph itself for Wrangler.
 Wrangler (pinned in `package.json` / `package-lock.json`) and its local workerd
 are installed by `npm ci`. Each runtime
 uses its own target directory, an ephemeral loopback port, bounded readiness
