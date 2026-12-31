@@ -47,6 +47,16 @@ cargo update
 cargo test --workspace --all-targets
 ```
 
+Cloudflare applications must also install the matching builder,
+`cargo install worker-build --version 0.10.0 --locked`, because worker-build 0.9
+rejects `worker` 0.10. The new builder no longer bundles its output: `build/index.js`
+imports `build/index_bg.js` and any `build/snippets/`, and `build/worker/shim.mjs`
+stays as an alias for it. Wrangler bundles that graph by default, but a `--no-bundle`
+deployment or a hand-written Miniflare or workerd module list must include the extra
+modules. A Wasm abort, such as a panic, now fails every request in flight on its
+isolate, and the builder enables Wasm SIMD128 by default. The changelog has the
+details.
+
 ## Runtime requirement: Spin 4.1
 
 `spin-sdk` 8 uses WASI HTTP 0.3.2, which Spin 4.0.x does not

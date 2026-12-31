@@ -170,11 +170,12 @@
   reject non-ASCII characters. Build opaque (obs-text) field values with
   `HeaderValue::from_bytes` instead. Every adapter builds received field values from bytes, so
   wire values are unaffected.
-- **Breaking:** The Cloudflare adapter and scaffolded projects pin `worker = "=0.9.0"`, with
-  `wasm-streams` `0.7.1` and `wasm-bindgen` `0.2.130`. Cloudflare applications must build with
-  worker-build `0.9`, which rejects `worker` 0.8 (worker-build 0.8 rejects `worker` 0.9), and need
-  Wrangler `4.159` or newer. `worker` 0.9 imports `tracing` from `cloudflare:workers`, so under
-  Wrangler 4.84 or older the Worker fails to load; releases before 4.159 bundle a workerd without
+- **Breaking:** The Cloudflare adapter and scaffolded projects move from `worker` 0.8 to 0.9, with
+  `wasm-streams` `0.7.1`. This release then moves them to `worker` 0.10, so build with worker-build
+  `0.10` as the Dependency updates section above describes; each builder rejects other `worker`
+  minor releases. Cloudflare applications need Wrangler `4.159` or newer. Since 0.9, `worker`
+  imports `tracing` from `cloudflare:workers`, so under Wrangler 4.84 or older the Worker fails to
+  load; releases before 4.159 bundle a workerd without
   the `tracing.withActiveSpan` that keeps handler work in the request's Workers Observability
   span. The adapter schedules after-response and response-delivery tasks through the raw
   `waitUntil`, so unlike `worker::Context::wait_until` they do not re-enter that span. When the
