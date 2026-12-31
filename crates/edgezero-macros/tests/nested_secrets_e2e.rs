@@ -26,7 +26,6 @@ use edgezero_core::store_registry::{
     BoundSecretStore, ConfigRegistry, ConfigStoreBinding, SecretRegistry, StoreRegistry,
 };
 use edgezero_core::time::{Deadline, MonotonicClock};
-use futures::executor::block_on;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use validator::Validate as _;
@@ -73,6 +72,27 @@ struct Vaulted {
     token: String,
     #[secret(store_ref)]
     vault: String,
+}
+
+// Allowed serde options on optional and nested secrets leave the
+// secrets resolvable under the Rust field name `secret_fields()` reports.
+#[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
+#[serde(deny_unknown_fields)]
+struct OptionsChild {
+    #[serde(default, deserialize_with = "Option::deserialize")]
+    #[secret]
+    key: Option<String>,
+}
+
+#[derive(serde::Deserialize, validator::Validate, edgezero_core::AppConfig)]
+#[serde(deny_unknown_fields)]
+struct OptionsSettings {
+    #[app_config(nested)]
+    #[validate(nested)]
+    child: OptionsChild,
+    #[serde(deserialize_with = "Option::deserialize", default)]
+    #[secret]
+    token: Option<String>,
 }
 
 // --- wiring helpers ---------------------------------------------------------
@@ -175,11 +195,12 @@ fn envelope_with_key_names() -> String {
 
 // --- the end-to-end assertions ---------------------------------------------
 
-#[test]
-fn nested_and_named_store_secrets_resolve_through_extractor() {
+#[tokio::test]
+async fn nested_and_named_store_secrets_resolve_through_extractor() {
     let ctx = ctx_with_stores(envelope_with_key_names());
-    let AppConfigExtractor(cfg) =
-        block_on(AppConfigExtractor::<Settings>::from_request(&ctx)).expect("extraction succeeds");
+    let AppConfigExtractor(cfg) = AppConfigExtractor::<Settings>::from_request(&ctx)
+        .await
+        .expect("extraction succeeds");
 
     // Nested `KeyInDefault`: `datadome.server_side_key` -> default store.
     assert_eq!(cfg.datadome.server_side_key, "DD");
@@ -189,17 +210,27 @@ fn nested_and_named_store_secrets_resolve_through_extractor() {
     // verbatim (it names a store, not a secret).
     assert_eq!(cfg.vaulted.token, "TOK");
     assert_eq!(cfg.vaulted.vault, "named");
-}
-
-#[test]
-fn array_element_secrets_resolve_per_index() {
-    let ctx = ctx_with_stores(envelope_with_key_names());
-    let AppConfigExtractor(cfg) =
-        block_on(AppConfigExtractor::<Settings>::from_request(&ctx)).expect("extraction succeeds");
 
     // Each `partners[n].api_key` resolves independently against the default
     // store — proving the `ArrayEach` runtime walk.
     assert_eq!(cfg.partners.len(), 2);
     assert_eq!(cfg.partners[0].api_key, "P0");
     assert_eq!(cfg.partners[1].api_key, "P1");
+}
+
+#[tokio::test]
+async fn optional_secrets_with_allowed_serde_options_resolve() {
+    let data = serde_json::json!({
+        "token": "dd_key",
+        "child": { "key": "p0_key" }
+    });
+    let envelope = BlobEnvelope::new(data, "2026-01-01T00:00:00Z".to_owned());
+    let ctx = ctx_with_stores(serde_json::to_string(&envelope).expect("serialise envelope"));
+    let AppConfigExtractor(cfg) = AppConfigExtractor::<OptionsSettings>::from_request(&ctx)
+        .await
+        .expect("extraction succeeds");
+
+    // Resolved values, not the key names stored in the blob.
+    assert_eq!(cfg.token.as_deref(), Some("DD"));
+    assert_eq!(cfg.child.key.as_deref(), Some("P0"));
 }

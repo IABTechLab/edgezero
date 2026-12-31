@@ -22,12 +22,8 @@ path = "src/lib.rs"
 default = ["cloudflare"]
 cloudflare = ["edgezero-adapter-cloudflare/cloudflare"]
 
-[dependencies]
-app-demo-core = { path = "../app-demo-core" }
-edgezero-adapter-cloudflare = { workspace = true }
-edgezero-core = { workspace = true }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+app-demo-core = { path = "../app-demo-core" }
 edgezero-adapter-cloudflare = { workspace = true, features = ["cloudflare"] }
 edgezero-core = { workspace = true }
 worker = { workspace = true }

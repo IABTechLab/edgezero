@@ -500,8 +500,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prepared_upload_revokes_a_reentrant_chunk_before_the_transport_can_write() {
+    #[tokio::test]
+    async fn prepared_upload_revokes_a_reentrant_chunk_before_the_transport_can_write() {
         let fake = Fake::new();
         let owner = Rc::new(OutboundScopeOwner::callback());
         let close_from_source = Rc::clone(&owner);
@@ -527,7 +527,7 @@ mod tests {
             .expect("prepared upload");
         let (parts, _context) = prepared.into_parts();
         let mut source = parts.body.into_stream().expect("streamed upload");
-        let observed = block_on(source.next());
+        let observed = source.next().await;
         assert!(
             matches!(observed, Some(Err(EdgeError::Internal { .. }))),
             "reentrant closure must suppress the source chunk before a provider write"
@@ -535,21 +535,21 @@ mod tests {
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn fixture_expired_batch_preserves_cutoff_without_dispatch() {
+    #[tokio::test]
+    async fn fixture_expired_batch_preserves_cutoff_without_dispatch() {
         use crate::{OutboundBatchTermination, OutboundCollectedSlot};
 
         let fake = Fake::new();
         let observation_cutoff = Deadline::at_instant(fake.pair().clock().now());
-        let results = block_on(
-            fake.client(false)
-                .start_batch_until(
-                    vec![OutboundRequest::get("https://example.com/").expect("request")],
-                    observation_cutoff,
-                )
-                .collect(),
-        )
-        .expect("an expired observation cutoff is not driver EOF");
+        let results = fake
+            .client(false)
+            .start_batch_until(
+                vec![OutboundRequest::get("https://example.com/").expect("request")],
+                observation_cutoff,
+            )
+            .collect()
+            .await
+            .expect("an expired observation cutoff is not driver EOF");
         assert_eq!(results.termination(), OutboundBatchTermination::Cutoff);
         assert!(matches!(
             results.slots(),
@@ -559,8 +559,8 @@ mod tests {
         assert_eq!(fake.timers.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn invocation_budget_is_not_restarted_before_first_poll() {
+    #[tokio::test]
+    async fn invocation_budget_is_not_restarted_before_first_poll() {
         let fake = Fake::new();
         let send = fake.client(false).send(
             OutboundRequest::get("https://example.com/")
@@ -568,10 +568,7 @@ mod tests {
                 .timeout(Duration::from_secs(1)),
         );
         fake.advance(Duration::from_secs(2));
-        assert!(matches!(
-            block_on(send),
-            Err(EdgeError::GatewayTimeout { .. })
-        ));
+        assert!(matches!(send.await, Err(EdgeError::GatewayTimeout { .. })));
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
     }
 
@@ -597,8 +594,8 @@ mod tests {
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn adapter_preflight_precedes_pending_settlement() {
+    #[tokio::test]
+    async fn adapter_preflight_precedes_pending_settlement() {
         let fake = Fake::new();
         let request = OutboundRequest::get("https://example.com/")
             .expect("request")
@@ -607,37 +604,42 @@ mod tests {
             })))
             .deadline(Deadline::at_instant(fake.pair().clock().now()));
         assert!(matches!(
-            block_on(fake.client(true).send(request)),
+            fake.client(true).send(request).await,
             Err(EdgeError::BadRequest { .. })
         ));
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
         assert_eq!(fake.timers.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn get_head_first_nonempty_byte_is_rejected_before_dispatch() {
-        let fake = Fake::new();
-        let request = OutboundRequest::get("https://example.com/")
-            .expect("request")
-            .body(Body::from_stream(stream::iter([
-                Ok(bytes::Bytes::new()),
-                Ok(bytes::Bytes::from_static(b"x")),
-            ])));
-        assert!(matches!(
-            block_on(fake.client(false).send(request)),
-            Err(EdgeError::BadRequest { .. })
-        ));
-        assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn get_head_stream_eof_dispatches_certified_empty_body() {
-        let fake = Fake::new();
-        let request = OutboundRequest::get("https://example.com/")
-            .expect("request")
-            .body(Body::from_stream(stream::empty()));
-        block_on(fake.client(false).send(request)).expect("empty streamed forwarding");
-        assert_eq!(fake.dispatches.load(Ordering::SeqCst), 1);
+    #[tokio::test]
+    async fn get_head_dispatches_only_after_stream_certifies_empty_body() {
+        for (case, chunks) in [
+            ("empty stream", Vec::new()),
+            (
+                "nonempty byte",
+                vec![Ok(Bytes::new()), Ok(Bytes::from_static(b"x"))],
+            ),
+        ] {
+            let fake = Fake::new();
+            let empty = chunks.is_empty();
+            let request = OutboundRequest::get("https://example.com/")
+                .expect(case)
+                .body(Body::from_stream(stream::iter(chunks)));
+            let outcome = fake.client(false).send(request).await;
+            if empty {
+                outcome.expect(case);
+            } else {
+                assert!(
+                    matches!(outcome, Err(EdgeError::BadRequest { .. })),
+                    "{case}: error"
+                );
+            }
+            assert_eq!(
+                fake.dispatches.load(Ordering::SeqCst),
+                usize::from(empty),
+                "{case}: dispatch count"
+            );
+        }
     }
 
     #[test]
@@ -693,8 +695,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn forwarded_post_polls_only_after_transport_dispatch() {
+    #[tokio::test]
+    async fn forwarded_post_polls_only_after_transport_dispatch() {
         let fake = Fake::new();
         let client = fake.client(false);
         let dispatches = Arc::clone(&fake.dispatches);
@@ -719,7 +721,7 @@ mod tests {
         assert_eq!(polls.load(Ordering::SeqCst), 0);
         let sending = client.send(forwarded);
         assert_eq!(polls.load(Ordering::SeqCst), 0, "construction stays lazy");
-        block_on(sending).expect("streamed POST send");
+        sending.await.expect("streamed POST send");
         assert_eq!(polls.load(Ordering::SeqCst), 4, "three chunks and EOF");
         assert_eq!(
             *fake.uploads.lock().expect("uploads"),
@@ -732,8 +734,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn forwarded_expired_absolute_deadline_leaves_source_unread() {
+    #[tokio::test]
+    async fn forwarded_expired_absolute_deadline_leaves_source_unread() {
         let fake = Fake::new();
         let client = fake.client(false);
         let polls = Arc::new(AtomicUsize::new(0));
@@ -754,7 +756,7 @@ mod tests {
         .expect("forward request")
         .deadline(Deadline::at_instant(fake.pair().clock().now()));
         assert!(matches!(
-            block_on(client.send(request)),
+            client.send(request).await,
             Err(EdgeError::GatewayTimeout {
                 cause: crate::BudgetSource::RequestDeadline,
                 ..
@@ -766,8 +768,8 @@ mod tests {
         assert!(fake.uploads.lock().expect("uploads").is_empty());
     }
 
-    #[test]
-    fn forwarded_buffered_and_taken_bodies_need_no_extra_reads() {
+    #[tokio::test]
+    async fn forwarded_buffered_and_taken_bodies_need_no_extra_reads() {
         for taken in [false, true] {
             let fake = Fake::new();
             let polls = Arc::new(AtomicUsize::new(0));
@@ -794,7 +796,10 @@ mod tests {
                 Uri::from_static("https://example.com/"),
             )
             .expect("forward request");
-            block_on(fake.client(false).send(request)).expect("empty forwarded GET");
+            fake.client(false)
+                .send(request)
+                .await
+                .expect("empty forwarded GET");
             assert_eq!(polls.load(Ordering::SeqCst), 0);
             assert_eq!(fake.dispatches.load(Ordering::SeqCst), 1);
             assert_eq!(
@@ -809,8 +814,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn failed_inbound_read_stops_forwarding_with_preserved_error() {
+    #[tokio::test]
+    async fn failed_inbound_read_stops_forwarding_with_preserved_error() {
         use crate::{
             BadGatewayReason, BudgetSource, FastlyFailureCause, ProviderFailureDetail,
             ProviderFailurePhase,
@@ -851,15 +856,19 @@ mod tests {
                 })))
                 .expect("inbound request");
             let context = RequestContext::new(inbound, PathParams::default());
-            let first = block_on(context.body_bytes(32)).expect_err("initial read failure");
-            let forward = || -> Result<_, EdgeError> {
+            let first = context
+                .body_bytes(32)
+                .await
+                .expect_err("initial read failure");
+            let last = async {
                 let request = OutboundRequest::from_request(
                     context.into_request()?,
                     Uri::from_static("https://example.com/"),
                 )?;
-                block_on(fake.client(false).send(request))
-            };
-            let last = forward().expect_err("poisoned context cannot be forwarded");
+                fake.client(false).send(request).await
+            }
+            .await
+            .expect_err("poisoned context cannot be forwarded");
             for observed in [first, last] {
                 assert_eq!(observed.kind(), expected_kind);
                 assert_eq!(observed.status(), expected_status);
@@ -1062,8 +1071,8 @@ mod tests {
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn settlement_preserves_original_nonclone_source_error() {
+    #[tokio::test]
+    async fn settlement_preserves_original_nonclone_source_error() {
         #[derive(Debug, thiserror::Error)]
         #[error("fixture source failure")]
         struct Original(Arc<()>);
@@ -1074,7 +1083,11 @@ mod tests {
         let request = OutboundRequest::get("https://example.com/")
             .expect("request")
             .body(Body::from_stream(stream::iter([Err(error)])));
-        let observed = block_on(fake.client(false).send(request)).expect_err("source failure");
+        let observed = fake
+            .client(false)
+            .send(request)
+            .await
+            .expect_err("source failure");
         let original = observed
             .inner()
             .expect("source")
@@ -1156,8 +1169,8 @@ mod tests {
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn settlement_expired_before_first_poll_reads_no_body_and_registers_no_timer() {
+    #[tokio::test]
+    async fn settlement_expired_before_first_poll_reads_no_body_and_registers_no_timer() {
         let fake = Fake::new();
         let request = OutboundRequest::get("https://example.com/")
             .expect("request")
@@ -1167,10 +1180,7 @@ mod tests {
             })));
         let send = fake.client(false).send(request);
         fake.advance(Duration::from_millis(100));
-        assert!(matches!(
-            block_on(send),
-            Err(EdgeError::GatewayTimeout { .. })
-        ));
+        assert!(matches!(send.await, Err(EdgeError::GatewayTimeout { .. })));
         assert_eq!(fake.timers.load(Ordering::SeqCst), 0);
         assert_eq!(fake.dispatches.load(Ordering::SeqCst), 0);
     }

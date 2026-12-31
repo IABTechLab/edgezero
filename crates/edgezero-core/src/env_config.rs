@@ -393,167 +393,100 @@ mod tests {
     #[test]
     fn parses_and_lower_cases_segments() {
         let cfg = sample();
-        assert_eq!(
-            cfg.get(&["stores", "kv", "sessions", "name"]),
-            Some("prod-sessions")
-        );
+        for (case, path) in [
+            ("lowercase lookup", ["stores", "kv", "sessions", "name"]),
+            ("mixed-case lookup", ["STORES", "KV", "Sessions", "NAME"]),
+        ] {
+            assert_eq!(cfg.get(&path), Some("prod-sessions"), "{case}");
+        }
+        assert_eq!(cfg.adapter_host(), Some("0.0.0.0"));
+        assert_eq!(cfg.adapter_port(), Some("9000"));
+        assert_eq!(cfg.logging_level(), Some("debug"));
     }
 
     #[test]
-    fn get_is_case_insensitive() {
-        let cfg = sample();
-        assert_eq!(
-            cfg.get(&["STORES", "KV", "Sessions", "NAME"]),
-            Some("prod-sessions")
-        );
-    }
-
-    #[test]
-    fn store_name_hit() {
-        let cfg = sample();
-        assert_eq!(cfg.store_name("kv", "sessions"), "prod-sessions");
-    }
-
-    #[test]
-    fn store_name_falls_back_to_id() {
-        let cfg = sample();
-        assert_eq!(cfg.store_name("kv", "cache"), "cache");
-    }
-
-    #[test]
-    fn store_name_falls_back_to_id_when_env_value_is_empty() {
-        // An exported but empty `EDGEZERO__STORES__<KIND>__<ID>__NAME=`
-        // would otherwise flow into a platform `create` call with
-        // an empty name and a binding written as `binding = ""` in
-        // wrangler.toml. Treat it the same as unset.
-        let cfg = EnvConfig::from_vars([("EDGEZERO__STORES__KV__SESSIONS__NAME", "")]);
-        assert_eq!(cfg.store_name("kv", "sessions"), "sessions");
-    }
-
-    #[test]
-    fn store_name_falls_back_to_id_when_env_value_is_whitespace_only() {
-        let cfg = EnvConfig::from_vars([("EDGEZERO__STORES__KV__SESSIONS__NAME", "   \t  ")]);
-        assert_eq!(cfg.store_name("kv", "sessions"), "sessions");
-    }
-
-    #[test]
-    fn store_name_falls_back_to_id_when_env_value_has_control_chars() {
-        // A literal newline or NUL embedded in the override would
-        // be passed through to `wrangler kv namespace create
-        // <name>` and similar. Reject and fall back to the id.
-        let with_newline =
-            EnvConfig::from_vars([("EDGEZERO__STORES__KV__SESSIONS__NAME", "prod\nname")]);
-        assert_eq!(with_newline.store_name("kv", "sessions"), "sessions");
-        let with_nul =
-            EnvConfig::from_vars([("EDGEZERO__STORES__KV__SESSIONS__NAME", "prod\x00name")]);
-        assert_eq!(with_nul.store_name("kv", "sessions"), "sessions");
-    }
-
-    #[test]
-    fn checked_store_name_rejects_present_invalid_values_without_disclosing_them() {
-        for invalid in ["", "   \t  ", "sensitive\nname", "sensitive\0name"] {
-            let cfg = EnvConfig::from_vars([("EDGEZERO__STORES__KV__SESSIONS__NAME", invalid)]);
-            let error = cfg
-                .store_name_checked("kv", "sessions")
-                .expect_err("a present invalid selector must not fall back");
-            assert!(
-                error.contains("EDGEZERO__STORES__KV__SESSIONS__NAME"),
-                "the diagnostic must identify the canonical variable: {error}"
-            );
-            assert!(
-                invalid.is_empty() || !error.contains(invalid),
-                "the diagnostic must redact the selector value: {error}"
-            );
+    fn legacy_store_name_uses_valid_selectors_and_defaults_otherwise() {
+        assert_eq!(sample().store_name("kv", "cache"), "cache");
+        for (case, value, expected) in [
+            ("valid", "prod-sessions", "prod-sessions"),
+            (
+                "provider punctuation",
+                "prod-app_v2.sessions",
+                "prod-app_v2.sessions",
+            ),
+            ("empty", "", "sessions"),
+            ("whitespace", "   \t  ", "sessions"),
+            ("newline", "prod\nname", "sessions"),
+            ("NUL", "prod\x00name", "sessions"),
+        ] {
+            let cfg = EnvConfig::from_vars([("EDGEZERO__STORES__KV__SESSIONS__NAME", value)]);
+            assert_eq!(cfg.store_name("kv", "sessions"), expected, "{case}");
         }
     }
 
     #[test]
-    fn checked_store_name_defaults_only_when_selector_is_absent() {
-        let cfg = EnvConfig::default();
-        assert_eq!(
-            cfg.store_name_checked("config", "app_config"),
-            Ok("app_config".to_owned())
-        );
-    }
-
-    #[test]
-    fn store_name_accepts_real_world_punctuation() {
-        // Underscores, dashes, and dots are valid in every platform
-        // store-name we target. Don't false-reject them.
-        let cfg = EnvConfig::from_vars([(
-            "EDGEZERO__STORES__KV__SESSIONS__NAME",
-            "prod-app_v2.sessions",
-        )]);
-        assert_eq!(cfg.store_name("kv", "sessions"), "prod-app_v2.sessions");
-    }
-
-    #[test]
-    fn store_key_returns_env_var_when_set() {
-        let cfg = EnvConfig::from_vars([(
-            "EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY",
-            "app_config_staging",
-        )]);
-        assert_eq!(cfg.store_key("config", "app_config"), "app_config_staging");
-    }
-
-    #[test]
-    fn store_key_falls_back_to_id_when_unset() {
-        let empty: [(&str, &str); 0] = [];
-        let cfg = EnvConfig::from_vars(empty);
-        assert_eq!(cfg.store_key("config", "app_config"), "app_config");
-    }
-
-    #[test]
-    fn store_key_falls_back_on_blank_value() {
-        let cfg = EnvConfig::from_vars([("EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY", "   ")]);
-        assert_eq!(cfg.store_key("config", "app_config"), "app_config");
-    }
-
-    #[test]
-    fn store_key_falls_back_on_control_chars() {
-        let cfg =
-            EnvConfig::from_vars([("EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY", "bad\x01key")]);
-        assert_eq!(cfg.store_key("config", "app_config"), "app_config");
-    }
-
-    #[test]
-    fn checked_store_key_rejects_present_invalid_values_without_disclosing_them() {
-        for invalid in ["", "   \t  ", "sensitive\nkey", "sensitive\0key"] {
-            let cfg =
-                EnvConfig::from_vars([("EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY", invalid)]);
-            let error = cfg
-                .store_key_checked("config", "app_config")
-                .expect_err("a present invalid selector must not fall back");
-            assert!(
-                error.contains("EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY"),
-                "the diagnostic must identify the canonical variable: {error}"
+    fn legacy_store_key_uses_valid_selectors_and_defaults_otherwise() {
+        for (case, value, expected) in [
+            ("valid", Some("app_config_staging"), "app_config_staging"),
+            ("absent", None, "app_config"),
+            ("blank", Some("   "), "app_config"),
+            ("control", Some("bad\x01key"), "app_config"),
+        ] {
+            let cfg = EnvConfig::from_vars(
+                value.map(|raw| ("EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY", raw)),
             );
-            assert!(
-                invalid.is_empty() || !error.contains(invalid),
-                "the diagnostic must redact the selector value: {error}"
-            );
+            assert_eq!(cfg.store_key("config", "app_config"), expected, "{case}");
         }
     }
 
     #[test]
-    fn checked_store_key_defaults_to_logical_id_only_when_selector_is_absent() {
-        let cfg = EnvConfig::default();
-        assert_eq!(
-            cfg.store_key_checked("config", "app_config"),
-            Ok("app_config".to_owned())
-        );
-    }
-
-    #[test]
-    fn checked_store_key_uses_canonical_environment_value() {
-        let cfg = EnvConfig::from_vars([(
-            "EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY",
-            "publisher-selected",
-        )]);
-        assert_eq!(
-            cfg.store_key_checked("config", "app_config"),
-            Ok("publisher-selected".to_owned())
-        );
+    fn checked_store_selectors_default_only_when_absent_and_redact_invalid_values() {
+        type Select = fn(&EnvConfig, &str, &str) -> Result<String, String>;
+        let select_name: Select = EnvConfig::store_name_checked;
+        for (kind, id, variable, select) in [
+            (
+                "kv",
+                "sessions",
+                "EDGEZERO__STORES__KV__SESSIONS__NAME",
+                select_name,
+            ),
+            (
+                "config",
+                "app_config",
+                "EDGEZERO__STORES__CONFIG__APP_CONFIG__KEY",
+                EnvConfig::store_key_checked,
+            ),
+        ] {
+            for (case, value, expected) in [
+                ("absent", None, Some(id)),
+                (
+                    "valid",
+                    Some("publisher-selected"),
+                    Some("publisher-selected"),
+                ),
+                ("empty", Some(""), None),
+                ("whitespace", Some("   \t  "), None),
+                ("newline", Some("sensitive\nselector"), None),
+                ("NUL", Some("sensitive\0selector"), None),
+            ] {
+                let cfg = EnvConfig::from_vars(value.map(|raw| (variable, raw)));
+                let result = select(&cfg, kind, id);
+                if let Some(selected) = expected {
+                    assert_eq!(result.as_deref(), Ok(selected), "{variable}/{case}");
+                } else {
+                    let error = result.expect_err(case);
+                    assert!(
+                        error.contains(variable),
+                        "{variable}/{case}: missing canonical variable"
+                    );
+                    let input = value.expect(case);
+                    assert!(
+                        input.is_empty() || !error.contains(input),
+                        "{variable}/{case}: unredacted selector"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -564,14 +497,6 @@ mod tests {
             Some("500")
         );
         assert_eq!(cfg.store_setting("kv", "sessions", "ttl"), None);
-    }
-
-    #[test]
-    fn adapter_and_logging_accessors() {
-        let cfg = sample();
-        assert_eq!(cfg.adapter_host(), Some("0.0.0.0"));
-        assert_eq!(cfg.adapter_port(), Some("9000"));
-        assert_eq!(cfg.logging_level(), Some("debug"));
     }
 
     #[test]
@@ -587,29 +512,20 @@ mod tests {
     }
 
     #[test]
-    fn non_prefixed_variable_is_ignored() {
+    fn malformed_or_unprefixed_variables_are_skipped() {
         let cfg = EnvConfig::from_vars([
             ("PATH", "/usr/bin"),
-            ("EDGEZERO_HOST", "ignored-no-double-underscore"),
-            ("EDGEZERO__ADAPTER__HOST", "kept"),
-        ]);
-        assert_eq!(cfg.adapter_host(), Some("kept"));
-        assert_eq!(cfg.get(&["host"]), None);
-    }
-
-    #[test]
-    fn malformed_variables_are_skipped() {
-        // `EDGEZERO__` alone, a trailing `__`, and an interior empty segment
-        // must all stay absent from generic lookup without panicking.
-        let cfg = EnvConfig::from_vars([
+            ("EDGEZERO_HOST", "missing separator"),
             ("EDGEZERO__", "empty"),
             ("EDGEZERO__ADAPTER__", "trailing"),
-            ("EDGEZERO__ADAPTER____PORT", "interior-empty"),
+            ("EDGEZERO__ADAPTER____PORT", "interior empty"),
             ("EDGEZERO__ADAPTER__HOST", "good"),
         ]);
         assert_eq!(cfg.adapter_host(), Some("good"));
         assert_eq!(cfg.adapter_port(), None);
         assert_eq!(cfg.get(&["adapter"]), None);
+        assert_eq!(cfg.get(&["host"]), None);
+        assert_eq!(cfg.get(&["path"]), None);
     }
 }
 

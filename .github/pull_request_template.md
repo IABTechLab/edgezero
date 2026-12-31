@@ -36,7 +36,7 @@ Closes #
 ## Checklist
 
 - [ ] Changes follow [CLAUDE.md](/CLAUDE.md) conventions
-- [ ] No Tokio deps added to core or adapter crates
+- [ ] No Tokio production dependencies added to core or adapter crates other than Axum
 - [ ] Route params use `{id}` syntax (not `:id`)
 - [ ] Types imported from `edgezero_core` (not `http` crate)
 - [ ] Store wiring goes through `KvRegistry` / `ConfigRegistry` / `SecretRegistry` (not the legacy single-handle setters) — see spec §6.6

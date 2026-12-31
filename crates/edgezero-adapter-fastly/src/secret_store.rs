@@ -155,6 +155,7 @@ mod tests {
     use std::time::Duration;
 
     use edgezero_core::{Deadline, MonotonicClock, MonotonicInstant};
+    // Exercise the Fastly callback path without a Tokio runtime.
     use futures::executor::block_on;
 
     use super::*;

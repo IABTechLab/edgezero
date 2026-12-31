@@ -32,6 +32,30 @@ still must match; missing/conflicting identity remains unverified/no-credit. Sta
 canonical-response assertions and cleanup are unchanged; production and hosted guarantees are
 not promoted by this instrumented-fixture evidence.
 
+### Cloudflare record store
+
+The Cloudflare CI suite builds and runs this fixture after ingress. To run
+it alone from the repository root with Node and worker-build 0.9.0 on PATH,
+use the request-fidelity fixture's pinned Wrangler 4.172.1:
+
+```sh
+fixtures="$PWD/crates/edgezero-test-harness/fixtures"
+npm ci --prefix "$fixtures/request-fidelity"
+cd "$fixtures/reusable-app/crates/fixture-cloudflare"
+worker-build --dev . -- --locked --features records
+node records.test.mjs "$fixtures/request-fidelity/node_modules/.bin/wrangler"
+```
+
+The runner uses Wrangler's local `unstable_dev` API with persistence disabled.
+No Cloudflare account or deployed service is needed. The two intentional
+undeclared record requirements log assembly errors and must return HTTP 500.
+
+The unwrapped SQLite Durable Object runs ordinary full-key CRUD and pagination, the shared record contract, binary
+and metadata round trips, cross-shard listing and concurrent Add/CAS. Separate
+fixture namespaces exercise foreign responses, rollback, lost alarms, backlog
+draining and allocator boundaries. This does not measure hosted latency or
+capacity.
+
 ### Cloudflare Native Module Loading
 
 The existing `serve.cjs` designates one native user-worker socket through the selected
@@ -1368,7 +1392,8 @@ healthy default. `/declared-kv/free`, two `/declared-kv/missing/read` requests, 
 `/declared-kv/free` must produce 200/500/500/200 in one observed instance, with warning
 counts 0/1/1/1. A separate linked-store write/read/list/delete sequence checks continuity.
 Failed write/delete/list requests follow that unchanged four-request prefix. The linked-store
-sequence also reads and lists after delete, requiring `null` and an empty list. All 13 requests
+sequence reads and lists after delete, requiring `null` and an empty list, then deletes the key a
+second time, which must succeed for the now-missing key. All 14 requests
 per serverless adapter require exactly one actual egress terminal. Operation handlers emit one
 entry and one typed-result receipt derived from the actual `KvError`, not the rendered status;
 the KV-free requests must emit neither. Start, entry, result and terminal events must be ordered;

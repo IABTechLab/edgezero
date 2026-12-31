@@ -107,12 +107,6 @@ static FASTLY_DEPENDENCIES: &[DependencySpec] = &[
         features: &[],
     },
     DependencySpec {
-        key: "dep_edgezero_adapter_fastly",
-        repo_crate: "crates/edgezero-adapter-fastly",
-        fallback: "edgezero-adapter-fastly = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-fastly\", default-features = false }",
-        features: &[],
-    },
-    DependencySpec {
         key: "dep_edgezero_adapter_fastly_wasm",
         repo_crate: "crates/edgezero-adapter-fastly",
         fallback: "edgezero-adapter-fastly = { git = \"https://github.com/IABTechLab/edgezero.git\", package = \"edgezero-adapter-fastly\", default-features = false, features = [\"fastly\"] }",
@@ -430,7 +424,7 @@ impl Adapter for FastlyCliAdapter {
             AdapterAction::Healthcheck => {
                 staging::healthcheck(args).map(ActionOutcome::Healthcheck)
             }
-            AdapterAction::Rollback => staging::rollback(args).map(ActionOutcome::Rollback),
+            AdapterAction::Rollback => staging::rollback(args, ctx).map(ActionOutcome::Rollback),
             other => Err(format!("fastly adapter does not support {other:?}")),
         }
     }
@@ -624,15 +618,36 @@ impl Adapter for FastlyCliAdapter {
 
     fn push_config_entries(
         &self,
-        _manifest_root: &Path,
-        _adapter_manifest_path: Option<&str>,
+        manifest_root: &Path,
+        adapter_manifest_path: Option<&str>,
         _component_selector: Option<&str>,
         store: &ResolvedStoreId,
         entries: &[(String, String)],
-        _push_ctx: &AdapterPushContext<'_>,
+        push_ctx: &AdapterPushContext<'_>,
         dry_run: bool,
     ) -> Result<Vec<String>, String> {
-        push_cloud::write_entries(store, entries, dry_run)
+        push_cloud::write_entries(store, entries, dry_run, |store_id| {
+            if push_ctx.event_endpoints.is_empty() {
+                return Ok(None);
+            }
+            staging::validate_event_push(
+                manifest_root,
+                adapter_manifest_path,
+                store_id,
+                &store.logical,
+                push_ctx,
+            )
+            .map(Some)
+        })
+        .map(|mut report| {
+            if dry_run && !entries.is_empty() && !push_ctx.event_endpoints.is_empty() {
+                report.push(
+                    "Fastly event endpoint verification is deferred until the cloud push"
+                        .to_owned(),
+                );
+            }
+            report
+        })
     }
 
     fn push_config_entries_local(
@@ -1695,6 +1710,10 @@ mod integrated_contract_tests {
                 CapabilitySupport::BestEffort,
             ),
             (Capability::OutboundCacheBypass, CapabilitySupport::Native),
+            (
+                Capability::OutboundPublicDestination,
+                CapabilitySupport::Unsupported,
+            ),
             (
                 Capability::OutboundClientIdentity,
                 CapabilitySupport::Native,

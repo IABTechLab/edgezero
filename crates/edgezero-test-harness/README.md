@@ -23,7 +23,7 @@ uploads artifacts, while Rust owns the test phases and persisted-evidence checks
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Axum       | Guarded native contracts/TCP tests, fixture compilation, redirect wire acceptance                                                                                |
 | Fastly     | Native preflight, SDK contracts, runtime unit tests, feature matrix, ingress, guarded fixture tests, lifecycle smoke, client progress, redirect wire acceptance  |
-| Cloudflare | Native preflight, guest-shim tests, SDK contracts, browser ingress, runtime unit tests, feature matrix, real-runtime ingress, fixture compilation                |
+| Cloudflare | Native preflight, guest-shim tests, SDK contracts, browser ingress, runtime unit tests, feature matrix, real-runtime ingress, fixture compilation, SQLite DO records |
 | Spin       | Pinned tools, feature matrix, native contracts, SDK/private-boundary tests, shared guest scenarios, async CLI component, actual HTTP wire/policy matrix, ingress |
 
 Cloudflare's full outbound wire suite remains a focused, separately executable acceptance

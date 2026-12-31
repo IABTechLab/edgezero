@@ -85,6 +85,43 @@ that leaves its own Fastly pin behind is not rejected by that check. Update appl
 CLI pins and the selected deploy-action release explicitly; do not rely on the action's
 internal consistency check to validate an application's toolchain.
 
+## Adapter crate dependencies
+
+Rust 1.100's Cargo warns about dependencies that a build never uses. A
+Fastly, Cloudflare or Spin adapter crate generated earlier lists
+`<app>-core` and its EdgeZero adapter under `[dependencies]`, but only
+its `wasm32` build uses them, so every host build prints warnings. New
+scaffolds declare those dependencies for `wasm32` only. A Fastly
+adapter crate generated earlier looks like this:
+
+```toml
+[dependencies]
+my-app-core = { path = "../my-app-core" }
+edgezero-adapter-fastly = { workspace = true }
+log = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+edgezero-adapter-fastly = { workspace = true, features = ["fastly"] }
+edgezero-core = { workspace = true }
+fastly = { workspace = true }
+once_cell = { workspace = true }
+```
+
+After the move it looks like this:
+
+```toml
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+my-app-core = { path = "../my-app-core" }
+edgezero-adapter-fastly = { workspace = true, features = ["fastly"] }
+edgezero-core = { workspace = true }
+fastly = { workspace = true }
+```
+
+Cloudflare and Spin adapter crates move the same way, and Spin's
+`anyhow` moves too. Delete `log` and `once_cell` only if your own code
+doesn't use them. Once nothing inherits `once_cell`, remove it from
+`[workspace.dependencies]` as well.
+
 ## Verifying
 
 The mismatch this page describes is a compile error, so a clean build
