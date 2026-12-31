@@ -38,6 +38,38 @@
   - worker-build compiles with Wasm SIMD128 enabled by default. Set `-Ctarget-feature=-simd128`
     in `RUSTFLAGS` to opt out.
 
+### HEAD requests on GET routes
+
+- **Behavior change:** on every adapter, a GET route now answers `HEAD` with the GET handler's
+  status and headers and no body, instead of `405`. A matching `HEAD` route still takes
+  precedence, even one with a broader pattern than the GET route's.
+- A `HEAD` request served by a GET route resolves to that route's metadata. On admitted adapter
+  dispatch, admission policies (`IngressHead::route_resolution()`), middleware and
+  `RequestContext::route_metadata()` therefore see `GET` and the GET route's class, while
+  `IngressHead::method()` and `RequestContext::method()` report `HEAD`. Direct
+  `RouterService::oneshot` calls still have no route metadata. `ResponseEgressHead::route()` and
+  `ResponseEgressReport::route` also report the GET route and carry no request method; capture
+  `IngressHead::method()` in the admission policy's `ResponseEgressCompletion` to tell them apart.
+- `405` responses list `HEAD` in `Allow` wherever `GET` is allowed.
+  `RouteResolution::MethodNotAllowed { allowed }` still lists only registered routes.
+
+### AppConfig serde guards
+
+- **Breaking:** The `#[derive(AppConfig)]` serde guards no longer stop at the first option that
+  takes a value. They check all top-level options in each field's `#[serde(...)]` attributes, and
+  in the container's when the struct has a `#[secret]` or `#[app_config(nested)]` field. The
+  contents of list options such as `bound(...)` are not inspected. A rejected option written
+  after an allowed option that takes a value (`= "..."` or `(...)`) used to compile, for example
+  `#[serde(default = "...", rename = "x")]` on a `#[secret]` field, `flatten` after
+  `default = "..."` on any field, or a container `rename_all` after `bound(...)`. The serde
+  rename then desynced the wire key from `secret_fields()`, and an optional secret silently kept
+  its store key name. These combinations are now compile errors.
+- **Breaking:** `#[serde(alias)]` is rejected on `#[secret]` and `#[app_config(nested)]` fields,
+  because secrets are looked up by the Rust field name only. `alias` on other fields still
+  compiles.
+- The `AppConfig` derive now also reports a malformed option list in the `#[serde(...)]`
+  attributes it checks. Serde handles the others as before.
+
 ### JSON extractors require a JSON Content-Type
 
 - **Breaking:** `Json`, `ValidatedJson` and `ValidatedJsonWithin` reject a request whose
@@ -344,6 +376,15 @@ settings, and request records.
   explicit file to guard local `config push` against AWS-bound config IDs. Push never
   publishes to AWS. See the [native AWS stores guide](docs/guide/native-aws-stores.md).
 
+### Axum container build
+
+- `edgezero new` writes a root `Dockerfile` and `.dockerignore` for projects with the Axum adapter.
+  The image compiles `[adapters.axum.build].features` in release mode and runs as a non-root user
+  on a distroless base. Prepare portable dependencies and a committed `Cargo.lock` first; see the
+  [Axum guide](docs/guide/adapters/axum.md#container-packaging). Existing projects are unchanged.
+- `examples/container-publishing/` holds an application-owned recipe for testing, verifying and
+  publishing multi-architecture images by digest.
+
 ### Native Geo providers
 
 - Add `RequestContext::geo()`, which returns the request's immutable `GeoOutcome`. It is
@@ -406,6 +447,11 @@ settings, and request records.
 - `App` gives the manifest's identity policy to the request's `HttpClient` and to one registered
   as router state. Build a client the application keeps elsewhere in `configure` with
   `HttpClient::with_client_identity_policy(Arc::clone(app.client_identity_policy()))`.
+- An `HttpClient` installed after assembly with `App::insert_state` or `App::set_router` now gets
+  the manifest's identity policy too. Through v1.1.0, replacing the client dropped the policy, so
+  its identity requests failed as `Undeclared`. An app that declares no identities no longer
+  attaches an empty policy to its router-state client, so an app that does declare them can reuse
+  that router.
 - Cloudflare selects a Wrangler mTLS binding per identity and checks the accompanying hosts
   variable before each fetch. Only the request's `HttpClient` holds the Worker bindings; a client
   registered as router state rejects identities as `Unsupported`. See
@@ -734,6 +780,26 @@ settings, and request records.
   structure only:
   `config validate --adapter axum --store-bindings <path>`. See the
   [native celld stores guide](docs/guide/native-celld-stores.md).
+
+### Typed path parameters (#590)
+
+`Path<T>` now parses boolean, floating-point and integer fields of up to 64
+bits from their captured text, so `/users/{id}` binds `id: u64` instead of
+answering 400. `i128`, `u128` and numbers inside `#[serde(flatten)]` remain
+unsupported. Captured strings, including percent-encoded ones, come out
+unchanged. Path parameters bind to
+named struct fields; scalar targets such as `Path<String>` or `Path<u64>` were
+never supported, and the routing and handlers guides no longer show them.
+
+#### Breaking changes
+
+- **Path parameter error type.** `PathParams::deserialize` returns
+  `serde_urlencoded::de::Error` instead of `serde_json::Error`. Update callers
+  that name or match the old type.
+- **Path parameter target shapes.** `Path<Option<Params>>`, a tuple struct
+  wrapping `Params` and an externally tagged enum worked when their fields were
+  strings, and now answer 400. Use the named struct directly in place of the
+  `Option` or enum, and add `#[serde(transparent)]` to a wrapper you want to keep.
 
 ### Bounded record update (#535)
 

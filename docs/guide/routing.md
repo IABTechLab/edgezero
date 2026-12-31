@@ -23,7 +23,8 @@ handler = "my_app_core::handlers::echo"
 
 An optional `class` is opaque application metadata for ingress admission. It is available through
 `RouteMetadata::class()` for matched and method-not-allowed resolutions and does not change the
-route's stable identity.
+route's stable identity. A `HEAD` request served by a GET route sees that GET route's class (see
+[HTTP Methods](#http-methods)).
 
 You can also build routes programmatically using convenience methods:
 
@@ -59,9 +60,14 @@ use edgezero_core::action;
 use edgezero_core::extractor::Path;
 use edgezero_core::response::Text;
 
+#[derive(serde::Deserialize)]
+struct GreetParams {
+    name: String,
+}
+
 #[action]
-async fn greet(Path(name): Path<String>) -> Text<String> {
-    Text::new(format!("Hello, {}!", name))
+async fn greet(Path(params): Path<GreetParams>) -> Text<String> {
+    Text::new(format!("Hello, {}!", params.name))
 }
 ```
 
@@ -88,9 +94,14 @@ Use `{*rest}` for catch-all routes that match any remaining path:
 // Route: /files/{*path}
 // Matches: /files/docs/readme.md -> path = "docs/readme.md"
 
+#[derive(serde::Deserialize)]
+struct FileParams {
+    path: String,
+}
+
 #[action]
-async fn serve_file(Path(path): Path<String>) -> Text<String> {
-    Text::new(format!("Serving: {}", path))
+async fn serve_file(Path(params): Path<FileParams>) -> Text<String> {
+    Text::new(format!("Serving: {}", params.path))
 }
 ```
 
@@ -116,9 +127,24 @@ RouterService::builder()
     .build()
 ```
 
+GET routes also answer `HEAD`. When no `HEAD` route matches the path, EdgeZero runs the matching GET
+route and sends its status and headers without the body. Routes are matched one method at a time,
+so a matching `HEAD` route always wins, even when its pattern is broader than the GET route's: with
+`HEAD /{*rest}` and `GET /users/{id}`, `HEAD /users/1` runs the `HEAD` handler.
+
+When an adapter dispatches a `HEAD` request through ingress admission and a GET route serves it, the
+request carries that route's metadata: admission policies, middleware and
+`RequestContext::route_metadata()` see `GET` and the GET route's class. `IngressHead::method()` and
+`RequestContext::method()` still report `HEAD`. Direct `RouterService::oneshot` calls skip
+admission, so `RequestContext::route_metadata()` is `None` there for every method. Response egress
+observers see only the route: `ResponseEgressHead::route()` and `ResponseEgressReport::route` report
+the GET route, so capture `IngressHead::method()` in the admission policy's
+`ResponseEgressCompletion` if a completion report must tell `HEAD` from `GET`.
+
 EdgeZero automatically returns `405 Method Not Allowed` for requests that match a path but use an
 unsupported method. The response includes an `Allow` header containing the sorted, deduplicated
-method set registered for that path.
+method set registered for that path, plus `HEAD` wherever `GET` is allowed.
+`RouteResolution::MethodNotAllowed { allowed }` lists only the registered routes.
 
 ## Introspection Routes
 
