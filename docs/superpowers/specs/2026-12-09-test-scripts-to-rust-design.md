@@ -12,85 +12,122 @@ This finishes Task 3 of the [test tooling consolidation plan](../plans/2026-10-3
 which moved dependency, forwarding and evidence checks into the harness and left the remaining
 guards open.
 
+This revision is based on `main` at `0e595df3` (2026-12-30). The first version was based on
+`e0bf8402`. Review found that `main` had since added 17 files under `scripts/`, rewritten the
+smoke scripts and fixed the two product defects the first plan worked around (Resolved
+Question 2). Every file under `scripts/` at `0e595df3` has a disposition below.
+
 ## The Rule
 
 1. A shell script whose job is to launch, install or set something up stays a shell script.
+   So does a tool that applications copy and run.
 2. Every test or check moves to Rust.
-   - Repository-wide checks, the demo smoke tests, and tests of the remaining shell scripts
-     go into the harness.
-   - Proofs of one provider's code go into the crate that owns that code, next to the Rust
-     test support that already exists there.
+   - Repository-wide checks, the demo smoke tests, and tests of the scripts that stay go into
+     the harness.
+   - Proofs of one crate's code go into the crate that owns that code, next to the Rust test
+     support that already exists there.
 3. JavaScript stays only where JavaScript is the code under test, or where the runtime under
-   test ships only as a Node package.
+   test ships only as a Node package. Such tests live next to the code they test, not under
+   `scripts/`.
+
+**Assertion logic** means deciding pass or fail about code, configuration or documents under
+test. A fail-closed precondition inside a script that stays (a pinned version, a download
+checksum, a required environment variable, the identity of a cached binary) is part of setting
+up, not assertion logic. `ci_viceroy.sh`, `install-actionlint.sh` and `install-yq.sh` keep theirs.
 
 ## Goals
 
-- No `.mjs` test, check or runner remains under `scripts/`. The hosted egress collector
-  `qualify_response_egress.mjs` stays: it is a tool, not a test (Resolved Question 1).
+- No `.mjs` test, check or test runner remains under `scripts/`. Two JavaScript tools stay:
+  the hosted egress collector `qualify_response_egress.mjs` (Resolved Question 1) and the
+  setup subcommands of `axum_container_helpers.mjs` (Designer Calls).
 - No shell script under `scripts/` contains assertion logic, except `run_test_nonzero.sh`
-  (see Decisions).
+  (Designer Calls).
+- A harness test pins the exact set of tracked files under `scripts/`, recursively. Each entry
+  names its kind (launcher, setup, tool or library) and its reason. A new file fails the test
+  until it is added with a reason, and a test or check cannot be added as a kept kind.
 - `run_tests.sh` runs every step of the `host-tests` job in `test.yml`, apart from an explicit
   allowlist. An allowlist entry must name its reason, and only three reasons are accepted:
   the step needs Linux, needs Docker, or needs network access or credentials (for example the
-  `gh attestation verify` download). Steps that need Python or Node still run locally. A harness
-  test enforces this. `format.yml` (fmt, Clippy, docs lint) stays outside `run_tests.sh`; CLAUDE.md
-  lists those gates separately.
-- The `scripts/package.json` tooling package and its lockfile are deleted.
+  `gh attestation verify` download). Steps that need Python, Node or another installed tool
+  still run locally. A harness test enforces this.
+  - A step is allowlisted as Linux-only only when its code is `cfg(target_os = "linux")` or needs
+    a Linux-only binary. A test that fails on macOS because of a fixture bug is a defect to
+    report, not an allowlist entry.
+  - `run_tests.sh` ends by printing every allowlisted step and its reason, so a local run never
+    reports a skipped step as passed.
+  - `format.yml` (fmt, Clippy, docs lint) stays outside `run_tests.sh`; CLAUDE.md lists those
+    gates separately.
+- `scripts/package.json` keeps only `smol-toml`, for the Axum container setup helper; `yaml`
+  and every test-only use go (Resolved Question 3).
 - One pull request, with one commit per converted unit so a reviewer can step through it.
 
 ## Non-Goals
 
-- Converting launchers, installers or setup scripts (listed below).
+- Converting launchers, installers, setup scripts or tools (listed below).
 - Converting the celld-store service tests (`services/celld-store/test/`). They test
   JavaScript code with a controlled clock and access to internal helpers that Rust cannot reach.
-- Converting `crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-cloudflare/serve.cjs`.
-  Cloudflare's local runtime ships only as a Node package, and the `wrangler dev` CLI
-  would bring back the compressed-body decoding problem the harness README records.
+- Converting `crates/edgezero-test-harness/fixtures/reusable-app/crates/fixture-cloudflare/serve.cjs`
+  or that fixture's `records.test.mjs`. Cloudflare's local runtime ships only as a Node package.
+- Converting the tests of the container-publishing recipe's JavaScript modules
+  (`examples/container-publishing/*.mjs`). They test JavaScript, so they stay JavaScript and move
+  next to the recipe (Rule 3).
 - Moving the `check_no_nested_app_config` binary out of `edgezero-cli`. It is already Rust,
   and moving it would remove the public `nested-app-config-check` feature.
 - Anything under `.github/actions/*/tests/`.
-- Any production code or runtime behavior change.
+- Any production code or runtime behavior change. The two product defects the first version
+  worked around are fixed on `main` (Resolved Question 2), so no opt-in fix remains.
 
 ## Anti-Goals
 
 The work fails, even if it compiles and CI is green, if:
 
 - A converted check passes on an input the old script rejected.
+- A check passes when it scanned nothing (an empty directory, a wrong root, a pathspec typo).
 - A behavioral check is replaced by a source-presence check (the consolidation plan's invariant).
 - An old script survives as a compatibility wrapper, or a second implementation remains.
 - A Linux- or Docker-only proof reports a pass on a host where it could not run.
+- A Node or shell original is deleted before its Rust replacement has run green once where the
+  original ran (Verification).
 - `run_tests.sh` can drift from CI again without a test failing.
 
 ## Constraints
 
 - Harness invariants from its README and the consolidation plan hold: static checks start no
-  provider runtime and create no fixture run, the harness is built once per CI job, and there
-  is no nested Cargo invocation from a guard.
+  provider runtime and create no fixture run, the harness is built once per CI job, and no test
+  guard makes a nested harness Cargo invocation. The ported dependency checks keep running
+  `cargo tree`, and the feature-matrix check keeps running `cargo check`, as the old scripts did.
 - The harness is a separate Cargo workspace with its own lockfile, and it is test tooling,
   not a shipped crate. Its normal dependencies are `toml`, `sha2`, `serde_json`, `rustls`,
   `rcgen`, `nix` and process/network crates; `syn`, `quote` and `serde_yaml_ng` are
   dev-dependencies only. Converted checks run inside the harness binary, so the builder may
-  promote `syn` and `serde_yaml_ng` to normal dependencies and add `regex` (designer call, see
-  below). No dependency is added to any shipped EdgeZero crate. Test-only dependencies of
-  workspace crates may be added; prefer versions the root workspace already pins
-  (`rustls`, `tokio-rustls`).
+  promote `syn` and `serde_yaml_ng` to normal dependencies and add `regex` at the version the
+  root `Cargo.lock` resolves. No dependency is added to any shipped EdgeZero crate. Test-only
+  dependencies of workspace crates may be added; prefer versions the root workspace already
+  pins (`rustls`, `tokio-rustls`).
 - `scripts/test_integration.sh` is named by 219 acceptance-inventory commands and
   `scripts/run_test_nonzero.sh` by 199. Both paths stay.
-- Inventory identities, source and criterion digests, criterion text and planned/ready
-  statuses do not change. The only inventory edits are the `command` fields of the five
-  planned legs that name the Node docs checker (`EZ-25/acceptance/01`, `02`, `03`, `05`,
-  `05b`). Leg `05b` binds sentinel `outbound_docs_checker_rejects_drift`, so a Rust test with
-  that exact name must exist. Its command currently names a file that does not exist. The new
-  commands keep today's scope: they run the docs-contract selector only, even though the frozen
-  criterion text of `05`/`05b` also mentions the legacy-API scanner and the docs formatter.
-  Changing `command` does not disturb the reviewed-leg digest, which hashes only leg keys
-  (`src/evidence/cutover/catalog.rs`).
+- Inventory identities, per-case source and criterion digests, the reviewed-leg digest,
+  criterion text and planned/ready statuses do not change.
+  - The only inventory edits are the `command` fields of the five planned legs that name the Node
+    docs checker (`EZ-25/acceptance/01`, `02`, `03`, `05`, `05b`). A recorded `git diff` must show
+    exactly those five lines changed.
+  - Leg `05b` binds sentinel `outbound_docs_checker_rejects_drift`, so a Rust test with that exact
+    name must exist. Its command currently names a file that does not exist.
+  - Legs `01` to `05` get `scripts/test_integration.sh check docs-contract`. Leg `05b` gets
+    `scripts/run_test_nonzero.sh` with that sentinel, because a sentinel names a test, not a
+    selector. Both keep today's scope, even though the frozen criterion text of `05`/`05b` also
+    mentions the legacy-API scanner and the docs formatter.
+  - Changing `command` does not disturb the reviewed-leg digest, which hashes only leg keys
+    (`src/evidence/cutover/catalog.rs`). It does change the whole-file hash pinned in
+    `src/evidence/cutover/reviewed_tests.rs`. That pin, and any `reviewed_owners.json`
+    fingerprint a task changes, are reviewed exceptions listed in the PR.
 - Required CI job and check names do not change.
-- Existing CI pins (toolchain, Viceroy, Spin, Wrangler, `celld 0.6.3`, Docker image digests) do not change.
-  The demo smoke port adds one new pin, `wasm-bindgen-cli` 0.2.129, which app-demo's lockfile requires.
+- Existing CI pins (toolchain, Viceroy, Spin, Wrangler, `wasm-bindgen-cli`, `celld 0.6.3`,
+  Docker image digests) do not change, and no new pin is added.
 - Some proofs only run on Linux (the celld TLS proof) or need Docker (AWS emulators, celld fleet,
-  geo KV). On other hosts they must fail or report unverified, never pass.
+  geo KV, the Axum container smoke). On other hosts they must fail or report unverified, never pass.
 - Historical documents under `docs/superpowers/` are not rewritten. Live guides are updated.
+  The one exception is ticking the Task 3 checklist of the consolidation plan this work finishes.
 
 ## Approaches For Static Checks
 
@@ -111,85 +148,118 @@ The requester asked to convert as much as reasonable and left this choice to the
 
 ## Disposition Of Every File In `scripts/`
 
-### Stays As A Script
+### Stays
 
-| File | Why it stays | Change |
+| File | Kind and why it stays | Change |
 | --- | --- | --- |
-| `qualify_response_egress.mjs` | Hosted evidence collector whose wire behavior comes from Node (Resolved Question 1) | None. Its Node test moves to Rust |
-| `test_integration.sh` | Builds and starts the harness | None |
-| `run_tests.sh` | Local entry point named by CLAUDE.md and docs | Replace `node` lines with harness calls. Run every check through `scripts/test_integration.sh check`. Add the CI checks it skips today |
-| `run_test_nonzero.sh` | Wraps cargo test with a nonzero-count guard. 199 inventory bindings | None. Its Node tests move to Rust |
-| `check_shared_dep_pins.sh` | Only launches three existing Rust tests | None |
-| `ci_viceroy.sh` | CI setup before the harness runs | None. Its Node tests move to Rust |
-| `run_coverage.sh` | Wraps `cargo llvm-cov` | None |
-| `install-actionlint.sh`, `install-yq.sh` | Run in the deploy-action workflow, which has no Rust toolchain | None |
+| `qualify_response_egress.mjs` | Tool: hosted evidence collector whose wire behavior comes from Node (Resolved Question 1) | None. Its Node test moves to Rust |
+| `axum_container_helpers.mjs` | Tool: setup subcommands `app-name`, `stage-sources` and `record-inputs`, called by the two Axum container scripts that stay | Keeps only those subcommands. `dependencies` and `runtime-tar` move to the Rust container smoke. Its tests move to Rust |
+| `test_integration.sh` | Launcher: builds and starts the harness | None |
+| `run_tests.sh` | Launcher: local entry point named by CLAUDE.md and docs | Replace `node` and check-script lines with harness calls. Add the `host-tests` steps it skips today |
+| `run_test_nonzero.sh` | Launcher: wraps `cargo test` with a nonzero-count guard. 199 inventory bindings | None. Its Node tests move to Rust |
+| `check_shared_dep_pins.sh` | Launcher: runs three existing Rust tests | None |
+| `ci_viceroy.sh` | Setup: CI Viceroy cache before the harness runs | None. Its Node tests move to Rust |
+| `run_coverage.sh` | Launcher: wraps `cargo llvm-cov` | None |
+| `install-actionlint.sh`, `install-yq.sh` | Setup: run in the deploy-action and axum-container workflows, which have no Rust toolchain | None |
+| `prepare_generated_axum_container.sh` | Setup: scaffolds and stages the disposable app the container recipe builds | Only its helper calls follow the helper |
+| `test_axum_container_handoff.sh` | Tool: the build/import handoff that applications copy, at a path the publishing guide fixes | Its default smoke runs the Rust container proofs instead of the two deleted shell scripts. Its tests move to Rust |
 
 ### Becomes A Harness `check` Selector
 
 | File | Notes |
 | --- | --- |
 | `check_no_placeholder_pins.sh` | grep gate over pin tests |
-| `check_no_legacy_typed_reads.sh` | grep gate over handler usage and nested `AppConfig` |
+| `check_no_legacy_typed_reads.sh` | grep gate over handler usage and nested `AppConfig`, including `*.rs.hbs` templates |
 | `check_outbound_legacy_api.sh` and `check_outbound_legacy_api.test.mjs` | 1,232-line `git grep` scanner. Keep `git grep` as the scan source so tracked-file scope is unchanged. The Node tests become colocated Rust tests |
-| `check_outbound_docs_contract.mjs` | 2,979 lines, currently untested. The port adds tests, including `outbound_docs_checker_rejects_drift`. Use the `regex` crate so patterns port one for one; JavaScript `\b` and `\w` are ASCII, so use ASCII-mode classes where the JS relied on that |
-| `check_geo_dependency_contract.sh`, `check_native_store_dependency_contract.sh`, `portable_dependency_checks.sh` and `portable_dependency_checks.test.mjs` | Fold into the existing dependency checks. They use `cargo tree` output on isolated graphs; keep that source and the offline/locked flags |
+| `check_outbound_docs_contract.mjs` | 2,988 lines, currently untested. The port adds tests, including `outbound_docs_checker_rejects_drift`. Use the `regex` crate so patterns port one for one; JavaScript `\b` and `\w` are ASCII, so use ASCII-mode classes where the JS relied on that |
+| `check_geo_dependency_contract.sh`, `check_native_store_dependency_contract.sh`, `portable_dependency_checks.sh` and `portable_dependency_checks.test.mjs` | Dependency checks. They use `cargo tree` output on isolated graphs; keep that source and the offline/locked flags |
 | `check_adapter_feature_matrix.sh` | Takes `<adapter> <native\|target>`. The harness CI runner already shells out to it (`src/runners/ci.rs`, `src/runners/ci/platforms.rs`); it calls the Rust function directly afterwards |
+| `check_ci_gate_docs.sh` and `test_ci_gate_docs.sh` | CLAUDE.md's CI Gates list must match `.claude/commands/check-ci.md`. The 14 shell test cases become colocated Rust tests |
 
 ### Becomes Harness Rust Tests
 
 | File | Notes |
 | --- | --- |
-| `ci_tooling.test.mjs` | Workflow YAML assertions, `run_tests.sh` behavior and `ci_viceroy.sh` cache/identity behavior. Parse workflows with `serde_yaml_ng`, keeping duplicate-key and malformed-YAML rejection. Drive the shell scripts as subprocesses with the same fakes. Extend the local/CI parity test to cover every check step in the `host-tests` job, with a reasoned allowlist for Linux/Docker-only steps |
+| `ci_tooling.test.mjs` | Workflow YAML assertions, `run_tests.sh` behavior and `ci_viceroy.sh` cache/identity behavior. Parse workflows with `serde_yaml_ng`, keeping duplicate-key and malformed-YAML rejection. Drive the shell scripts as subprocesses with the same fakes. Extend the local/CI parity test to cover every check step in the `host-tests` job |
 | `run_test_nonzero.test.mjs` | Drive `run_test_nonzero.sh` as a subprocess, keeping every case |
+| `qualify_response_egress.test.mjs` | Drive the collector as a subprocess, like the shell scripts that stay |
+| The Axum container cases about scripts that stay, workflow wiring or pins | From `scripts/tests/`: the handoff's shell blocks, `publish.sh` blocks, `axum-container.yml` wiring and trigger paths, the `tools.env` pin, the helper's setup subcommands, and the prepared-fixture cases. The prepared-fixture cases fail, not skip, when CI expects the fixture |
 
 ### Becomes A Harness Suite
 
 | File | Notes |
 | --- | --- |
-| `smoke_test_kv.sh`, `smoke_test_config.sh`, `smoke_test_secrets.sh`, `smoke_test_config_key_override.sh`, `spin_version_guard.sh` | A demo smoke phase against `examples/app-demo` for all four adapters, run in CI. Reuse the harness's existing runtime launchers rather than `fastly compute serve` or a global `wrangler`. Keep `app-demo-cli` (`config push`, `--key`, `--local`, `serve`) as real subprocesses: it is part of what is tested. The Spin version floor joins the harness's existing Spin tool checks. The Spin Cloud section (today gated by `SKIP_SPIN_CLOUD_SMOKE`) needs a Fermyon login, which CLAUDE.md forbids in tests. Port it with a fake `spin` executable on `PATH` that records the `spin cloud key-value set` call, so the Cloud dispatch is still asserted without credentials |
-| `qualify_response_egress.test.mjs` | Decision 1: the collector `qualify_response_egress.mjs` stays in Node. Its test moves into the harness and drives the collector as a subprocess, like the shell scripts that stay |
+| `smoke_test_kv.sh`, `smoke_test_config.sh`, `smoke_test_secrets.sh`, `smoke_test_config_key_override.sh`, `spin_version_guard.sh`, `lib/smoke_warmup.sh` | A demo smoke phase against `examples/app-demo` for all four adapters, run in CI. It stages app-demo into a temporary root and runs the real `app-demo-cli provision --adapter X --local` there, because no adapter manifest is tracked. Reuse the harness's runtime launchers rather than `fastly compute serve` or a global `wrangler`. Keep `app-demo-cli` (`provision`, `config push`, `--key`, `--local`, `serve`) as real subprocesses: it is part of what is tested. The Spin version floor joins the harness's existing Spin tool checks. The Spin Cloud section needs a Fermyon login, which CLAUDE.md forbids in tests: it runs with `cloud = true` and a fake `spin` executable on `PATH` that records the `spin cloud key-value set` call |
 
 ### Moves To The Owning Crate
 
 | File | New home |
 | --- | --- |
-| `celld_store_tls_terminator.mjs` | A Rust TLS proxy in `crates/edgezero-cli/tests/support/celld_tls_proxy.rs`, shared by the celld generated proof and the geo KV proof. Removes the Node prerequisite from both |
-| `run_native_celld_integration.mjs` and its test | Binary checks (pinned `celld 0.6.3`, not a modified build, executable unchanged during the run) move into the Rust proofs. `stock_records_interop.rs` already checks the version. CI calls the cargo tests through `run_test_nonzero.sh` |
-| `run_celld_store_fleet_proof.mjs` and its test | An ignored test in `crates/edgezero-store-celld/tests/`, beside `stock_records_interop.rs`. It reads `applyWindowMs` from `services/celld-store/src/index.js` rather than copying it. Local-only, as today |
+| `celld_store_tls_terminator.mjs` | A Rust TLS proxy in `crates/edgezero-cli/tests/support/celld_tls_proxy.rs`, shared by the celld generated proof and the geo KV proof |
+| `run_native_celld_integration.mjs` and its test | Binary checks (pinned `celld 0.6.3`, not a modified build, executable unchanged during the run) move into the Rust proofs. CI calls the cargo tests through `run_test_nonzero.sh` |
+| `run_celld_store_fleet_proof.mjs` and its test | An ignored test in `crates/edgezero-store-celld/tests/`. It reads `applyWindowMs` from `services/celld-store/src/index.js` rather than copying it. Local-only, as today |
 | `native_aws_test_admin.mjs` and its test | Rust emulator administration used by `crates/edgezero-cli/tests/native_aws_emulator_proof.rs` and by the geo KV proof |
 | `run_native_aws_integration.mjs` and its test | Container lifecycle (pinned image digests, loopback-only published ports) moves into the Rust proof. The advisory `native-aws-emulator` CI job calls cargo directly and drops Node |
 | `run_geo_kv_integration.mjs` and its test | An ignored test in `examples/geo-kv-prototype/tests/` (a separate workspace). Local-only, as today |
+| `test_generated_axum_container.sh`, `test_axum_container_deployment.sh` and their Node tests | Ignored Docker tests in `crates/edgezero-cli/tests/`, the crate whose scaffold templates (`Dockerfile.hbs`, `dockerignore.hbs`, the generated handlers) they prove. Their unit cases run as ordinary tests. The handoff runs the Docker tests while the pulled image exists, and they keep writing the `smoke` and `compose` evidence |
+
+### Moves Next To The Code It Tests
+
+| File | New home |
+| --- | --- |
+| `tests/axum_container_tar.mjs` and the recipe-module cases of `tests/test_axum_container_*.test.mjs` | `examples/container-publishing/tests/`, still JavaScript (Rule 3). They test `audit_lock.mjs`, `verify_artifacts.mjs` and `prepare_inputs.mjs`, mostly through internals that are not on any CLI |
 
 ### Deleted
 
-`scripts/package.json` and `scripts/package-lock.json`. `ci_tooling.test.mjs` is the only
-importer of the `yaml` package.
+- `scripts/lib/smoke_backup.sh` and `scripts/lib/smoke_backup_test.sh`. The staged root replaces
+  backups. Their invariants become demo-smoke tests: a run leaves `examples/app-demo` unchanged,
+  ignored files included; it stops the whole process tree it started; it never signals a process
+  it did not start; and each adapter's provision writes only its expected files.
+- The `yaml` dependency of `scripts/package.json`, with `ci_tooling.test.mjs`, its only importer.
 
 ## CI And Docs Changes
 
-- `host-tests`: individual check steps collapse into the existing
-  `scripts/test_integration.sh check` step. Node stays in this job only for
-  `services/celld-store/test`.
-- `native-aws-emulator`: drops `setup-node`.
+- `host-tests`: individual check steps collapse into the existing `scripts/test_integration.sh check`
+  step. The "Smoke backup helper unit tests" and "ShellCheck smoke scripts" steps go with their
+  subjects. Node stays in this job for `services/celld-store/test` and for the harness tests,
+  which drive the egress collector and the Axum container helper through `node`.
+- `native-aws-emulator`: drops `setup-node`. The `native-aws-emulator-scope` path filters name the
+  Rust files instead of the deleted scripts.
 - `adapter-wasm-tests`: keeps Node for Cloudflare. Gains the demo smoke phase.
-- Live guides that show `node scripts/...` commands (`docs/guide/native-celld-stores.md`,
-  `docs/guide/native-aws-stores.md`, `docs/guide/native-geo.md`), the harness README, SUITES,
-  the qualification runbook, CLAUDE.md and the consolidation plan's Task 3 checklist are updated.
+- `axum-container.yml`: Node runs the helper and the recipe's JavaScript tests in their new place.
+  The native job gains a Rust toolchain to run the container proofs from the handoff. Trigger
+  paths follow the moved files.
+- Live guides are updated wherever they show a removed command or path:
+  `docs/guide/native-celld-stores.md`, `native-aws-stores.md`, `native-geo.md`,
+  `adapters/axum.md`, `publishing-axum-containers.md`, `deploying-axum-containers.md`, the harness
+  README and SUITES, CLAUDE.md, and the consolidation plan's Task 3 checklist.
 
 ## Verification
 
-- Before deleting a script, record its failure cases. Each becomes a Rust test.
-- Write one differential script for the static checks. It applies each recorded mutation to a
-  scratch copy of the tree and runs the old and new check, requiring the same pass/fail result.
-  Run it before deleting the old scripts and keep its output for the PR.
-- Compare test counts per converted file: Node cases before, Rust cases after.
-- Baseline on `main` at e0bf8402 (macOS, Rust 1.98.1): harness 694 passed / 4 ignored; workspace
-  3,256 passed / 7 ignored; Node script tests 251 passed with `EDGEZERO_TEST_HARNESS_BIN` set
-  (41 inventory-guard cases fail without it, as designed); `check` and all six standalone guards pass.
-- Run the five CLAUDE.md gates, harness tests and strict Clippy, `scripts/test_integration.sh check`,
-  and the full `scripts/run_tests.sh` with the repaired `VICEROY_BIN`.
-- Linux- and Docker-only proofs are verified in CI. Local macOS results for them are reported
-  separately and never counted as passes.
+- Before deleting a script, record its failure cases. Each becomes a Rust test, and the old script
+  is shown to reject every recorded case (old to new). Each task records this with its own
+  old-script driver; the results go in the PR description.
+- The docs-contract port is checked item by item, not by count. Its phrase lists are extracted
+  mechanically from the Node checker and pinned by digest. A differential generated from the Rust
+  rule table appends each forbidden phrase and removes each required one, and both checkers must
+  fail with the same message group.
+- Live provider proofs (the Linux celld TLS proof, the celld fleet, the AWS emulators, geo KV and
+  the Axum container smoke) need one recorded green run of the Rust replacement where the original
+  ran (Linux, Docker, the official `celld 0.6.3`, or the axum-container native job) before the
+  original is deleted. Without such a host, the original stays until the run exists.
+- Demo smoke: each script/adapter combination that passes at the revision base gets an
+  old-versus-new run against a few app-demo mutations, with matching results. Each combination that
+  fails at the base is recorded with its cause (tool, stale assertion or product defect). A branch
+  CI run with per-adapter timings comes before the smoke scripts are deleted.
+- Compare test counts per converted file: cases before, Rust cases after. Static counts at
+  `0e595df3`: the original six Node test groups have 255 cases, the Axum container tests 166,
+  `test_ci_gate_docs.sh` 14 and `lib/smoke_backup_test.sh` 50.
+- Pass counts (harness, workspace, Node) are recorded at the start of execution on the revision
+  base, not copied from an earlier base.
+- Run the six CLAUDE.md gates, harness tests and strict Clippy, `scripts/test_integration.sh check`,
+  and the full `scripts/run_tests.sh` with the repaired `VICEROY_BIN` (`patches/viceroy/README.md`).
+- Linux- and Docker-only proofs are verified in CI or on a recorded Linux host. Local macOS results
+  for them are reported separately and never counted as passes.
 
 ## Designer Calls For Review
 
@@ -197,63 +267,38 @@ importer of the `yaml` package.
 - `run_test_nonzero.sh` keeps its shell logic. Rewriting it would touch 199 reviewed inventory commands.
 - `check_shared_dep_pins.sh` stays, because it only launches Rust tests.
 - The nested `AppConfig` checker stays in `edgezero-cli`.
-- The demo smoke tests use the harness's runtime launchers.
+- The demo smoke tests use the harness's runtime launchers and run `provision --local` in a staged root.
 - The harness may add `regex` and promote `syn` and `serde_yaml_ng` to normal dependencies.
 - `run_tests.sh` parity excludes a `host-tests` step only for Linux, Docker, or network/credentials.
-- The Spin Cloud smoke runs against a fake `spin` on `PATH`.
+- The Spin Cloud smoke runs with `cloud = true` and a fake `spin` on `PATH`.
 - The five inventory commands keep their current, narrow scope.
+- `scripts/` is pinned file by file (Resolved Question 3).
+- The Axum container handoff and preparation scripts stay, and `axum_container_helpers.mjs` keeps
+  its setup subcommands in JavaScript: `record-inputs` must hash with the recipe's own JavaScript
+  context walker, and a Rust copy would be the second implementation the anti-goals forbid.
 
 ## Resolved Questions
 
-Both were settled on 2026-12-09 in favor of the recommended option.
+1. **Hosted egress collector (decided 2026-12-09: keep in Node, move its test).** `qualify_response_egress.mjs`
+   records how a deployed origin behaves when a client stops reading, reads slowly or disconnects.
+   Its wire behavior comes from Node internals (`https.request` with `agent: false`, buffering before
+   backpressure, chunk boundaries that set the pause count, and how `destroy()` closes the
+   connection). The Rust validator only checks action, end state, result and a nonzero pause count.
+   A Rust client that satisfies the validator could still change future hosted evidence.
+2. **Smoke scripts and product defects (decided 2026-12-09, updated 2026-12-30).** Stale assertions
+   are updated to today's intended behavior while porting, and each change is listed in the PR.
+   At `0e595df3` the known one is the secrets scripts expecting the 500 body to contain "required
+   secret is not configured"; the app sanitizes that body (`app-demo-core/src/handlers.rs` asserts
+   the text is absent). The two product defects found while planning are fixed on `main`:
+   - D1: `provision --local` writes `path = ".spin/sqlite_key_value.db"` for each Spin store, and
+     `config push --local` writes that same file (#287).
+   - D2: `config diff --adapter spin` selects Spin Cloud through `[adapters.spin.adapter] cloud = true`
+     and exits 2 for a Cloud read; the smoke script already asserts that.
+3. **Files added after the first version (decided 2026-12-30).** Every file under `scripts/` at
+   `0e595df3` is in scope, under the same rule, and a harness test pins the file set so later
+   additions are classified. `scripts/package.json` cannot be deleted outright as #579 states:
+   `smol-toml` stays for the Axum container setup helper.
 
-1. **Hosted egress collector (decided: keep in Node, move its test).** `qualify_response_egress.mjs` records how a deployed origin
-   behaves when a client stops reading, reads slowly or disconnects. Its wire behavior comes
-   from Node internals (`https.request` with `agent: false`, buffering before backpressure,
-   chunk boundaries that set the pause count, and how `destroy()` closes the connection).
-   The Rust validator only checks action, end state, result and a nonzero pause count. A Rust
-   client that satisfies the validator could still change future hosted evidence. Options:
-   - Keep the collector in Node and move its test into the harness as a subprocess test
-     (recommended; consistent with "a script with a job stays").
-   - Port it, after first characterizing the Node client against a local TLS server and
-     proving the Rust client matches on the wire. That needs a root-certificate source the
-     harness does not have today.
-2. **Smoke scripts have drifted (decided: update stale assertions, list each change).** A run on e0bf8402 (macOS) passed 3 of 13 script/adapter
-   combinations. The Fastly and Cloudflare failures came from the local tools (Fastly CLI
-   16.0.0 instead of 17.2.0, no `wrangler` version set). The rest are stale assertions:
-   - The secrets scripts expect the 500 body to contain "required secret is not configured";
-     the app now sanitizes that body and only logs the text.
-   - `config push` now requires `--yes` without a TTY; `smoke_test_config.sh spin` does not pass it.
+## Left To The Plan
 
-   Options: update each assertion to today's intended behavior while porting, listing every
-   change in the PR (recommended), or treat each mismatch as an app-demo defect and fix the app.
-
-## Refinements From Planning
-
-The implementation plan (`docs/superpowers/plans/2026-12-09-test-scripts-to-rust.md`) settles the
-builder's choices and records every further refinement in its "Appendix: Spec Deltas". The ones
-that change this document's statements:
-
-- `check feature-matrix` stays out of `check` with no selector, because it runs 32 `cargo check`
-  builds. CI and `run_tests.sh` call it explicitly.
-- Changing the five inventory `command` fields also changes the inventory file hash pinned in
-  `H/src/evidence/cutover/reviewed_tests.rs`, and two tasks change functions whose fingerprints are
-  pinned in `reviewed_owners.json`. Both are reviewed updates, flagged in the PR.
-- `host-tests` steps that only check out, cache, install toolchains, read pins or upload artifacts
-  are a closed, named setup list. They run no test or check, so they need no allowlist reason.
-- Demo smoke runs as `--suite demo-smoke`, the last phase of each adapter's `--suite ci`.
-  Cloudflare runs on the pinned request-fidelity `wrangler dev`, because `serve.cjs` needs a
-  Miniflare export that CI's Wrangler lacks.
-- Porting the smoke tests found two product defects: Spin does not read the config that
-  `config push --local` writes when the runtime config label has no `path` (D1), and
-  `config diff` does not detect Spin Cloud (D2). By default the suite works around D1 in its own
-  staged copy and drops the one D2 assertion; fixing either is an opt-in plan task.
-
-## Left To The Builder
-
-- Selector and module names.
-- Whether the geo and native-store dependency checks join `check dependencies` or get their own selectors.
-- Where the shared AWS emulator administration code lives so that both `edgezero-cli` tests
-  and the geo-kv-prototype workspace can use it.
-- Whether demo smoke is a phase of `--suite ci` or a separate suite with its own CI step. A phase
-  inside `ci` gives local/CI parity without new steps.
+Selector, module and test names, and the order of tasks.
