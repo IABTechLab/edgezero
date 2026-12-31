@@ -21,8 +21,12 @@
 - **Behavior change:** the native AWS stores move to `aws-config 1.15.0`, the DynamoDB SDK
   `1.145.0`, the Secrets Manager SDK `1.134.0` and `aws-smithy-runtime-api 1.23.1`, and their
   clients to behavior version `v2026_12_14`. Credentials are now cached with static stability: when
-  a refresh fails, the client keeps signing with the last credentials it resolved, past their
-  expiry, and retries the refresh with backoff. Runtime API 1.23 deprecates `v2026_11_17`, so an
+  a refresh of expiring credentials from IMDS, the ECS container endpoint, web identity, SSO,
+  `aws login` or STS assume-role fails with a recoverable error, the client keeps signing with the
+  last credentials it resolved, past their expiry, and retries the refresh with backoff. AWS still
+  rejects credentials it no longer accepts. Credentials from a direct `credential_process` or a
+  custom provider, and credentials without an expiry, behave as before, and a non-recoverable
+  error still fails the request at once. Runtime API 1.23 deprecates `v2026_11_17`, so an
   application that names it under `deny(warnings)` must move to `v2026_12_14` or allow
   `deprecated`.
 - **Breaking:** the Cloudflare adapter and scaffolded projects pin `worker = "=0.10.0"` with
