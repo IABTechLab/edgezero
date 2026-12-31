@@ -37,9 +37,9 @@ up, not assertion logic. `ci_viceroy.sh`, `install-actionlint.sh` and `install-y
 
 ## Goals
 
-- No `.mjs` test, check or test runner remains under `scripts/`. Two JavaScript tools stay:
-  the hosted egress collector `qualify_response_egress.mjs` (Resolved Question 1) and the
-  setup subcommands of `axum_container_helpers.mjs` (Designer Calls).
+- No `.mjs` test, check or test runner remains under `scripts/`. One JavaScript tool stays
+  there: the hosted egress collector `qualify_response_egress.mjs` (Resolved Question 1). The
+  Axum container setup helper moves next to the recipe it serves (Resolved Question 3).
 - No shell script under `scripts/` contains assertion logic, except `run_test_nonzero.sh`
   (Designer Calls).
 - A harness test pins the exact set of tracked files under `scripts/`, recursively. Each entry
@@ -57,8 +57,7 @@ up, not assertion logic. `ci_viceroy.sh`, `install-actionlint.sh` and `install-y
     reports a skipped step as passed.
   - `format.yml` (fmt, Clippy, docs lint) stays outside `run_tests.sh`; CLAUDE.md lists those
     gates separately.
-- `scripts/package.json` keeps only `smol-toml`, for the Axum container setup helper; `yaml`
-  and every test-only use go (Resolved Question 3).
+- The `scripts/package.json` tooling package and its lockfile are deleted (Resolved Question 3).
 - One pull request, with one commit per converted unit so a reviewer can step through it.
 
 ## Non-Goals
@@ -153,7 +152,6 @@ The requester asked to convert as much as reasonable and left this choice to the
 | File | Kind and why it stays | Change |
 | --- | --- | --- |
 | `qualify_response_egress.mjs` | Tool: hosted evidence collector whose wire behavior comes from Node (Resolved Question 1) | None. Its Node test moves to Rust |
-| `axum_container_helpers.mjs` | Tool: setup subcommands `app-name`, `stage-sources` and `record-inputs`, called by the two Axum container scripts that stay | Keeps only those subcommands. `dependencies` and `runtime-tar` move to the Rust container smoke. Its tests move to Rust |
 | `test_integration.sh` | Launcher: builds and starts the harness | None |
 | `run_tests.sh` | Launcher: local entry point named by CLAUDE.md and docs | Replace `node` and check-script lines with harness calls. Add the `host-tests` steps it skips today |
 | `run_test_nonzero.sh` | Launcher: wraps `cargo test` with a nonzero-count guard. 199 inventory bindings | None. Its Node tests move to Rust |
@@ -161,8 +159,8 @@ The requester asked to convert as much as reasonable and left this choice to the
 | `ci_viceroy.sh` | Setup: CI Viceroy cache before the harness runs | None. Its Node tests move to Rust |
 | `run_coverage.sh` | Launcher: wraps `cargo llvm-cov` | None |
 | `install-actionlint.sh`, `install-yq.sh` | Setup: run in the deploy-action and axum-container workflows, which have no Rust toolchain | None |
-| `prepare_generated_axum_container.sh` | Setup: scaffolds and stages the disposable app the container recipe builds | Only its helper calls follow the helper |
-| `test_axum_container_handoff.sh` | Tool: the build/import handoff that applications copy, at a path the publishing guide fixes | Its default smoke runs the Rust container proofs instead of the two deleted shell scripts. Its tests move to Rust |
+| `prepare_generated_axum_container.sh` | Setup: scaffolds and stages the disposable app the container recipe builds | Its helper calls name the helper's new path |
+| `test_axum_container_handoff.sh` | Tool: the build/import handoff that applications copy, at a path the publishing guide fixes | Its default smoke runs the Rust container proofs instead of the two deleted shell scripts, which also removes its `app-name` helper call. Its tests move to Rust |
 
 ### Becomes A Harness `check` Selector
 
@@ -183,7 +181,7 @@ The requester asked to convert as much as reasonable and left this choice to the
 | `ci_tooling.test.mjs` | Workflow YAML assertions, `run_tests.sh` behavior and `ci_viceroy.sh` cache/identity behavior. Parse workflows with `serde_yaml_ng`, keeping duplicate-key and malformed-YAML rejection. Drive the shell scripts as subprocesses with the same fakes. Extend the local/CI parity test to cover every check step in the `host-tests` job |
 | `run_test_nonzero.test.mjs` | Drive `run_test_nonzero.sh` as a subprocess, keeping every case |
 | `qualify_response_egress.test.mjs` | Drive the collector as a subprocess, like the shell scripts that stay |
-| The Axum container cases about scripts that stay, workflow wiring or pins | From `scripts/tests/`: the handoff's shell blocks, `publish.sh` blocks, `axum-container.yml` wiring and trigger paths, the `tools.env` pin, the helper's setup subcommands, and the prepared-fixture cases. The prepared-fixture cases fail, not skip, when CI expects the fixture |
+| The Axum container cases about scripts that stay, workflow wiring or pins | From `scripts/tests/`: the handoff's shell blocks, `publish.sh` blocks, `axum-container.yml` wiring and trigger paths, the `tools.env` pin, and the prepared-fixture cases. The prepared-fixture cases fail, not skip, when CI expects the fixture |
 
 ### Becomes A Harness Suite
 
@@ -207,7 +205,8 @@ The requester asked to convert as much as reasonable and left this choice to the
 
 | File | New home |
 | --- | --- |
-| `tests/axum_container_tar.mjs` and the recipe-module cases of `tests/test_axum_container_*.test.mjs` | `examples/container-publishing/tests/`, still JavaScript (Rule 3). They test `audit_lock.mjs`, `verify_artifacts.mjs` and `prepare_inputs.mjs`, mostly through internals that are not on any CLI |
+| `axum_container_helpers.mjs` | `examples/container-publishing/`, with a `package.json` and lockfile there for `smol-toml`. It keeps the setup subcommands `stage-sources` and `record-inputs`, which use the recipe's own context walker and tar reader. `app-name`, `dependencies` and `runtime-tar` serve only the two smoke scripts and move into the Rust container proofs |
+| `tests/axum_container_tar.mjs`, the recipe-module cases of `tests/test_axum_container_*.test.mjs` and the helper's setup cases | `examples/container-publishing/tests/`, still JavaScript (Rule 3). They test `audit_lock.mjs`, `verify_artifacts.mjs`, `prepare_inputs.mjs` and the helper, mostly through internals that are not on any CLI |
 
 ### Deleted
 
@@ -215,20 +214,22 @@ The requester asked to convert as much as reasonable and left this choice to the
   backups. Their invariants become demo-smoke tests: a run leaves `examples/app-demo` unchanged,
   ignored files included; it stops the whole process tree it started; it never signals a process
   it did not start; and each adapter's provision writes only its expected files.
-- The `yaml` dependency of `scripts/package.json`, with `ci_tooling.test.mjs`, its only importer.
+- `scripts/package.json` and `scripts/package-lock.json`. `ci_tooling.test.mjs` is the only
+  importer of `yaml`, and `smol-toml` moves with the helper.
 
 ## CI And Docs Changes
 
 - `host-tests`: individual check steps collapse into the existing `scripts/test_integration.sh check`
   step. The "Smoke backup helper unit tests" and "ShellCheck smoke scripts" steps go with their
   subjects. Node stays in this job for `services/celld-store/test` and for the harness tests,
-  which drive the egress collector and the Axum container helper through `node`.
+  which drive the egress collector through `node`.
 - `native-aws-emulator`: drops `setup-node`. The `native-aws-emulator-scope` path filters name the
   Rust files instead of the deleted scripts.
 - `adapter-wasm-tests`: keeps Node for Cloudflare. Gains the demo smoke phase.
-- `axum-container.yml`: Node runs the helper and the recipe's JavaScript tests in their new place.
-  The native job gains a Rust toolchain to run the container proofs from the handoff. Trigger
-  paths follow the moved files.
+- `axum-container.yml`: `npm ci` runs in `examples/container-publishing/` instead of `scripts/`,
+  and Node runs the helper and the recipe's JavaScript tests in their new place. The native job
+  gains a Rust toolchain to run the container proofs from the handoff. Trigger paths follow the
+  moved files.
 - Live guides are updated wherever they show a removed command or path:
   `docs/guide/native-celld-stores.md`, `native-aws-stores.md`, `native-geo.md`,
   `adapters/axum.md`, `publishing-axum-containers.md`, `deploying-axum-containers.md`, the harness
@@ -296,8 +297,9 @@ The requester asked to convert as much as reasonable and left this choice to the
      and exits 2 for a Cloud read; the smoke script already asserts that.
 3. **Files added after the first version (decided 2026-12-30).** Every file under `scripts/` at
    `0e595df3` is in scope, under the same rule, and a harness test pins the file set so later
-   additions are classified. `scripts/package.json` cannot be deleted outright as #579 states:
-   `smol-toml` stays for the Axum container setup helper.
+   additions are classified. The Axum container setup helper needs `smol-toml` and must stay
+   JavaScript, so it moves with its own `package.json` next to the recipe in
+   `examples/container-publishing/`, and `scripts/package.json` is deleted as #579 states.
 
 ## Left To The Plan
 
