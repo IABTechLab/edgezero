@@ -43,7 +43,7 @@ up, not assertion logic. `ci_viceroy.sh`, `install-actionlint.sh` and `install-y
 - No shell script under `scripts/` contains assertion logic, except `run_test_nonzero.sh`
   (Designer Calls).
 - A harness test pins the exact set of tracked files under `scripts/`, recursively. Each entry
-  names its kind (launcher, setup, tool or library) and its reason. A new file fails the test
+  names its kind (launcher, setup or tool) and its reason. A new file fails the test
   until it is added with a reason, and a test or check cannot be added as a kept kind.
 - `run_tests.sh` runs every step of the `host-tests` job in `test.yml`, apart from an explicit
   allowlist. An allowlist entry must name its reason, and only three reasons are accepted:
@@ -187,7 +187,7 @@ The requester asked to convert as much as reasonable and left this choice to the
 
 | File | Notes |
 | --- | --- |
-| `smoke_test_kv.sh`, `smoke_test_config.sh`, `smoke_test_secrets.sh`, `smoke_test_config_key_override.sh`, `spin_version_guard.sh`, `lib/smoke_warmup.sh` | A demo smoke phase against `examples/app-demo` for all four adapters, run in CI. It stages app-demo into a temporary root and runs the real `app-demo-cli provision --adapter X --local` there, because no adapter manifest is tracked. Reuse the harness's runtime launchers rather than `fastly compute serve` or a global `wrangler`. Keep `app-demo-cli` (`provision`, `config push`, `--key`, `--local`, `serve`) as real subprocesses: it is part of what is tested. The Spin version floor joins the harness's existing Spin tool checks. The Spin Cloud section needs a Fermyon login, which CLAUDE.md forbids in tests: it runs with `cloud = true` and a fake `spin` executable on `PATH` that records the `spin cloud key-value set` call |
+| `smoke_test_kv.sh`, `smoke_test_config.sh`, `smoke_test_secrets.sh`, `smoke_test_config_key_override.sh`, `spin_version_guard.sh`, `lib/smoke_warmup.sh` | A demo smoke phase against `examples/app-demo` for all four adapters, run in CI. It stages app-demo's tracked files into a temporary root under the repository's `target/` (deep enough that app-demo's relative path dependencies resolve) and runs the real `app-demo-cli provision --adapter X --local` there, because no adapter manifest is tracked. Reuse the harness's launch patterns (spawn and poll, process supervision, the pinned `wrangler dev` invocation CI already runs) rather than `fastly compute serve` or a global `wrangler`. Keep `app-demo-cli` (`provision`, `config push`, `--key`, `--local`, `serve`) as real subprocesses: it is part of what is tested. The Spin version floor joins the harness's existing Spin tool checks. The Spin Cloud section needs a Fermyon login, which CLAUDE.md forbids in tests: it runs with `cloud = true` and a fake `spin` executable on `PATH` that records the `spin cloud key-value set` call |
 
 ### Moves To The Owning Crate
 
@@ -220,16 +220,17 @@ The requester asked to convert as much as reasonable and left this choice to the
 ## CI And Docs Changes
 
 - `host-tests`: individual check steps collapse into the existing `scripts/test_integration.sh check`
-  step. The "Smoke backup helper unit tests" and "ShellCheck smoke scripts" steps go with their
-  subjects. Node stays in this job for `services/celld-store/test` and for the harness tests,
+  step. The "Smoke backup helper unit tests" step goes with its subject. The "ShellCheck smoke
+  scripts" step keeps linting the shell scripts that stay and drops the emptied `scripts/lib/`
+  glob. Node stays in this job for `services/celld-store/test` and for the harness tests,
   which drive the egress collector through `node`.
 - `native-aws-emulator`: drops `setup-node`. The `native-aws-emulator-scope` path filters name the
   Rust files instead of the deleted scripts.
 - `adapter-wasm-tests`: keeps Node for Cloudflare. Gains the demo smoke phase.
 - `axum-container.yml`: `npm ci` runs in `examples/container-publishing/` instead of `scripts/`,
   and Node runs the helper and the recipe's JavaScript tests in their new place. The native job
-  gains a Rust toolchain to run the container proofs from the handoff. Trigger paths follow the
-  moved files.
+  gains a Rust toolchain to run the container proofs from the handoff, and the prepare job builds
+  the harness to run the prepared-fixture tests. Trigger paths follow the moved files.
 - Live guides are updated wherever they show a removed command or path:
   `docs/guide/native-celld-stores.md`, `native-aws-stores.md`, `native-geo.md`,
   `adapters/axum.md`, `publishing-axum-containers.md`, `deploying-axum-containers.md`, the harness
@@ -247,7 +248,9 @@ The requester asked to convert as much as reasonable and left this choice to the
 - Live provider proofs (the Linux celld TLS proof, the celld fleet, the AWS emulators, geo KV and
   the Axum container smoke) need one recorded green run of the Rust replacement where the original
   ran (Linux, Docker, the official `celld 0.6.3`, or the axum-container native job) before the
-  original is deleted. Without such a host, the original stays until the run exists.
+  original is deleted. Without such a host, the original stays until the run exists, execution
+  stops at that task, and the pull request is not ready: the requester decides whether to provide
+  a host or to narrow the scope through an amended spec.
 - Demo smoke: each script/adapter combination that passes at the revision base gets an
   old-versus-new run against a few app-demo mutations, with matching results. Each combination that
   fails at the base is recorded with its cause (tool, stale assertion or product defect). A branch
@@ -268,7 +271,7 @@ The requester asked to convert as much as reasonable and left this choice to the
 - `run_test_nonzero.sh` keeps its shell logic. Rewriting it would touch 199 reviewed inventory commands.
 - `check_shared_dep_pins.sh` stays, because it only launches Rust tests.
 - The nested `AppConfig` checker stays in `edgezero-cli`.
-- The demo smoke tests use the harness's runtime launchers and run `provision --local` in a staged root.
+- The demo smoke tests use the harness's launch patterns and run `provision --local` in a staged root.
 - The harness may add `regex` and promote `syn` and `serde_yaml_ng` to normal dependencies.
 - `run_tests.sh` parity excludes a `host-tests` step only for Linux, Docker, or network/credentials.
 - The Spin Cloud smoke runs with `cloud = true` and a fake `spin` on `PATH`.
