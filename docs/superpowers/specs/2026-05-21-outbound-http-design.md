@@ -3083,8 +3083,8 @@ concatenated members within one content-coding layer
 ([RFC 1952 §2.2](https://www.rfc-editor.org/rfc/rfc1952.html#section-2.2)). The shared helpers
 must preserve all decoded payload and observe late source errors before reporting success:
 
-- **Gzip:** enable `GzipDecoder::multiple_members(true)` in exact manifest-pinned
-  `async-compression` 0.4.54. Decode every member in order under the same absolute
+- **Gzip:** enable `GzipDecoder::multiple_members(true)` in the `async-compression`
+  release the root `Cargo.toml` pins exactly. Decode every member in order under the same absolute
   deadline, including empty members. Any configured decoded-byte cap counts cumulatively
   across members in the separate output wrapper; no cap enters the decoder.
   Member boundaries reset neither budget. A truncated/corrupt later member or trailing bytes

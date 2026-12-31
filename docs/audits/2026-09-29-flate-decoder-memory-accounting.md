@@ -31,8 +31,9 @@ It was repeated again on 2026-12-27 for the move to `async-compression 0.4.55`,
 backend and an input-drain path that only a backend reporting `can_read_without_input` takes;
 the `miniz_oxide` backend keeps the default `false`. The gzip header parser now also rejects
 reserved FLG bits, still without allocating. `runtime_detection` now also names
-`sirocco?/std`, so the lockfiles record `sirocco 0.4.3` and `adler32furious 0.1.2`, but no
-workspace enables `flate2/sirocco` and `cargo tree -i sirocco` is empty on every target.
+`sirocco?/std`. Every lockfile but the harness's now records `zlib-rs 0.6.10`, `sirocco 0.4.3`
+and `adler32furious 0.1.2`, but no workspace enables `flate2/zlib-rs` or `flate2/sirocco`, and
+`cargo tree -i zlib-rs` and `cargo tree -i sirocco` are empty on every target.
 
 ## Charge
 
