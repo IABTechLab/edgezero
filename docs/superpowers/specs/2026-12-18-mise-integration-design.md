@@ -338,6 +338,8 @@ Docker, as a pull request would trigger them.
   with a reason, and the task prints the list before it starts:
   - `codeql.yml`, which needs GitHub's code-scanning upload.
   - `deploy-docs.yml`, which runs on push only.
+  - `axum-container.yml`, whose jobs pass images between jobs that build and
+    run containers, one of them on arm64.
   - Any job that needs a real platform account or GitHub-only service. Jobs
     are added to the list only after they've been tried under `act`, never
     pre-emptively.
@@ -368,8 +370,9 @@ Docker, as a pull request would trigger them.
 - **Requirements:** Docker. `mise doctor project` gains an `act` check that
   Docker is running and the pinned image is pulled, with the pull command as
   its hint.
-- **Results:** the task prints a pass/fail table per workflow and job, and
-  exits non-zero if any job failed.
+- **Results:** the task prints a pass/skip/fail table per workflow and job, and
+  exits non-zero if any job failed. `act` exits 0 for a job it didn't run, so a
+  pass needs the job's own success in the log.
 - **Relation to `ci`:** `ci` stays the quick inner loop. `ci-gates` is the
   "will my PR pass" check before pushing. It is slow, so it's never part of
   another composite task.
@@ -836,7 +839,8 @@ EdgeZero checkout:
 3. Rewrites every `edgezero-*` entry in `[workspace.dependencies]` from
    `git`/`tag` to `path = "<path>/crates/<crate>"` with `toml_edit`, keeping
    formatting. Each old value stays in a trailing `# edgezero:link was …`
-   comment.
+   comment, so an entry that isn't a one-line inline table stops the link
+   before anything is written.
 4. Rewrites the app's `.tool-versions` to match `<path>/.tool-versions` for
    every tool EdgeZero pins. App-only tools (`awscli`, `terraform`), their
    order and comments stay.
@@ -861,7 +865,8 @@ The include template sees `path` and switches to the local
 **Safety:**
 - Every shared task prints `linked to <path>` while a link is active.
 - Preflight refuses to deploy.
-- `edgezero:check` fails when `CI=true`.
+- `edgezero:check` fails when `CI=true`, unless `--allow-linked` is passed.
+  Preflight passes its own flag on.
 
 ### Generated apps
 

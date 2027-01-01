@@ -10,6 +10,6 @@ args=(tools link "$usage_path")
 [[ "${usage_allow_dirty:-false}" == true ]] && args+=(--allow-dirty)
 "$EDGEZERO__TASKS__CLI" "${args[@]}"
 mise install
-mise run edgezero:check || echo "edgezero: check failed against the linked checkout (still linked)" >&2
+mise run edgezero:check --allow-linked || echo "edgezero: check failed against the linked checkout (still linked)" >&2
 echo "edgezero: linked; changed files:"
 git status --short

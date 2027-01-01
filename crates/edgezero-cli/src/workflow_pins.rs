@@ -5,10 +5,22 @@
 //! `if:` is not evaluated, and reusable workflows are checked as files of
 //! their own.
 
-use crate::tooling::rust_toolchain_channel;
+use crate::tooling::{parse_tool_versions, rust_toolchain_channel};
 use serde_yaml_ng::Value as Yaml;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item};
+
+/// The mise config files an app commits, the one that wins first.
+const MISE_CONFIGS: [&str; 6] = [
+    "mise.toml",
+    ".mise.toml",
+    "mise/config.toml",
+    ".mise/config.toml",
+    ".config/mise.toml",
+    ".config/mise/config.toml",
+];
 
 /// A tool a setup step can pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +33,21 @@ pub(crate) enum Tool {
 
 impl Tool {
     const ALL: [Self; 4] = [Self::Fastly, Self::Node, Self::Rust, Self::Spin];
+
+    /// The tool a mise config, `.tool-versions` or `mise install` names.
+    fn from_mise(name: &str) -> Option<Self> {
+        let short = ["core:", "github:", "aqua:", "ubi:"]
+            .iter()
+            .find_map(|backend| name.strip_prefix(backend))
+            .unwrap_or(name);
+        match short {
+            "fastly" | "fastly/cli" => Some(Self::Fastly),
+            "node" | "nodejs" => Some(Self::Node),
+            "rust" => Some(Self::Rust),
+            "spin" | "spinframework/spin" | "fermyon/spin" => Some(Self::Spin),
+            _ => None,
+        }
+    }
 
     /// The tool's name in mise.
     pub(crate) const fn name(self) -> &'static str {
@@ -39,6 +66,62 @@ pub(crate) struct Unpinned {
     pub command: &'static str,
     pub job: String,
     pub tool: Tool,
+}
+
+/// Where `mise install` finds the version of a tool named without one.
+struct MiseConfig {
+    configs: Vec<DocumentMut>,
+    tool_versions: BTreeMap<String, String>,
+}
+
+impl MiseConfig {
+    /// Whether the config gives `tool` a version: in `[tools]`, in
+    /// `.tool-versions`, or through `EdgeZero`'s own config when it includes that.
+    fn pins(&self, tool: Tool) -> bool {
+        let spec = self.configs.iter().find_map(|config| {
+            let tools = config.get("tools")?.as_table_like()?;
+            tools
+                .iter()
+                .find(|(name, _)| Tool::from_mise(name) == Some(tool))
+                .map(|(_, spec)| names_version(spec))
+        });
+        let listed = || {
+            self.tool_versions
+                .iter()
+                .find(|(name, _)| Tool::from_mise(name) == Some(tool))
+                .map(|(_, version)| is_version(version))
+        };
+        spec.or_else(listed)
+            .unwrap_or_else(|| self.configs.iter().any(includes_edgezero))
+    }
+
+    /// The app's config in `dir`. `jdx/mise-action` can write `mise.toml` and
+    /// `.tool-versions` itself, from the inputs in `with`.
+    fn read(dir: &Path, with: Option<&Yaml>) -> Self {
+        let input = |name: &str| {
+            with.and_then(|inputs| inputs.get(name))
+                .and_then(scalar)
+                .filter(|text| !text.trim().is_empty())
+        };
+        let file = |name: &str| fs::read_to_string(dir.join(name)).ok();
+        let written = input("mise_toml");
+        let committed = MISE_CONFIGS
+            .iter()
+            .skip(usize::from(written.is_some()))
+            .filter_map(|name| file(name));
+        let configs = written
+            .into_iter()
+            .chain(committed)
+            .filter_map(|text| text.parse().ok())
+            .collect();
+        let tool_versions = input("tool_versions")
+            .or_else(|| file(".tool-versions"))
+            .unwrap_or_default();
+        Self {
+            configs,
+            tool_versions: parse_tool_versions(&tool_versions),
+        }
+    }
 }
 
 struct Scan<'dir> {
@@ -78,7 +161,9 @@ impl Scan<'_> {
                 continue;
             };
             if let ("mise", Some((&"install", names))) = (*first, args.split_first()) {
-                self.pinned.extend(named_mise_tools(names.iter().copied()));
+                let config = MiseConfig::read(self.dir, None);
+                self.pinned
+                    .extend(pinned_by_mise(names.iter().copied(), &config));
             }
             if *first == "rustup" && rustup_pins(args, self.dir) {
                 self.pinned.push(Tool::Rust);
@@ -194,7 +279,8 @@ fn pinned_by_action(uses: &str, with: Option<&Yaml>, dir: &Path) -> Vec<Tool> {
                 return Vec::new();
             }
             let install_args = input("install_args").unwrap_or_default();
-            return named_mise_tools(install_args.split_whitespace());
+            let config = MiseConfig::read(dir, with);
+            return pinned_by_mise(install_args.split_whitespace(), &config);
         }
         "actions/setup-node" => (
             Tool::Node,
@@ -224,28 +310,68 @@ fn pinned_by_action(uses: &str, with: Option<&Yaml>, dir: &Path) -> Vec<Tool> {
     if pinned { vec![tool] } else { Vec::new() }
 }
 
-/// The tools `mise install` installs: the ones it names, or every tool in the
-/// app's config when it names none.
-fn named_mise_tools<'arg>(args: impl Iterator<Item = &'arg str>) -> Vec<Tool> {
-    let names: Vec<&str> = args
+/// The tools `mise install` pins. One named with a version needs a real one.
+/// One named without, or every tool when it names none, takes its version from
+/// the config.
+fn pinned_by_mise<'arg>(args: impl Iterator<Item = &'arg str>, config: &MiseConfig) -> Vec<Tool> {
+    let named: Vec<(Option<Tool>, Option<&str>)> = args
         .filter(|arg| !arg.starts_with('-'))
-        .map(|arg| arg.split('@').next().unwrap_or(arg))
+        .map(|arg| {
+            let spec = arg.trim_matches(['"', '\'']);
+            match spec.split_once('@') {
+                Some((name, version)) => (Tool::from_mise(name), Some(version)),
+                None => (Tool::from_mise(spec), None),
+            }
+        })
         .collect();
     Tool::ALL
         .into_iter()
         .filter(|tool| {
-            names.is_empty()
-                || names
-                    .iter()
-                    .any(|name| *name == tool.name() || (*tool == Tool::Node && *name == "nodejs"))
+            if named.is_empty() {
+                return config.pins(*tool);
+            }
+            named.iter().any(|(name, version)| {
+                *name == Some(*tool)
+                    && version.map_or_else(
+                        || config.pins(*tool),
+                        |text| text.contains('$') || is_version(text),
+                    )
+            })
         })
         .collect()
 }
 
+/// Whether a `[tools]` value gives a version: `"1.2"`, `{ version = "1.2" }`, or
+/// a list of those.
+fn names_version(spec: &Item) -> bool {
+    if let Some(list) = spec.as_array() {
+        return list
+            .iter()
+            .all(|entry| names_version(&Item::Value(entry.clone())));
+    }
+    spec.as_str()
+        .or_else(|| spec.get("version").and_then(Item::as_str))
+        .is_some_and(is_version)
+}
+
+/// Whether a mise config includes `EdgeZero`'s, which pins every [`Tool`].
+fn includes_edgezero(config: &DocumentMut) -> bool {
+    let is_edgezero = |path: &str| path.contains("mise/edgezero.toml");
+    config.get("include").is_some_and(|include| {
+        include.as_str().is_some_and(is_edgezero)
+            || include.as_array().is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| path.as_str().is_some_and(is_edgezero))
+            })
+    })
+}
+
 /// Whether `text` names a version, not a moving channel such as `stable` or
-/// `lts/*`. An expression counts: workflows read their pins from a file.
+/// `lts/*`. An expression counts, in a workflow or a mise config: it reads the
+/// pin from somewhere else.
 fn is_version(text: &str) -> bool {
-    text.contains("${{") || text.contains(|ch: char| ch.is_ascii_digit())
+    text.contains("{{") || text.contains(|ch: char| ch.is_ascii_digit())
 }
 
 fn is_commit(git_ref: &str) -> bool {
@@ -265,6 +391,7 @@ fn scalar(value: &Yaml) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tooling::INCLUDE_TEMPLATE;
 
     /// The unpinned tools of a one-job workflow with these steps.
     fn unpinned_in(dir: &Path, steps: &str) -> Vec<(Tool, &'static str)> {
@@ -347,23 +474,6 @@ mod tests {
                 "actions/setup-node@v6\n        with: { node-version: \"${{ steps.pin.outputs.node }}\" }",
                 true,
             ),
-            ("jdx/mise-action@v5", true),
-            (
-                "jdx/mise-action@v5\n        with: { install_args: node@26 shfmt }",
-                true,
-            ),
-            (
-                "jdx/mise-action@v5\n        with: { install_args: --locked }",
-                true,
-            ),
-            (
-                "jdx/mise-action@v5\n        with: { install_args: rust }",
-                false,
-            ),
-            (
-                "jdx/mise-action@v5\n        with: { install: false }",
-                false,
-            ),
         ] {
             let steps = format!("\n      - uses: {setup}\n      - run: npm ci\n");
             assert_eq!(unpinned(&steps).is_empty(), pinned, "{setup}");
@@ -416,16 +526,112 @@ mod tests {
         assert_eq!(unpinned_in(dir.path(), steps), []);
     }
 
+    /// Whether `setup`, a step of the app with these files, pins Node.
+    fn pins_node(files: &[(&str, &str)], setup: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let steps = format!("\n      - {setup}\n      - run: npm ci\n");
+        unpinned_in(dir.path(), &steps).is_empty()
+    }
+
     #[test]
-    fn a_mise_install_step_pins_what_it_installs() {
-        let steps = "
-      - uses: jdx/mise-action@v5
-        with: { install: false }
-      - run: mise install rust
-      - run: cargo build
-      - run: npm ci
-";
-        assert_eq!(unpinned(steps), [(Tool::Node, "npm")]);
+    fn a_mise_install_needs_a_version_for_what_it_names() {
+        for (names, pinned) in [
+            ("node@26.15.0", true),
+            ("nodejs@26 shfmt", true),
+            ("core:node@26", true),
+            ("node@$NODE_VERSION", true),
+            ("node@latest", false),
+            ("node@lts", false),
+            ("node", false),
+            ("rust@1.100.1", false),
+            ("--locked", false),
+        ] {
+            let shell = format!("run: mise install {names}");
+            assert_eq!(pins_node(&[], &shell), pinned, "{shell}");
+            let action =
+                format!("uses: jdx/mise-action@v5\n        with: {{ install_args: {names} }}");
+            assert_eq!(pins_node(&[], &action), pinned, "{action}");
+        }
+        assert!(pins_node(
+            &[],
+            "run: mise install \"node@26\" 'rust@1.100.1'"
+        ));
+        assert!(!pins_node(&[], "run: mise install"));
+        assert!(!pins_node(&[], "uses: jdx/mise-action@v5"));
+    }
+
+    #[test]
+    fn a_mise_install_without_versions_goes_by_the_apps_config() {
+        let include = format!("include = [\"{INCLUDE_TEMPLATE}\"]\n");
+        let include_but_latest = format!("{include}[tools]\nnode = \"latest\"\n");
+        let pinned: [&[(&str, &str)]; 7] = [
+            &[("mise.toml", "[tools]\nnode = \"26\"\n")],
+            &[("mise.toml", "tools.node = { version = \"26\" }\n")],
+            &[("mise.toml", "[tools]\nnode = [\"26\", \"24\"]\n")],
+            &[("mise.toml", "[tools]\nnode = \"{{ env.NODE }}\"\n")],
+            &[(".config/mise.toml", "[tools]\n\"core:node\" = \"26\"\n")],
+            &[(".tool-versions", "nodejs 26.15.0\n")],
+            &[("mise.toml", &include)],
+        ];
+        let floating: [&[(&str, &str)]; 5] = [
+            &[("mise.toml", "[tools]\nnode = \"latest\"\n")],
+            &[("mise.toml", "[tools]\nrust = \"1.100.1\"\n")],
+            &[(".tool-versions", "nodejs latest\n")],
+            &[("mise.toml", &include_but_latest)],
+            // mise.toml wins over .tool-versions.
+            &[
+                ("mise.toml", "[tools]\nnode = \"lts\"\n"),
+                (".tool-versions", "nodejs 26.15.0\n"),
+            ],
+        ];
+        let cases = pinned.iter().map(|files| (files, true));
+        for (files, expected) in cases.chain(floating.iter().map(|files| (files, false))) {
+            for setup in [
+                "run: mise install",
+                "run: mise install node",
+                "uses: jdx/mise-action@v5",
+                "uses: jdx/mise-action@v5\n        with: { install_args: node }",
+            ] {
+                assert_eq!(pins_node(files, setup), expected, "{files:?} {setup}");
+            }
+            let off = "uses: jdx/mise-action@v5\n        with: { install: false }";
+            assert!(!pins_node(files, off), "{files:?} {off}");
+        }
+    }
+
+    #[test]
+    fn mise_action_uses_the_config_it_is_given() {
+        let latest: &[(&str, &str)] = &[("mise.toml", "[tools]\nnode = \"latest\"\n")];
+        for (files, input, pinned) in [
+            (latest, "mise_toml: \"tools.node = '26'\"", true),
+            (&[], "mise_toml: \"tools.node = 'lts'\"", false),
+            (&[], "tool_versions: nodejs 26.15.0", true),
+            (latest, "mise_toml: ''", false),
+            (
+                &[(".tool-versions", "nodejs 26\n")],
+                "tool_versions: ''",
+                true,
+            ),
+        ] {
+            let action = format!("uses: jdx/mise-action@v5\n        with: {{ {input} }}");
+            assert_eq!(pins_node(files, &action), pinned, "{input}");
+        }
+    }
+
+    #[test]
+    fn edgezeros_own_mise_config_pins_every_tool() {
+        let config = MiseConfig {
+            configs: vec![include_str!("../../../mise/edgezero.toml").parse().unwrap()],
+            tool_versions: BTreeMap::new(),
+        };
+        for tool in Tool::ALL {
+            assert!(config.pins(tool), "{}", tool.name());
+        }
     }
 
     #[test]
@@ -496,6 +702,7 @@ jobs:
     good: # pinned
         steps:
             - uses: jdx/mise-action@v5
+              with: { install_args: rust@1.100.1 }
             - run: cargo test
     bad: # not pinned
         steps:

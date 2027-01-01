@@ -7,7 +7,9 @@
 #     their arguments through, but not their own EDGEZERO__TASKS__* settings,
 #   - every task works on the manifest EDGEZERO_MANIFEST names, and
 #     edgezero:provision works before the adapter manifest exists,
+#   - edgezero:check refuses a linked app in CI, unless told to allow it,
 #   - edgezero:preflight gates config changes on the diff's exit code,
+#   - any TOML spelling of the manifest's adapters works,
 #   - edgezero:upgrade picks a newer tag and never an older one,
 #   - edgezero:link / edgezero:unlink round-trip Cargo.toml and tool files.
 # Needs mise and a built CLI (EDGEZERO__TASKS__CLI, default target/debug/edgezero).
@@ -59,11 +61,12 @@ last_call() { [[ "$(tail -n 1 "$FAKE_LOG")" == "$1" ]] || { tail -n 1 "$FAKE_LOG
 
 # Stands in for the CLI: records its arguments and the EDGEZERO__* names it
 # receives, and answers `config diff` with a changed value that reads like an
-# empty diff.
+# empty diff. The CLI itself reads the manifest.
 FAKE="$WORK/fake-cli"
-export FAKE_LOG="$WORK/fake-log" FAKE_ENV="$WORK/fake-env"
+export FAKE_LOG="$WORK/fake-log" FAKE_ENV="$WORK/fake-env" REAL_CLI="$CLI"
 cat >"$FAKE" <<'SH'
 #!/usr/bin/env bash
+[[ "${1:-} ${2:-}" != "tools adapters" ]] || exec "$REAL_CLI" "$@"
 { printf '<%s>' "$@" && echo; } >>"$FAKE_LOG"
 if [[ "${1:-} ${2:-}" == "config diff" ]]; then
   echo '-  "note": "no changes planned"'
@@ -104,9 +107,13 @@ mise trust -q .
 check "the include resolves to this checkout's tools" bash -c "mise ls --current 2>/dev/null | grep -E '^spin +$(awk '$1 == "spin" {print $2}' "$ROOT/.tool-versions")'"
 check "shared tasks are listed" bash -c "mise tasks ls 2>/dev/null | grep -F 'edgezero:check'"
 refuse "tasks reject an undeclared adapter" "adapter 'fastly' is not declared" mise run -q edgezero:build fastly
-check "edgezero:check runs" mise run -q edgezero:check
+check "edgezero:check runs while linked" mise run -q edgezero:check
+CI=true refuse "  but not in CI" "so CI would check the local checkout" mise run -q edgezero:check
+CI=true refuse "  nor does a build there" "so CI would check the local checkout" mise run -q edgezero:build axum
+CI=true check "  unless it allows a link" mise run -q edgezero:check --allow-linked
 check "edgezero env exports the manifest value" bash -c "[[ \$('$CLI' env --format json) == '{\"GREETING\":\"hello\"}' ]]"
 refuse "preflight refuses while linked" "edgezero:link is active" mise run -q edgezero:preflight axum
+CI=true check "preflight passes its own --allow-linked on in CI" mise run -q edgezero:preflight axum --allow-linked
 
 echo "== shared tasks"
 check "build passes arguments through" env EDGEZERO__TASKS__CLI="$FAKE" mise run -q edgezero:build axum -- --flag 'two words' '*'
@@ -143,6 +150,23 @@ check "preflight accepts --yes" preflight 1 --yes
 EDGEZERO__TASKS__DEPLOY_APPROVED=1 check "preflight accepts the CI approval" preflight 1
 refuse "preflight stops when the diff fails, even with --yes" "config diff failed" preflight 2 --yes
 check "preflight says when it skips the diff" bash -c "mise run -q edgezero:preflight axum --allow-linked 2>&1 | grep -F 'config diff skipped'"
+
+echo "== other TOML spellings of the manifest"
+cp edgezero.toml "$WORK/edgezero.toml.first"
+respell() { sed "$@" "$WORK/edgezero.toml.first" >edgezero.toml; }
+for spelling in 's/^\[adapters.cloudflare.adapter\]/[adapters."cloudflare".adapter]/' \
+  's/^\[adapters.cloudflare.adapter\]/[ adapters . cloudflare . adapter ]/' \
+  "s/^manifest = \"wrangler.toml\"/manifest = 'wrangler.toml'/"; do
+  respell "$spelling"
+  check "the target of $(grep -A 2 cloudflare edgezero.toml | grep "[]']")" identity
+done
+respell '/^\[adapters.cloudflare/,/^$/s/^/# /'
+refuse "a commented adapter is not declared" "adapter 'cloudflare' is not declared" preflight 0
+cp "$WORK/edgezero.toml.first" edgezero.toml
+printf '[adapters.axum.build]\n' >"$WORK/no-path.toml"
+no_path() { [[ "$("$CLI" tools adapters --manifest "$WORK/no-path.toml")" == $'axum\t' ]]; }
+check "an adapter without its own manifest keeps its empty path" no_path
+check "ids ignore case, as in the CLI" env EDGEZERO__TASKS__CLI="$FAKE" mise run -q edgezero:build Axum
 
 echo "== EDGEZERO_MANIFEST"
 mkdir env old spin

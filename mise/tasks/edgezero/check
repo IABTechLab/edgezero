@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
 #MISE description="Validate the manifest, tool versions and CI pins"
+#USAGE flag "--allow-linked" help="In CI, allow while edgezero:link is active"
 set -euo pipefail
 # shellcheck source=../edgezero-lib.sh
 source "$(dirname "$0")/../edgezero-lib.sh"
+if [[ "${CI:-}" == true && "${usage_allow_linked:-false}" != true ]] && linked; then
+  die "edgezero:link is active, so CI would check the local checkout, not the pinned EdgeZero; run edgezero:unlink, or pass --allow-linked"
+fi
 "$EDGEZERO__TASKS__CLI" config validate --manifest "$EDGEZERO_MANIFEST"
 "$EDGEZERO__TASKS__CLI" tools check
 if [[ -d .github/workflows ]]; then

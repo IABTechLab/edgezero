@@ -97,7 +97,7 @@ experimental: without the setting, it prints a warning and lists no
 | `edgezero:config-push <adapter>`          | `$EDGEZERO__TASKS__APP_CLI config push`, after `edgezero:check`                                 |
 | `edgezero:deploy <adapter>`               | `edgezero deploy`, after `edgezero:preflight`; [not for every Fastly app](#deploying-to-fastly) |
 | `edgezero:preflight <adapter>`            | link check, config diff with confirmation, target                                               |
-| `edgezero:check`                          | `config validate`, `tools check`, `tools check --ci`, your extras                               |
+| `edgezero:check`                          | `config validate`, `tools check`, `tools check --ci`, your extras; fails in CI while linked     |
 | `edgezero:upgrade [tag]`                  | moves the `edgezero-*` tags, then `cargo update`, `mise install`, sync, check                   |
 | `edgezero:link <path>`, `edgezero:unlink` | build against a local EdgeZero checkout, and back                                               |
 
@@ -162,6 +162,7 @@ later move the dependency to another repository, change the URL here too:
 
 | Command                                                            | Does                                                                                                                                                     |
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `edgezero tools adapters [--manifest PATH]`                        | each adapter in the manifest, a tab, and the path of its own manifest                                                                                    |
 | `edgezero tools check [--strict] [--format json]`                  | compares your tools with EdgeZero's pins: `ok`, `older`, `newer`, `unknown`, `override`, `missing`, `toolchain-conflict`, `floating ref`, `other remote` |
 | `edgezero tools check --ci`                                        | finds workflow jobs that run cargo, npm or a platform CLI before a step pins that tool's version                                                         |
 | `edgezero tools sync [--rust-toolchain] [--with-mise] [--dry-run]` | writes EdgeZero's versions into `.tool-versions` (and `rust-toolchain.toml`), and the mise lines into `mise.toml`, keeping what is already there         |
@@ -175,11 +176,15 @@ isn't SemVer is reported as `unknown`, never guessed.
 
 `tools check --ci` reads each job's steps in order, including your own composite
 actions, and tracks Rust, Node, Fastly and Spin separately. A tool is pinned by
-`jdx/mise-action` or `mise install` (only the tools they name, if they name any),
-`actions/setup-node`, `dtolnay/rust-toolchain`,
+`jdx/mise-action` or `mise install` (see below), `actions/setup-node`, `dtolnay/rust-toolchain`,
 `actions-rust-lang/setup-rust-toolchain`, `rustup toolchain install`,
 `fastly/compute-actions/setup` or `fermyon/actions/spin/setup`, when that step
 names a version. `stable`, `latest` and `lts/*` are not versions.
+
+`mise install node@26.15.0` pins Node. For a tool named without a version, and for
+an install that names no tools, the version has to come from your mise config,
+your `.tool-versions` or the EdgeZero include. `mise.local.toml` and your personal
+config don't count, because CI doesn't have them.
 
 It recognizes a command only at the start of a line or after `&&`, so
 `VAR=1 cargo build` and commands inside your scripts are not seen. It doesn't
@@ -199,8 +204,11 @@ mise run edgezero:unlink
 1. Refuses on uncommitted changes, unless you pass `--allow-dirty`.
 2. Backs up `.tool-versions` and `rust-toolchain.toml` to `.edgezero/link-backup/`,
    and records there what it wrote.
-3. Points every git `edgezero-*` dependency at `<path>/crates/<crate>`, and
-   keeps the old value in a `# edgezero:link was …` comment.
+3. Points every git `edgezero-*` dependency in `[workspace.dependencies]` at
+   `<path>/crates/<crate>`, and keeps the old value in a `# edgezero:link was …`
+   comment. Each one has to be on a single line, as `name = { git = … }`, and your
+   crates have to use `workspace = true`. Otherwise it stops before changing
+   anything and names the entries to fix.
 4. Runs the linked checkout's `tools sync --rust-toolchain`, so your tool
    versions match that checkout.
 5. Runs `mise install` and `edgezero:check`, then lists the changed files.
@@ -215,8 +223,12 @@ cargo build --manifest-path ../edgezero/Cargo.toml -p edgezero-cli
 export EDGEZERO__TASKS__CLI="$PWD/../edgezero/target/debug/edgezero"
 ```
 
-`edgezero:preflight` refuses to deploy while you're linked, unless you pass
-`--allow-linked`. `edgezero:unlink` restores the original `Cargo.toml` lines and
+`edgezero:preflight` refuses to deploy while you're linked, and with `CI=true`
+`edgezero:check` and the tasks that run it fail, because they would test your local
+checkout instead of the EdgeZero version you pinned. Pass `--allow-linked` to
+`edgezero:check`, `edgezero:preflight` or `edgezero:deploy` to go ahead anyway.
+
+`edgezero:unlink` restores the original `Cargo.toml` lines and
 tool files exactly, removes a tool file that linking created, then runs
 `cargo update` and `mise install`. If you edited a linked dependency or a tool file
 in the meantime, it stops before changing anything and names it; `--force`
