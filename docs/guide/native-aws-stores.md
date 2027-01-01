@@ -33,9 +33,10 @@ features = ["aws-stores", "aws-dynamodb"]
 
 All three providers are off by default. A binding cannot enable a provider that the binary
 did not compile, even if the CLI was built with Axum support. Generated and built-in Axum
-`build` and `serve` commands use `[adapters.axum.build].features`. If you override either
-command with a custom shell command, put `--features` in the Cargo invocation yourself.
-The CLI warns when the selected custom command will not use the manifest feature list.
+`build` and `serve` commands use `[adapters.axum.build].features`, and so does the generated
+`Dockerfile`. If you override either command with a custom shell command, put `--features` in
+the Cargo invocation yourself. The CLI warns when the selected custom command will not use the
+manifest feature list.
 
 ## Validate and start
 

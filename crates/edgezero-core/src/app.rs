@@ -174,6 +174,24 @@ impl App {
         )
     }
 
+    fn attach_router_client_policy(&mut self) {
+        // Leave bare clients reusable by another app when there are no identities to inherit.
+        if self.client_identity_policy.is_empty() {
+            return;
+        }
+        // Router state replaces the request's client after dispatch attaches the policy.
+        if let Some(client) = self
+            .router
+            .state::<HttpClient>()
+            .filter(|client| client.client_identity_policy().is_none())
+            .cloned()
+        {
+            let policy = Arc::clone(&self.client_identity_policy);
+            self.router
+                .insert_state(client.with_client_identity_policy(policy));
+        }
+    }
+
     /// Resolves and admits a normalized request head before an adapter transfers native body
     /// ownership into a core [`Request`].
     ///
@@ -519,17 +537,7 @@ impl App {
                 "application configuration changed adapter-selected platform metadata"
             )));
         }
-        // Router state replaces the request's client after dispatch attaches the policy.
-        if let Some(client) = app
-            .router
-            .state::<HttpClient>()
-            .filter(|client| client.client_identity_policy().is_none())
-            .cloned()
-        {
-            let policy = Arc::clone(&app.client_identity_policy);
-            app.router
-                .insert_state(client.with_client_identity_policy(policy));
-        }
+        app.attach_router_client_policy();
         app.record_store_requirements_sealed = true;
         Ok(app)
     }
@@ -545,12 +553,16 @@ impl App {
     /// Same-type insertion replaces previous state for this App only. Shared routers
     /// fork on write, preserving routes and peer Apps. Previously resolved or admitted
     /// dispatch tokens are invalid for this App after insertion. This is not live reload.
+    ///
+    /// If the manifest declares client identities, a router-state [`HttpClient`] without an
+    /// explicit policy receives this App's [`ClientIdentityPolicy`].
     #[inline]
     pub fn insert_state<T>(&mut self, value: T)
     where
         T: Clone + Send + Sync + 'static,
     {
         self.router.insert_state(value);
+        self.attach_router_client_policy();
     }
 
     /// Consume the app and return the contained router service.
@@ -839,9 +851,13 @@ impl App {
     /// Application metadata, clocks and admission/egress policies remain unchanged.
     /// Dispatch tokens from a different router are rejected. This is not live reload;
     /// finish initialization before sharing the App with a listener.
+    ///
+    /// If the manifest declares client identities, a router-state [`HttpClient`] without an
+    /// explicit policy receives this App's [`ClientIdentityPolicy`].
     #[inline]
     pub fn set_router(&mut self, router: RouterService) {
         self.router = router;
+        self.attach_router_client_policy();
     }
 
     /// Validates and installs fields for framework-generated errors and adapter fallbacks.
@@ -1152,6 +1168,7 @@ mod tests {
             let request = request_builder()
                 .method(Method::POST)
                 .uri(path)
+                .header("content-type", "application/json")
                 .body(body)
                 .expect("request");
             let envelope = managed_dispatch_request(app, request, detail).await;
@@ -3036,7 +3053,7 @@ mod tests {
         });
         for (path, status, allow) in [
             ("/missing", StatusCode::NOT_FOUND, None),
-            ("/known", StatusCode::METHOD_NOT_ALLOWED, Some("GET")),
+            ("/known", StatusCode::METHOD_NOT_ALLOWED, Some("GET, HEAD")),
         ] {
             let request = request_builder()
                 .method(Method::POST)
@@ -3066,6 +3083,77 @@ mod tests {
                 "{path}: Allow"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn head_on_get_route_carries_get_metadata_through_ingress() {
+        let admissions = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&admissions);
+        let router = RouterService::builder()
+            .route_with_class(
+                "/users/{id}",
+                Method::GET,
+                "auction",
+                |ctx: RequestContext| async move {
+                    let metadata = ctx.route_metadata().expect("route metadata");
+                    let route = format!(
+                        "{} {} {} {}",
+                        ctx.method(),
+                        metadata.method(),
+                        metadata.pattern(),
+                        metadata.class().expect("route class")
+                    );
+                    Ok::<_, EdgeError>(
+                        response_builder()
+                            .status(StatusCode::OK)
+                            .header("x-route", route)
+                            .body(Body::from("get body"))
+                            .expect("response"),
+                    )
+                },
+            )
+            .post("/submit", |_ctx: RequestContext| async move {
+                Ok::<_, EdgeError>("unexpected")
+            })
+            .build();
+        let mut app = App::new(router);
+        app.set_ingress_admission_policy(move |head| {
+            recorder
+                .lock()
+                .expect("admissions")
+                .push((head.method().clone(), head.route_resolution().clone()));
+            AdmissionDecision::Admit {
+                completion: ResponseEgressCompletion::empty(),
+                grant: IngressGrant::empty(),
+                read_deadline: head.read_deadline_after(Duration::from_secs(1)),
+            }
+        });
+
+        let response = dispatch_request(&app, Method::HEAD, "/users/7", Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-route"],
+            "HEAD GET /users/{id} auction"
+        );
+        assert_eq!(response.body().as_bytes().expect("buffered"), b"");
+
+        let wrong_method = dispatch_request(&app, Method::HEAD, "/submit", Body::empty()).await;
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(wrong_method.headers()["allow"], "POST");
+
+        let observed = admissions.lock().expect("admissions");
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].0, Method::HEAD);
+        let RouteResolution::Matched(metadata) = &observed[0].1 else {
+            panic!("expected HEAD to resolve to the GET route");
+        };
+        assert_eq!(metadata.method(), Method::GET);
+        assert_eq!(metadata.pattern(), "/users/{id}");
+        assert_eq!(metadata.class(), Some("auction"));
+        assert!(matches!(
+            observed[1].1,
+            RouteResolution::MethodNotAllowed { .. }
+        ));
     }
 
     #[tokio::test]
@@ -3328,7 +3416,7 @@ mod tests {
             let response = complete_envelope(envelope);
             assert_eq!(response.status(), status);
             if status == StatusCode::METHOD_NOT_ALLOWED {
-                assert_eq!(response.headers()["allow"], "GET");
+                assert_eq!(response.headers()["allow"], "GET, HEAD");
             }
             assert_eq!(response.headers()["x-robots-tag"], "noindex");
             let payload: serde_json::Value =
@@ -3703,7 +3791,7 @@ mod tests {
             let response = complete_dispatch(IngressDispatchOutcome::Response(Box::new(envelope)));
             assert_eq!(response.status(), status);
             if status == StatusCode::METHOD_NOT_ALLOWED {
-                assert_eq!(response.headers()["allow"], "GET");
+                assert_eq!(response.headers()["allow"], "GET, HEAD");
             }
             let payload: serde_json::Value =
                 serde_json::from_slice(response.body().as_bytes().expect("body")).expect("json");
@@ -3881,7 +3969,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(
             response.headers().get("allow").expect("Allow header"),
-            "GET"
+            "GET, HEAD"
         );
         assert_eq!(
             response.body().as_bytes().expect("buffered body"),
@@ -4038,7 +4126,7 @@ mod tests {
         let wrong_method = dispatch_request(&app, Method::POST, "/", Body::empty()).await;
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(wrong_method.headers()["x-build"], "configured");
-        assert_eq!(wrong_method.headers()["allow"], "GET");
+        assert_eq!(wrong_method.headers()["allow"], "GET, HEAD");
         assert_eq!(wrong_method.headers().get_all("allow").iter().count(), 1);
         let upstream = dispatch_request(&app, Method::GET, "/", Body::empty()).await;
         assert_eq!(upstream.headers()["retry-after"], "120");
@@ -4340,7 +4428,7 @@ mod tests {
         assert_eq!(grant_drops.load(Ordering::SeqCst), 1);
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(response.headers().get_all("allow").iter().count(), 1);
-        assert_eq!(response.headers()["allow"], "GET");
+        assert_eq!(response.headers()["allow"], "GET, HEAD");
         assert!(
             response
                 .extensions()
