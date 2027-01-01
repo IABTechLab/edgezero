@@ -37,8 +37,16 @@ command_row=$(awk '/^\| `\/check-ci`/ { print }' CLAUDE.md)
 
 # Every documented gate must also run under `mise run ci`.
 if [[ -f mise.toml ]]; then
+  # Resolve the local driver only when the ci task explicitly selects Cargo.
+  ci_env=$(awk '/^\[/ { ci = ($0 == "[tasks.ci]") } ci && /^env = /' mise.toml)
+  commands=$(<mise.toml)
+  if [[ "$ci_env" == 'env = { EDGEZERO_RUST_DRIVER = "cargo" }' ]]; then
+    # shellcheck disable=SC2016 # Literal shell expression in mise.toml.
+    driver='"${EDGEZERO_RUST_DRIVER:-forge}"'
+    commands=${commands//"$driver"/cargo}
+  fi
   while IFS= read -r gate; do
-    grep -Fq -- "$gate" mise.toml || fail "mise.toml has no task running: $gate"
+    grep -Fq -- "$gate" <<<"$commands" || fail "mise.toml has no task running: $gate"
   done <<<"$expected"
 fi
 

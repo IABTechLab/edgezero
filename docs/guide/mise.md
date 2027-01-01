@@ -3,7 +3,8 @@
 EdgeZero's development tools are managed by [mise](https://mise.jdx.dev). One
 `mise install` gives you the pinned Rust toolchain (with `rustfmt`, `clippy`
 and the three wasm targets), Node.js, the Fastly CLI, Viceroy, Spin, Wasmtime,
-celld, and the linters the CI gates use. Every gate is a mise task.
+celld, [Forge](https://github.com/0xtlt/forge), and the linters the CI gates use.
+Every gate is a mise task.
 
 mise is optional. Every task runs a command documented in `CLAUDE.md` or a
 script under `scripts/`, so you can run those directly.
@@ -18,8 +19,28 @@ mise doctor project          # checks the setup and prints a fix for each failur
 ```
 
 `mise install --locked` installs exactly what `mise.lock` records, with
-checksums, for Linux and macOS on x64 and arm64, except that celld is unavailable
-on macOS x64.
+checksums, for Linux and macOS on x64 and arm64, except that celld and Forge
+are unavailable on macOS x64.
+
+## Local Rust development
+
+The contributor tasks use Forge for workspace tests, individual crates,
+feature and Spin checks, CLI builds and the demo. This is the Rust build tool
+from `0xtlt/forge`, not Foundry. It reuses compiled dependencies across
+worktrees. Leave each checkout's `target/` private.
+
+```sh
+mise run test-crate edgezero-core
+mise exec -- forge test -p edgezero-core --lib defaults_when_nothing_provided
+mise run check:features
+mise exec -- forge doctor
+```
+
+`mise exec` works without shell activation. No alias replaces `cargo`.
+For a Cargo comparison, run `EDGEZERO_RUST_DRIVER=cargo mise run test-crate edgezero-core`.
+`mise run ci` selects Cargo, as do GitHub Actions. Formatting, Clippy, doctests
+and the standalone harness keep their Cargo commands. Apps including
+`mise/edgezero.toml` do not inherit Forge.
 
 ## Where versions live
 
@@ -28,7 +49,7 @@ on macOS x64.
 | `.tool-versions`             | every tool version                                         | yes, the only one |
 | `patches/viceroy/pins.env`   | the repaired Viceroy's revision and hashes                 | yes               |
 | `mise/edgezero.toml`         | the versions apps include, generated from `.tool-versions` | no                |
-| `mise/repo-tools.toml`       | this repository's own linters, generated                   | no                |
+| `mise/repo-tools.toml`       | this repository's own tools, generated                     | no                |
 | `mise/edgezero-viceroy.toml` | the repaired Viceroy tool, generated from `pins.env`       | no                |
 | `mise.lock`                  | download URLs and checksums for every platform             | `mise lock`       |
 

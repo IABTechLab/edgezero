@@ -12,6 +12,7 @@ spin = "github:spinframework/spin"
 fastly = "github:fastly/cli"
 viceroy = "github:fastly/Viceroy"
 celld = "github:denoland/celld"
+forge = "github:0xtlt/forge"
 
 [tools]
 "cargo:worker-build" = "{% set f = read_toml(path='crates/edgezero-test-harness/fixtures/request-fidelity/Cargo.toml') %}{{ f.package.metadata['request-fidelity']['worker-build'] }}"
@@ -202,12 +203,12 @@ depends = ["lint:rust", "lint:sh", "lint:js", "lint:md", "lint:gha", "lint:docs"
 [tasks."check:features"]
 description = "Workspace check with the wasm adapter features"
 alias = "check-features"
-run = 'cargo check --workspace --all-targets --features "fastly cloudflare spin"'
+run = '"${EDGEZERO_RUST_DRIVER:-forge}" check --workspace --all-targets --features "fastly cloudflare spin"'
 
 [tasks."check:spin-wasm"]
 description = "Spin adapter on wasm32-wasip2"
 alias = "check-spin-wasm"
-run = "cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin"
+run = '"${EDGEZERO_RUST_DRIVER:-forge}" check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin'
 
 [tasks."check:contracts"]
 description = "Repository contract scripts"
@@ -265,12 +266,12 @@ run = "cargo test --locked --manifest-path crates/edgezero-test-harness/Cargo.to
 
 [tasks."test:rust"]
 description = "Workspace tests, core doctests and the harness"
-run = "cargo test --workspace --all-targets"
+run = '"${EDGEZERO_RUST_DRIVER:-forge}" test --workspace --all-targets'
 depends_post = ["test:doc", "test:harness"]
 
 [tasks."cli:build"]
 description = "Build the bundled edgezero CLI (target/debug/edgezero)"
-run = "cargo build -p edgezero-cli"
+run = '"${EDGEZERO_RUST_DRIVER:-forge}" build -p edgezero-cli'
 
 [tasks."test:sh"]
 description = "The shell test suites"
@@ -298,6 +299,8 @@ depends = ["test:rust", "test:sh", "test:js"]
 # --- composites --------------------------------------------------------------
 
 [tasks.ci]
+# Match GitHub Actions, even when running the gates on a developer machine.
+env = { EDGEZERO_RUST_DRIVER = "cargo" }
 description = "The CI gates, in order: fmt:check, lint, check, test"
 run = [
   { task = "fmt:check" },
@@ -326,9 +329,9 @@ run = "scripts/ci_gates.sh --list --all"
 # --- per crate and adapter ---------------------------------------------------
 
 [tasks.test-crate]
-description = "cargo test -p <crate>"
+description = "Test one Rust crate"
 usage = 'arg "<crate>"'
-run = "cargo test -p {{usage.crate}}"
+run = '"${EDGEZERO_RUST_DRIVER:-forge}" test -p {{usage.crate}}'
 
 [tasks."adapter:features"]
 description = "Adapter feature matrix for one adapter and target"
@@ -358,7 +361,7 @@ run = "scripts/smoke_test_{{usage.kind}}.sh {{usage.adapter}}"
 
 [tasks.demo]
 description = "Run the bundled demo"
-run = "cargo run -p edgezero-cli --features demo-example -- demo"
+run = '"${EDGEZERO_RUST_DRIVER:-forge}" run -p edgezero-cli --features demo-example -- demo'
 
 [tasks."native:aws"]
 description = "Native AWS provider integration (needs Docker)"
