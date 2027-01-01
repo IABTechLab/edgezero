@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -995,18 +996,23 @@ for (const variable of [
   })
 }
 
-// Runs scripts/ci_gates.sh with an `act` that lists `jobs` and records the
-// arguments of each run, and with a `gh` that has no login.
-function gateRuns(t, jobs, args, env = {}) {
+// Runs scripts/ci_gates.sh with an `act` that lists `jobs`, records the
+// arguments of each run and prints `log`, where JOB is the job it runs, and with
+// a `gh` that has no login.
+function runGates(t, jobs, args, { env = {}, log = succeeded } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'edgezero-ci-gates-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const calls = join(directory, 'calls')
+  writeFileSync(join(directory, 'log'), log)
   writeFileSync(
     join(directory, 'act'),
     `#!/bin/sh
 case " $* " in
   *' --list '*) echo 'Stage Job'; for job in ${jobs.join(' ')}; do echo "0 $job"; done ;;
-  *) printf '%s\\n' "$@" >>'${calls}'; echo --end-- >>'${calls}' ;;
+  *)
+    printf '%s\\n' "$@" >>'${calls}'; echo --end-- >>'${calls}'
+    while [ "$1" != -j ]; do shift; done
+    sed "s/JOB/$2/" '${join(directory, 'log')}' ;;
 esac
 `,
     { mode: 0o755 }
@@ -1026,12 +1032,23 @@ esac
       timeout: 30_000,
     }
   )
+  const recorded = existsSync(calls) ? readFileSync(calls, 'utf8') : ''
+  return {
+    ...result,
+    runs: recorded
+      .split('--end--\n')
+      .slice(0, -1)
+      .map((call) => call.trimEnd().split('\n')),
+  }
+}
+
+// What act 0.2.99 prints with --log-prefix-job-id.
+const succeeded = '[JOB] 🏁  Job succeeded\n'
+
+function gateRuns(t, jobs, args, env) {
+  const result = runGates(t, jobs, args, { env })
   assert.equal(result.status, 0, result.stdout + result.stderr)
-  if (!existsSync(calls)) return []
-  return readFileSync(calls, 'utf8')
-    .split('--end--\n')
-    .slice(0, -1)
-    .map((call) => call.trimEnd().split('\n'))
+  return result.runs
 }
 
 function daemonSockets(call) {
@@ -1055,4 +1072,113 @@ test('ci-gates gives the Docker socket only to Docker jobs, only when asked', (t
   assert.deepEqual(skipped.map(daemonSockets), [['-']])
   const optedIn = gateRuns(t, jobs, ['--with-docker-jobs', 'test.yml'], socket)
   assert.deepEqual(optedIn.map(daemonSockets), [['-'], [socket.DOCKER_HOST]])
+})
+
+test('ci-gates passes only a job that act ran', (t) => {
+  for (const [log, status, row] of [
+    [succeeded, 0, /^format\.yml +format +pass$/m],
+    ['', 0, /^format\.yml +format +skip \(/m],
+    // The job it needs ran, and a step printed the same words.
+    [
+      '[scope] 🏁  Job succeeded\n[JOB]   | 🏁  Job succeeded\n',
+      0,
+      /^format\.yml +format +skip \(/m,
+    ],
+    [
+      '[JOB] 🚧  Skipping unsupported platform -- Try running with `-P ubuntu-26.04=...`\n',
+      1,
+      /^format\.yml +format +FAIL \(\.actrc maps no image/m,
+    ],
+  ]) {
+    const result = runGates(t, ['format'], ['format.yml'], { log })
+    assert.equal(result.status, status, result.stdout + result.stderr)
+    assert.match(result.stdout, row)
+  }
+})
+
+test('every pull-request workflow runs under ci-gates on a mapped runner, or is listed as left out', () => {
+  const read = (path) => readFileSync(join(root, path), 'utf8')
+  const selected = /\|\| workflows=\((.+)\)$/m
+    .exec(read('scripts/ci_gates.sh'))[1]
+    .split(' ')
+  const [, leftOut] = /Never selected: ([^]+?\))\.$/m.exec(
+    read('.github/act/skip.txt')
+  )
+  const mapped = [...read('.actrc').matchAll(/^-P ([^=]+)=/gm)].map((m) => m[1])
+  for (const file of readdirSync(join(root, '.github/workflows'))) {
+    const { on, jobs } = workflow(join(root, '.github/workflows', file))
+    if (!selected.includes(file)) {
+      if ('pull_request' in on) assert.ok(leftOut.includes(file), file)
+      continue
+    }
+    for (const [id, job] of Object.entries(jobs)) {
+      assert.ok(
+        mapped.includes(job['runs-on']),
+        `${file} ${id}: ${job['runs-on']}`
+      )
+    }
+  }
+})
+
+test('scope steps compare the whole pull request, on GitHub and under ci-gates', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'edgezero-scope-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const git = (...args) => {
+    const identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid']
+    const result = spawnSync('git', [...identity, ...args], {
+      cwd: directory,
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, HOME: directory },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  const commit = (file) => {
+    writeFileSync(join(directory, file), file)
+    git('add', file)
+    git('commit', '-qm', file)
+    return git('rev-parse', 'HEAD')
+  }
+  git('init', '-q', '-b', 'main')
+  const base = commit('README.md')
+  git('checkout', '-qb', 'change')
+  commit('Cargo.toml')
+  const head = commit('notes.md')
+  git('checkout', '-q', 'main')
+  git('merge', '-q', '--no-ff', '-m', 'merge', 'change')
+  const merge = git('rev-parse', 'HEAD')
+  for (const [file, job, output] of [
+    ['deploy-action.yml', 'cache-smoke-scope', 'cache-changed'],
+    ['test.yml', 'native-aws-emulator-scope', 'changed'],
+  ]) {
+    const { jobs } = workflow(join(root, '.github/workflows', file))
+    const script = jobs[job].steps.find((step) => step.id === 'paths').run
+    const scope = (commitish, env = {}) => {
+      git('checkout', '-q', commitish)
+      const path = join(directory, '.git/output')
+      const result = spawnSync('bash', ['-e', '-c', script], {
+        cwd: directory,
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          EVENT_NAME: 'pull_request',
+          GITHUB_OUTPUT: path,
+          ...env,
+        },
+      })
+      assert.equal(result.status, 0, result.stderr)
+      return readFileSync(path, 'utf8').trim().split('\n').at(-1)
+    }
+    const local = { EDGEZERO__CI_GATES__BASE: base }
+    assert.equal(scope(merge), `${output}=true`, file)
+    assert.equal(scope(head, local), `${output}=true`, file)
+    assert.equal(scope(base, local), `${output}=false`, file)
+  }
+})
+
+test('ci-gates tells the workflows where the pull request starts', (t) => {
+  const [run] = gateRuns(t, ['format'], ['format.yml'])
+  const [name, base] = run[run.indexOf('--env') + 1].split('=')
+  assert.equal(name, 'EDGEZERO__CI_GATES__BASE')
+  assert.match(base, /^([0-9a-f]{40}|HEAD)$/)
 })

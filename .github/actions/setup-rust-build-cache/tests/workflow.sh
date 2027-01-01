@@ -93,9 +93,11 @@ done
 [[ "$(yq -r '.jobs."cache-smoke-scope".outputs."cache-changed"' "$workflow")" == '${{ steps.paths.outputs.cache-changed }}' ]] ||
   fail 'cache scope job does not forward the scope result'
 # Run the scope check for a push (no checkout) and for PR merge commits.
+# A run under scripts/ci_gates.sh names its own base, which these repos lack.
+unset EDGEZERO__CI_GATES__BASE
 scope_script=$(yq -r '.jobs."cache-smoke-scope".steps[] | select(.id == "paths") | .run' "$workflow")
 # A scope path outside the workflow triggers never starts a run to check it.
-scope_paths=$(printf '%s\n' "$scope_script" | sed -n '/HEAD -- /,/)/p' | sed 's/.*HEAD -- //; s/[\\)]//g' | tr -s ' ' '\n' | sed '/^$/d')
+scope_paths=$(printf '%s\n' "$scope_script" | sed -n '/--no-renames .* -- /,/)/p' | sed 's/.*--no-renames .* -- //; s/[\\)]//g' | tr -s ' ' '\n' | sed '/^$/d')
 [[ -n "$scope_paths" ]] || fail 'cache scope paths not found'
 for event in pull_request push; do
   triggers=$(EVENT="$event" yq -r '.on[strenv(EVENT)].paths[]' "$workflow")

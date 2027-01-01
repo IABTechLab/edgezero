@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the pull-request workflows locally with act, job by job, and print a
-# pass/fail table. See docs/guide/mise.md ("ci-gates").
+# pass/skip/fail table. See docs/guide/mise.md ("ci-gates").
 #
 #   scripts/ci_gates.sh [--all] [--with-docker-jobs] [--list] [--job <id>]... [workflow.yml ...] [-- act args]
 #
@@ -47,13 +47,15 @@ skip_reason() { # workflow job
   awk -v wf="$1" -v job="$2" '$1 == wf && $2 == job { $1 = ""; $2 = ""; sub(/^ +/, ""); print; exit }' "$skip_file"
 }
 
+# The pull request would change everything since this commit. The workflows' scope
+# steps read it: a local checkout has no merge commit to compare.
+base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo HEAD)"
+
 # A path-filtered workflow runs only when its pull_request paths changed against main.
 paths_changed() { # workflow
   local file=".github/workflows/$1" patterns
   patterns="$(yq -r '.on.pull_request.paths // [] | .[]' "$file" 2>/dev/null || true)"
   [[ -n "$patterns" ]] || return 0
-  local base
-  base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo HEAD)"
   local changed
   changed="$( (
     git diff --name-only "$base"
@@ -65,6 +67,18 @@ paths_changed() { # workflow
     grep -E "$regex" >/dev/null <<<"$changed" && return 0
   done <<<"$patterns"
   return 1
+}
+
+# act also exits 0 for a job it did not run, so a pass needs the job's own
+# success in the log.
+job_result() { # job log
+  if grep -F 'Skipping unsupported platform' "$2" >/dev/null; then
+    echo "FAIL (.actrc maps no image to its runner)"
+  elif grep -E "^\[$1\] [^ |]+ +Job succeeded$" "$2" >/dev/null; then
+    echo pass
+  else
+    echo "skip (its if: was false, or a job it needs was skipped)"
+  fi
 }
 
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/edgezero/act"
@@ -122,15 +136,17 @@ for workflow in "${workflows[@]}"; do
     fi
     log="$cache/$workflow-$job.log"
     echo "ci-gates: $workflow / $job (log: $log)"
-    if act pull_request -W ".github/workflows/$workflow" -j "$job" -e .github/act/pull_request.json \
+    if CLICOLOR_FORCE=0 act pull_request -W ".github/workflows/$workflow" -j "$job" -e .github/act/pull_request.json \
+      --log-prefix-job-id --env "EDGEZERO__CI_GATES__BASE=$base" \
       --cache-server-path "$cache/cache-server" --artifact-server-path "$cache/artifacts" \
       ${secret_args[@]+"${secret_args[@]}"} "${socket_args[@]}" \
       ${mount_args[@]+"${mount_args[@]}"} ${act_args[@]+"${act_args[@]}"} >"$log" 2>&1; then
-      results+=("$workflow $job pass")
+      result="$(job_result "$job" "$log")"
     else
-      results+=("$workflow $job FAIL")
-      failed=$((failed + 1))
+      result=FAIL
     fi
+    results+=("$workflow $job $result")
+    [[ "$result" != FAIL* ]] || failed=$((failed + 1))
   done
 done
 

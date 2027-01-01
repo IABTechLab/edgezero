@@ -536,8 +536,12 @@ jobs:
         id: paths
         run: |
           # Compare the tested PR merge commit to its first parent (the base).
+          # scripts/ci_gates.sh has no merge commit: it names the base, and the
+          # local checkout is compared as it is.
+          range=(HEAD^1 HEAD)
+          [[ -z "${EDGEZERO__CI_GATES__BASE:-}" ]] || range=("$EDGEZERO__CI_GATES__BASE")
           # Every root workspace crate feeds the generated app or the AWS store.
-          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+          changed=$(git diff --name-only --no-renames "${range[@]}" -- \
             crates/ ':(exclude)crates/edgezero-test-harness/' \
             scripts/run_native_aws_integration.mjs \
             scripts/native_aws_test_admin.mjs \

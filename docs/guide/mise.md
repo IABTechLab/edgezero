@@ -96,7 +96,8 @@ skip it until the revision or the patch changes.
 
 `mise run ci` runs the gate commands directly. `mise run ci-gates` runs the
 pull-request workflows themselves under [act](https://github.com/nektos/act),
-in Docker, job by job, and prints a pass/fail table.
+in Docker, job by job, and prints a table: `pass`, `FAIL`, or `skip` with the reason
+it didn't run.
 
 ```sh
 mise run ci-gates:list                           # the jobs it would run
@@ -107,8 +108,9 @@ scripts/ci_gates.sh --all --job mise-gates format.yml
 - `.actrc` pins the runner image by digest. `.github/act/pull_request.json`
   is the event, so `if:` conditions and path filters behave as on a pull
   request. Path-filtered workflows run only when their paths changed against
-  `main`, unless you pass `--all`.
-- `.github/act/skip.txt` lists the jobs that are skipped, and the known act
+  `main`, unless you pass `--all`. Jobs that depend on what changed compare the
+  whole pull request, including uncommitted edits.
+- `.github/act/skip.txt` lists the jobs and workflows left out, and the known act
   differences, each with a reason.
 - Jobs get no access to your Docker. The ones that need it run only with
   `--with-docker-jobs`, which gives those jobs control of it.

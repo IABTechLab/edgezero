@@ -123,7 +123,11 @@ jobs:
           cache_changed=true
           if [[ "$EVENT_NAME" == pull_request ]]; then
             # Compare the tested PR merge commit to its first parent (the base).
-            changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            # scripts/ci_gates.sh has no merge commit: it names the base, and the
+            # local checkout is compared as it is.
+            range=(HEAD^1 HEAD)
+            [[ -z "${EDGEZERO__CI_GATES__BASE:-}" ]] || range=("$EDGEZERO__CI_GATES__BASE")
+            changed=$(git diff --name-only --no-renames "${range[@]}" -- \
               .github/actions/setup-rust-build-cache/ \
               .github/workflows/deploy-action.yml \
               .tool-versions Cargo.toml Cargo.lock \
