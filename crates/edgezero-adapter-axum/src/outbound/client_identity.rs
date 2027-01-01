@@ -4,8 +4,10 @@ use edgezero_core::outbound::{
     ClientCertificateChain, ClientIdentityError, ClientIdentityHosts, ClientIdentityMaterial,
     ClientIdentityName, OutboundDispatchRequest,
 };
+use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 #[cfg(unix)]
 use libc::O_NONBLOCK;
+use log::Level;
 use reqwest::{Client, Identity, Url};
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::pem::{PemObject as _, from_buf};
@@ -13,32 +15,54 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ParsedCertificate;
 use rustls::sign::CertifiedKey;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read as _};
+use std::io::{self, ErrorKind, Read as _};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use tokio::sync::OnceCell;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::task::spawn_blocking;
 
 const MAX_PEM_BYTES: usize = 64 * 1024;
 
-type Entry = Arc<OnceCell<Result<Arc<Binding>, ClientIdentityError>>>;
+/// One load of a binding, shared by every request that needs it.
+type Load = Shared<BoxFuture<'static, Result<Arc<Binding>, LoadFailure>>>;
 
 struct Binding {
     client: Client,
     hosts: String,
-    identity: Identity,
-    public: OnceLock<Client>,
+    /// Serves requests that require a public destination.
+    public: Client,
 }
 
 /// Whether the next request may load the binding again.
+#[derive(Clone, Eq, PartialEq)]
 enum LoadFailure {
     /// Absent or invalid files. Kept until restart, like a loaded binding.
     Retained(ClientIdentityError),
     /// The host could not open or read a file, or set up TLS.
-    Transient(ClientIdentityError),
+    Transient {
+        cause: String,
+        reason: ClientIdentityError,
+    },
+}
+
+impl LoadFailure {
+    fn into_reason(self) -> ClientIdentityError {
+        match self {
+            Self::Retained(reason) | Self::Transient { reason, .. } => reason,
+        }
+    }
+}
+
+impl fmt::Display for LoadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retained(reason) => write!(f, "{reason}"),
+            Self::Transient { cause, .. } => f.write_str(cause),
+        }
+    }
 }
 
 impl From<ClientIdentityError> for LoadFailure {
@@ -49,39 +73,56 @@ impl From<ClientIdentityError> for LoadFailure {
 
 #[derive(Clone)]
 pub(super) struct Bindings {
-    entries: Arc<Mutex<BTreeMap<ClientIdentityName, Entry>>>,
+    loads: Arc<Mutex<BTreeMap<ClientIdentityName, Load>>>,
     root: PathBuf,
     #[cfg(test)]
     test_ca: Option<reqwest::Certificate>,
 }
 
 impl Bindings {
-    async fn get(&self, name: &ClientIdentityName) -> Result<Arc<Binding>, ClientIdentityError> {
-        let entry = Arc::clone(
-            self.entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(name.clone())
-                .or_default(),
-        );
-        entry
-            .get_or_try_init(|| async {
-                let config = self.clone();
-                let id = name.clone();
-                match spawn_blocking(move || load(&config, &id)).await {
-                    Ok(Ok(binding)) => Ok(Ok(Arc::new(binding))),
-                    Ok(Err(LoadFailure::Retained(error))) => Ok(Err(error)),
-                    Ok(Err(LoadFailure::Transient(error))) => Err(error),
-                    Err(_) => Err(invalid(ClientIdentityMaterial::Store)),
-                }
+    /// The load that serves `name`, started again if the last one failed on the host.
+    fn current(&self, name: &ClientIdentityName) -> Load {
+        let mut loads = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = match loads
+            .get(name)
+            .map(|started| (started, started.clone().now_or_never()))
+        {
+            Some((_, Some(Err(failure @ LoadFailure::Transient { .. })))) => Some(failure),
+            Some((started, _)) => return started.clone(),
+            None => None,
+        };
+        let config = self.clone();
+        let id = name.clone();
+        // The task is not tied to the request. One that reaches its deadline leaves the
+        // result for the next, which might otherwise never load the binding in time.
+        let task = spawn_blocking(move || {
+            let outcome = load(&config, &id).map(Arc::new);
+            if let Err(failure) = &outcome {
+                report(&id, failure, previous.as_ref());
+            }
+            outcome
+        });
+        let started = async move {
+            task.await.unwrap_or_else(|_error| {
+                Err(LoadFailure::Transient {
+                    cause: "load stopped".to_owned(),
+                    reason: invalid(ClientIdentityMaterial::Store),
+                })
             })
-            .await?
-            .clone()
+        }
+        .boxed()
+        .shared();
+        loads.insert(name.clone(), started.clone());
+        started
+    }
+
+    async fn get(&self, name: &ClientIdentityName) -> Result<Arc<Binding>, ClientIdentityError> {
+        self.current(name).await.map_err(LoadFailure::into_reason)
     }
 
     pub(super) fn new(root: PathBuf) -> Self {
         Self {
-            entries: Arc::default(),
+            loads: Arc::default(),
             root,
             #[cfg(test)]
             test_ca: None,
@@ -150,23 +191,24 @@ fn load(config: &Bindings, name: &ClientIdentityName) -> Result<Binding, LoadFai
     key.push_str(chain.pem());
     let identity = Identity::from_pem(key.as_bytes())
         .map_err(|_error| invalid(ClientIdentityMaterial::Key))?;
-    // An HTTPS proxy must never receive the origin's client certificate.
-    // Another dependency can enable reqwest's native-tls default. PEM identities require rustls.
-    let transport = AxumOutboundClient::transport_builder()
-        .tls_backend_rustls()
-        .no_proxy()
-        .identity(identity.clone());
-    let client = build_client(
-        transport,
-        #[cfg(test)]
-        config.test_ca.clone(),
-    )
-    .map_err(|_error| LoadFailure::Transient(invalid(ClientIdentityMaterial::Store)))?;
+    let build = |transport: reqwest::ClientBuilder| {
+        build_client(
+            // Another dependency can enable reqwest's native-tls default. PEM identities
+            // require rustls.
+            transport.tls_backend_rustls().identity(identity.clone()),
+            #[cfg(test)]
+            config.test_ca.clone(),
+        )
+        .map_err(|error| LoadFailure::Transient {
+            cause: format!("TLS setup failed: {error:?}"),
+            reason: invalid(ClientIdentityMaterial::Store),
+        })
+    };
     Ok(Binding {
-        client,
+        // An HTTPS proxy must never receive the origin's client certificate.
+        client: build(AxumOutboundClient::transport_builder().no_proxy())?,
         hosts,
-        identity,
-        public: OnceLock::new(),
+        public: build(destination::public_builder())?,
     })
 }
 
@@ -178,6 +220,10 @@ fn read(
     limit: usize,
 ) -> Result<String, LoadFailure> {
     let path = root.join(format!("{name}.{suffix}"));
+    let failed = |action: &str, error: &io::Error, reason| LoadFailure::Transient {
+        cause: format!("cannot {action} the {suffix} file: {error}"),
+        reason,
+    };
     let mut open = OpenOptions::new();
     open.read(true);
     // As with native store bindings, a FIFO must not stall the blocking pool.
@@ -188,12 +234,12 @@ fn read(
         if error.kind() == ErrorKind::NotFound {
             LoadFailure::Retained(reason)
         } else {
-            LoadFailure::Transient(reason)
+            failed("open", &error, reason)
         }
     })?;
     let metadata = file
         .metadata()
-        .map_err(|_error| LoadFailure::Transient(invalid(which)))?;
+        .map_err(|error| failed("read", &error, invalid(which)))?;
     if !metadata.is_file() {
         return Err(invalid(which).into());
     }
@@ -204,13 +250,24 @@ fn read(
             if error.kind() == ErrorKind::InvalidData {
                 LoadFailure::Retained(invalid(which))
             } else {
-                LoadFailure::Transient(invalid(which))
+                failed("read", &error, invalid(which))
             }
         })?;
     if value.len() > limit {
         return Err(invalid(which).into());
     }
     Ok(value)
+}
+
+/// Logs why a binding is unusable, never its contents. A transient failure can repeat on every
+/// request, so only a new or changed one is a warning.
+fn report(name: &ClientIdentityName, failure: &LoadFailure, previous: Option<&LoadFailure>) {
+    let level = if previous == Some(failure) {
+        Level::Debug
+    } else {
+        Level::Warn
+    };
+    log::log!(level, "client identity {name}: {failure}");
 }
 
 pub(super) async fn resolve(
@@ -242,16 +299,7 @@ pub(super) async fn resolve(
         .check(&url.as_str().parse().map_err(|_error| invalid_url())?)
         .map_err(error)?;
     let client = if request.requires_public_destination() {
-        if let Some(client) = binding.public.get() {
-            client
-        } else {
-            let client = destination::public_builder()
-                .tls_backend_rustls()
-                .identity(binding.identity.clone())
-                .build()
-                .map_err(|_error| error(invalid(ClientIdentityMaterial::Store)))?;
-            binding.public.get_or_init(|| client)
-        }
+        &binding.public
     } else {
         &binding.client
     };

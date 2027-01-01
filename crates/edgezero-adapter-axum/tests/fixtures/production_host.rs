@@ -48,6 +48,7 @@ use edgezero_core::ingress::{
 use edgezero_core::key_value_store::KvHandle;
 use edgezero_core::manifest::{BakedManifest, Manifest};
 use edgezero_core::middleware::{Middleware, Next};
+use edgezero_core::outbound::{ClientIdentityName, ClientIdentityPolicy, OutboundRequest};
 use edgezero_core::params::PathParams;
 use edgezero_core::probe::{self, LifecyclePhase, LifecycleReader};
 use edgezero_core::response::response_with_body;
@@ -367,6 +368,7 @@ impl Hooks for FixtureApp {
                 Ok::<_, EdgeError>(response)
             })
             .get("/state", fixture::state)
+            .get("/client-identity", client_identity)
             .get("/typed", fixture::typed)
             .get("/finite", finite)
             .get("/pending", pending)
@@ -775,6 +777,22 @@ async fn native_upstream(
         ),
         BadGatewayReason::Transport,
     ))
+}
+
+/// Reports why the runner's own client cannot present an identity.
+#[action]
+async fn client_identity(ctx: RequestContext) -> Result<String, EdgeError> {
+    let policy = ClientIdentityPolicy::from_baked(Manifest::from_baked_json(
+        r#"{"capabilities":{"outbound":{"client-identities":{"one":{}}}}}"#,
+    ));
+    let client = ctx
+        .http_client()
+        .ok_or_else(|| EdgeError::internal(anyhow::anyhow!("missing outbound client")))?
+        .with_client_identity_policy(Arc::new(policy));
+    let request = OutboundRequest::get("https://127.0.0.1:9/")?
+        .client_identity(ClientIdentityName::new("one")?);
+    let outcome = client.send(request).await.map(drop);
+    Ok(outcome.map_or_else(|error| error.to_string(), |()| "sent".to_owned()))
 }
 
 #[action]

@@ -378,6 +378,55 @@ async fn client_identity_retries_only_transient_file_errors() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn client_identity_load_outlives_its_request() {
+    let dir = tempdir().unwrap();
+    let issuer =
+        CertifiedIssuer::self_signed(CertificateParams::default(), KeyPair::generate().unwrap())
+            .unwrap();
+    let owner = AxumOutboundExecutor::new();
+    let name = ClientIdentityName::new("one").unwrap();
+    let certificate = dir.path().join("one.certificate");
+    for host_failure in [false, true] {
+        issue(dir.path(), "one", "https://listed.example", &issuer);
+        let contents = fs::read(&certificate).unwrap();
+        if host_failure {
+            fs::remove_file(&certificate).unwrap();
+            symlink(&certificate, &certificate).unwrap();
+        }
+        let mut native = AxumOutboundClient::try_new(owner.handle())
+            .unwrap()
+            .with_client_identity_dir(dir.path())
+            .unwrap();
+        let bindings = native.identities.as_mut().unwrap();
+        bindings.test_ca = Some(reqwest::Certificate::from_der(issuer.der()).unwrap());
+        let loads = Arc::clone(&bindings.loads);
+        let client =
+            HttpClient::with_client(native).with_client_identity_policy(policy("https://*:*"));
+        let send = || client.send(request("https://127.0.0.1:9", "one"));
+
+        // One poll starts the load, then the request is dropped as at its deadline.
+        drop(send().now_or_never());
+        let started = loads.lock().unwrap().get(&name).cloned().unwrap();
+        assert_eq!(started.await.is_err(), host_failure);
+
+        fs::remove_file(&certificate).unwrap();
+        if host_failure {
+            // The abandoned failure must not be this request's answer.
+            fs::write(&certificate, contents).unwrap();
+        }
+        let error = send().await.unwrap_err();
+        assert!(
+            matches!(
+                error.client_identity_error(),
+                Some(ClientIdentityError::HostNotAllowed { .. })
+            ),
+            "host_failure={host_failure}: {error}"
+        );
+    }
+}
+
 #[test]
 fn client_identity_ignores_environment_proxies() {
     // reqwest reads proxies from the process environment, so dispatch runs in a child.
