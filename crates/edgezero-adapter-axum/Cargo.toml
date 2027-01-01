@@ -25,6 +25,7 @@ axum = [
     "dep:ipnet",
     "dep:getrandom",
     "dep:reqwest",
+    "dep:rustls",
     "dep:redb",
 ]
 native-bindings = ["dep:toml", "dep:edgezero-store-aws", "dep:edgezero-store-celld"]
@@ -70,6 +71,7 @@ ipnet = { workspace = true, optional = true }
 log = { workspace = true }
 redb = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 validator = { workspace = true, optional = true }
@@ -127,6 +129,7 @@ http-body = { workspace = true }
 httparse = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+rcgen = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }

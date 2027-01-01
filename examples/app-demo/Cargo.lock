@@ -1277,6 +1277,7 @@ dependencies = [
  "log",
  "redb",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "simple_logger",

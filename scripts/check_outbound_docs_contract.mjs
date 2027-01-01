@@ -150,7 +150,7 @@ const expectedOutboundRows = [
   ['outbound-cache-bypass', 'Native', 'Native', 'Native', 'Native'],
   [
     'outbound-client-identity',
-    'Unsupported',
+    'Native',
     'BestEffort',
     'Native',
     'Unsupported',

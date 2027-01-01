@@ -2684,6 +2684,44 @@ mod tests {
     }
 
     #[test]
+    fn runners_load_client_identities_and_warn_once_per_failure() {
+        for mode in ["development", "framework"] {
+            let roots = Roots::new();
+            let identities = tempfile::tempdir().expect("identity root");
+            fs::write(
+                identities.path().join("one.hosts"),
+                "https://listed.example",
+            )
+            .expect("hosts");
+            // A symlink loop fails to open even as root, without reading as absent.
+            let certificate = identities.path().join("one.certificate");
+            symlink(&certificate, &certificate).expect("symlink loop");
+            let addr = address();
+            let mut cmd = command(mode, &roots, addr);
+            cmd.env("EDGEZERO__ADAPTER__CLIENT_IDENTITY_DIR", identities.path())
+                .env("FIXTURE_LOG_STARTUP", "1");
+            let mut server = Server::spawn(cmd, addr);
+            server.ready();
+            for _ in 0_u8..2 {
+                let response = server.request("/client-identity").expect("identity");
+                assert!(
+                    response.ends_with("certificate is missing"),
+                    "{mode}: {response}"
+                );
+            }
+            server.signal("INT");
+            assert!(server.wait().success(), "{mode}: {}", server.log());
+            let log = server.log();
+            assert_eq!(
+                log.matches("client identity one: cannot open the certificate file:")
+                    .count(),
+                1,
+                "{mode}: {log}"
+            );
+        }
+    }
+
+    #[test]
     fn development_kv_aliases_reuse_the_same_database() {
         let roots = Roots::new();
         let addr = address();

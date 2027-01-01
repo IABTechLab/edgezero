@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::catch_unwind;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(test)]
@@ -84,6 +85,12 @@ struct LifecycleObservation {
     reader: LifecycleReader,
 }
 
+/// What a runner prepares for the adapter's own outbound client.
+pub(crate) struct OutboundTransport {
+    pub client: Arc<reqwest::Client>,
+    pub client_identity_dir: Option<PathBuf>,
+}
+
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "constructor and store wiring methods remain grouped ahead of request dispatch"
@@ -150,7 +157,7 @@ impl AxumServiceState {
 
     pub(crate) fn with_transport(
         app: App,
-        transport: Arc<reqwest::Client>,
+        transport: OutboundTransport,
         executor: AxumOutboundExecutorHandle,
         json_body_limit: JsonBodyLimit,
         native: NativeSession,
@@ -165,10 +172,11 @@ impl AxumServiceState {
             |clock| {
                 Some(HttpClient::with_client(
                     AxumOutboundClient::with_transport_and_time(
-                        transport,
+                        transport.client,
                         executor,
                         native_time(clock),
-                    ),
+                    )
+                    .with_identity_root(transport.client_identity_dir),
                 ))
             },
         )
@@ -183,7 +191,7 @@ impl AxumServiceState {
 
     pub(crate) fn with_native_transport(
         app: App,
-        transport: Arc<reqwest::Client>,
+        transport: OutboundTransport,
         executor: AxumOutboundExecutorHandle,
         json_body_limit: JsonBodyLimit,
         native: NativeSession,
@@ -3391,7 +3399,10 @@ mod tests {
             let handle = probe.handle.clone().with_request_observer(probe.clone());
             AxumServiceState::with_transport(
                 app,
-                AxumOutboundClient::try_transport().expect("fixture transport"),
+                OutboundTransport {
+                    client: AxumOutboundClient::try_transport().expect("fixture transport"),
+                    client_identity_dir: None,
+                },
                 executor,
                 JsonBodyLimit::DEFAULT,
                 NativeSession::new(handle, false).expect("fixture identity"),

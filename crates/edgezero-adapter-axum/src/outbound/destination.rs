@@ -45,22 +45,19 @@ impl<R: Resolve> Resolve for PublicResolver<R> {
     }
 }
 
-pub(super) fn try_transport() -> Result<Client, reqwest::Error> {
-    transport(SystemResolver)
+pub(super) fn public_builder() -> reqwest::ClientBuilder {
+    super::AxumOutboundClient::transport_builder()
+        .no_proxy()
+        .dns_resolver(PublicResolver(SystemResolver))
 }
 
-#[expect(
-    clippy::absolute_paths,
-    reason = "keep the no-retry policy explicit as on the shared transport"
-)]
+pub(super) fn try_transport() -> Result<Client, reqwest::Error> {
+    public_builder().build()
+}
+
+#[cfg(test)]
 fn transport(resolver: impl Resolve + 'static) -> Result<Client, reqwest::Error> {
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_brotli()
-        .no_deflate()
-        .no_gzip()
-        .no_zstd()
+    super::AxumOutboundClient::transport_builder()
         .no_proxy()
         .dns_resolver(PublicResolver(resolver))
         .build()

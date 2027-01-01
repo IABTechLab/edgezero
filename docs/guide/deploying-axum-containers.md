@@ -80,7 +80,9 @@ values, signing keys and mutable state stay outside image layers and build
 contexts. The current environment-backed secret store reads actual process
 environment values; merely mounting a secret file does not make it readable via
 that API. Any file-based secret or signing-key loader needs an accepted
-application/runtime implementation first.
+application/runtime implementation first. Outbound client certificates have one: mount
+the [identity files](./adapters/axum.md#client-certificates) read-only, readable by
+UID/GID 10001, and set `EDGEZERO__ADAPTER__CLIENT_IDENTITY_DIR` to their directory.
 
 Embedded redb is single-writer state. One persistent volume does not make replicas
 safe. Keep one owner/writer and verify shutdown, restart/recovery and backup/

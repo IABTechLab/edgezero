@@ -26,7 +26,7 @@ use crate::outbound_executor::{AxumOutboundExecutor, AxumOutboundExecutorHandle}
 pub use crate::run_options::AxumRunOptions;
 use crate::run_options::{
     JsonBodyLimit, config_path, failure, geo_setting, native_limit_setting, native_request_setting,
-    native_settings,
+    native_settings, validate_root,
 };
 use crate::trusted_proxy::TrustedProxyPolicy;
 use anyhow::Context as _;
@@ -73,7 +73,7 @@ use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeS
 use crate::outbound::AxumOutboundClient;
 use crate::response::EgressConnection;
 use crate::secret_store::EnvSecretStore;
-use crate::service::AxumServiceState;
+use crate::service::{AxumServiceState, OutboundTransport};
 
 /// Local application-owned startup work, borrowing the unshared App and prepared stores.
 pub type LocalStartupFuture<'startup> =
@@ -237,6 +237,21 @@ impl AxumDevServer {
         .await
     }
 
+    /// Sets the directory for outbound client certificates, keys and hosts.
+    ///
+    /// # Errors
+    /// Returns an error unless the directory exists and is absolute.
+    #[inline]
+    pub fn with_client_identity_dir<Root>(mut self, root: Root) -> anyhow::Result<Self>
+    where
+        Root: Into<PathBuf>,
+    {
+        let directory = root.into();
+        validate_root(&directory, "CLIENT_IDENTITY_DIR")?;
+        self.native.client_identity_dir = Some(directory);
+        Ok(self)
+    }
+
     #[must_use]
     #[inline]
     pub fn with_config(app: App, config: AxumDevServerConfig) -> Self {
@@ -381,6 +396,7 @@ impl From<Stores> for PreparedStores {
 
 #[derive(Clone)]
 struct NativeHosting {
+    client_identity_dir: Option<PathBuf>,
     diagnostics: NativeDiagnosticsHandle,
     geo: NativeGeo,
     ja4: Option<Ja4Selection>,
@@ -391,6 +407,7 @@ struct NativeHosting {
 impl Default for NativeHosting {
     fn default() -> Self {
         Self {
+            client_identity_dir: None,
             diagnostics: NativeDiagnosticsHandle::new(),
             geo: NativeGeo::default(),
             ja4: None,
@@ -952,7 +969,10 @@ fn prepare_service(
     let session = NativeSession::new(native.diagnostics, native.request_records)?;
     let mut service = AxumServiceState::with_native_transport(
         app,
-        transport,
+        OutboundTransport {
+            client: transport,
+            client_identity_dir: native.client_identity_dir,
+        },
         executor,
         json_body_limit,
         session,
@@ -1323,10 +1343,17 @@ where
     if let Some(selection) = &ja4 {
         selection.check_managed()?;
     }
+    let client_identity_dir = env
+        .get(&["adapter", "client_identity_dir"])
+        .map(PathBuf::from);
+    if let Some(root) = &client_identity_dir {
+        validate_root(root, "CLIENT_IDENTITY_DIR")?;
+    }
     Ok((
         env,
         limit,
         NativeHosting {
+            client_identity_dir,
             policy,
             request_records,
             diagnostics: NativeDiagnosticsHandle::new(),
@@ -1509,6 +1536,7 @@ where
 {
     let geo = options.native_geo(&A::manifest())?;
     let mut native = NativeHosting {
+        client_identity_dir: options.client_identity_dir().map(Path::to_owned),
         diagnostics: options.diagnostics(),
         policy: options.trusted_proxy_policy(),
         request_records: options.request_records(),
@@ -2805,6 +2833,7 @@ mod tests {
             ("ADAPTER__INGRESS__MAX_CONNECTIONS", "INGRESS"),
             ("ADAPTER__CONFIG_STORE__MAX_FILE_BYTES", "CONFIG_STORE"),
             ("ADAPTER__JSON_BODY_LIMIT_BYTES", "JSON_BODY_LIMIT_BYTES"),
+            ("ADAPTER__CLIENT_IDENTITY_DIR", "CLIENT_IDENTITY_DIR"),
             ("ADAPTER__TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"),
             (
                 "ADAPTER__FORWARDING_HEADER_FAMILY",

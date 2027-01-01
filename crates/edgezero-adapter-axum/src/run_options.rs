@@ -76,6 +76,7 @@ pub struct AxumRunOptions {
     bindings_limits: NativeBindingsLimits,
     bootstrap_values: BTreeMap<String, BootstrapValue>,
     celld_limits: Option<CelldPreparationLimits>,
+    client_identity_dir: Option<PathBuf>,
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     diagnostics: NativeDiagnosticsHandle,
@@ -149,6 +150,26 @@ impl AxumRunOptions {
             }
         };
         Ok(value)
+    }
+
+    pub(crate) fn client_identity_dir(&self) -> Option<&Path> {
+        self.client_identity_dir.as_deref()
+    }
+
+    /// Sets the directory holding outbound client certificates, keys and hosts.
+    /// Restart the server to rotate bindings.
+    ///
+    /// # Errors
+    /// Returns an error unless the directory exists and is absolute.
+    #[inline]
+    pub fn with_client_identity_dir<Root>(mut self, root: Root) -> anyhow::Result<Self>
+    where
+        Root: Into<PathBuf>,
+    {
+        let directory = root.into();
+        validate_root(&directory, "CLIENT_IDENTITY_DIR")?;
+        self.client_identity_dir = Some(directory);
+        Ok(self)
     }
 
     pub(crate) fn config_dir(&self) -> Option<&Path> {
@@ -345,6 +366,9 @@ impl AxumRunOptions {
         options.grace = shutdown_grace(&env)?;
         options.json_body_limit = JsonBodyLimit::from_config(&env)?;
         (options.trusted_proxy_policy, options.request_records) = native_settings(&env)?;
+        if let Some(root) = env.get(&["adapter", "client_identity_dir"]) {
+            options = options.with_client_identity_dir(root)?;
+        }
         if let Some(root) = env.get(&["adapter", "config_dir"]) {
             options = options.with_config_dir(root)?;
         }
@@ -392,6 +416,7 @@ impl AxumRunOptions {
             bootstrap_values: BTreeMap::new(),
             celld_limits: None,
             addr,
+            client_identity_dir: None,
             config_dir: None,
             data_dir: None,
             diagnostics: NativeDiagnosticsHandle::new(),
@@ -868,6 +893,7 @@ pub(crate) fn native_request_setting(path: &[String]) -> Option<&'static str> {
         return None;
     };
     match (section.as_str(), key.as_str()) {
+        ("adapter", "client_identity_dir") => Some("CLIENT_IDENTITY_DIR"),
         ("adapter", "trusted_proxy_cidrs") => Some("TRUSTED_PROXY_CIDRS"),
         ("adapter", "forwarding_header_family") => Some("FORWARDING_HEADER_FAMILY"),
         ("logging", "request_records") => Some("LOGGING__REQUEST_RECORDS"),
@@ -906,7 +932,7 @@ fn validate_grace(grace: Duration) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_root(root: &Path, setting: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_root(root: &Path, setting: &str) -> anyhow::Result<()> {
     if !root.is_absolute() || !root.is_dir() {
         return Err(failure(
             "settings",
@@ -931,6 +957,24 @@ mod tests {
 
     fn explicit() -> AxumRunOptions {
         AxumRunOptions::new(SocketAddr::from(([127, 0, 0, 1], 1234))).expect("explicit options")
+    }
+
+    #[test]
+    fn client_identity_directory_must_be_absolute() {
+        const SETTING: &str = "EDGEZERO__ADAPTER__CLIENT_IDENTITY_DIR";
+        assert!(AxumRunOptions::from_vars([(SETTING, "relative")]).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let options =
+            AxumRunOptions::from_vars([(SETTING, root.path().to_str().unwrap())]).unwrap();
+        assert_eq!(options.client_identity_dir(), Some(root.path()));
+        assert_eq!(explicit().client_identity_dir(), None);
+        assert_eq!(
+            explicit()
+                .with_client_identity_dir(root.path())
+                .unwrap()
+                .client_identity_dir(),
+            Some(root.path())
+        );
     }
 
     #[test]

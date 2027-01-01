@@ -467,6 +467,51 @@ sent, and a pending tail remains subject to the write deadline. A declared zero-
 validated before handoff. Suppressed HEAD/status bodies are dropped without polling. Clean source
 EOF remains `HostHandoff`, not proof of socket flush or client receipt.
 
+### Client certificates
+
+Axum supports [outbound client identities](/guide/proxying#client-certificates-mtls) natively.
+Declare the name in the application manifest and select it on each request. For example,
+`[capabilities.outbound.client-identities.prebid-server]` declares `prebid-server`.
+Axum gets the binding from files, independently of the manifest's logical stores.
+
+Set `EDGEZERO__ADAPTER__CLIENT_IDENTITY_DIR` to an absolute, existing directory accessible
+only to the operator and the service account. Keep it outside the application and config
+store directories. For example, mount these files under `/run/secrets/edgezero` and set
+the variable to that directory.
+
+| File                        | Contents                                                                      |
+| --------------------------- | ----------------------------------------------------------------------------- |
+| `prebid-server.hosts`       | One exact HTTPS origin per line, e.g. `https://pbs.example.com` (4,000 bytes) |
+| `prebid-server.certificate` | PEM client certificate followed by its intermediates (64 KiB)                 |
+| `prebid-server.private-key` | One unencrypted, matching PEM private key (64 KiB)                            |
+
+The sizes above are maxima. Certificates must be X.509 v3. `openssl x509 -req` can issue v1
+unless you pass extensions, for example with `-extfile`. Every listed origin must also match
+`[capabilities.outbound].hosts`. Axum checks the destination again on every redirect. Identity
+requests connect directly, ignore environment proxies and use the usual server certificate
+verification. Requests with `require_public_destination()` also use the public destination
+filter. Axum keeps separate connection pools for different identities and for filtered traffic.
+A request without an identity sends no client certificate, even to the same origin.
+
+The development and production runners capture the directory at startup. For explicit
+hosting, use `AxumRunOptions::with_client_identity_dir` or `AxumDevServer::with_client_identity_dir`.
+If you supply your own `AxumOutboundClient`, call its `with_client_identity_dir` method directly.
+The runner leaves application-provided clients unchanged.
+
+Axum loads each binding on first use and retains the result, including missing or invalid files.
+Concurrent requests share one load. It continues if a request reaches its deadline first, so a
+later request can use the result. Axum loads the binding again on the next request if the host
+could not open or read an existing file, or could not set up TLS.
+
+A missing directory setting, or a file that is absent or cannot be opened, yields
+`MaterialMissing` on use. Malformed files, an oversized entry, a mismatched key or a failed TLS
+setup yield `MaterialInvalid`. Axum logs the identity name and the cause of a failed load at
+`warn`, never file contents. Repeats of the same failure log at `debug`. An origin can still
+reject a well-formed certificate during TLS negotiation.
+
+To rotate or repair a binding, stage all three files together and restart the service. For
+direct wiring, replace the client and its clones.
+
 ## Logging
 
 The Axum adapter's `run_app` helper installs `simple_logger` at the level read from

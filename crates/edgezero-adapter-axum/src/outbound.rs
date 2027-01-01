@@ -3,7 +3,11 @@
     reason = "the established outbound module keeps private transport and response fixtures in submodules"
 )]
 
+mod client_identity;
 mod destination;
+use crate::run_options::validate_root;
+use client_identity::Bindings;
+use std::path::PathBuf;
 
 use crate::outbound_executor::AxumOutboundExecutorHandle;
 use async_stream::stream;
@@ -22,11 +26,11 @@ use edgezero_core::outbound::test_support::{
     NativeBodyRecorder, native_body_recorder, observe_sdk_read, own_sdk_operation, own_sdk_source,
 };
 use edgezero_core::outbound::{
-    ClientIdentityError, OutboundBatch, OutboundBatchDriverEvent, OutboundDispatchRequest,
-    OutboundExchangeOwner, OutboundFuture, OutboundHead, OutboundHeaderFidelity,
-    OutboundHeaderInput, OutboundHttpClient, OutboundPending, OutboundPreparedBatch,
-    OutboundRequest, OutboundRequestParts, OutboundResponse, OutboundResponseContext,
-    OutboundSendMode, OutboundTask, OutboundTime,
+    ClientIdentityError, OutboundBatch, OutboundBatchDriverEvent, OutboundCachePolicy,
+    OutboundDispatchRequest, OutboundExchangeOwner, OutboundFuture, OutboundHead,
+    OutboundHeaderFidelity, OutboundHeaderInput, OutboundHttpClient, OutboundPending,
+    OutboundPreparedBatch, OutboundRequest, OutboundRequestParts, OutboundResponse,
+    OutboundResponseContext, OutboundSendMode, OutboundTask, OutboundTime,
 };
 use edgezero_core::time::{Deadline, DispatchBudget, MonotonicClock, MonotonicInstant};
 use futures::channel::{mpsc, oneshot};
@@ -57,12 +61,33 @@ mod testing;
 pub struct AxumOutboundClient {
     client: Arc<reqwest::Client>,
     executor: AxumOutboundExecutorHandle,
+    identities: Option<Bindings>,
     public_client: Arc<OnceLock<Result<reqwest::Client, reqwest::Error>>>,
     time: OutboundTime,
 }
 
 impl AxumOutboundClient {
     async fn execute(&self, prepared: OutboundDispatchRequest) -> Result<OutboundHead, EdgeError> {
+        let identity = if prepared.client_identity().is_some() {
+            let time = prepared.time();
+            let budget = prepared.budget();
+            let mut previous = time.clock().now();
+            let mut timer = time.wait_until(budget.deadline);
+            Some(
+                race_with_timer(
+                    client_identity::resolve(self.identities.as_ref(), &prepared),
+                    budget,
+                    time,
+                    &mut timer,
+                    &mut previous,
+                    None,
+                    |_| None,
+                )
+                .await??,
+            )
+        } else {
+            None
+        };
         let (parts, context) = prepared.into_parts();
         let budget = context.budget();
         let time = context.time().clone();
@@ -91,8 +116,9 @@ impl AxumOutboundClient {
         let request_body =
             collect_request_body(body, max_request_body_bytes, budget, &time).await?;
         let transport_method = reqwest_method(&method)?;
-        let request_builder = match public_url {
-            Some(url) => self
+        let request_builder = match (identity, public_url) {
+            (Some((client, url)), _) => client.request(transport_method, url),
+            (None, Some(url)) => self
                 .public_client
                 .get_or_init(destination::try_transport)
                 .as_ref()
@@ -102,7 +128,7 @@ impl AxumOutboundClient {
                     ))
                 })?
                 .request(transport_method, url),
-            None => self.client.request(transport_method, uri.to_string()),
+            (None, None) => self.client.request(transport_method, uri.to_string()),
         }
         .headers(headers)
         .body(request_body);
@@ -135,6 +161,20 @@ impl AxumOutboundClient {
         response_head(response, context)
     }
 
+    #[expect(
+        clippy::absolute_paths,
+        reason = "keep the no-retry policy explicit at the shared transport boundary"
+    )]
+    fn transport_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .no_brotli()
+            .no_deflate()
+            .no_gzip()
+            .no_zstd()
+    }
+
     /// Builds a client with redirects and automatic content decoding disabled.
     ///
     /// # Errors
@@ -144,20 +184,8 @@ impl AxumOutboundClient {
         Self::try_with_time(executor, native_time(MonotonicClock::default()))
     }
 
-    #[expect(
-        clippy::absolute_paths,
-        reason = "keep the no-retry policy explicit at the shared transport boundary"
-    )]
     pub(crate) fn try_transport() -> Result<Arc<reqwest::Client>, reqwest::Error> {
-        reqwest::Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .no_brotli()
-            .no_deflate()
-            .no_gzip()
-            .no_zstd()
-            .build()
-            .map(Arc::new)
+        Self::transport_builder().build().map(Arc::new)
     }
 
     /// Builds a client using the supplied monotonic clock and cancellable timer factory.
@@ -173,7 +201,13 @@ impl AxumOutboundClient {
     }
 
     fn validate_options(request: &OutboundRequest) -> Result<(), EdgeError> {
-        if let Some(name) = request.client_identity_name() {
+        if let Some(name) = request.client_identity_name()
+            && (request.image_optimizer_options().is_some()
+                || matches!(
+                    request.cache_policy_setting(),
+                    OutboundCachePolicy::PlatformDefaultWithSurrogateKey(_)
+                ))
+        {
             return Err(EdgeError::client_identity(
                 name,
                 ClientIdentityError::Unsupported { adapter: "axum" },
@@ -187,6 +221,26 @@ impl AxumOutboundClient {
         Ok(())
     }
 
+    /// Reads outbound client identities lazily from an operator directory.
+    /// Construct a new client to rotate the bindings.
+    ///
+    /// # Errors
+    /// Returns an error unless the directory exists and is absolute.
+    #[inline]
+    pub fn with_client_identity_dir<Root>(self, root: Root) -> anyhow::Result<Self>
+    where
+        Root: Into<PathBuf>,
+    {
+        let directory = root.into();
+        validate_root(&directory, "CLIENT_IDENTITY_DIR")?;
+        Ok(self.with_identity_root(Some(directory)))
+    }
+
+    pub(crate) fn with_identity_root(mut self, root: Option<PathBuf>) -> Self {
+        self.identities = root.map(Bindings::new);
+        self
+    }
+
     pub(crate) fn with_transport_and_time(
         client: Arc<reqwest::Client>,
         executor: AxumOutboundExecutorHandle,
@@ -195,6 +249,7 @@ impl AxumOutboundClient {
         Self {
             client,
             executor,
+            identities: None,
             public_client: Arc::new(OnceLock::new()),
             time,
         }
@@ -819,7 +874,7 @@ mod clock_tests {
         // Policy selection, not an HTTP/1 closed-POST retry reproduction.
         let source = include_str!("outbound.rs");
         let transport = source
-            .split_once("pub(crate) fn try_transport()")
+            .split_once("fn transport_builder()")
             .expect("existing transport builder")
             .1
             .split_once(".build()")
@@ -1295,7 +1350,7 @@ mod clock_tests {
     }
 
     #[test]
-    fn client_identity_is_unsupported_without_transport() {
+    fn client_identity_requires_a_declaration_before_transport() {
         use edgezero_core::outbound::ClientIdentityName;
         use futures::FutureExt as _;
         let executor_owner = AxumOutboundExecutor::new();
@@ -1309,10 +1364,10 @@ mod clock_tests {
             .send(request)
             .now_or_never()
             .expect("rejected before any transport")
-            .expect_err("axum cannot present client identities");
+            .expect_err("no identity policy");
         assert_eq!(
             error.client_identity_error(),
-            Some(&ClientIdentityError::Unsupported { adapter: "axum" })
+            Some(&ClientIdentityError::Undeclared)
         );
     }
 
