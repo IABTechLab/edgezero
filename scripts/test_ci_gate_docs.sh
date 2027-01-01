@@ -98,3 +98,15 @@ printf '%s\n' 'run = "cargo fmt --all -- --check"' >"$WORK_DIR/repo/mise.toml"
 check_case 'mise.toml missing a documented gate' 1 'mise.toml has no task running: cargo test --workspace --all-targets'
 printf '%s\n' 'run = "cargo test --workspace --all-targets"' >>"$WORK_DIR/repo/mise.toml"
 check_case 'mise.toml covering every documented gate' 0 '2 gate commands agree'
+
+# Use the same literal TOML string as the repository tasks.
+printf '%s\n' 'run = "cargo fmt --all -- --check"' >"$WORK_DIR/repo/mise.toml"
+cat >>"$WORK_DIR/repo/mise.toml" <<'EOF'
+run = '"${EDGEZERO_RUST_DRIVER:-forge}" test --workspace --all-targets'
+[tasks.ci]
+EOF
+check_case 'local Forge without a Cargo CI override' 1 'mise.toml has no task running: cargo test'
+printf '%s\n' 'env = { EDGEZERO_RUST_DRIVER = "cargo" }' >>"$WORK_DIR/repo/mise.toml"
+check_case 'local Forge with Cargo CI gates' 0 '2 gate commands agree'
+replace mise.toml '--all-targets' '--lib'
+check_case 'driver selection does not mask argument drift' 1 'mise.toml has no task running: cargo test'

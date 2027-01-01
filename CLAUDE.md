@@ -46,10 +46,10 @@ cargo test --workspace --all-targets
 # Core doctests (not included by --all-targets)
 cargo test -p edgezero-core --doc
 
-# Test a specific crate
-cargo test -p edgezero-core
-cargo test -p edgezero-adapter-fastly
-cargo test -p edgezero-cli
+# Local iteration (works in noninteractive agent shells)
+mise run test-crate edgezero-core
+mise exec -- forge test -p edgezero-adapter-fastly --lib
+mise exec -- forge build -p edgezero-cli
 
 # Lint & format (must pass CI)
 cargo fmt --all -- --check
@@ -62,14 +62,16 @@ cargo check --workspace --all-targets --features "fastly cloudflare spin"
 cargo check -p edgezero-adapter-spin --target wasm32-wasip2 --features spin
 
 # Run the demo server
-cargo run -p edgezero-cli --features demo-example -- demo
+mise run demo
 
 # Docs site
 cd docs && npm ci && npm run dev
 ```
 
-**Always run `cargo test` after touching code.** Use `-p <crate-name>` for
-faster iteration on a single crate.
+Default to Forge for local Rust builds, checks, runs and tests. Use the mise
+tasks or `mise exec -- forge <command>` so agents get the pinned compiler even
+without shell activation. Keep the exact Cargo commands under CI Gates for
+verification. Keep each worktree's target private; Forge shares dependencies.
 
 ### With mise
 
@@ -230,8 +232,8 @@ Docs CI additionally runs ESLint + Prettier on the `docs/` directory.
 3. **Implement incrementally**: work through the checklist items. Make every
    task and code change as simple as possible — every change should impact as
    little code as possible.
-4. **Test after every change**: run `cargo test` (or scoped `-p <crate>`) after
-   touching any code.
+4. **Test after every change**: run `mise run test-crate <crate>` or
+   `mise run test:rust` after touching code.
 5. **Explain as you go**: after completing each item, give a high-level
    explanation of what changes you made.
 6. **If blocked**: explain what's blocking and why.

@@ -1,6 +1,7 @@
 actionlint 1.7.7
 celld 0.6.3
 fastly 17.3.0
+forge 0.3.0
 nodejs 26.15.0
 rust 1.100.1
 shellcheck 0.12.0

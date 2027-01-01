@@ -15,7 +15,7 @@ If `CLAUDE.md` is unavailable, these are the minimum rules:
 
 1. Present a plan inline and get approval before coding.
 2. Keep changes minimal — every change should impact as little code as possible.
-3. Run `cargo test` after every code change.
+3. Run `mise run test-crate <crate>` after changes. Use `mise exec -- forge` for local Rust builds, checks and tests; keep the Cargo CI gates below.
 4. Run `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
 5. Run `cargo check --workspace --all-targets --features "fastly cloudflare"`.
 6. Use matchit `{id}` syntax, never legacy `:id`.

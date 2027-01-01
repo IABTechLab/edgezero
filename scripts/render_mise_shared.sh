@@ -61,6 +61,7 @@ render_repo() {
 [tools]
 actionlint = "$(pin actionlint)"
 celld = "$(pin celld)"
+forge = "$(pin forge)"
 shellcheck = "$(pin shellcheck)"
 shfmt = "$(pin shfmt)"
 yq = "$(pin yq)"

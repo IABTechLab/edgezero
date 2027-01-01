@@ -114,6 +114,30 @@ checksum_source = "mise-versions"
 url = "https://github.com/fastly/cli/releases/download/v17.3.0/fastly_v17.3.0_darwin-amd64.tar.gz"
 url_api = "https://api.github.com/repos/fastly/cli/releases/assets/830247910"
 
+[[tools.forge]]
+version = "0.3.0"
+backend = "github:0xtlt/forge"
+specifiers = ["0.3.0"]
+unsupported_platforms = ["macos-x64"]
+
+[tools.forge."platforms.linux-arm64"]
+checksum = "sha256:76e9ace42aec461f8e4ea5b189078f10dde161746b4520e2f121835abbeb47d5"
+url = "https://github.com/0xtlt/forge/releases/download/v0.3.0/forge-v0.3.0-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/0xtlt/forge/releases/assets/970584232"
+provenance = "github-attestations"
+
+[tools.forge."platforms.linux-x64"]
+checksum = "sha256:e2f921c2a88765954240a2792266e385a6cbb1c0570dd123e7ba763e0b007ceb"
+url = "https://github.com/0xtlt/forge/releases/download/v0.3.0/forge-v0.3.0-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/0xtlt/forge/releases/assets/970584360"
+provenance = "github-attestations"
+
+[tools.forge."platforms.macos-arm64"]
+checksum = "sha256:f0a09017ce229f696278d63c19e6d25d1ed1023b75352d53e3baacda987d0e09"
+url = "https://github.com/0xtlt/forge/releases/download/v0.3.0/forge-v0.3.0-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/0xtlt/forge/releases/assets/970584231"
+provenance = "github-attestations"
+
 [[tools.node]]
 version = "26.15.0"
 backend = "core:node"
