@@ -73,7 +73,7 @@ use crate::native_stores::{self, NativeSourcePlan, NativeStoreOverrides, NativeS
 use crate::outbound::AxumOutboundClient;
 use crate::response::EgressConnection;
 use crate::secret_store::EnvSecretStore;
-use crate::service::AxumServiceState;
+use crate::service::{AxumServiceState, OutboundTransport};
 
 /// Local application-owned startup work, borrowing the unshared App and prepared stores.
 pub type LocalStartupFuture<'startup> =
@@ -969,7 +969,10 @@ fn prepare_service(
     let session = NativeSession::new(native.diagnostics, native.request_records)?;
     let mut service = AxumServiceState::with_native_transport(
         app,
-        (transport, native.client_identity_dir),
+        OutboundTransport {
+            client: transport,
+            client_identity_dir: native.client_identity_dir,
+        },
         executor,
         json_body_limit,
         session,
@@ -2830,6 +2833,7 @@ mod tests {
             ("ADAPTER__INGRESS__MAX_CONNECTIONS", "INGRESS"),
             ("ADAPTER__CONFIG_STORE__MAX_FILE_BYTES", "CONFIG_STORE"),
             ("ADAPTER__JSON_BODY_LIMIT_BYTES", "JSON_BODY_LIMIT_BYTES"),
+            ("ADAPTER__CLIENT_IDENTITY_DIR", "CLIENT_IDENTITY_DIR"),
             ("ADAPTER__TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"),
             (
                 "ADAPTER__FORWARDING_HEADER_FAMILY",
