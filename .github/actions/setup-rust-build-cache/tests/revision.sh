@@ -99,10 +99,12 @@ for component in root app target selection; do
     root) ln -s "$outside" "$runner/edgezero-rust-cache" ;;
     app)
       mkdir -p "$runner/edgezero-rust-cache"
-      ln -s "$outside" "$runner/edgezero-rust-cache/example-app" ;;
+      ln -s "$outside" "$runner/edgezero-rust-cache/example-app"
+      ;;
     target | selection)
       mkdir -p "$runner/edgezero-rust-cache/example-app"
-      ln -s "$outside" "$runner/edgezero-rust-cache/example-app/$component" ;;
+      ln -s "$outside" "$runner/edgezero-rust-cache/example-app/$component"
+      ;;
   esac
   reject "symlinked $component" "$runner" true "$revision_a"
   [[ -z "$(ls -A "$outside")" ]] || fail "wrote outside target through $component symlink"

@@ -7,7 +7,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/portable_dependency_checks.sh"
 assert_no_sdk() {
   local graph
   graph="$(cargo tree --offline --locked --edges normal --prefix none "$@")"
-  if grep -Eq '^aws-(config|sdk-[^ ]+) v' <<< "$graph"; then
+  if grep -Eq '^aws-(config|sdk-[^ ]+) v' <<<"$graph"; then
     printf 'AWS SDK leaked into isolated graph: %s\n' "$*" >&2
     exit 1
   fi
@@ -21,11 +21,11 @@ assert_no_native_runtime() {
   if [[ "$scope" == core ]]; then
     forbidden+='|tokio(-[^ ]+)?'
   fi
-  if grep -Eq "^($forbidden) v" <<< "$graph"; then
+  if grep -Eq "^($forbidden) v" <<<"$graph"; then
     printf 'Native runtime/client dependency leaked into core or WASM: %s\n' "$*" >&2
     exit 1
   fi
-  if ! assert_wasm_tokio_features <<< "$graph"; then
+  if ! assert_wasm_tokio_features <<<"$graph"; then
     printf 'Tokio runtime/native-I/O features leaked into WASM: %s\n' "$*" >&2
     exit 1
   fi
@@ -49,11 +49,11 @@ dynamodb_graph="$(cargo tree --offline --locked --edges normal --prefix none -p 
 dynamodb_records_graph="$(cargo tree --offline --locked --edges normal --prefix none -p edgezero-store-aws --no-default-features --features dynamodb-records)"
 secrets_graph="$(cargo tree --offline --locked --edges normal --prefix none -p edgezero-store-aws --no-default-features --features secrets-manager)"
 stores_graph="$(cargo tree --offline --locked --edges normal --prefix none -p edgezero-adapter-axum --no-default-features --features aws-stores)"
-if ! grep -Eq '^aws-sdk-dynamodb v' <<< "$dynamodb_graph" || ! grep -Eq '^aws-sdk-dynamodb v' <<< "$dynamodb_records_graph" || ! grep -Eq '^aws-sdk-secretsmanager v' <<< "$secrets_graph"; then
+if ! grep -Eq '^aws-sdk-dynamodb v' <<<"$dynamodb_graph" || ! grep -Eq '^aws-sdk-dynamodb v' <<<"$dynamodb_records_graph" || ! grep -Eq '^aws-sdk-secretsmanager v' <<<"$secrets_graph"; then
   printf 'Selected AWS service SDK is missing.\n' >&2
   exit 1
 fi
-if grep -Eq '^aws-sdk-secretsmanager v' <<< "$dynamodb_graph" || grep -Eq '^aws-sdk-secretsmanager v' <<< "$dynamodb_records_graph" || grep -Eq '^aws-sdk-dynamodb v' <<< "$secrets_graph" || grep -Eq '^aws-sdk-dynamodb v' <<< "$stores_graph"; then
+if grep -Eq '^aws-sdk-secretsmanager v' <<<"$dynamodb_graph" || grep -Eq '^aws-sdk-secretsmanager v' <<<"$dynamodb_records_graph" || grep -Eq '^aws-sdk-dynamodb v' <<<"$secrets_graph" || grep -Eq '^aws-sdk-dynamodb v' <<<"$stores_graph"; then
   printf 'AWS service SDK leaked into an independently selected provider.\n' >&2
   exit 1
 fi
@@ -62,7 +62,7 @@ provider_features() {
   local package="$1" graph
   shift
   graph="$(cargo tree --offline --locked --edges normal --prefix none --format '{p}|{f}' "$@")" || return
-  awk -F'|' -v package="$package" '$1 ~ ("^" package " v") { sub(/ [(][*][)]$/, "", $2); print $2; exit }' <<< "$graph"
+  awk -F'|' -v package="$package" '$1 ~ ("^" package " v") { sub(/ [(][*][)]$/, "", $2); print $2; exit }' <<<"$graph"
 }
 
 assert_celld_off() {
@@ -83,29 +83,29 @@ aws_raw_features="$(provider_features edgezero-store-aws -p edgezero-adapter-axu
 aws_record_features="$(provider_features edgezero-store-aws -p edgezero-adapter-axum --no-default-features --features aws-dynamodb-records)" || exit 1
 celld_raw_features="$(provider_features edgezero-store-celld -p edgezero-adapter-axum --no-default-features --features celld-kv)" || exit 1
 celld_record_features="$(provider_features edgezero-store-celld -p edgezero-adapter-axum --no-default-features --features celld-records)" || exit 1
-if grep -Eq '(^|,)dynamodb-records(,|$)' <<< "$aws_raw_features" || ! grep -Eq '(^|,)dynamodb-records(,|$)' <<< "$aws_record_features"; then
+if grep -Eq '(^|,)dynamodb-records(,|$)' <<<"$aws_raw_features" || ! grep -Eq '(^|,)dynamodb-records(,|$)' <<<"$aws_record_features"; then
   printf 'Explicit DynamoDB record feature forwarding failed.\n' >&2
   exit 1
 fi
-if grep -Eq '(^|,)records(,|$)' <<< "$celld_raw_features" || ! grep -Eq '(^|,)records(,|$)' <<< "$celld_record_features"; then
+if grep -Eq '(^|,)records(,|$)' <<<"$celld_raw_features" || ! grep -Eq '(^|,)records(,|$)' <<<"$celld_record_features"; then
   printf 'Explicit celld record feature forwarding failed.\n' >&2
   exit 1
 fi
 
 celld_settings="$(cargo tree --offline --locked --edges normal --prefix none -p edgezero-store-celld --no-default-features)"
-if grep -Eq '^(reqwest|tokio|edgezero-core|aws-config|aws-sdk-[^ ]+) v' <<< "$celld_settings"; then
+if grep -Eq '^(reqwest|tokio|edgezero-core|aws-config|aws-sdk-[^ ]+) v' <<<"$celld_settings"; then
   printf 'Runtime/client dependency leaked into settings-only celld.\n' >&2
   exit 1
 fi
 for feature in kv records; do
   assert_no_sdk -p edgezero-store-celld --no-default-features --features "$feature"
   graph="$(cargo tree --offline --locked --edges normal --prefix none -p edgezero-store-celld --no-default-features --features "$feature")"
-  if grep -Eq '^(celld(-[^ ]+)?|v8|worker|worker-build|edgezero-adapter-[^ ]+) v' <<< "$graph"; then
+  if grep -Eq '^(celld(-[^ ]+)?|v8|worker|worker-build|edgezero-adapter-[^ ]+) v' <<<"$graph"; then
     printf 'Server/Worker/adapter dependency leaked into celld provider: %s\n' "$feature" >&2
     exit 1
   fi
   selected="$(provider_features edgezero-store-celld -p edgezero-store-celld --no-default-features --features "$feature")" || exit 1
-  if ! grep -Eq "(^|,)$feature(,|$)" <<< "$selected" || grep -Eq '(^|,)(config|records-v2)(,|$)' <<< "$selected"; then
+  if ! grep -Eq "(^|,)$feature(,|$)" <<<"$selected" || grep -Eq '(^|,)(config|records-v2)(,|$)' <<<"$selected"; then
     printf 'Celld service feature isolation failed: %s: %s\n' "$feature" "$selected" >&2
     exit 1
   fi

@@ -5,33 +5,33 @@ set -euo pipefail
 declared_command="scripts/run_test_nonzero.sh $*"
 selection=
 case "${1:-}" in
-    --ignored|--include-ignored)
-        selection=$1
-        shift
-        ;;
+  --ignored | --include-ignored)
+    selection=$1
+    shift
+    ;;
 esac
 
 if [ "$#" -lt 2 ]; then
-    echo "usage: $0 [--ignored|--include-ignored] <sentinel>|--inventory <environment[,environment]> <command...>" >&2
-    exit 2
+  echo "usage: $0 [--ignored|--include-ignored] <sentinel>|--inventory <environment[,environment]> <command...>" >&2
+  exit 2
 fi
 
 exact=0
 if [ "$1" = --inventory ]; then
-    if [ "$#" -lt 3 ]; then
-        echo "inventory mode needs an environment and command" >&2
-        exit 2
-    fi
-    if [ -z "${EDGEZERO_TEST_HARNESS_BIN:-}" ] || [ ! -x "$EDGEZERO_TEST_HARNESS_BIN" ]; then
-        echo "inventory mode requires an executable EDGEZERO_TEST_HARNESS_BIN; build the native test harness first" >&2
-        exit 2
-    fi
-    sentinels=$("$EDGEZERO_TEST_HARNESS_BIN" acceptance --sentinels "$2" --command "$declared_command")
-    exact=1
-    shift 2
+  if [ "$#" -lt 3 ]; then
+    echo "inventory mode needs an environment and command" >&2
+    exit 2
+  fi
+  if [ -z "${EDGEZERO_TEST_HARNESS_BIN:-}" ] || [ ! -x "$EDGEZERO_TEST_HARNESS_BIN" ]; then
+    echo "inventory mode requires an executable EDGEZERO_TEST_HARNESS_BIN; build the native test harness first" >&2
+    exit 2
+  fi
+  sentinels=$("$EDGEZERO_TEST_HARNESS_BIN" acceptance --sentinels "$2" --command "$declared_command")
+  exact=1
+  shift 2
 else
-    sentinels=$1
-    shift
+  sentinels=$1
+  shift
 fi
 if ! REQUIRED_TEST_SENTINELS="$sentinels" awk '
     BEGIN {
@@ -43,16 +43,16 @@ if ! REQUIRED_TEST_SENTINELS="$sentinels" awk '
         exit 0
     }
 '; then
-    echo "required sentinel names must be nonempty" >&2
-    exit 2
+  echo "required sentinel names must be nonempty" >&2
+  exit 2
 fi
 output=$(mktemp "${TMPDIR:-/tmp}/edgezero-tests.XXXXXX")
 trap 'rm -f "$output"' EXIT HUP INT TERM
 
 if [ -n "$selection" ]; then
-    "$@" -- "$selection" --list >"$output"
+  "$@" -- "$selection" --list >"$output"
 else
-    "$@" -- --list >"$output"
+  "$@" -- --list >"$output"
 fi
 
 REQUIRED_TEST_SENTINELS="$sentinels" awk -v exact="$exact" '
@@ -84,7 +84,7 @@ REQUIRED_TEST_SENTINELS="$sentinels" awk -v exact="$exact" '
 ' "$output"
 
 if [ -n "$selection" ]; then
-    set -- "$@" -- "$selection"
+  set -- "$@" -- "$selection"
 fi
 
 set +e
@@ -92,10 +92,10 @@ set +e
 statuses=("${PIPESTATUS[@]}")
 set -e
 if [ "${statuses[0]}" -ne 0 ]; then
-    exit "${statuses[0]}"
+  exit "${statuses[0]}"
 fi
 if [ "${statuses[1]}" -ne 0 ]; then
-    exit "${statuses[1]}"
+  exit "${statuses[1]}"
 fi
 
 REQUIRED_TEST_SENTINELS="$sentinels" awk -v exact="$exact" '

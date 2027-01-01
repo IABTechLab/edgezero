@@ -1,0 +1,10 @@
+# Root Prettier run (mise run fmt:js). The docs site has its own
+# docs/.prettierignore and is formatted by `mise run fmt:docs`.
+docs/
+target/
+node_modules/
+# Generated or byte-sensitive inputs.
+CHANGELOG.md
+**/fixtures/**
+**/testdata/**
+*.hbs

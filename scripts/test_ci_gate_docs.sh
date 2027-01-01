@@ -15,11 +15,11 @@ reset_fixture() {
     '# Conventions' '1. `outside-before`' '## CI Gates' \
     '1. `cargo fmt --all -- --check`' '2. `cargo test --workspace --all-targets`' \
     '## Commands' '1. `outside-after`' \
-    '| `/check-ci` | Run all 2 CI gate checks locally |' > "$WORK_DIR/repo/CLAUDE.md"
+    '| `/check-ci` | Run all 2 CI gate checks locally |' >"$WORK_DIR/repo/CLAUDE.md"
   printf '%s\n' \
     'Run the commands below sequentially.' \
     '1. `cargo fmt --all -- --check`' '2. `cargo test --workspace --all-targets`' \
-    > "$WORK_DIR/repo/.claude/commands/check-ci.md"
+    >"$WORK_DIR/repo/.claude/commands/check-ci.md"
 }
 
 replace() {
@@ -29,14 +29,14 @@ replace() {
     { position = index($0, old) }
     position { $0 = substr($0, 1, position - 1) new substr($0, position + length(old)) }
     { print }
-  ' "$WORK_DIR/repo/$file" > "$WORK_DIR/changed"
+  ' "$WORK_DIR/repo/$file" >"$WORK_DIR/changed"
   mv "$WORK_DIR/changed" "$WORK_DIR/repo/$file"
 }
 
 check_case() {
   local name="$1" expected="$2" diagnostic="$3" status=0
   # Deliberately invoke from outside the fixture repository.
-  (cd "$WORK_DIR" && bash repo/scripts/check_ci_gate_docs.sh) > "$WORK_DIR/output" 2>&1 || status=$?
+  (cd "$WORK_DIR" && bash repo/scripts/check_ci_gate_docs.sh) >"$WORK_DIR/output" 2>&1 || status=$?
   if [[ "$status" != "$expected" ]] || ! grep -Fq -- "$diagnostic" "$WORK_DIR/output"; then
     printf 'FAIL %s: expected exit %s and diagnostic %s, got exit %s\n' "$name" "$expected" "$diagnostic" "$status" >&2
     head -40 "$WORK_DIR/output" >&2
@@ -74,11 +74,11 @@ replace CLAUDE.md '2. `cargo test --workspace --all-targets`' ''
 check_case 'empty CI Gates section' 1 'no commands found'
 
 reset_fixture
-printf 'Run checks.\n' > "$WORK_DIR/repo/.claude/commands/check-ci.md"
+printf 'Run checks.\n' >"$WORK_DIR/repo/.claude/commands/check-ci.md"
 check_case 'empty local command list' 1 'ordered gate commands differ'
 
 reset_fixture
-printf '3. `cargo check --workspace`\n' >> "$WORK_DIR/repo/.claude/commands/check-ci.md"
+printf '3. `cargo check --workspace`\n' >>"$WORK_DIR/repo/.claude/commands/check-ci.md"
 check_case 'extra local gate' 1 'ordered gate commands differ'
 replace CLAUDE.md '## Commands' $'3. `cargo check --workspace`\n## Commands'
 check_case 'new matching gate with stale displayed count' 1 'Run all 3 CI gate checks locally'
@@ -92,3 +92,9 @@ check_case 'missing command table row' 1 'CLAUDE.md /check-ci row must say'
 reset_fixture
 replace CLAUDE.md '## Commands' '## CI Gates follow-up'
 check_case 'section stops at next level-two heading' 0 '2 gate commands agree'
+
+reset_fixture
+printf '%s\n' 'run = "cargo fmt --all -- --check"' >"$WORK_DIR/repo/mise.toml"
+check_case 'mise.toml missing a documented gate' 1 'mise.toml has no task running: cargo test --workspace --all-targets'
+printf '%s\n' 'run = "cargo test --workspace --all-targets"' >>"$WORK_DIR/repo/mise.toml"
+check_case 'mise.toml covering every documented gate' 0 '2 gate commands agree'

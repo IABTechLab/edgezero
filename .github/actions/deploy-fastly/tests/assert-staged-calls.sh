@@ -31,7 +31,7 @@ main() {
       {alias:"cache", resource:"KVSTAGE", type:"kv-store"},
       {alias:"credentials", resource:"SECRETSTAGE", type:"secret-store"}
     ] | sort_by(.type, .alias))
-  ' <"$FAKE_LINK_DIR/version-42.tsv" | grep -qx true || fail "staging links do not expose staging resources under logical aliases"
+  ' <"$FAKE_LINK_DIR/version-42.tsv" | grep -x true >/dev/null || fail "staging links do not expose staging resources under logical aliases"
 
   local expected mutations
   expected=$(cat <<'MUTATIONS'
@@ -42,9 +42,12 @@ fastly service resource-link create --service-id=dummyservice --version=42 --res
 fastly service resource-link create --service-id=dummyservice --version=42 --resource-id=KVSTAGE --name=cache
 fastly service resource-link create --service-id=dummyservice --version=42 --resource-id=SECRETSTAGE --name=credentials
 MUTATIONS
-)
+  )
   mutations=$(grep -E '^fastly service resource-link (create|delete) ' "$log" || true)
-  [[ "$mutations" == "$expected" ]] || { printf 'expected resource mutations:\n%s\nactual resource mutations:\n%s\n' "$expected" "${mutations:-<none>}" >&2; fail "staging reconciliation differed"; }
+  [[ "$mutations" == "$expected" ]] || {
+    printf 'expected resource mutations:\n%s\nactual resource mutations:\n%s\n' "$expected" "${mutations:-<none>}" >&2
+    fail "staging reconciliation differed"
+  }
   grep -q '^fastly service version stage --service-id=dummyservice --version=42$' "$log" || fail "version 42 was not staged"
 
   local last_create final_links package_line configuration_line stage_line

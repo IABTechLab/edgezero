@@ -15,7 +15,7 @@ command -v rustup >/dev/null 2>&1 || {
 }
 
 for target in wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2; do
-  if ! rustup target list --installed | grep -Fxq "$target"; then
+  if ! rustup target list --installed | grep -Fx "$target" >/dev/null; then
     echo "$target target is not installed. Run 'rustup target add $target' before re-running this script." >&2
     exit 1
   fi

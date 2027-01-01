@@ -40,7 +40,7 @@ static SPIN_ADAPTER: SpinCliAdapter = SpinCliAdapter;
 
 static SPIN_BLUEPRINT: AdapterBlueprint = AdapterBlueprint {
     local_ignore_patterns: &["spin.toml", "runtime-config.toml", ".spin/"],
-    tool_pins: &["spin 4.3.1"],
+    tool_pins: &["spin"],
     install_notes: &[
         "Spin is not asdf-managed in this scaffold; install via",
         "https://spinframework.dev/install",

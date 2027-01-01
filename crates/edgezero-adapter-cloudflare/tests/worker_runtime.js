@@ -1,6 +1,8 @@
 // Guest-only fixture; this is not evidence of Workers host behavior.
 if (globalThis.FixedLengthStream === undefined) {
-  globalThis.FixedLengthStream = class FixedLengthStream extends TransformStream {
+  globalThis.FixedLengthStream = class FixedLengthStream extends (
+    TransformStream
+  ) {
     constructor(length) {
       if (typeof length !== 'bigint' && !Number.isSafeInteger(length)) {
         throw new RangeError('invalid stream length')
@@ -20,7 +22,8 @@ if (globalThis.FixedLengthStream === undefined) {
           controller.enqueue(chunk)
         },
         flush() {
-          if (received !== expected) throw new TypeError('stream length mismatch')
+          if (received !== expected)
+            throw new TypeError('stream length mismatch')
         },
       })
     }

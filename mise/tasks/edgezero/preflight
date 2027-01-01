@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Checks before a deploy: config, link state, config diff, target"
+#USAGE arg "<adapter>" help="An adapter declared in edgezero.toml"
+#USAGE flag "--yes" help="Skip the config-change confirmation"
+#USAGE flag "--allow-linked" help="Allow while edgezero:link is active"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+adapter="$usage_adapter"
+
+# Not a dependency, which would not get --allow-linked.
+check=(mise run edgezero:check)
+if [[ "${usage_allow_linked:-false}" == true ]]; then
+  check+=(--allow-linked)
+elif linked; then
+  die "edgezero:link is active; run edgezero:unlink, or pass --allow-linked"
+fi
+"${check[@]}"
+target="$(adapter_line "$adapter")"
+
+if [[ "$EDGEZERO__TASKS__APP_CLI" == "$EDGEZERO__TASKS__CLI" ]]; then
+  echo "edgezero: config diff skipped; set EDGEZERO__TASKS__APP_CLI to your app's CLI to enable it" >&2
+else
+  # The exit code decides, never the output, which contains config values:
+  # 0 no changes, 1 changes, anything else could not compare.
+  status=0
+  diff_out="$("$EDGEZERO__TASKS__APP_CLI" config diff --manifest "$EDGEZERO_MANIFEST" \
+    --adapter "$adapter" --exit-code 2>&1)" || status=$?
+  [[ $status -le 1 ]] || die "config diff failed: $diff_out"
+  if [[ $status -eq 1 ]]; then
+    printf '%s\n' "$diff_out"
+    if [[ "${usage_yes:-false}" == true ]]; then
+      :
+    elif [[ "${CI:-}" == true ]]; then
+      [[ "${EDGEZERO__TASKS__DEPLOY_APPROVED:-}" == 1 ]] ||
+        die "config changes need EDGEZERO__TASKS__DEPLOY_APPROVED=1 in CI"
+    else
+      read -r -p "Deploy with these config changes? [y/N] " answer || true
+      [[ "$answer" == [yY]* ]] || die "deploy cancelled"
+    fi
+  fi
+fi
+
+manifest="${target#*$'\t'}"
+printf 'edgezero: deploying adapter %s from %s\n' "$adapter" "${manifest:-$EDGEZERO_MANIFEST}"
+if [[ -n "$manifest" && -f "$manifest" ]]; then
+  # The identity keys of fastly.toml, wrangler.toml and spin.toml.
+  awk '
+    BEGIN { inside = 1 }
+    /^[[:space:]]*\[/ { inside = ($1 == "[application]"); next }
+    inside && /^[[:space:]]*(name|service_id|account_id)[[:space:]]*=/ { print "  " $0 }
+  ' "$manifest"
+fi

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Undo edgezero:link"
+#USAGE flag "--force" help="Restore even when files changed since linking"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+args=(tools unlink)
+[[ "${usage_force:-false}" == true ]] && args+=(--force)
+"$EDGEZERO__TASKS__CLI" "${args[@]}"
+# Re-resolves the dependencies whose source changed, and only those.
+cargo update --workspace
+mise install
+git status --short

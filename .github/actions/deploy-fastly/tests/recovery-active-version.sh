@@ -26,8 +26,8 @@ tar -xOf "$archive" cli/app-cli.tar >"$work/app-cli.tar"
 cli_output="$work/cli-output"
 : >"$cli_output"
 GITHUB_OUTPUT="$cli_output" \
-EDGEZERO__APP__CLI__ARCHIVE="$work/app-cli.tar" \
-EDGEZERO__ACTION__TOOL_ROOT="$work/tools" \
+  EDGEZERO__APP__CLI__ARCHIVE="$work/app-cli.tar" \
+  EDGEZERO__ACTION__TOOL_ROOT="$work/tools" \
   "$SCRIPT_DIR/../../deploy-core/scripts/download-app-cli.sh"
 bin=$(awk -F= '$1 == "app-cli-path" { print substr($0, index($0, "=") + 1); found=1; exit } END { if (!found) exit 1 }' "$cli_output") ||
   fail "application CLI extraction did not publish app-cli-path"

@@ -43,7 +43,7 @@ stock_valid() {
 
 case "${1:-}" in
   keys)
-    printf 'version=%s\nstock-key=%s\nrepair-key=%s\n' "$version" "$stock_key" "$repair_key" >> "${GITHUB_OUTPUT:?}"
+    printf 'version=%s\nstock-key=%s\nrepair-key=%s\n' "$version" "$stock_key" "$repair_key" >>"${GITHUB_OUTPUT:?}"
     ;;
   stock)
     if ! stock_valid; then
@@ -51,11 +51,11 @@ case "${1:-}" in
       rm -f "$stock_dir/inputs.sha256" "$stock_dir/executable.sha256"
       cargo install viceroy --version "=$version" --locked --root "$stock_dir" --force
       test "$("$stock" --version)" = "viceroy $version"
-      sha256 "$stock" > "$stock_dir/executable.sha256"
-      printf '%s\n' "$stock_key" > "$stock_dir/inputs.sha256"
+      sha256 "$stock" >"$stock_dir/executable.sha256"
+      printf '%s\n' "$stock_key" >"$stock_dir/inputs.sha256"
     fi
     stock_valid
-    printf '%s\n' "$stock_dir/bin" >> "${GITHUB_PATH:?}"
+    printf '%s\n' "$stock_dir/bin" >>"${GITHUB_PATH:?}"
     ;;
   repair)
     stock_valid
@@ -94,7 +94,7 @@ case "${1:-}" in
       rustc --version
       sha256sum "$source/Cargo.lock" "$patch" "$source/src/body.rs" "$executable"
     } | tee "$evidence/build-identity.txt"
-    printf 'executable=%s\n' "$executable" >> "${GITHUB_OUTPUT:?}"
+    printf 'executable=%s\n' "$executable" >>"${GITHUB_OUTPUT:?}"
     ;;
   *)
     echo "usage: $0 keys|stock|repair" >&2

@@ -51,7 +51,7 @@ require_cmd() {
 
 require_yq_v4() {
   require_cmd yq
-  yq --version 2>&1 | grep -qE 'mikefarah/yq.*version v?4\.' ||
+  yq --version 2>&1 | grep -E 'mikefarah/yq.*version v?4\.' >/dev/null ||
     fail "Mike Farah yq v4 is required"
 }
 

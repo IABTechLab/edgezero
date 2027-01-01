@@ -27,7 +27,7 @@ REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd)
 # Require mikefarah yq v4: its expression syntax below is version-specific, and the
 # alternative (kislyuk's python yq) is a different tool. Fail closed if it is absent
 # so a gate that silently checked nothing can never pass.
-if ! command -v yq >/dev/null 2>&1 || ! yq --version 2>&1 | grep -qE 'mikefarah/yq.*version v?4\.'; then
+if ! command -v yq >/dev/null 2>&1 || ! yq --version 2>&1 | grep -E 'mikefarah/yq.*version v?4\.' >/dev/null; then
   echo "::error::check-action-pins.sh requires mikefarah yq v4 for structural YAML parsing" >&2
   exit 2
 fi

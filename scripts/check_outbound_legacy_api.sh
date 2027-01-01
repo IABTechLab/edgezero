@@ -1118,7 +1118,7 @@ assert_active_surface_fixture_rejected() {
 
   for active in "${active_surfaces[@]}"; do
     if [ "$active" = "$path" ]; then
-      if printf '%s\n' "$source" | grep -Eq "$pattern"; then
+      if printf '%s\n' "$source" | grep -E "$pattern" >/dev/null; then
         return 0
       fi
       printf 'legacy checker did not reject the %s fixture\n' "$path" >&2

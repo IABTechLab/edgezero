@@ -119,8 +119,8 @@ JSON
   tar -xOzf "$packaged_archive" release.json | jq -e \
     '.adapter == "synthetic" and .lifecycle_protocol == 7
       and .manifests.adapter.path == "adapters/synthetic.toml"' >/dev/null
-  tar -tzf "$packaged_archive" | grep -qx 'adapters/synthetic.toml'
-  if tar -tzf "$packaged_archive" | grep -qx 'adapters/unselected.toml'; then
+  tar -tzf "$packaged_archive" | grep -x 'adapters/synthetic.toml' >/dev/null
+  if tar -tzf "$packaged_archive" | grep -x 'adapters/unselected.toml' >/dev/null; then
     fail "provider-neutral packager included an unselected adapter manifest"
   fi
 fi

@@ -45,7 +45,7 @@ main() {
       {alias:"cache", resource:"KVPROD", type:"kv-store"},
       {alias:"credentials", resource:"SECRETPROD", type:"secret-store"}
     ] | sort_by(.type, .alias))
-  ' <"$FAKE_LINK_DIR/version-42.tsv" | grep -qx true || fail "production links do not expose the selected resources under logical aliases"
+  ' <"$FAKE_LINK_DIR/version-42.tsv" | grep -x true >/dev/null || fail "production links do not expose the selected resources under logical aliases"
 
   local mutations
   mutations=$(grep -E '^fastly service resource-link (create|delete) ' "$log" || true)

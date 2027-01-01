@@ -85,7 +85,7 @@ case "$ADAPTER" in
     (cd "$DEMO_DIR" && fastly compute serve -C crates/app-demo-adapter-fastly 2>&1) &
     SERVER_PID=$!
     ;;
-  cloudflare|cf)
+  cloudflare | cf)
     PORT=8787
     command -v wrangler >/dev/null 2>&1 || {
       echo "wrangler is required. Install with 'npm i -g wrangler'" >&2
@@ -108,7 +108,7 @@ case "$ADAPTER" in
     # `cache`) and Spin's runtime only auto-provides the `default`
     # label. Without the flag, `spin up` aborts with `unknown
     # key_value_stores label <name>` before the server is ready.
-    (cd "$DEMO_DIR/crates/app-demo-adapter-spin" && \
+    (cd "$DEMO_DIR/crates/app-demo-adapter-spin" &&
       spin up --listen "127.0.0.1:$PORT" \
         --runtime-config-file runtime-config.toml 2>&1) &
     SERVER_PID=$!
@@ -128,7 +128,9 @@ echo "==> Waiting for server at $BASE ..."
 MAX_WAIT=60
 WAITED=0
 until curl -s -o /dev/null "$BASE/" 2>/dev/null; do
-  kill -0 "$SERVER_PID" 2>/dev/null || { echo "Server process exited early" >&2; exit 1; }
+  kill -0 "$SERVER_PID" 2>/dev/null || {
+    echo "Server process exited early" >&2; exit 1
+  }
   sleep 1
   WAITED=$((WAITED + 1))
   if [ "$WAITED" -ge "$MAX_WAIT" ]; then

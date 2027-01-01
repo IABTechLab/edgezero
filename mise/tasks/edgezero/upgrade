@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # usage_* variables come from the #USAGE spec below
+#MISE description="Move the app to a newer EdgeZero tag (tools and CLI follow)"
+#USAGE arg "[tag]" help="Target tag (default: the highest SemVer tag)"
+#USAGE flag "--pre" help="Consider pre-release tags"
+#USAGE flag "--dry-run" help="Show the target and the Cargo.toml edits only"
+set -euo pipefail
+# shellcheck source=../edgezero-lib.sh
+source "$(dirname "$0")/../edgezero-lib.sh"
+[[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "commit or stash your changes first"
+
+args=(tools upgrade)
+[[ -n "${usage_tag:-}" ]] && args+=("$usage_tag")
+[[ "${usage_pre:-false}" == true ]] && args+=(--pre)
+[[ "${usage_dry_run:-false}" == true ]] && args+=(--dry-run)
+before="$(cat Cargo.toml)"
+"$EDGEZERO__TASKS__CLI" "${args[@]}"
+# A dry run, or the app is already at the target.
+[[ "$(cat Cargo.toml)" != "$before" ]] || exit 0
+
+# Re-resolves the dependencies whose source changed, and only those.
+cargo update --workspace
+mise install
+# This task's PATH still has the previous CLI; mise exec finds the new one.
+mise exec -- "$EDGEZERO__TASKS__CLI" tools sync
+mise run edgezero:check
+git status --short

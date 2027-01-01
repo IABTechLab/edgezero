@@ -22,14 +22,14 @@ VIOLATIONS=0
 #   config_store_default()?.get(
 # ------------------------------------------------------------------
 while IFS= read -r hit; do
-    printf '%s: violation: legacy per-leaf config read — use AppConfig<C> extractor instead\n' "${hit}"
-    VIOLATIONS=$((VIOLATIONS + 1))
+  printf '%s: violation: legacy per-leaf config read — use AppConfig<C> extractor instead\n' "${hit}"
+  VIOLATIONS=$((VIOLATIONS + 1))
 done < <(
-    grep -rn --include="*.rs" --include="*.rs.hbs" \
-        'config_store_default()?\s*\.\s*get(' \
-        "${REPO_ROOT}/crates" \
-        "${REPO_ROOT}/examples" \
-        2>/dev/null || true
+  grep -rn --include="*.rs" --include="*.rs.hbs" \
+    'config_store_default()?\s*\.\s*get(' \
+    "${REPO_ROOT}/crates" \
+    "${REPO_ROOT}/examples" \
+    2>/dev/null || true
 )
 
 # ------------------------------------------------------------------
@@ -37,14 +37,14 @@ done < <(
 #   secret_store.require_str(&cfg.
 # ------------------------------------------------------------------
 while IFS= read -r hit; do
-    printf '%s: violation: legacy per-leaf secret read — use AppConfig<C> extractor instead\n' "${hit}"
-    VIOLATIONS=$((VIOLATIONS + 1))
+  printf '%s: violation: legacy per-leaf secret read — use AppConfig<C> extractor instead\n' "${hit}"
+  VIOLATIONS=$((VIOLATIONS + 1))
 done < <(
-    grep -rn --include="*.rs" --include="*.rs.hbs" \
-        'secret_store\.require_str(&cfg\.' \
-        "${REPO_ROOT}/crates" \
-        "${REPO_ROOT}/examples" \
-        2>/dev/null || true
+  grep -rn --include="*.rs" --include="*.rs.hbs" \
+    'secret_store\.require_str(&cfg\.' \
+    "${REPO_ROOT}/crates" \
+    "${REPO_ROOT}/examples" \
+    2>/dev/null || true
 )
 
 # ------------------------------------------------------------------
@@ -57,36 +57,36 @@ done < <(
 # the grep here is the cheap pre-filter for everyone else.
 # ------------------------------------------------------------------
 while IFS= read -r hit; do
-    printf '%s: violation: nested AppConfig extractor — AppConfig<AppConfig<…>> is illegal per spec 3.3\n' "${hit}"
-    VIOLATIONS=$((VIOLATIONS + 1))
+  printf '%s: violation: nested AppConfig extractor — AppConfig<AppConfig<…>> is illegal per spec 3.3\n' "${hit}"
+  VIOLATIONS=$((VIOLATIONS + 1))
 done < <(
-    grep -rn --include="*.rs" --include="*.rs.hbs" \
-        --exclude-dir=target \
-        --exclude="check_no_nested_app_config.rs" \
-        'AppConfig<[^>]*AppConfig<' \
-        "${REPO_ROOT}/crates" \
-        "${REPO_ROOT}/examples" \
-        2>/dev/null || true
+  grep -rn --include="*.rs" --include="*.rs.hbs" \
+    --exclude-dir=target \
+    --exclude="check_no_nested_app_config.rs" \
+    'AppConfig<[^>]*AppConfig<' \
+    "${REPO_ROOT}/crates" \
+    "${REPO_ROOT}/examples" \
+    2>/dev/null || true
 )
 
 # ------------------------------------------------------------------
 # Pattern 4: superseded serde extraction constructor
 # ------------------------------------------------------------------
 while IFS= read -r hit; do
-    printf '%s: violation: superseded config serde constructor — use store_deserialization_from_serde\n' "${hit}"
-    VIOLATIONS=$((VIOLATIONS + 1))
+  printf '%s: violation: superseded config serde constructor — use store_deserialization_from_serde\n' "${hit}"
+  VIOLATIONS=$((VIOLATIONS + 1))
 done < <(
-    grep -rn --include="*.rs" \
-        --exclude-dir=target \
-        'config_out_of_date_from_serde' \
-        "${REPO_ROOT}/crates" \
-        "${REPO_ROOT}/examples" \
-        2>/dev/null || true
+  grep -rn --include="*.rs" \
+    --exclude-dir=target \
+    'config_out_of_date_from_serde' \
+    "${REPO_ROOT}/crates" \
+    "${REPO_ROOT}/examples" \
+    2>/dev/null || true
 )
 
 if [ "${VIOLATIONS}" -gt 0 ]; then
-    printf '\n%d violation(s) found. Migrate to the AppConfig<C> blob-model extractor.\n' "${VIOLATIONS}" >&2
-    exit 1
+  printf '\n%d violation(s) found. Migrate to the AppConfig<C> blob-model extractor.\n' "${VIOLATIONS}" >&2
+  exit 1
 fi
 
 printf 'check_no_legacy_typed_reads: OK\n'
