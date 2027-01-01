@@ -4492,6 +4492,45 @@ mod integration_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn server_answers_head_on_get_route_without_body() {
+        async fn handler(ctx: RequestContext) -> Result<Response, EdgeError> {
+            Ok(response_builder()
+                .header("x-request-method", ctx.method().as_str())
+                .body(Body::from("get body"))
+                .expect("response"))
+        }
+
+        let router = RouterService::builder().get("/page", handler).build();
+        let server = start_test_server(router).await;
+
+        let addr: SocketAddr = server
+            .base_url
+            .strip_prefix("http://")
+            .expect("should have HTTP binding")
+            .parse()
+            .expect("should parse listener address");
+        // Read the raw socket: HTTP clients report an empty HEAD body whatever the server sends.
+        let response = spawn_blocking(move || {
+            raw_ingress_response(
+                addr,
+                b"HEAD /page HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            )
+        })
+        .await
+        .expect("should join socket probe");
+
+        let wire = String::from_utf8(response).expect("should be UTF-8");
+        let (head, body) = wire
+            .split_once("\r\n\r\n")
+            .expect("should terminate the response head");
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(head.contains("\r\nx-request-method: HEAD"), "{head}");
+        assert_eq!(body, "", "should send no bytes after the response head");
+
+        server.handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn server_forwards_headers() {
         async fn handler(ctx: RequestContext) -> Result<String, EdgeError> {
             let value = ctx
