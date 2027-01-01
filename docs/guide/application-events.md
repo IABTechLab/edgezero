@@ -70,8 +70,11 @@ configuration, not an empty list.
   and key. Select the service with `FASTLY_SERVICE_ID` or the adapter manifest.
   The check calls the Fastly API with `FASTLY_API_TOKEN` and reads both
   variables from the process environment; a Fastly CLI profile alone is not
-  enough. `--staging` does not select a different store. A dry run does not
-  verify endpoints.
+  enough. The `config-push-fastly` action ignores inherited values; set its
+  [`fastly-api-token` and `fastly-service-id` inputs](./deploy-github-actions.md#config-push)
+  instead.
+  `--staging` does not select a different store. A dry run does not verify
+  endpoints.
 - Managed deploy checks the actual draft and its linked document. A deploy that
   is not adapter-managed refuses the projection instead of skipping the check.
   Rollback checks the version that would serve, not the CLI's local file. A

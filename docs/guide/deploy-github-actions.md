@@ -107,8 +107,9 @@ token must have Actions read access there. The built-in workflow token works
 only when the artifact was produced in the deployer repository.
 
 `FASTLY_SERVICE_ID` must contain ASCII letters and digits only. The shared
-validation used by deploy, healthcheck, and rollback rejects whitespace,
-punctuation, shell syntax, and empty IDs before provider mutation.
+validation used by deploy, config push, healthcheck, and rollback rejects
+whitespace, punctuation, and shell syntax before provider mutation. An empty ID
+also fails, except in config push, where it counts as omitted.
 
 The deployment output includes:
 
@@ -272,8 +273,9 @@ config source:
 
 For Fastly event destinations, pass the same `fastly-service-id` as deploy.
 A release shared across services should omit `service_id` from `fastly.toml`:
-the CLI rejects conflicting IDs. If the input is omitted, the CLI can use
-the manifest ID but never inherits a service ID from the runner.
+when event destinations are active, the CLI rejects conflicting IDs. If the
+input is omitted or empty, the CLI can use the manifest ID but never inherits a
+service ID from the runner.
 
 `app-config` and `app-config-inline` are mutually exclusive. With
 `deploy-to: staging`, Fastly still writes `<logical-id>` to the physical store
@@ -309,7 +311,7 @@ stores when compatibility cannot be guaranteed.
 | `app-release-archive`      | Yes      | —            | The same pinned release archive.                                      |
 | `app-release-sha256`       | Yes      | —            | Expected archive SHA-256.                                             |
 | `expected-source-revision` | Yes      | —            | Source revision selected by the deployer.                             |
-| `fastly-api-token`         | Yes      | —            | Token for the Config Store write.                                     |
+| `fastly-api-token`         | Yes      | —            | Token for the Config Store write and event verification reads.        |
 | `fastly-service-id`        | No       | empty        | Service to verify when config enables Fastly event destinations.      |
 | `working-directory`        | No       | `.`          | Publisher-owned typed-config directory.                               |
 | `app-config`               | No\*     | empty        | Typed config file under `working-directory`.                          |

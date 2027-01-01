@@ -15,7 +15,7 @@ inputs:
     description: Fastly API token, scoped only to provider operations.
     required: true
   fastly-service-id:
-    description: Fastly service ID for event endpoint verification. If set, it must agree with any ID in the release manifest.
+    description: Fastly service ID for event endpoint verification. When event destinations are active, it must agree with any ID in the release manifest.
     required: false
     default: ""
   working-directory:
