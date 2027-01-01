@@ -681,13 +681,15 @@ test_wrapper_validate() {
     env EDGEZERO__APP__RELEASE__ARCHIVE_PRESENT="${A:-true}" \
       EDGEZERO__APP__RELEASE__SHA256_PRESENT="${H:-true}" \
       EDGEZERO__FASTLY__API_TOKEN_PRESENT="${T:-true}" \
+      EDGEZERO__FASTLY__SERVICE_ID="${S:-}" \
       EDGEZERO__DEPLOY__TO="${D:-production}" \
       EDGEZERO__CONFIG_PUSH__APP_CONFIG_PRESENT="${C:-true}" \
       EDGEZERO__CONFIG_PUSH__APP_CONFIG_INLINE_PRESENT="${I:-false}" \
       EDGEZERO__CONFIG_PUSH__KEY="${K:-}" bash "$cpf"
   }
   assert_succeeds "config-push: production passes" run_cpf
-  D=staging assert_succeeds "config-push: staging passes" run_cpf
+  S=Svc123 D=staging assert_succeeds "config-push: staging with service ID passes" run_cpf
+  S=bad-id assert_fails "config-push: malformed service ID is rejected" run_cpf
   D=Staging assert_fails "config-push: a deploy-to typo is rejected (no silent prod)" run_cpf
   A=false assert_fails "config-push: missing release archive is rejected" run_cpf
   H=false assert_fails "config-push: missing release digest is rejected" run_cpf
@@ -1446,6 +1448,7 @@ run_config_push_argv() {
   cat >"$dir/bin/fake-cli" <<'CLI'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$FAKE_ARGV_OUT"
+printf '%s' "${FASTLY_SERVICE_ID-unset}" >"$FAKE_ARGV_OUT.service-id"
 # Capture the --app-config file's content while it still exists (the wrapper
 # removes an inline temp file on exit), so a test can verify what was pushed.
 prev=""
@@ -1485,6 +1488,7 @@ CLI
     EDGEZERO__FASTLY__API_TOKEN=tok \
     GITHUB_WORKSPACE="$dir" \
     EDGEZERO__PROJECT__WORKING_DIRECTORY=app \
+    FASTLY_SERVICE_ID=Inherited123 EDGEZERO__FASTLY__SERVICE_ID="${CP_SERVICE_ID:-}" \
     EDGEZERO__DEPLOY__TO="${CP_DEPLOY_TO:-production}" \
     EDGEZERO__CONFIG_PUSH__STORE="${CP_STORE:-}" \
     EDGEZERO__CONFIG_PUSH__KEY="${CP_KEY:-}" \
@@ -1514,6 +1518,8 @@ test_config_push_argv() {
   # Production: the base subcommand, non-interactive flags, and NO --staging.
   local prod
   prod=$(run_config_push_argv)
+  assert_equals "omitted ID does not inherit the runner service" unset \
+    "$(cat "$WORK_DIR/config-push/argv.txt.service-id")"
   assert_equals "production drives 'config push --adapter fastly'" \
     $'config\npush\n--adapter\nfastly' "$(printf '%s\n' "$prod" | head -4)"
   # shellcheck disable=SC2016 # awk program, not a shell interpolation
@@ -1525,7 +1531,9 @@ test_config_push_argv() {
 
   # Staging changes the publication target, not the config entry key.
   local staged
-  staged=$(CP_DEPLOY_TO=staging run_config_push_argv)
+  staged=$(CP_DEPLOY_TO=staging CP_SERVICE_ID=Svc123 run_config_push_argv)
+  assert_equals "config push forwards the explicit service to the CLI" Svc123 \
+    "$(cat "$WORK_DIR/config-push/argv.txt.service-id")"
   assert_succeeds "staging appends --staging" grep -qx -- '--staging' <<<"$staged"
   assert_succeeds "staging reports the same logical key" \
     grep -qx 'pushed-key=app_config' "$WORK_DIR/config-push/ghout"
@@ -2177,6 +2185,7 @@ in app-release-sha256 true none
 in deploy-to false production
 in expected-source-revision true none
 in fastly-api-token true none
+in fastly-service-id false ""
 in key false ""
 in no-env false "false"
 in store false ""
@@ -2303,6 +2312,10 @@ test_fastly_release_action_wiring() {
   assert_succeeds "config push pins the bundled application manifest" \
     grep -q 'EDGEZERO__CONFIG_PUSH__MANIFEST:.*steps.release.outputs' \
     "$ACTIONS_DIR/config-push-fastly/action.yml"
+  assert_equals "only validation and config push receive the service input" \
+    $'Validate inputs\nConfig push' \
+    "$(yq -r ".runs.steps[] | select(.env.EDGEZERO__FASTLY__SERVICE_ID == \"\${{ inputs['fastly-service-id'] }}\") | .name" \
+      "$ACTIONS_DIR/config-push-fastly/action.yml")"
   assert_fails "deploy exposes no build controls" \
     grep -Eq '^  (working-directory|manifest|rust-toolchain|build-mode|build-args|cache):' \
     "$ACTIONS_DIR/deploy-fastly/action.yml"

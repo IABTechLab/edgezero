@@ -14,6 +14,10 @@ inputs:
   fastly-api-token:
     description: Fastly API token, scoped only to provider operations.
     required: true
+  fastly-service-id:
+    description: Fastly service ID for event endpoint verification. When event destinations are active, it must agree with any ID in the release manifest.
+    required: false
+    default: ""
   working-directory:
     description: Directory relative to github.workspace containing a publisher-owned app-config file.
     required: false
@@ -92,6 +96,7 @@ runs:
         EDGEZERO__APP__RELEASE__ARCHIVE_PRESENT: ${{ inputs['app-release-archive'] != '' && 'true' || 'false' }}
         EDGEZERO__APP__RELEASE__SHA256_PRESENT: ${{ inputs['app-release-sha256'] != '' && 'true' || 'false' }}
         EDGEZERO__FASTLY__API_TOKEN_PRESENT: ${{ inputs['fastly-api-token'] != '' && 'true' || 'false' }}
+        EDGEZERO__FASTLY__SERVICE_ID: ${{ inputs['fastly-service-id'] }}
         EDGEZERO__DEPLOY__TO: ${{ inputs['deploy-to'] }}
         EDGEZERO__CONFIG_PUSH__APP_CONFIG_PRESENT: ${{ inputs['app-config'] != '' && 'true' || 'false' }}
         EDGEZERO__CONFIG_PUSH__APP_CONFIG_INLINE_PRESENT: ${{ inputs['app-config-inline'] != '' && 'true' || 'false' }}
@@ -212,6 +217,7 @@ runs:
         EDGEZERO__CONFIG_PUSH__APP_CONFIG_INLINE: ${{ inputs['app-config-inline'] }}
         EDGEZERO__CONFIG_PUSH__NO_ENV: ${{ inputs['no-env'] }}
         EDGEZERO__FASTLY__API_TOKEN: ${{ inputs['fastly-api-token'] }}
+        EDGEZERO__FASTLY__SERVICE_ID: ${{ inputs['fastly-service-id'] }}
         FASTLY_API_TOKEN: ""
         FASTLY_SERVICE_ID: ""
         FASTLY_TOKEN: ""
